@@ -4,6 +4,8 @@
 
 Built as a sibling project to **PyFabric**, CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase. Source and preprocessor text use static buffers by default; `--grow-buffers` (or `CF_GROW_BUFFERS=1`, or `cf_set_buffer_growth(1)`) opts into heap growth for oversized sources and headers.
 
+For the origin and design story behind the project, read [CFabric: Origin & Architecture](https://lasarux.com/posts/cfabric/).
+
 ![CFabric running the Game Boy emulator, the 1987 Juggler raytracer, and the TIGR rasteriser](docs/images/hero.png)
 
 *Three of the demos, all compiled and JIT-executed by CFabric: Libbet on the Game Boy core, Eric Graham's 1987 Juggler, and the TIGR rasteriser.*
