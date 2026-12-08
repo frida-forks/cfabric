@@ -4156,9 +4156,10 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         VCapture capture = {.name = local_var->name, .type = type, .offset = data_size,
                             .constant = local_var->constant, .boxed = value.boxed};
         if (!capture.constant.type.base) {
-            if ((!capture.boxed && (type.array || vala_is_delegate(type) || vala_is_struct(p, type))) ||
+            if ((!capture.boxed && (type.array || vala_is_delegate(type) || vala_is_struct(p, type) ||
+                                    type.base == V_STRING)) ||
                 (vala_is_compact(p, type) && !vala_can_retain_class(p, type)) ||
-                type.stars || type.base == V_STRING ||
+                type.stars ||
                 (value.place == V_MEMORY && !value.read_only && !value.boxed))
                 cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));
             /* GObject supplies the sender, so this capture can avoid a reference cycle. */

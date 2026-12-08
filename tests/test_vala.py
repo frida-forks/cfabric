@@ -4792,6 +4792,29 @@ def test_native_signal_connect_object(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_signal_string_capture(directory, hosted):
+    source = fixture(directory, "native_signal_string_capture.vala", """
+        class Relay : Object {
+            public signal int read ();
+        }
+        Relay connect () {
+            Relay relay = new Relay ();
+            string label = "draft".dup ();
+            relay.read.connect (() => { return label.length == 9 ? 42 : 1; });
+            label = "completed".dup ();
+            return relay;
+        }
+        int main () { return connect ().read (); }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_string_capture"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_signal_arrays(directory, hosted):
     source = fixture(directory, "native_signal_arrays.vala", """
         class Relay : GLib.Object {
@@ -7123,6 +7146,7 @@ def main():
         test_native_boxed_signal(directory, hosted)
         test_native_signal_weakref(directory, hosted)
         test_native_signal_arrays(directory, hosted)
+        test_native_signal_string_capture(directory, hosted)
         test_native_signal_connect_object(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
