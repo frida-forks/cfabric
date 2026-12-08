@@ -6604,6 +6604,25 @@ def test_implicit_gvalue(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_gvalue_dup_object(directory, hosted):
+    source = fixture(directory, "native_gvalue_dup_object.vala", """
+        class Result : Object { public int count = 42; }
+        Object duplicate () {
+            Value value = Value (typeof (Object));
+            value.set_object (new Result ());
+            return value.dup_object ();
+        }
+        int main () { return ((Result) duplicate ()).count; }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_gvalue_dup_object"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_gvalue(directory, hosted):
     source = fixture(directory, "native_gvalue.vala", """
         public class Named : GLib.Object {
@@ -7352,6 +7371,7 @@ def main():
         test_native_weakref(directory, hosted)
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
+        test_native_gvalue_dup_object(directory, hosted)
         test_implicit_gvalue(directory, hosted)
         test_borrowed_property_getters(directory, hosted)
         test_native_property_binding(directory, hosted)

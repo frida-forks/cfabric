@@ -277,7 +277,8 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             cf_str_eq(index->items[parent].name, CF_STR_LIT("Value"))) {
             /* Project accessor methods; initialization and storage use the GValue ABI. */
             decl.usable &= decl.name.len > 4 &&
-                (!memcmp(decl.name.ptr, "get_", 4) || !memcmp(decl.name.ptr, "set_", 4));
+                (!memcmp(decl.name.ptr, "get_", 4) || !memcmp(decl.name.ptr, "set_", 4) ||
+                 !memcmp(decl.name.ptr, "dup_", 4));
         }
         if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_STRUCT &&
             cf_str_eq(index->items[parent].name, CF_STR_LIT("WeakRef")) &&
