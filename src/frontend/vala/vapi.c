@@ -227,6 +227,12 @@ static void load_binding(VUnit *unit, const BindingPackage *package, bool posix)
 }
 
 void vala_load_bindings(VUnit *unit) {
+    for (size_t i = 0; i < unit->token_count; i++) {
+        if (unit->tokens[i].kind != V_REGEX) continue;
+        if (vala_has_glib() && resolve_binding("glib-2.0", 0))
+            cf_pkg_config_resolve(g_cf.packages);
+        break;
+    }
     for (size_t i = 0; i < unit->source_count; i++) free(unit->sources[i].text);
     unit->source_count = 0;
     bool posix = load_posix();

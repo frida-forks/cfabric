@@ -8,7 +8,7 @@ enum VTokenKind {
     V_EQ, V_NE, V_LE, V_GE, V_SHL, V_SHR, V_AND, V_OR, V_COALESCE, V_INC, V_DEC,
     V_ADD_EQ, V_SUB_EQ, V_MUL_EQ, V_DIV_EQ, V_MOD_EQ, V_LAMBDA,
     V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW,
-    V_TEMPLATE, V_TEMPLATE_VALUE, V_TEMPLATE_BOUNDARY, V_TEMPLATE_END, V_VERBATIM
+    V_TEMPLATE, V_TEMPLATE_VALUE, V_TEMPLATE_BOUNDARY, V_TEMPLATE_END, V_VERBATIM, V_REGEX
 };
 
 typedef struct {
@@ -16,6 +16,7 @@ typedef struct {
     int kind;
     int line;
     uint32_t source;
+    uint32_t regex_flags, regex_cache;
 } VToken;
 
 static inline unsigned vala_array_rank(const VToken *token) {

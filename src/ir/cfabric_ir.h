@@ -1109,6 +1109,7 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
 }
 uint32_t cf_store_literal(const void *data, size_t length);
 enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u, CF_RUNTIME_GOBJECT = 2u };
+void     cf_load_host_runtime_libraries(uint32_t libraries, int line);
 void     cf_load_runtime_libraries(uint32_t libraries, int line);
 void    *cf_resolve_extern(const char *name);
 

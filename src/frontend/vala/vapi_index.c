@@ -318,6 +318,7 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     for (uint32_t i = 0; i < source_end; i++) {
         const VToken *token = unit->tokens + i;
         if (token->kind == V_ID) demand_add(&demand, token->text, DEMAND_SOURCE | DEMAND_TYPE);
+        if (token->kind == V_REGEX) demand_add(&demand, CF_STR_LIT("Regex"), DEMAND_TYPE);
         foreach |= vala_word(*token, CF_STR_LIT("foreach"));
         if (!vala_word(*token, CF_STR_LIT("class")) || i + 2 >= source_end ||
             token[1].kind != V_ID || token[2].kind != ':') continue;

@@ -960,6 +960,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint16_t callbacks[MAX_CALL_ARGS];
     uint16_t native_references[MAX_CALL_ARGS];
     uint16_t bool_references[MAX_CALL_ARGS];
+    bool omitted_out[MAX_CALL_ARGS] = {0};
     uint8_t callback_count = 0;
     uint8_t used = 0;
     bool indirect = vala_is_struct(p, function->result);
@@ -982,6 +983,11 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
         VType type = param->type;
+        if (param->mode == V_OUT && param->default_null && !type.array && args[i].type.base == V_NULL) {
+            omitted_out[i] = true;
+            lowered[used++] = vala_value(type, args[i].wire);
+            continue;
+        }
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
         if (param->owned_array) {
@@ -1081,6 +1087,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint16_t wire = vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
     for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
     for (uint8_t i = 0; i < function->count; i++) {
+        if (omitted_out[i]) continue;
         const VParam *param = &p->unit->params[function->params + i];
         if (function->external && vala_native_bool_reference(param)) {
             uint16_t destination = param->mode == V_OUT ? outputs[i].wire : args[i].wire;

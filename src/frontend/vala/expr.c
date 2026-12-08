@@ -1,4 +1,5 @@
 #include "vala.h"
+#include <dlfcn.h>
 
 static VExpr expression(VParser *p, int minimum);
 
@@ -587,7 +588,7 @@ bool vala_constant_initializer(VParser *p, uint32_t end) {
             if (i < end && p->unit->tokens[i].kind == '(') return false;
         } else {
             switch (kind) {
-            case V_INT: case V_REAL: case V_CHAR: case V_TEXT: case V_VERBATIM:
+            case V_INT: case V_REAL: case V_CHAR: case V_TEXT: case V_VERBATIM: case V_REGEX:
             case '(': case ')': case '+': case '-': case '*': case '/': case '%':
             case '&': case '|': case '^': case '~': case '!':
             case '<': case '>': case V_SHL: case V_SHR: case V_LE: case V_GE: case V_EQ: case V_NE:
@@ -959,8 +960,59 @@ static VExpr new_array(VParser *p, VType element) {
     return vala_new_array(p, shape);
 }
 
+static VExpr regex_literal(VParser *p) {
+    vala_require_runtime(p);
+    VToken *token = &p->unit->tokens[p->pos];
+    if (!vala_has_glib()) cf_die(token->line, "Vala: regex literals require GLib");
+    int id = vala_find_record(p, CF_STR_LIT("GLib"), CF_STR_LIT("Regex"));
+    if (id < 0 || !p->unit->records[id].foreign || !p->unit->records[id].compact)
+        cf_die(token->line, "Vala: regex literals require the glib-2.0 VAPI");
+    uint32_t pattern = vala_string(*token);
+
+    if (!token->regex_cache) {
+        /* Validate on the compiler host, including when emitting an object. */
+        cf_load_host_runtime_libraries(CF_RUNTIME_GLIB, token->line);
+        void *(*compile)(const char *, int, int, void **) = dlsym(RTLD_DEFAULT, "g_regex_new");
+        void (*release)(void *) = dlsym(RTLD_DEFAULT, "g_regex_unref");
+        if (!compile || !release) cf_die(token->line, "Vala: GLib regex functions are unavailable");
+        void *regex = compile(g_cf.str_pool + pattern, (int)token->regex_flags, 0, NULL);
+        if (!regex) cf_die(token->line, "Vala: invalid regular expression '%.*s'", CF_STR_FMT(token->text));
+        release(regex);
+        token->regex_cache = vala_global_storage(p, "regex", cf_ptr_size(), false) + 1;
+    }
+
+    /* The cache owns one reference for the lifetime of the program. */
+    VType pointer = VP(TY_VOID);
+    VType word = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+    VType error = {.base = TY_VOID, .stars = 2};
+    VType type = VT(TY_STRUCT_BASE + id);
+    uint16_t address = vala_global_address(p, token->regex_cache - 1);
+    const VBinding enter = {.path = "g_once_init_enter", .symbol = "g_once_init_enter",
+                            .result = VT(TY_BOOL), .params = {pointer}, .count = 1, .flags = V_BIND_GLIB};
+    VExpr cache = vala_value(pointer, address);
+    VExpr initialize = vala_call_binding(p, &enter, &cache, 1);
+    uint32_t ready = cf_new_label(token->line);
+    vala_branch(p, OP_BRZ, initialize.wire, ready);
+    const VBinding create = {.path = "g_regex_new", .symbol = "g_regex_new", .result = type,
+                             .params = {VT(V_STRING), VT(TY_U32), VT(TY_U32), error},
+                             .count = 4, .flags = V_BIND_GLIB};
+    VExpr regex = vala_call_binding(p, &create, (VExpr[]){
+        vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, pattern)),
+        vala_value(VT(TY_U32), vala_int(p, token->regex_flags)),
+        vala_value(VT(TY_U32), vala_int(p, 0)), vala_value(error, vala_int(p, 0)),
+    }, 4);
+    vala_abort_unless(p, regex.wire);
+    const VBinding leave = {.path = "g_once_init_leave", .symbol = "g_once_init_leave",
+                            .result = VT(TY_VOID), .params = {pointer, word}, .count = 2, .flags = V_BIND_GLIB};
+    vala_call_binding(p, &leave, (VExpr[]){cache, vala_value(word, regex.wire)}, 2);
+    vala_branch(p, OP_LABEL, V_NONE, ready);
+    p->pos++;
+    return vala_value(type, vala_load_pointer(p, address, 0));
+}
+
 static VExpr primary(VParser *p) {
     VToken token = vala_peek(p);
+    if (token.kind == V_REGEX) return regex_literal(p);
     if (token.kind == V_INT || token.kind == V_REAL || token.kind == V_CHAR) {
         p->pos++;
         return vala_number(p, token);

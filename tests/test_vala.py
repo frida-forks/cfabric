@@ -1871,6 +1871,48 @@ def test_source_semantics(directory, hosted):
             assert run(*reference, private_child, private_base).returncode != 0
 
 
+def test_regex_literals(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or not shutil.which("valac") or run(pkg_config, "--exists", "glib-2.0").returncode:
+        return
+
+    source = fixture(directory, "regex_literals.vala", r'''
+        GLib.Regex url () { return /^https?:\/\/([^\/]+)$/i; }
+
+        int main () {
+            int value = 84 /* division after a comment */ / 2;
+            value /= 2;
+            var regex = url ();
+            if (regex != url () || !regex.match ("HTTPS://example.org")) return 1;
+            if (!/^ a . b $/xms.match ("z\na\nb\nz")) return 2;
+            if (!/^@@ -([0-9]+) \+/.match ("@@ -12 +")) return 3;
+            try {
+                GLib.MatchInfo result;
+                if (!/https?:\/\/([^\/]+)/io.match_full ("-HTTP://site/path", -1, 1,
+                        GLib.RegexMatchFlags.ANCHORED, out result)) return 4;
+                if (result.fetch (1) != "site") return 5;
+            } catch (GLib.RegexError error) { return 6; }
+            return value * 2;
+        }
+    ''')
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "regex_literals"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+    for literal, diagnostic in (
+        ("/[/", "invalid regular expression"),
+        ("/abc", "unterminated regex literal"),
+        ("/abc/ii", "duplicate regex modifier"),
+        ("/abc/q", "unknown regex modifier"),
+    ):
+        result = run(CFABRIC, "--lang=vala", "--emit-only", "-e",
+                     "void main () { var regex = " + literal + "; }")
+        expect(result, code=1)
+        assert diagnostic in result.stderr, result.stderr
+
+
 def test_errors(directory, hosted):
     source = fixture(directory, "errors.vala", r"""
         public errordomain AuditError { BAD = 7, OTHER }
@@ -4645,6 +4687,7 @@ def main():
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
+        test_regex_literals(directory, hosted)
         test_posix_bindings(directory, hosted)
         test_namespace_fields(directory, hosted)
         test_main_blocks(directory, hosted)

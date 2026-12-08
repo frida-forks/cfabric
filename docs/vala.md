@@ -509,5 +509,12 @@ indentation, dollar signs, and backslashes verbatim.
 Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 
+Regular expression literals such as `/^https?:\/\//i` produce a `GLib.Regex`
+using the installed `glib-2.0` VAPI. The compiler validates patterns with
+GLib and each literal is compiled once on first use by the generated program.
+Modifiers `i`, `m`, `s`, `x` and `o` select case-insensitive, multiline,
+dot-all, extended and optimized matching, respectively. Use `\/` for a slash
+inside the pattern. Other escapes are passed through to GLib.
+
 Full upstream VAPI coverage, generic classes, and implicit generic argument
 inference are outside the current subset.

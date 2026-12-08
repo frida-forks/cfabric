@@ -515,12 +515,16 @@ static void *load_glib_library(bool gobject, int line) {
     cf_die(line, "%s is required for this call; set %s to its shared library", library, setting);
 }
 
-void cf_load_runtime_libraries(uint32_t libraries, int line) {
+void cf_load_host_runtime_libraries(uint32_t libraries, int line) {
     static void *glib, *gobject;
-    if ((g_cf.cli_flags & (CLI_HOSTED | CLI_VERILOG | CLI_BARE_METAL)) ||
-        g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) return;
     if ((libraries & CF_RUNTIME_GLIB) && !glib) glib = load_glib_library(false, line);
     if ((libraries & CF_RUNTIME_GOBJECT) && !gobject) gobject = load_glib_library(true, line);
+}
+
+void cf_load_runtime_libraries(uint32_t libraries, int line) {
+    if ((g_cf.cli_flags & (CLI_HOSTED | CLI_VERILOG | CLI_BARE_METAL)) ||
+        g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) return;
+    cf_load_host_runtime_libraries(libraries, line);
 }
 
 static void *cf_resolve_internal(const char *name, int loud) {

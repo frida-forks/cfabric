@@ -21,7 +21,44 @@ static bool ident_char(unsigned char c) { return isalnum(c) || c == '_'; }
 static void push_token(VUnit *unit, int kind, const char *text, size_t length, int line) {
     unit->tokens = vala_grow(unit->tokens, &unit->token_capacity,
                              sizeof(*unit->tokens), unit->token_count + 1);
-    unit->tokens[unit->token_count++] = (VToken){cf_str(text, length), kind, line, unit->lex_source};
+    unit->tokens[unit->token_count++] = (VToken){
+        .text = cf_str(text, length), .kind = kind, .line = line, .source = unit->lex_source,
+    };
+}
+
+static bool regex_context(VToken previous) {
+    switch (previous.kind) {
+    case V_EOF:
+    case '=': case ',': case '(': case '[': case '{': case '?': case ':': case ';':
+    case '!': case '~': case '+': case '-': case '*': case '%': case '<': case '>':
+    case V_EQ: case V_NE: case V_LE: case V_GE: case V_AND: case V_OR: case V_COALESCE: case V_LAMBDA:
+        return true;
+    default:
+        return vala_word(previous, CF_STR_LIT("return")) || vala_word(previous, CF_STR_LIT("yield"));
+    }
+}
+
+static const char *lex_regex(VUnit *unit, const char *s, int line) {
+    const char *pattern = s;
+    while (*s && *s != '/' && *s != '\n' && *s != '\r') {
+        if (*s++ == '\\' && *s && *s != '\n' && *s != '\r') s++;
+    }
+    if (*s != '/') cf_die(line, "Vala: unterminated regex literal");
+    push_token(unit, V_REGEX, pattern, (size_t)(s - pattern), line);
+
+    /* GRegexCompileFlags values are part of the GLib ABI. */
+    static const char modifiers[] = "imsxo";
+    static const uint32_t compile_flags[] = {1u << 0, 1u << 1, 1u << 2, 1u << 3, 1u << 13};
+    uint32_t flags = 0;
+    for (s++; ident_char((unsigned char)*s); s++) {
+        const char *modifier = strchr(modifiers, *s);
+        if (!modifier) cf_die(line, "Vala: unknown regex modifier '%c'", *s);
+        uint32_t flag = compile_flags[modifier - modifiers];
+        if (flags & flag) cf_die(line, "Vala: duplicate regex modifier '%c'", *s);
+        flags |= flag;
+    }
+    unit->tokens[unit->token_count - 1].regex_flags = flags;
+    return s;
 }
 
 static const char *lex_tokens(VUnit *unit, const char *source, int *current_line, unsigned nesting);
@@ -90,6 +127,7 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
     unsigned parentheses = 0;
     const char *s = source;
     VPreprocessor pp = {.active = true};
+    size_t first_token = unit->token_count;
     for (;;) {
         if (*s && isspace((unsigned char)*s)) {
             if (*s++ == '\n') line++;
@@ -131,6 +169,12 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
         }
         if (!strncmp(s, "\"\"\"", 3)) {
             s = lex_verbatim(unit, s + 3, &line);
+            continue;
+        }
+
+        if (*s == '/' && (unit->token_count == first_token ||
+                         regex_context(unit->tokens[unit->token_count - 1]))) {
+            s = lex_regex(unit, s + 1, line);
             continue;
         }
 
@@ -235,7 +279,7 @@ uint32_t vala_string(VToken token) {
     static size_t capacity;
     decoded = vala_grow(decoded, &capacity, 1, token.text.len + 1);
     size_t count = 0;
-    if (token.kind == V_VERBATIM) {
+    if (token.kind == V_VERBATIM || token.kind == V_REGEX) {
         count = token.text.len;
         memcpy(decoded, token.text.ptr, count);
     } else {

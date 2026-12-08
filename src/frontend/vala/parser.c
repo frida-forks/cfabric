@@ -675,7 +675,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             uint32_t initializer = 0;
             bool default_null = false;
             if (vala_take(p, '=')) {
-                default_null = external && type.array && vala_take_word(p, CF_STR_LIT("null"));
+                bool nullable_out = mode == V_OUT && !type.array && !vala_is_delegate(type);
+                default_null = external && (type.array || nullable_out) && vala_take_word(p, CF_STR_LIT("null"));
                 if (!default_null && (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization))
                     cf_die(vala_line(p), "Vala: unsupported parameter default");
                 if (!default_null) {
@@ -2146,7 +2147,7 @@ static void find_address_taken(VParser *p) {
             case V_ID:
                 address = vala_word(previous, CF_STR_LIT("return"));
                 break;
-            case V_INT: case V_REAL: case V_TEXT: case V_VERBATIM: case V_CHAR:
+            case V_INT: case V_REAL: case V_TEXT: case V_VERBATIM: case V_CHAR: case V_REGEX:
             case ')': case ']': case V_INC: case V_DEC:
                 address = false;
                 break;

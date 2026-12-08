@@ -83,15 +83,20 @@ void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
     decl->evaluating = false;
 }
 
-static VExpr native_enum_value(VParser *p, const VConstantDecl *decl) {
-    vala_require_runtime(p);
+static VExpr native_enum_value(VParser *p, VConstantDecl *decl) {
     const VRecord *record = &p->unit->records[decl->record];
-    if (!record->type_function)
-        cf_die(vala_line(p), "Vala: native enum '%.*s' has no GType getter", CF_STR_FMT(record->name));
     CfStr prefix = cf_str_eq(decl->name, decl->native_enum) ? record->cprefix : (CfStr){0};
     char name[CF_IDENT_SIZE];
     int size = snprintf(name, sizeof(name), "%.*s%.*s", CF_STR_FMT(prefix), CF_STR_FMT(decl->native_enum));
     if (size < 0 || (size_t)size >= sizeof(name)) cf_die(vala_line(p), "Vala: native enum name too long");
+    if (record->no_type_id && record->c_header.len && !record->type_function) {
+        decl->value.bits = vala_native_constant(p, record->c_header, cf_str(name, (size_t)size));
+        decl->native_enum = (CfStr){0};
+        return vala_constant(p, decl->value);
+    }
+    vala_require_runtime(p);
+    if (!record->type_function)
+        cf_die(vala_line(p), "Vala: native enum '%.*s' has no GType getter", CF_STR_FMT(record->name));
     VBinding ref = {.path = "enum type", .symbol = "g_type_class_ref", .result = VP(TY_VOID),
                     .params = {vala_gtype()}, .count = 1};
     VExpr type;
