@@ -151,6 +151,28 @@ static VExpr invoke_async(VParser *p, VFunction *fn, VExpr receiver, CfStr opera
     return vala_async_call(p, fn, receiver, args, count, callback, wait);
 }
 
+static bool posix_mode_test(VParser *p, const VFunction *function, VExpr *args, uint8_t count, VExpr *result) {
+    if (!function->external || function->receiver || count != 1 ||
+        !cf_str_eq(function->space, CF_STR_LIT("Posix"))) return false;
+    static const char *const types[] = {"BLK", "CHR", "DIR", "FIFO", "REG", "LNK", "SOCK"};
+    const char *name = g_cf.externs[function->core].name;
+    if (strncmp(name, "S_IS", 4)) return false;
+    for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++) {
+        if (strcmp(name + 4, types[i])) continue;
+        if (args[0].argument_mode != V_IN) cf_die(vala_line(p), "Vala: a file mode test expects a value");
+        VType mode = p->unit->params[function->params].type;
+        VExpr value = vala_convert(p, args[0], mode, false);
+        char macro[16];
+        snprintf(macro, sizeof(macro), "S_IF%s", types[i]);
+        CfStr header = CF_STR_LIT("sys/stat.h");
+        uint16_t mask = vala_int(p, vala_native_constant(p, header, CF_STR_LIT("S_IFMT")));
+        uint16_t kind = vala_int(p, vala_native_constant(p, header, cf_str_cstr(macro)));
+        *result = compare(p, vala_op(p, OP_AND, value.wire, mask), kind, CC_EQ, 0);
+        return true;
+    }
+    return false;
+}
+
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     if (function->async) return invoke_async(p, function, receiver, (CfStr){0});
     if (p->yielding) cf_die(vala_line(p), "Vala: yield requires an async call");
@@ -172,6 +194,8 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
                                     .flags = V_BIND_GLIB};
         return vala_call_binding(p, &translate, (VExpr[]){vala_value(VT(V_NULL), vala_int(p, 0)), args[0]}, 2);
     }
+    VExpr mode;
+    if (posix_mode_test(p, function, args, count, &mode)) return mode;
     return vala_call_function(p, function, receiver, args, count);
 }
 

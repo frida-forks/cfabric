@@ -1990,7 +1990,11 @@ def test_posix_stat(directory, hosted):
             Posix.close (fd);
             if (rc != 0 || status.st_size != 4 || status.st_uid != Posix.geteuid ()) return 2;
             Posix.Stat copy = status;
-            return (copy.st_mode & 0777) == 0600 ? 42 : 3;
+            if ((copy.st_mode & 0777) != 0600 || !Posix.S_ISREG (copy.st_mode) || Posix.S_ISDIR (copy.st_mode))
+                return 3;
+            Posix.Stat root;
+            if (Posix.stat ("/", out root) != 0) return 4;
+            return Posix.S_ISDIR (root.st_mode) && !Posix.S_ISREG (root.st_mode) ? 42 : 5;
         }
     """)
     sample = fixture(directory, "stat_input", "test")
