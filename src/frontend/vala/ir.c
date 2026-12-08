@@ -774,7 +774,7 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr 
         const VParam *actual = &p->unit->params[function->params + i];
         const VParam *expected = &p->unit->params[delegate->params + i];
         if (actual->mode != expected->mode || !vala_types_equal(actual->type, expected->type) ||
-            actual->type.unowned != expected->type.unowned)
+            actual->type.unowned != expected->type.unowned || actual->owned_value != expected->owned_value)
             cf_die(vala_line(p), "Vala: function does not match the delegate signature");
     }
     if (function->receiver) {
@@ -1361,6 +1361,13 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
                                .params = {pointer, VT(TY_BOOL)}, .count = 2, .flags = V_BIND_GLIB};
         VExpr args[] = {vala_value(pointer, address), vala_value(VT(TY_BOOL), vala_int(p, 1))};
         result = vala_call_binding(p, &free_string, args, 2);
+    } else if (record->thread_pool) {
+        VType pointer = VP(TY_VOID), boolean = VT(TY_BOOL);
+        VBinding free_pool = {.path = symbol, .symbol = symbol, .result = VT(TY_VOID),
+                             .params = {pointer, boolean, boolean}, .count = 3, .flags = V_BIND_GLIB};
+        VExpr args[] = {vala_value(pointer, address), vala_value(boolean, vala_int(p, 0)),
+                        vala_value(boolean, vala_int(p, 1))};
+        vala_call_binding(p, &free_pool, args, 3);
     } else {
         result = reference_call(p, symbol, result_type, address, flags);
     }

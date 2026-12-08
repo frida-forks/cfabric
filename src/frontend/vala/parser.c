@@ -101,7 +101,7 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
     bool ambiguous = false;
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         const VRecord *record = &p->unit->records[i];
-        if (record->collection) continue;
+        if (record->collection || record->thread_pool) continue;
         if (!cf_str_eq(name, record->name)) continue;
         if (space.len) {
             if (cf_str_eq(space, record->space)) return i;
@@ -192,6 +192,8 @@ VFunction *vala_class_function(VParser *p, uint16_t record, CfStr name) {
 }
 
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
+    if (record != V_NO_RECORD && p->unit->records[record].thread_pool)
+        vala_declare_thread_pool_members(p, record);
     if (ctor || record == V_NO_RECORD) return local_function(p, record, space, name, ctor);
     VFunction *found = vala_class_function(p, record, name);
     if (found) return found;
@@ -349,7 +351,10 @@ VType vala_type(VParser *p, bool required) {
             p->pos += 2;
             record = nested;
         }
-        if (record < 0 && vala_kind(p) == '<') record = vala_collection_type(p, space, name);
+        if (record < 0 && vala_kind(p) == '<') {
+            record = vala_collection_type(p, space, name);
+            if (record < 0) record = vala_thread_pool_type(p, space, name);
+        }
         if (record >= 0) {
             const VRecord *decl = &p->unit->records[record];
             if (decl->binding_source && cf_str_eq(decl->space, CF_STR_LIT("GLib")) &&
@@ -4079,6 +4084,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     unit.native_callback_cleanup = unit.native_import_cleanup = V_NONE;
     unit.native_signal_count = 0;
     unit.async_callback = unit.async_delegate = unit.async_source_destroy = V_NONE;
+    unit.thread_pool_worker = V_NONE;
     unit.token_count = 0;
     unit.lex_source = 0;
     unit.paths = paths;
@@ -4176,6 +4182,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
         vala_emit_public_api(&p);
     check_contract_calls(&p);
     vala_emit_collection_helpers(&p);
+    vala_emit_thread_pool_worker(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);
     cf_codegen(start, parsed, cf_now_ns());

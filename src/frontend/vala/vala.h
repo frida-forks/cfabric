@@ -120,6 +120,7 @@ typedef struct {
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
     bool floating, error_type, managed_fields, no_type_id;
+    bool thread_pool, thread_pool_members;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -346,7 +347,7 @@ typedef struct {
     uint16_t namespace_count;
     uint16_t record_count, function_count, delegate_count;
     int retain_core, release_core, closure_release_core;
-    uint16_t collection_retain, collection_release;
+    uint16_t collection_retain, collection_release, thread_pool_worker;
     uint16_t fundamental_ref, fundamental_unref, fundamental_value_cores[6];
     VCapture *captures;
     VSignalClosure *closures;
@@ -548,6 +549,10 @@ void vala_write_bool_reference(VParser *p, uint16_t destination, uint16_t source
 uint16_t vala_load_pointer(VParser *p, uint16_t address, int32_t offset);
 void vala_store_pointer(VParser *p, uint16_t address, int32_t offset, uint16_t value);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
+int vala_thread_pool_type(VParser *p, CfStr space, CfStr name);
+void vala_declare_thread_pool_members(VParser *p, uint16_t record);
+VExpr vala_thread_pool_worker(VParser *p, VType callback);
+void vala_emit_thread_pool_worker(VParser *p);
 typedef struct {
     const char *name, *symbol;
     uint8_t count;

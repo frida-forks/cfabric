@@ -2390,6 +2390,46 @@ def test_nullable_values(directory, hosted):
         expect(run(exe), code=42)
 
 
+def test_thread_pool(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "thread_pool.vala", """
+        private int order_seen;
+        private int released;
+
+        class WorkItem : GLib.Object {
+            public int number;
+            public WorkItem (int number) { this.number = number; }
+            ~WorkItem () { released++; }
+        }
+
+        void consume (owned WorkItem item) {
+            order_seen = order_seen * 10 + item.number;
+        }
+
+        void submit (int first, GLib.ThreadPool<WorkItem> pool, int second) throws GLib.ThreadError {
+            pool.add (new WorkItem (first));
+            pool.add (new WorkItem (second));
+        }
+
+        int main () {
+            try {
+                {
+                    var pool = new GLib.ThreadPool<WorkItem>.with_owned_data (consume, 1, false);
+                    submit (4, pool, 2);
+                }
+                return released == 2 ? order_seen : 1;
+            } catch (GLib.ThreadError error) { return 2; }
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "thread_pool"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_async(directory, hosted):
     if not shutil.which("valac") or not shutil.which("pkg-config"):
         return
@@ -4857,6 +4897,7 @@ def main():
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)
+        test_thread_pool(directory, hosted)
         test_async(directory, hosted)
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)

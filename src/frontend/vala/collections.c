@@ -69,6 +69,97 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     return id;
 }
 
+int vala_thread_pool_type(VParser *p, CfStr space, CfStr name) {
+    CfStr glib = CF_STR_LIT("GLib");
+    if (!cf_str_eq(name, CF_STR_LIT("ThreadPool")) || (space.len && !cf_str_eq(space, glib)) ||
+        (!space.len && vala_posix_profile()) || !vala_has_glib()) return -1;
+    vala_expect(p, '<', "'<' after ThreadPool");
+    VType element = vala_type(p, true);
+    vala_expect(p, '>', "'>' after ThreadPool element type");
+    bool managed = !element.array && !element.stars &&
+                   (element.base == V_STRING || vala_is_class(p, element));
+    if (element.array || element.boxed_value || element.unowned || (!element.stars && !managed))
+        cf_die(vala_line(p), "Vala: ThreadPool requires an owned reference or pointer element type");
+    VUnit *u = p->unit;
+    for (uint16_t i = 0; i < u->record_count; i++) {
+        const VRecord *record = &u->records[i];
+        if (record->thread_pool && vala_types_equal(record->element_type, element)) return i;
+    }
+    if (u->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
+    uint16_t record = u->record_count++;
+    u->records[record] = (VRecord){
+        .name = name, .space = glib, .element_type = element, .parent = V_NO_RECORD,
+        .free_function = CF_STR_LIT("g_thread_pool_free"), .release_core = -1,
+        .is_class = true, .compact = true, .foreign = true, .defined = true, .thread_pool = true,
+    };
+    return record;
+}
+
+void vala_declare_thread_pool_members(VParser *p, uint16_t record) {
+    VUnit *u = p->unit;
+    VRecord *pool = &u->records[record];
+    if (pool->thread_pool_members) return;
+    if (u->delegate_count == MAX_STRUCTS || u->function_count > MAX_CORES - 2)
+        cf_die(vala_line(p), "Vala: too many types or functions");
+    pool->thread_pool_members = true;
+    uint16_t callback = u->delegate_count++;
+    VType pool_type = VT(TY_STRUCT_BASE + record), callback_type = VT(V_DELEGATE_BASE + callback);
+    uint32_t params = (uint32_t)u->param_count;
+    u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), params + 6);
+    u->delegates[callback] = (VDelegate){
+        .name = CF_STR_LIT("<ThreadPool worker>"), .result = VT(TY_VOID),
+        .params = params, .count = 1, .no_target = true,
+    };
+    const VParam item = {.type = pool->element_type, .owned_value = !pool->element_type.stars};
+    u->params[u->param_count++] = item;
+    u->params[u->param_count++] = (VParam){.type = callback_type};
+    u->params[u->param_count++] = (VParam){.type = VT(TY_I32)};
+    u->params[u->param_count++] = (VParam){.type = VT(TY_BOOL)};
+    u->params[u->param_count++] = (VParam){.type = VP(TY_VOID)};
+    u->params[u->param_count++] = item;
+
+    int domain = vala_find_record(p, pool->space, CF_STR_LIT("ThreadError"));
+    uint32_t errors = (uint32_t)u->error_count;
+    vala_add_error_spec(p, (VErrorSpec){.domain = domain < 0 ? u->error_record : (uint16_t)domain});
+    CType pointer = vala_abi_type(VP(TY_VOID));
+    CType error = {.base = TY_VOID, .ptr_depth = 2};
+    CType constructor[] = {pointer, pointer, TYPE(TY_I32), TYPE(TY_BOOL), error};
+    u->functions[u->function_count++] = (VFunction){
+        .name = CF_STR_LIT("with_owned_data"), .record = record, .ctor = true, .external = true,
+        .result = pool_type, .params = params + 1, .count = 4, .errors = errors, .error_count = 1,
+        .abi_count = 5, .abi_order = {0, 3, 1, 2, 4},
+        .core = vala_extern(p, "g_thread_pool_new", constructor[0], constructor, 5, false),
+    };
+    CType add[] = {pointer, pointer, error};
+    u->functions[u->function_count++] = (VFunction){
+        .name = CF_STR_LIT("add"), .record = record, .receiver = true, .external = true,
+        .result = VT(TY_VOID), .params = params + 5, .count = 1, .errors = errors, .error_count = 1,
+        .core = vala_extern(p, "g_thread_pool_push", (CType)TYPE(TY_BOOL), add, 3, false),
+    };
+}
+
+VExpr vala_thread_pool_worker(VParser *p, VType callback) {
+    uint16_t *core = &p->unit->thread_pool_worker;
+    if (*core == V_NONE) *core = vala_native_core(p, "thread_pool_worker", 2);
+    return vala_value(callback, vala_core_pointer(p, *core));
+}
+
+void vala_emit_thread_pool_worker(VParser *p) {
+    uint16_t id = p->unit->thread_pool_worker;
+    if (id == V_NONE) return;
+    VParser worker = {.unit = p->unit, .record = V_NO_RECORD, .pos = p->pos, .core = &g_cf.cores[id]};
+    VType pointer = VP(TY_VOID);
+    VType result = VT(TY_VOID);
+    worker.core->ret_type = vala_abi_type(result);
+    worker.core->start_node = g_cf.node_count;
+    /* GLib's GFunc receives both the work item and the pool's static callback. */
+    VExpr item = vala_value(pointer, vala_read_parameter(&worker, pointer));
+    uint16_t callback = vala_read_parameter(&worker, pointer);
+    vala_call_abi(&worker, OP_CALL_IND, callback, result, &item, 1, 1);
+    vala_node(&worker, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    worker.core->end_node = g_cf.node_count;
+}
+
 bool vala_glib_callback(VParser *p, CfStr name, VExpr *result) {
     static const VBinding callbacks[] = {
         {"str_hash", "g_str_hash", TYPE(TY_U32), {PTR}, 1, false, V_BIND_GLIB},

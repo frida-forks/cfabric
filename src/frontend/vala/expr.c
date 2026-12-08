@@ -206,8 +206,9 @@ static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
 
 static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     const VRecord *record = &p->unit->records[record_id];
-    if (record->binding_source && cf_str_eq(record->name, CF_STR_LIT("Thread")) &&
-        cf_str_eq(record->space, CF_STR_LIT("GLib"))) {
+    if (record->thread_pool ||
+        (record->binding_source && cf_str_eq(record->name, CF_STR_LIT("Thread")) &&
+         cf_str_eq(record->space, CF_STR_LIT("GLib")))) {
         g_cf.required_libraries |= CF_RUNTIME_GLIB;
         if (!cf_link_active()) cf_load_runtime_libraries(CF_RUNTIME_GLIB, vala_line(p));
     }
@@ -223,6 +224,14 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
         cf_die(vala_line(p), "Vala: constructor is inaccessible");
     VExpr args[MAX_CALL_ARGS];
     uint8_t count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
+    if (record->thread_pool && ctor) {
+        if (count != 3 || args[0].argument_mode != V_IN)
+            cf_die(vala_line(p), "Vala: ThreadPool.with_owned_data expects a worker, size and exclusive flag");
+        VType callback = p->unit->params[ctor->params].type;
+        VExpr worker = vala_convert(p, args[0], callback, false);
+        args[count++] = vala_value(VP(TY_VOID), worker.wire);
+        args[0] = vala_thread_pool_worker(p, callback);
+    }
     return vala_construct(p, record_id, ctor, args, count);
 }
 
