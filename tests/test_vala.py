@@ -4887,6 +4887,32 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_large_object(directory, hosted):
+    if not hosted or platform.machine() not in ("arm64", "aarch64"):
+        return
+    body = "value = ((value * 3) ^ 1) & 255;\n" * 100
+    fillers = "\n".join(f"public int filler_{i} (int value) {{ {body} return value; }}"
+                        for i in range(90))
+    source = fixture(directory, "large_object.vala", f"""
+        class Bucket {{
+            public int value;
+        }}
+        int front (int value) {{
+            var bucket = new Bucket ();
+            bucket.value = back (value);
+            return bucket.value;
+        }}
+        {fillers}
+        int back (int value) requires (value > 0) {{ return value * 2; }}
+        int main () {{ return front (21); }}
+    """)
+    obj = directory / "large_object.o"
+    executable = directory / "large_object"
+    expect(run(CFABRIC, "--profile=posix", "-O0", "-c", "-o", obj, source))
+    expect(run("cc", "-o", executable, obj))
+    expect(run(executable), code=42)
+
+
 def test_substring(directory, hosted):
     source = fixture(directory, "substring.vala", """
         int main () {
@@ -5229,6 +5255,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_large_object(directory, hosted)
         test_substring(directory, hosted)
         test_string_search(directory, hosted)
         test_joinv(directory, hosted)

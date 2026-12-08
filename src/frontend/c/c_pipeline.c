@@ -2,6 +2,11 @@
 
 #include <stdlib.h>
 
+static bool load_object_batch(void *context) {
+    (void)context;
+    return cf_load_object_batch();
+}
+
 int cf_compile_pipeline(const char *src) {
     int64_t t0 = cf_now_ns();
     int trace_phase = getenv("CF_LINK_TRACE") != NULL;
@@ -43,37 +48,7 @@ int cf_compile_pipeline(const char *src) {
             return 0;
         }
 #endif
-        cf_fabric_write_enable();
-        cf_arm64_emit_start();
-        int64_t opt_ns = 0, pnr_ns = 0, emit_ns = 0;
-        bool time_phases = trace_phase || (g_cf.cli_flags & CLI_DUMP_STATS);
-        while (cf_load_object_batch()) {
-            int64_t before = time_phases ? cf_now_ns() : 0;
-            cf_opt_netlist();
-            int64_t after_opt = time_phases ? cf_now_ns() : 0;
-            cf_pnr_allocate(ARCH_ARM64);
-            int64_t after_pnr = time_phases ? cf_now_ns() : 0;
-            if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
-            cf_arm64_emit_batch();
-            if (time_phases) {
-                opt_ns += after_opt - before;
-                pnr_ns += after_pnr - after_opt;
-                emit_ns += cf_now_ns() - after_pnr;
-            }
-        }
-        cf_arm64_emit_finish();
-        cf_fabric_exec_enable();
-        g_cf.compile_ns = cf_now_ns() - t0;
-        g_cf.parse_ns = t_lex - t0;
-        g_cf.ir_gen_ns = t_synth - t_lex;
-        g_cf.opt_ns = opt_ns;
-        g_cf.codegen_ns = pnr_ns + emit_ns;
-        if (trace_phase) {
-            fprintf(stderr, "[phase] lex %.2f synth %.2f opt %.2f pnr %.2f emit %.2f ms\n",
-                    (double)(t_lex - t0) / 1e6, (double)(t_synth - t_lex) / 1e6,
-                    (double)opt_ns / 1e6, (double)pnr_ns / 1e6, (double)emit_ns / 1e6);
-        }
-        return 0;
+        return cf_codegen_object_batches(t0, t_lex, t_synth, load_object_batch, NULL);
     }
     return cf_codegen(t0, t_lex, t_synth);
 }

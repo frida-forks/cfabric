@@ -167,6 +167,7 @@ typedef struct {
 typedef struct {
     uint16_t wire;
     int line;
+    uint32_t batch;
 } VContractGuard;
 
 typedef struct {
@@ -174,6 +175,15 @@ typedef struct {
     int line;
     uint64_t known[CF_PARAM_WORDS], arguments[MAX_CALL_ARGS];
 } VContractCall;
+
+typedef struct {
+    Node *nodes;
+    uint32_t count;
+} VObjectBatch;
+
+typedef struct {
+    uint32_t batch, first, end;
+} VObjectBody;
 
 #define V_MAX_GENERIC_PARAMS 8
 typedef struct {
@@ -326,6 +336,9 @@ typedef struct {
     size_t constant_count, constant_capacity;
     VCase *cases;
     size_t case_count, case_capacity;
+    VObjectBatch *object_batches;
+    VObjectBody object_bodies[MAX_CORES];
+    size_t object_batch_count, object_batch_capacity, object_batch_next;
     VContractGuard *contract_guards;
     size_t contract_guard_count, contract_guard_capacity;
     VContractCall *contract_calls;
@@ -622,6 +635,10 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t ab
 void vala_async_enter(VParser *p, VAsyncState *state);
 void vala_async_leave(VParser *p);
 void vala_preserve_async_values(VParser *p);
+void vala_clear_object_batches(VUnit *unit);
+bool vala_core_lowered(VParser *p, const IPCore *core);
+void vala_save_object_batch(VParser *p, bool final);
+bool vala_load_object_batch(void *context);
 void vala_async_complete(VParser *p, VExpr value);
 VExpr vala_async_local(VParser *p, VType type);
 VExpr vala_async_box(VParser *p, VType type);

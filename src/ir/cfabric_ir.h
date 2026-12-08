@@ -1347,5 +1347,7 @@ bool     cf_ir_validate(const char *stage);
 
 int      cf_compile_pipeline(const char *src);
 int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
+int      cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
+                                   bool (*load)(void *), void *context);
 
 #endif /* CFABRIC_IR_H */

@@ -1863,7 +1863,7 @@ void vala_emit_class_allocators(VParser *p) {
             VRecord *record = &p->unit->records[id];
             if (!record->allocator) continue;
             IPCore *core = &g_cf.cores[record->allocator - 1];
-            if (core->end_node) continue;
+            if (vala_core_lowered(p, core)) continue;
             p->core = core;
             p->record = id;
             p->space = record->space;
@@ -1961,7 +1961,7 @@ static bool emit_struct_helpers(VParser *p, uint16_t id) {
     bool emitted = false;
     for (unsigned i = 0; i < 3; i++) {
         uint16_t helper = i < 2 ? record->struct_copy[i] : record->struct_clear;
-        if (!helper || g_cf.cores[helper - 1].end_node) continue;
+        if (!helper || vala_core_lowered(p, &g_cf.cores[helper - 1])) continue;
         IPCore *core = p->core = &g_cf.cores[helper - 1];
         core->start_node = g_cf.node_count;
         uint16_t destination = vala_read_parameter(p, VP(TY_VOID));
@@ -1987,7 +1987,7 @@ void vala_emit_reference_helpers(VParser *p) {
         for (uint16_t i = 0; i < p->unit->record_count; i++) {
             VRecord *record = &p->unit->records[i];
             if (record->managed_fields) progress |= emit_struct_helpers(p, i);
-            if (record->release_core < 0 || g_cf.cores[record->release_core].end_node) continue;
+            if (record->release_core < 0 || vala_core_lowered(p, &g_cf.cores[record->release_core])) continue;
             emit_finalizer(p, record);
             progress = true;
         }

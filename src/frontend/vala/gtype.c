@@ -845,6 +845,7 @@ void vala_emit_gtypes(VParser *p) {
             }
             end_helper(p, core, V_NONE);
         }
+        vala_save_object_batch(p, false);
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *method = &p->unit->functions[i];

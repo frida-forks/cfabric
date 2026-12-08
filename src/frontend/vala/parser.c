@@ -2628,7 +2628,9 @@ static void emit_contracts(VParser *p, uint32_t start, const VExpr *result, bool
             VUnit *u = p->unit;
             u->contract_guards = vala_grow(u->contract_guards, &u->contract_guard_capacity,
                                            sizeof(*u->contract_guards), u->contract_guard_count + 1);
-            u->contract_guards[u->contract_guard_count++] = (VContractGuard){wire, token->line};
+            u->contract_guards[u->contract_guard_count++] = (VContractGuard){
+                .wire = wire, .line = token->line, .batch = (uint32_t)u->object_batch_count,
+            };
             p->function->guard_count++;
         }
         uint32_t passed = cf_new_label(token->line);
@@ -4041,7 +4043,8 @@ static void check_contract_calls(VParser *p) {
         for (uint32_t j = 0; j < fn->guard_count; j++) {
             const VContractGuard *guard = &u->contract_guards[fn->first_guard + j];
             uint64_t value;
-            if (!vala_contract_guard(p, g_cf.nodes, guard->wire, site, &value) || value)
+            const Node *nodes = guard->batch < u->object_batch_count ? u->object_batches[guard->batch].nodes : g_cf.nodes;
+            if (!vala_contract_guard(p, nodes, guard->wire, site, &value) || value)
                 continue;
             fprintf(stderr, "cfabric: line %d: warning: Vala: call to '%.*s' violates its precondition (line %d)\n",
                     site->line, CF_STR_FMT(fn->name), guard->line);
@@ -4074,6 +4077,7 @@ static void prepare_contract_dispatch(VParser *p) {
 }
 
 void vala_clear_inputs(void) {
+    vala_clear_object_batches(&unit);
     g_cf.diagnostic_file = NULL;
     while (unit.input_count) free(unit.inputs[--unit.input_count]);
     unit.paths = NULL;
@@ -4183,7 +4187,9 @@ static void compile_sources(const char *source, const char *const *paths, int co
     vala_prepare_error_domains(&p);
     int64_t parsed = cf_now_ns();
     vala_emit_gtypes(&p);
+    vala_save_object_batch(&p, false);
     vala_emit_static_fields(&p);
+    vala_save_object_batch(&p, false);
     uint16_t function = 0;
     size_t signal = 0;
     while (function < unit.function_count || signal < unit.closure_count) {
@@ -4191,15 +4197,19 @@ static void compile_sources(const char *source, const char *const *paths, int co
             VFunction *fn = &unit.functions[function++];
             if (!fn->external && !fn->abstract) lower_function(&p, fn, false);
             if (fn->contract_core) lower_function(&p, fn, true);
+            vala_save_object_batch(&p, false);
         }
         if (signal < unit.closure_count) lower_signal_closure(&p, unit.closures[signal++]);
+        vala_save_object_batch(&p, false);
         vala_emit_class_allocators(&p);
     }
     check_constructor_chains(&p);
     vala_emit_error_domains(&p);
     vala_emit_enum_types(&p);
     vala_emit_async_callback(&p);
+    vala_save_object_batch(&p, false);
     vala_emit_delegates(&p);
+    vala_save_object_batch(&p, false);
     if (vala_cli.api_output[VALA_HEADER] || vala_cli.api_output[VALA_VAPI] || vala_cli.api_output[VALA_GIR])
         vala_emit_public_api(&p);
     check_contract_calls(&p);
@@ -4207,7 +4217,12 @@ static void compile_sources(const char *source, const char *const *paths, int co
     vala_emit_thread_pool_worker(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);
-    cf_codegen(start, parsed, cf_now_ns());
+    if (unit.object_batch_count) {
+        vala_save_object_batch(&p, true);
+        cf_codegen_object_batches(start, parsed, cf_now_ns(), vala_load_object_batch, &unit);
+    } else {
+        cf_codegen(start, parsed, cf_now_ns());
+    }
     vala_clear_inputs();
 }
 
