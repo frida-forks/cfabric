@@ -344,9 +344,9 @@ static void emit_source_callback(VParser *p, const VFunction *fn) {
     IPCore *core = p->core = &g_cf.cores[fn->async_continue];
     core->start_node = g_cf.node_count;
     uint16_t data = vala_read_parameter(p, VP(TY_VOID));
-    VExpr task = pointer(vala_load_pointer(p, data, 0));
+    VExpr task = pointer(vala_load_pointer(p, data, V_CONTEXT_PAYLOAD));
     VType ticket_type = VT(TY_U32);
-    uint16_t ticket = vala_rvalue(p, frame_value(ticket_type, data, cf_ptr_size())).wire;
+    uint16_t ticket = vala_rvalue(p, frame_value(ticket_type, data, V_CONTEXT_PAYLOAD + cf_ptr_size())).wire;
     VExpr waiting = frame_value(ticket_type, task_frame(p, task.wire).wire, ASYNC_WAITING);
     uint16_t match = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, ticket,
                                vala_rvalue(p, waiting).wire, V_NONE, 0);
@@ -439,9 +439,8 @@ void vala_emit_async_callback(VParser *p) {
         IPCore *core = p->core = &g_cf.cores[p->unit->async_source_destroy];
         core->start_node = g_cf.node_count;
         uint16_t data = vala_read_parameter(p, VP(TY_VOID));
-        VExpr task = pointer(vala_load_pointer(p, data, 0));
+        VExpr task = pointer(vala_load_pointer(p, data, V_CONTEXT_PAYLOAD));
         native(p, "g_object_unref", VT(TY_VOID), &task, 1);
-        vala_free(p, data);
         vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
         core->end_node = g_cf.node_count;
     }
@@ -510,31 +509,60 @@ static void emit_suspend(VParser *p) {
     vala_branch(p, OP_LABEL, V_NONE, resume);
 }
 
-VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority) {
+static VExpr next_source_ticket(VParser *p) {
+    VType type = VT(TY_U32);
+    VExpr current = frame_value(type, p->async->frame, ASYNC_TICKET);
+    uint16_t next = vala_op(p, OP_ADD, vala_rvalue(p, current).wire, vala_int(p, 1));
+    VExpr ticket = vala_convert(p, vala_value(VT(TY_U64), next), type, false);
+    vala_abort_unless(p, ticket.wire);
+    return ticket;
+}
+
+static uint16_t async_source_context(VParser *p) {
     VFunction *fn = p->function;
     if (fn->async_continue == V_NONE) {
         fn->async_continue = vala_native_core(p, "async_continue", 1);
         g_cf.cores[fn->async_continue].ret_type = vala_abi_type(VT(TY_I32));
     }
+    VUnit *u = p->unit;
+    if (u->async_source_destroy == V_NONE)
+        u->async_source_destroy = vala_native_core(p, "async_source_destroy", 1);
     VExpr task = native(p, "g_object_ref", VP(TY_VOID), (VExpr[]){pointer(p->async->task)}, 1);
-    uint16_t data = vala_allocate(p, cf_ptr_size() + 4);
-    vala_store_pointer(p, data, 0, task.wire);
-    VType type = VT(TY_U32);
-    VExpr ticket = frame_value(type, p->async->frame, ASYNC_TICKET);
-    uint16_t next = vala_op(p, OP_ADD, vala_rvalue(p, ticket).wire, vala_int(p, 1));
-    VExpr value = vala_convert(p, vala_value(VT(TY_U64), next), type, false);
-    vala_abort_unless(p, value.wire);
-    vala_assign(p, ticket, value, true);
-    vala_assign(p, frame_value(type, data, cf_ptr_size()), value, true);
+    uint16_t data = vala_context_new(p, cf_ptr_size() + 4, u->async_source_destroy);
+    vala_store_pointer(p, data, V_CONTEXT_PAYLOAD, task.wire);
+    vala_assign(p, frame_value(VT(TY_U32), data, V_CONTEXT_PAYLOAD + cf_ptr_size()), next_source_ticket(p), true);
+    return data;
+}
 
-    if (p->unit->async_source_destroy == V_NONE)
-        p->unit->async_source_destroy = vala_native_core(p, "async_source_destroy", 1);
+VExpr vala_async_resume_value(VParser *p) {
+    VUnit *u = p->unit;
+    uint16_t id = 0;
+    for (; id < u->delegate_count; id++) {
+        const VDelegate *delegate = &u->delegates[id];
+        if (cf_str_eq(delegate->space, CF_STR_LIT("GLib")) && cf_str_eq(delegate->name, CF_STR_LIT("SourceFunc")))
+            break;
+    }
+    if (id == u->delegate_count) {
+        if (id == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
+        u->delegate_count++;
+        u->delegates[id] = (VDelegate){.name = CF_STR_LIT("SourceFunc"), .space = CF_STR_LIT("GLib"),
+                                      .enclosing = V_NO_RECORD, .access = V_ACCESS_PUBLIC, .result = VT(TY_BOOL)};
+    }
+    uint16_t context = async_source_context(p);
+    VExpr value = vala_value(VT(V_DELEGATE_BASE + id), vala_core_pointer(p, p->function->async_continue));
+    value.length = context;
+    value.owned_reference = true;
+    return value;
+}
+
+VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority) {
+    uint16_t data = async_source_context(p);
     VExpr args[5] = {priority};
     uint8_t count = 1;
     if (timeout) args[count++] = interval;
-    args[count++] = pointer(vala_core_pointer(p, fn->async_continue));
+    args[count++] = pointer(vala_core_pointer(p, p->function->async_continue));
     args[count++] = pointer(data);
-    args[count++] = pointer(vala_core_pointer(p, p->unit->async_source_destroy));
+    args[count++] = pointer(vala_core_pointer(p, vala_context_destroy(p)));
     return native(p, timeout ? "g_timeout_add_full" : "g_idle_add_full", VT(TY_U32), args, count);
 }
 
@@ -543,7 +571,8 @@ void vala_async_pause(VParser *p) {
         cf_die(vala_line(p), "Vala: yield is unavailable outside a suspendable async statement");
     set_resume_state(p);
     VType type = VT(TY_U32);
-    VExpr ticket = vala_rvalue(p, frame_value(type, p->async->frame, ASYNC_TICKET));
+    VExpr ticket = next_source_ticket(p);
+    vala_assign(p, frame_value(type, p->async->frame, ASYNC_TICKET), ticket, true);
     vala_assign(p, frame_value(type, p->async->frame, ASYNC_WAITING), ticket, true);
     emit_suspend(p);
 }

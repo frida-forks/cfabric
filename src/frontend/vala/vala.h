@@ -649,6 +649,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
 VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result,
                     const VExpr *outputs, uint8_t count);
 VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority);
+VExpr vala_async_resume_value(VParser *p);
 void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);
 void vala_emit_async_callback(VParser *p);

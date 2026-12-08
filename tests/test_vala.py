@@ -2536,6 +2536,27 @@ def test_async(directory, hosted):
         executable = directory / "async_aggregates"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, aggregate))
         expect(run(executable), code=42)
+    resumes = fixture(directory, "async_resume_delegate.vala", """
+        class Reader : GLib.Object {
+            public async int read_value () {
+                GLib.SourceFunc resume = this.read_value.callback;
+                var source = new GLib.IdleSource ();
+                source.set_callback (resume);
+                source.attach (null);
+                GLib.Idle.add (resume);
+                yield;
+                GLib.Timeout.add (1, read_value.callback);
+                yield;
+                return 42;
+            }
+        }
+        async int main () { return yield new Reader ().read_value (); }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", resumes), code=42)
+    if hosted:
+        executable = directory / "async_resume_delegate"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, resumes))
+        expect(run(executable), code=42)
     expressions = fixture(directory, "async_expressions.vala", """
         private int calls;
         string prefix () {

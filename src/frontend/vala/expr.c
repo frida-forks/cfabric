@@ -1798,6 +1798,16 @@ static VExpr primary(VParser *p) {
 
     CfStr name = vala_name(p);
     if (p->contract_result && cf_str_eq(name, CF_STR_LIT("result"))) return *p->contract_result;
+    if (p->async) {
+        const VToken *suffix = p->unit->tokens + p->pos;
+        unsigned qualified = cf_str_eq(name, CF_STR_LIT("this")) && suffix[0].kind == '.' &&
+                             vala_word(suffix[1], p->function->name) ? 2 : 0;
+        if ((qualified || cf_str_eq(name, p->function->name)) && suffix[qualified].kind == '.' &&
+            vala_word(suffix[qualified + 1], CF_STR_LIT("callback"))) {
+            p->pos += qualified + 2;
+            return vala_async_resume_value(p);
+        }
+    }
     if (cf_str_eq(name, CF_STR_LIT("this"))) {
         vala_require_runtime(p);
         if (p->self == V_NONE) cf_die(token.line, "Vala: 'this' used outside an instance method");
