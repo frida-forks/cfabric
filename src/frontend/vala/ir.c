@@ -1052,6 +1052,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (count < function->count || (!function->variadic && count != function->count))
         cf_die(vala_line(p), "Vala: '%.*s' expects %u arguments, got %u",
                CF_STR_FMT(function->name), function->count, count);
+    if (function->external && function->core != V_NONE &&
+        !strcmp(g_cf.externs[function->core].name, "G_TYPE_FROM_INSTANCE")) {
+        VExpr instance = vala_rvalue(p, function->receiver ? receiver : args[0]);
+        uint16_t klass = vala_load_pointer(p, instance.wire, 0);
+        VExpr type = vala_value(function->result, vala_load_pointer(p, klass, 0));
+        vala_discard(p, instance);
+        return type;
+    }
     if (function->native_generic_property) return vala_native_property(p, function, receiver, args);
     if (function->external && function->core != V_NONE && function->receiver && !count &&
         !strcmp(g_cf.externs[function->core].name, "G_OBJECT_GET_CLASS")) {

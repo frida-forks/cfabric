@@ -6680,6 +6680,23 @@ def test_object_constructor_prelude(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_instance_type(directory, hosted):
+    source = fixture(directory, "native_instance_type.vala", """
+        class Marker : Object {}
+        Type type_of (Object value) { return value.get_type (); }
+        int main () {
+            Type derived = type_of (new Marker ());
+            return derived == typeof (Marker) && derived.is_a (typeof (Object)) ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_instance_type"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_weakref(directory, hosted):
     source = fixture(directory, "native_weakref.vala", """
         public class Observed : GLib.Object { }
@@ -7905,6 +7922,7 @@ def main():
         test_object_constructor_prelude(directory, hosted)
         test_class_member_initializer(directory, hosted)
         test_native_weakref(directory, hosted)
+        test_native_instance_type(directory, hosted)
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
         test_native_gvalue_dup_object(directory, hosted)
