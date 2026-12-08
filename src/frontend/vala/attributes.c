@@ -126,52 +126,66 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     }
 }
 
+static void read_attribute(VParser *p, VAttributes *attr) {
+    CfStr name = vala_name(p);
+    bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
+    bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
+    bool signal = cf_str_eq(name, CF_STR_LIT("Signal"));
+    bool format_function = cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
+                           cf_str_eq(name, CF_STR_LIT("ScanfFormat"));
+    if (format_function) attr->format_function = true;
+    if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
+                              cf_str_eq(name, CF_STR_LIT("GIR")) ||
+                              cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
+                              cf_str_eq(name, CF_STR_LIT("NoReturn")) ||
+                              cf_str_eq(name, CF_STR_LIT("Deprecated")) ||
+                              format_function ||
+                              cf_str_eq(name, CF_STR_LIT("HasEmitter")) ||
+                              cf_str_eq(name, CF_STR_LIT("ConcreteAccessor")) ||
+                              cf_str_eq(name, CF_STR_LIT("FormatArg")) ||
+                              cf_str_eq(name, CF_STR_LIT("Immutable")) ||
+                              cf_str_eq(name, CF_STR_LIT("SimpleType")) ||
+                              cf_str_eq(name, CF_STR_LIT("IntegerType")))) {
+        if (!vala_take(p, '(')) return;
+        unsigned depth = 1;
+        while (depth && vala_kind(p) != V_EOF) {
+            int kind = vala_kind(p);
+            p->pos++;
+            if (kind == '(') depth++;
+            if (kind == ')') depth--;
+        }
+        if (depth) cf_die(vala_line(p), "Vala: unterminated binding attribute");
+        return;
+    }
+    bool modifies_receiver = cf_str_eq(name, CF_STR_LIT("ReturnsModifiedPointer"));
+    if (modifies_receiver) {
+        if (vala_take(p, '(')) vala_expect(p, ')', "')' after ownership attribute");
+        attr->modifies_receiver |= modifies_receiver;
+        return;
+    }
+    if (!compact && !flags && !signal && !cf_str_eq(name, CF_STR_LIT("CCode")))
+        cf_die(vala_line(p), "Vala: unsupported attribute '%.*s'", CF_STR_FMT(name));
+    attr->compact |= compact;
+    attr->flags |= flags;
+    if (vala_take(p, '(') && !vala_take(p, ')')) {
+        do {
+            CfStr key = vala_name(p);
+            vala_expect(p, '=', "'=' in attribute");
+            if (signal) signal_option(p, attr, key);
+            else if (!compact && !flags) ccode_option(p, attr, key);
+            else if (compact && cf_str_eq(key, CF_STR_LIT("opaque"))) attr->opaque = boolean(p);
+            else cf_die(vala_line(p), "Vala: unsupported Compact option '%.*s'", CF_STR_FMT(key));
+        } while (vala_take(p, ','));
+        vala_expect(p, ')', "')' after attribute options");
+    }
+}
+
 VAttributes vala_attributes(VParser *p) {
     VAttributes attr = {0};
     while (vala_take(p, '[')) {
-        CfStr name = vala_name(p);
-        bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
-        bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
-        bool signal = cf_str_eq(name, CF_STR_LIT("Signal"));
-        bool format_function = cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
-                               cf_str_eq(name, CF_STR_LIT("ScanfFormat"));
-        if (format_function) attr.format_function = true;
-        if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
-                                  cf_str_eq(name, CF_STR_LIT("GIR")) ||
-                                  cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
-                                  cf_str_eq(name, CF_STR_LIT("NoReturn")) ||
-                                  cf_str_eq(name, CF_STR_LIT("Deprecated")) ||
-                                  format_function ||
-                                  cf_str_eq(name, CF_STR_LIT("HasEmitter")) ||
-                                  cf_str_eq(name, CF_STR_LIT("FormatArg")) ||
-                                  cf_str_eq(name, CF_STR_LIT("Immutable")) ||
-                                  cf_str_eq(name, CF_STR_LIT("SimpleType")) ||
-                                  cf_str_eq(name, CF_STR_LIT("IntegerType")))) {
-            while (vala_kind(p) != ']' && vala_kind(p) != V_EOF) p->pos++;
-            vala_expect(p, ']', "']' after binding metadata");
-            continue;
-        }
-        if (cf_str_eq(name, CF_STR_LIT("ReturnsModifiedPointer"))) {
-            if (vala_take(p, '(')) vala_expect(p, ')', "')' after ReturnsModifiedPointer");
-            vala_expect(p, ']', "']' after ReturnsModifiedPointer");
-            attr.modifies_receiver = true;
-            continue;
-        }
-        if (!compact && !flags && !signal && !cf_str_eq(name, CF_STR_LIT("CCode")))
-            cf_die(vala_line(p), "Vala: unsupported attribute '%.*s'", CF_STR_FMT(name));
-        attr.compact |= compact;
-        attr.flags |= flags;
-        if (vala_take(p, '(') && !vala_take(p, ')')) {
-            do {
-                CfStr key = vala_name(p);
-                vala_expect(p, '=', "'=' in attribute");
-                if (signal) signal_option(p, &attr, key);
-                else if (!compact && !flags) ccode_option(p, &attr, key);
-                else if (compact && cf_str_eq(key, CF_STR_LIT("opaque"))) attr.opaque = boolean(p);
-                else cf_die(vala_line(p), "Vala: unsupported Compact option '%.*s'", CF_STR_FMT(key));
-            } while (vala_take(p, ','));
-            vala_expect(p, ')', "')' after attribute options");
-        }
+        do {
+            read_attribute(p, &attr);
+        } while (vala_take(p, ','));
         vala_expect(p, ']', "']' after attribute");
     }
     return attr;
