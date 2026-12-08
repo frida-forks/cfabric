@@ -17,7 +17,7 @@ static bool supported_element(VParser *p, VType type, bool gee) {
 }
 
 static bool reference_element(VParser *p, VType type) {
-    return vala_is_class(p, type) || vala_types_equal(type, VT(V_STRING));
+    return type.boxed_value || vala_is_class(p, type) || vala_types_equal(type, VT(V_STRING));
 }
 
 static uint16_t collection_record(VParser *p, enum VCollection kind, CfStr name, VType key, VType value) {
@@ -86,8 +86,11 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
             cf_die(vala_line(p), "Vala: GLib.Array requires a numeric value type");
         return collection_record(p, kind, name, key, value);
     }
-    if ((map && !supported_element(p, key, gee)) ||
-        (!supported_element(p, value, gee) && !(list && value.unowned && reference_element(p, value))))
+    bool boxed_key = kind == V_COLLECTION_HASH && vala_owns_value_box(key) && vala_is_numeric(vala_box_contents(key));
+    bool boxed_value = kind == V_COLLECTION_HASH && vala_owns_value_box(value) &&
+                       vala_is_numeric(vala_box_contents(value));
+    if ((map && !boxed_key && !supported_element(p, key, gee)) ||
+        (!boxed_value && !supported_element(p, value, gee) && !(list && value.unowned && reference_element(p, value))))
         cf_die(vala_line(p), "Vala: collection element type must fit in a pointer and support copying");
     return collection_record(p, kind, name, key, value);
 }
@@ -189,6 +192,8 @@ bool vala_glib_callback(VParser *p, CfStr name, VExpr *result) {
         {"str_equal", "g_str_equal", TYPE(TY_I32), {PTR, PTR}, 2, false, V_BIND_GLIB},
         {"direct_hash", "g_direct_hash", TYPE(TY_U32), {PTR}, 1, false, V_BIND_GLIB},
         {"direct_equal", "g_direct_equal", TYPE(TY_I32), {PTR, PTR}, 2, false, V_BIND_GLIB},
+        {"int64_hash", "g_int64_hash", TYPE(TY_U32), {PTR}, 1, false, V_BIND_GLIB},
+        {"int64_equal", "g_int64_equal", TYPE(TY_I32), {PTR, PTR}, 2, false, V_BIND_GLIB},
     };
     if (!vala_has_glib()) return false;
     bool qualified = name.len > 5 && !memcmp(name.ptr, "GLib.", 5);
@@ -274,7 +279,7 @@ static VExpr destroy_callback(VParser *p, VType type) {
         if (!*core) *core = vala_native_core(p, "collection_destroy", 1) + 1;
         return vala_value(VP(TY_VOID), vala_core_pointer(p, *core - 1));
     }
-    if (vala_types_equal(type, VT(V_STRING))) return vala_binding_address(p, &release);
+    if (type.boxed_value || vala_types_equal(type, VT(V_STRING))) return vala_binding_address(p, &release);
     return vala_value(VP(TY_VOID), vala_int(p, 0));
 }
 
@@ -375,6 +380,15 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
 static VExpr element_argument(VParser *p, VType type, VExpr *arg, bool store) {
     VExpr value = vala_convert(p, *arg, type, false);
     store = store && !type.unowned;
+    if (type.boxed_value) {
+        if (store) {
+            value = vala_own(p, value);
+            arg->owned_reference = false;
+        } else if (value.owned_reference) {
+            *arg = value;
+        }
+        return vala_value(VP(TY_VOID), value.wire);
+    }
     if (store && vala_is_class(p, type)) {
         value = vala_own(p, value);
         arg->owned_reference = false;

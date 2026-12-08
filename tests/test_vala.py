@@ -2031,6 +2031,27 @@ def test_large_vapi(directory):
     expect(run(CFABRIC, "--pkg", "large-binding", "--vapidir", directory, "--emit-only", source))
 
 
+def test_boxed_hash_keys(directory, hosted):
+    source = fixture(directory, "boxed_hash_keys.vala", """
+        int main () {
+            var ids = new HashTable<int64?, bool> (int64_hash, int64_equal);
+            int64 id = 0x7ffffffffffffff0L;
+            int64 other = 0x1fffffff0L;
+            ids.insert (id, true);
+            ids.insert (other, true);
+            if (!ids.contains (id) || !ids.contains (other) || ids.contains (id - 1)) return 1;
+            if (!ids.remove (id) || ids.size () != 1) return 2;
+            return ids.lookup (other) ? 42 : 3;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "boxed_hash_keys"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_string_constants(directory, hosted):
     source = fixture(directory, "native_string_constants.vala", """
         const string COMBINED = GLib.FileAttribute.STANDARD_SIZE + "," + FileAttribute.STANDARD_NAME;
@@ -6733,6 +6754,7 @@ def main():
         test_posix_stat(directory, hosted)
         test_flags_membership(directory, hosted)
         test_large_vapi(directory)
+        test_boxed_hash_keys(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
