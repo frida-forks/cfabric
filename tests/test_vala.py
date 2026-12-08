@@ -3414,6 +3414,29 @@ def test_async(directory, hosted):
     assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
 
 
+def test_owned_async_arrays(directory, hosted):
+    source = fixture(directory, "owned_async_arrays.vala", """
+        async int sum (owned int[] numbers) {
+            GLib.Idle.add (sum.callback);
+            yield;
+            return numbers[0] + numbers[1];
+        }
+        async int main () {
+            var ids = new GLib.Array<int> ();
+            ids.append_val (20);
+            ids.append_val (22);
+            if (ids.length != 2) return 1;
+            return yield sum (ids.data);
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "owned_async_arrays"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_async_strv(directory, hosted):
     if not hosted:
         return
@@ -6739,6 +6762,7 @@ def main():
         test_generic_callbacks(directory, hosted)
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
+        test_owned_async_arrays(directory, hosted)
         test_native_async_strv(directory, hosted)
         test_dbus_proxy(directory, hosted)
         test_native_async_progress(directory, hosted)

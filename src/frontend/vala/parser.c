@@ -846,7 +846,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 if (scope == V_CALLBACK_CALL && owned && !param_attr.scope_set) scope = V_CALLBACK_NOTIFIED;
             }
             if (native_delegate_ref) scope = V_CALLBACK_NOTIFIED;
-            if (owned && type.array && (type.unowned || fn->async))
+            if (owned && type.array && (type.unowned || (external && fn->async)))
                 cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
             bool owned_value = (!external || !fn->async) && mode == V_IN && owned &&
                                (vala_is_class(p, type) || vala_owns_string(type)) && !type.unowned;
