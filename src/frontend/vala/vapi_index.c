@@ -327,15 +327,14 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
     for (uint32_t i = decl->signature; i < decl->end; i++) {
         if (tokens[i].kind == V_ID && demanded(structures, tokens[i].text, DEMAND_TYPE) &&
             !demanded(references, tokens[i].text, DEMAND_TYPE)) {
-            bool gvalue_property = i > decl->parameters && i >= decl->signature + 2 &&
+            bool gvalue_input = i > decl->parameters && i >= decl->signature + 2 &&
                 vala_word(tokens[i], CF_STR_LIT("Value")) && tokens[i - 1].kind == '.' &&
                 vala_word(tokens[i - 2], CF_STR_LIT("GLib")) &&
-                (decl->kind == B_DELEGATE || cf_str_eq(decl->name, CF_STR_LIT("get_property")) ||
-                 cf_str_eq(decl->name, CF_STR_LIT("set_property")));
+                !vala_array_rank(tokens + i + 1 + (tokens[i + 1].kind == '?'));
             bool stat = decl->posix && i > decl->parameters && vala_word(tokens[i], CF_STR_LIT("Stat"));
             bool native_input = decl->kind != B_DELEGATE && i > decl->parameters &&
                 !vala_array_rank(tokens + i + 1) && demanded(native_layouts, tokens[i].text, DEMAND_TYPE);
-            if (!gvalue_property && !stat && !native_input) return false;
+            if (!gvalue_input && !stat && !native_input) return false;
         }
         if (decl->kind == B_PROPERTY || !vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;

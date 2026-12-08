@@ -1247,6 +1247,28 @@ static VExpr copy_property_strv(VParser *p, VExpr value) {
     return pointer(copy.wire);
 }
 
+VExpr vala_value_from_expression(VParser *p, VType type, VExpr source) {
+    VType input = source.type;
+    bool strv = vala_is_strv(input);
+    VPropertyType storage = property_type(p, input);
+    if (!storage.suffix && input.stars && !input.array)
+        storage = (VPropertyType){.suffix = "pointer", .abi = VP(TY_VOID)};
+    if (!storage.suffix)
+        cf_die(vala_line(p), "Vala: expression cannot be converted to a GLib.Value");
+    VExpr gtype = strv ? native(p, "g_strv_get_type", vala_gtype(), NULL, 0) : vala_typeof(p, input);
+    VExpr value = vala_construct_gvalue(p, type, &gtype, 1);
+    char symbol[48];
+    snprintf(symbol, sizeof(symbol), "g_value_%s_%s", strv ? "take" : "set", storage.suffix);
+    VExpr argument = source;
+    argument.owned_reference = false;
+    if (strv) argument = copy_property_strv(p, argument);
+    native(p, symbol, VT(TY_VOID), (VExpr[]){
+        pointer(value.wire), vala_convert(p, argument, storage.abi, true),
+    }, 2);
+    vala_discard(p, source);
+    return value;
+}
+
 static void emit_property_bridge(VParser *p, const VRecord *record, bool setter) {
     IPCore *core = begin_helper(p, (setter ? record->set_property_core : record->get_property_core) - 1);
     uint16_t object = vala_read_parameter(p, VP(TY_VOID));

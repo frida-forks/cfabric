@@ -685,6 +685,7 @@ void vala_emit_async_callback(VParser *p);
 bool vala_param_spec_field(VParser *p, VExpr receiver, CfStr name, VExpr *out);
 void vala_define_gvalue(VParser *p, VRecord *record);
 VExpr vala_construct_gvalue(VParser *p, VType type, VExpr *args, uint8_t count);
+VExpr vala_value_from_expression(VParser *p, VType type, VExpr source);
 void vala_copy_gvalue(VParser *p, uint16_t destination, uint16_t source, bool initialize);
 void vala_clear_gvalue(VParser *p, uint16_t value);
 VExpr vala_construct_weakref(VParser *p, VType type, VExpr *args, uint8_t count);

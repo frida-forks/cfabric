@@ -320,6 +320,10 @@ static VExpr unbox_value(VParser *p, VExpr value) {
     return result;
 }
 
+static bool is_gvalue(VParser *p, VType type) {
+    return vala_is_struct(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].native_gvalue;
+}
+
 VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
     value = vala_rvalue(p, value);
     VType from = value.type;
@@ -332,6 +336,8 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
     if (explicit_cast && vala_raw_callback(p, type) && vala_is_delegate(from) &&
         !vala_delegate_has_target(p, from))
         return vala_value(type, value.wire);
+    if (!from.boxed_value && from.base != V_NULL && is_gvalue(p, type))
+        return vala_value_from_expression(p, type, value);
     if (type.boxed_value && !type.stars && !type.array && !from.boxed_value && from.base != V_NULL) {
         if (type.unowned) cf_die(vala_line(p), "Vala: a new value box requires owning storage");
         return box_value(p, vala_convert(p, value, vala_box_contents(type), explicit_cast), type);
@@ -664,7 +670,8 @@ static VExpr convert_argument(VParser *p, VExpr *argument, VType type) {
         (vala_types_equal(value.type, VT(V_STRING)) || value.type.array || vala_is_class(p, value.type)))
         value.owned_reference = false;
     if (value.type.boxed_value && !type.boxed_value) value.owned_reference = false;
-    if (type.boxed_value && !value.type.boxed_value) {
+    if ((type.boxed_value && !value.type.boxed_value) ||
+        (is_gvalue(p, type) && !is_gvalue(p, value.type))) {
         type.unowned = false;
         *argument = vala_convert(p, value, type, false);
         return *argument;

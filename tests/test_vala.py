@@ -6271,6 +6271,29 @@ def test_native_property_binding(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_implicit_gvalue(directory, hosted):
+    source = fixture(directory, "implicit_gvalue.vala", """
+        class Target : Object {
+            public string label { get; set; }
+        }
+        int check (Value? number) { return number.get_int (); }
+        int main () {
+            Target target = new Target ();
+            target.set_property ("label", "value".dup ());
+            if (target.label != "value") return 1;
+            Value enabled = true;
+            return enabled.get_boolean () ? check (42) : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "implicit_gvalue"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_gvalue(directory, hosted):
     source = fixture(directory, "native_gvalue.vala", """
         public class Named : GLib.Object {
@@ -6966,6 +6989,7 @@ def main():
         test_native_weakref(directory, hosted)
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
+        test_implicit_gvalue(directory, hosted)
         test_native_property_binding(directory, hosted)
         test_object_data(directory, hosted)
         test_native_gtk_properties(directory, hosted)
