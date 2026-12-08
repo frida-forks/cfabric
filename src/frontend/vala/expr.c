@@ -1,5 +1,6 @@
 #include "vala.h"
 #include <dlfcn.h>
+#include <float.h>
 
 static VExpr expression(VParser *p, int minimum);
 
@@ -843,6 +844,34 @@ static bool stdio_call(VParser *p, const char *path, VExpr *result) {
     return true;
 }
 
+static bool numeric_limit(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
+    bool maximum = cf_str_eq(name, CF_STR_LIT("MAX"));
+    if (!maximum && !cf_str_eq(name, CF_STR_LIT("MIN"))) return false;
+    uint16_t base = vala_builtin_type(owner, vala_parent_namespace(prefix));
+    static const struct { int64_t min, max; } limits[] = {
+        [TY_I8] = {INT8_MIN, INT8_MAX}, [TY_U8] = {0, UINT8_MAX},
+        [TY_I16] = {INT16_MIN, INT16_MAX}, [TY_U16] = {0, UINT16_MAX},
+        [TY_I32] = {INT32_MIN, INT32_MAX}, [TY_U32] = {0, UINT32_MAX},
+        [TY_I64] = {INT64_MIN, INT64_MAX}, [TY_U64] = {0, -1},
+    };
+    VConstant constant = {.type = VT(base)};
+    if (base >= TY_I8 && base <= TY_U64) {
+        constant.bits = maximum ? limits[base].max : limits[base].min;
+    } else if (base == TY_F32) {
+        float limit = maximum ? FLT_MAX : FLT_MIN;
+        uint32_t bits;
+        memcpy(&bits, &limit, sizeof(bits));
+        constant.bits = bits;
+    } else if (base == TY_F64) {
+        double limit = maximum ? DBL_MAX : DBL_MIN;
+        memcpy(&constant.bits, &limit, sizeof(limit));
+    } else {
+        return false;
+    }
+    *result = vala_constant(p, constant);
+    return true;
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     VToken token = p->unit->tokens[p->pos - 1];
     char name[CF_IDENT_SIZE];
@@ -971,6 +1000,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     }
 
     VExpr native_constant;
+    if (prefix.len && numeric_limit(p, prefix, previous, part, &native_constant)) return native_constant;
     if (vala_glib_callback(p, cf_str(name, length), &native_constant)) return native_constant;
     if (vala_gobject_constant(p, cf_str(name, length), &native_constant)) return native_constant;
     if (vala_has_glib() && (!strncmp(name, "GLib.Priority.", 14) ||

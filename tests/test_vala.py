@@ -1240,6 +1240,9 @@ void main () {
     const int OFFSET = 2, INDEX = OFFSET << 1;
     const float FACTOR = 2.5f * 2;
     const bool MATCH = INDEX == 4;
+    const int LIMIT = int.MAX;
+    if (LIMIT <= 2000000000 || int.MIN >= -2000000000 ||
+        uint64.MAX <= uint32.MAX || float.MIN <= 0.0f || double.MAX <= 1.0e300) return;
     int[] cells = new int[Settings.Board.SIZE + OFFSET];
     cells[INDEX] = new Settings.Board ().first ();
     print ("%s=%d first=%d factor=%.1f match=%d\n", DESCRIPTION,
