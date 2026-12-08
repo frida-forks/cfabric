@@ -2203,6 +2203,23 @@ def test_glib_variadic_sentinel(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_variadic_objects(directory, hosted):
+    source = fixture(directory, "native_variadic_objects.vala", """
+        int main () {
+            var fields = new VariantBuilder (new VariantType ("a{sv}"));
+            fields.add ("{sv}", "value", new Variant.int32 (42));
+            return fields.end ().lookup_value ("value", new VariantType ("i")).get_int32 ();
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_variadic_objects"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_consuming_calls(directory, hosted):
     if not hosted:
         return
@@ -6881,6 +6898,7 @@ def main():
         test_utf8_byte_copy(directory, hosted)
         test_glib_variadic_sentinel(directory, hosted)
         test_native_consuming_calls(directory, hosted)
+        test_native_variadic_objects(directory, hosted)
         test_glib_log_macros(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)

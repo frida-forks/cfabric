@@ -643,9 +643,11 @@ uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
 
 static VExpr variadic_arg(VParser *p, VExpr arg) {
     VType type = arg.type;
-    if (arg.argument_mode != V_IN || type.array || vala_is_struct(p, type) || vala_is_class(p, type) ||
+    if (arg.argument_mode != V_IN || type.array || vala_is_struct(p, type) ||
         vala_types_equal(type, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: invalid variadic argument");
+    if (vala_is_class(p, type))
+        return vala_value(VP(TY_VOID), vala_rvalue(p, arg).wire);
     if (vala_types_equal(type, VT(TY_F32))) type = VT(TY_F64);
     else if (!vala_is_pointer(type) && type.base < TY_I32) {
         if (type.base == TY_BOOL) return vala_value(VT(TY_I32), vala_rvalue(p, arg).wire);
