@@ -4794,6 +4794,30 @@ def test_array_references(directory, hosted):
     assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
 
 
+def test_integer_parsing(directory, hosted):
+    source = fixture(directory, "integer_parsing.vala", """
+        int main () {
+            int value;
+            if (!int.try_parse ("-42", out value) || value != -42) return 1;
+            if (int.try_parse ("2147483648", out value) || value != int.MAX) return 2;
+            if (int.try_parse ("") || int.try_parse ("abc")) return 3;
+            string text = "42px";
+            unowned string rest;
+            if (int.try_parse (text, out value, out rest) || value != 42 || rest != "px") return 4;
+            int64 wide;
+            if (!int64.try_parse ("ff", out wide, null, 16) || wide != 255) return 5;
+            if (uint64.try_parse ("18446744073709551616")) return 6;
+            uint64 limit = uint64.parse ("ffffffffffffffff", 16);
+            return limit == uint64.MAX ? int.parse ("42 items") : 7;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "integer_parsing"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_constant_arrays(directory, hosted):
     source = fixture(directory, "constant_arrays.vala", """
         class Keywords {
@@ -5022,6 +5046,7 @@ def main():
         test_native_strv_properties(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
+        test_integer_parsing(directory, hosted)
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)

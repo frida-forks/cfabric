@@ -3,6 +3,7 @@
 #include <float.h>
 
 static VExpr expression(VParser *p, int minimum);
+static VExpr compare(VParser *p, uint16_t a, uint16_t b, uint8_t cc, uint8_t flags);
 
 static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
     if (value.property) cf_die(vala_line(p), "Vala: cannot take the address of a property");
@@ -873,6 +874,117 @@ static bool numeric_limit(VParser *p, CfStr prefix, CfStr owner, CfStr name, VEx
     return true;
 }
 
+static void write_parse_output(VParser *p, VExpr destination, VType type, VExpr value) {
+    if (destination.type.base == V_NULL) return;
+    VExpr storage = {.type = type, .place = V_MEMORY, .wire = destination.wire,
+                     .assignment_local = destination.assignment_local};
+    vala_assign(p, storage, value, true);
+}
+
+static VExpr integer_try_parse(VParser *p, const VBinding *parse, VType type) {
+    VType pointer = VP(TY_VOID);
+    VExpr zero = vala_value(VT(V_NULL), vala_int(p, 0));
+    VExpr outputs[] = {zero, zero};
+    VType output_types[] = {type, {.base = V_STRING, .unowned = true}};
+    VExpr radix = vala_value(parse->params[2], zero.wire);
+    vala_expect(p, '(', "'('");
+    VExpr text = vala_convert(p, vala_expr(p), VT(V_STRING), false);
+    VTemporary temporary;
+    track_temporary(p, &temporary, &text);
+    for (unsigned i = 0; i < 2 && vala_take(p, ','); i++) {
+        if (vala_take_word(p, CF_STR_LIT("null"))) continue;
+        if (!vala_take_word(p, CF_STR_LIT("out")))
+            cf_die(vala_line(p), "Vala: expected out before an integer parsing output");
+        VExpr target = vala_expr(p);
+        if (!vala_types_equal(target.type, output_types[i]) || target.type.unowned != output_types[i].unowned)
+            cf_die(vala_line(p), "Vala: incorrect integer parsing output type");
+        outputs[i] = address_of(p, target, true);
+        outputs[i].assignment_local = target.assignment_local;
+    }
+    if (vala_take(p, ',')) radix = vala_convert(p, vala_expr(p), parse->params[2], false);
+    vala_expect(p, ')', "')' after integer parsing arguments");
+    p->temporaries = temporary.parent;
+
+    const char *errno_symbol = g_cf.target_os == CF_OS_DARWIN ? "__error" :
+                               g_cf.target_os == CF_OS_WINDOWS ? "_errno" : "__errno_location";
+    VBinding errno_function = {.path = "errno", .symbol = errno_symbol, .result = VP(TY_I32)};
+    VExpr error = {.type = VT(TY_I32), .place = V_MEMORY,
+                   .wire = vala_call_binding(p, &errno_function, NULL, 0).wire};
+    vala_assign(p, error, vala_value(error.type, zero.wire), true);
+    uint16_t end = vala_stack(p, cf_ptr_size(), cf_ptr_size());
+    vala_store_pointer(p, end, 0, text.wire);
+    VExpr borrowed = text;
+    borrowed.owned_reference = false;
+    VExpr parsed = vala_call_binding(p, parse,
+                                    (VExpr[]){borrowed, vala_value(pointer, end), radix}, 3);
+    VExpr ok = compare(p, vala_rvalue(p, error).wire, zero.wire, CC_EQ, 0);
+    uint16_t tail = vala_load_pointer(p, end, 0);
+    VExpr ch = {.type = VT(TY_U8), .place = V_MEMORY, .wire = tail};
+    VExpr complete = compare(p, vala_rvalue(p, ch).wire, zero.wire, CC_EQ, 0);
+    VExpr any_digits = compare(p, tail, text.wire, CC_NE, 0);
+    ok.wire = vala_op(p, OP_AND, ok.wire, vala_op(p, OP_AND, complete.wire, any_digits.wire));
+
+    VExpr value = vala_convert(p, parsed, type, true);
+    if (!vala_types_equal(parsed.type, type)) {
+        VExpr expanded = vala_convert(p, value, parsed.type, true);
+        VExpr in_range = compare(p, parsed.wire, expanded.wire, CC_EQ, 0);
+        uint16_t maximum = vala_int(p, type.base == TY_U32 ? UINT32_MAX : INT32_MAX);
+        value.wire = vala_node(p, OP_MUX, FLAG_PURE, 0, value.wire, maximum, in_range.wire, 0);
+        ok.wire = vala_op(p, OP_AND, ok.wire, in_range.wire);
+    }
+    if (outputs[1].type.base != V_NULL && text.owned_reference)
+        cf_die(vala_line(p), "Vala: unparsed output requires a string with a stable lifetime");
+    write_parse_output(p, outputs[0], type, value);
+    write_parse_output(p, outputs[1], output_types[1], vala_value(output_types[1], tail));
+    vala_discard(p, text);
+    return ok;
+}
+
+static bool integer_parsing(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
+    bool checked = cf_str_eq(name, CF_STR_LIT("try_parse"));
+    if (!checked && !cf_str_eq(name, CF_STR_LIT("parse"))) return false;
+    uint16_t base;
+    if (cf_str_eq(owner, CF_STR_LIT("int"))) base = TY_I32;
+    else if (cf_str_eq(owner, CF_STR_LIT("uint"))) base = TY_U32;
+    else if (cf_str_eq(owner, CF_STR_LIT("int64"))) base = TY_I64;
+    else if (cf_str_eq(owner, CF_STR_LIT("uint64"))) base = TY_U64;
+    else return false;
+    CfStr space = vala_parent_namespace(prefix);
+    if (space.len && !cf_str_eq(space, CF_STR_LIT("GLib"))) return false;
+
+    VType type = VT(base);
+    if (!checked && base == TY_I32) {
+        static const VBinding atoi_fn = {.path = "int.parse", .symbol = "atoi", .result = VT(TY_I32),
+                                         .params = {VT(V_STRING)}, .count = 1};
+        VExpr args[MAX_CALL_ARGS];
+        uint8_t count = arguments(p, args, 0);
+        *result = vala_call_binding(p, &atoi_fn, args, count);
+        return true;
+    }
+
+    bool wide = base == TY_I64 || base == TY_U64;
+    bool use_glib = wide && !vala_posix_profile();
+    bool uns = base == TY_U32 || base == TY_U64;
+    const char *symbol = wide ? (use_glib ? (uns ? "g_ascii_strtoull" : "g_ascii_strtoll") :
+                                          (uns ? "strtoull" : "strtoll")) :
+                                 (uns ? "strtoul" : "strtol");
+    VType native = wide ? type : VT(vala_builtin_type(uns ? CF_STR_LIT("ulong") : CF_STR_LIT("long"), (CfStr){0}));
+    VBinding parse = {.path = "integer parsing", .symbol = symbol, .result = native, .flags = use_glib ? V_BIND_GLIB : 0,
+                      .params = {VT(V_STRING), VP(TY_VOID), VT(use_glib ? TY_U32 : TY_I32)}, .count = 3};
+    if (checked) {
+        *result = integer_try_parse(p, &parse, type);
+    } else {
+        VExpr args[MAX_CALL_ARGS];
+        uint8_t count = arguments(p, args, 0);
+        if (!count || count > 2) cf_die(vala_line(p), "Vala: integer parsing expects a string and optional radix");
+        VExpr nil = vala_value(VP(TY_VOID), vala_int(p, 0));
+        VExpr radix = count == 2 ? args[1] : vala_value(parse.params[2], nil.wire);
+        VExpr parsed = vala_call_binding(p, &parse, (VExpr[]){args[0], nil, radix}, 3);
+        *result = vala_convert(p, parsed, type, true);
+    }
+    return true;
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     VToken token = p->unit->tokens[p->pos - 1];
     char name[CF_IDENT_SIZE];
@@ -991,8 +1103,9 @@ static VExpr builtin_name(VParser *p, CfStr first) {
                                (!vala_posix_profile() && !strcmp(name, "assert_not_reached"))))
             return assertion(p, token, false, true);
 
-        VExpr standard_io;
-        if (stdio_call(p, name, &standard_io)) return standard_io;
+        VExpr builtin;
+        if (prefix.len && integer_parsing(p, prefix, previous, part, &builtin)) return builtin;
+        if (stdio_call(p, name, &builtin)) return builtin;
         const VBinding *binding = vala_binding(cf_str(name, length), vala_is_imported(p, CF_STR_LIT("Posix")));
         if (!binding) cf_die(vala_line(p), "Vala: unknown function '%s'", name);
         VExpr args[MAX_CALL_ARGS];
