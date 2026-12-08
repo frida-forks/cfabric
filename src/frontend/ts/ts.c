@@ -611,7 +611,7 @@ static TsValue parse_call(TsParser *p, TsToken name) {
     }
     expect(p, '(', "'(' before arguments");
     TsSignature sig = call_signature(kind, id);
-    TsValue args[TS_MAX_PARAMS];
+    TsValue args[TS_MAX_PARAMS] = {0};
     unsigned count = 0;
     if (!take(p, ')')) {
         do {
