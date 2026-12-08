@@ -43,6 +43,9 @@ static uint16_t collection_record(VParser *p, enum VCollection kind, CfStr name,
     } else if (kind == V_COLLECTION_ARRAY) {
         u->records[id].ref_function = CF_STR_LIT("g_ptr_array_ref");
         u->records[id].unref_function = CF_STR_LIT("g_ptr_array_unref");
+    } else if (kind == V_COLLECTION_VALUE_ARRAY) {
+        u->records[id].ref_function = CF_STR_LIT("g_array_ref");
+        u->records[id].unref_function = CF_STR_LIT("g_array_unref");
     }
     return id;
 }
@@ -58,6 +61,7 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
         [V_COLLECTION_HASH] = "HashTable", [V_COLLECTION_SET] = "GenericSet",
         [V_COLLECTION_LIST] = "List", [V_COLLECTION_SLIST] = "SList",
         [V_COLLECTION_QUEUE] = "Queue", [V_COLLECTION_ARRAY] = "GenericArray",
+        [V_COLLECTION_VALUE_ARRAY] = "Array",
         [V_COLLECTION_GEE_LIST] = "ArrayList", [V_COLLECTION_GEE_MAP] = "HashMap",
     };
     enum VCollection kind = V_COLLECTION_NONE;
@@ -77,6 +81,11 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     vala_expect(p, '>', "'>' after collection type arguments");
     if (kind == V_COLLECTION_SET) key = value;
     bool list = kind == V_COLLECTION_LIST || kind == V_COLLECTION_SLIST;
+    if (kind == V_COLLECTION_VALUE_ARRAY) {
+        if (value.array || value.stars || value.boxed_value || !vala_is_numeric(value))
+            cf_die(vala_line(p), "Vala: GLib.Array requires a numeric value type");
+        return collection_record(p, kind, name, key, value);
+    }
     if ((map && !supported_element(p, key, gee)) ||
         (!supported_element(p, value, gee) && !(list && value.unowned && reference_element(p, value))))
         cf_die(vala_line(p), "Vala: collection element type must fit in a pointer and support copying");
@@ -303,9 +312,28 @@ static VExpr gee_construct(VParser *p, VType type, const VRecord *record) {
     return value;
 }
 
+static VExpr value_array_construct(VParser *p, VType type, VType element, CfStr name, VExpr *args, uint8_t count) {
+    if (name.len || count > 3) cf_die(vala_line(p), "Vala: wrong GLib.Array constructor arguments");
+    const VBinding binding = {"GLib.Array", "g_array_new", PTR,
+                              {TYPE(TY_BOOL), TYPE(TY_BOOL), TYPE(TY_U32)}, 3, false, V_BIND_GLIB};
+    VExpr enabled = vala_value(VT(TY_BOOL), vala_int(p, 1));
+    VExpr size = vala_value(VT(TY_U32), vala_int(p, vala_size(p, element)));
+    if (count > 2) {
+        VExpr requested = vala_convert(p, args[2], VT(TY_U32), true);
+        vala_abort_unless(p, vala_equal(p, size, requested));
+    }
+    VExpr values[] = {count ? args[0] : enabled, count > 1 ? args[1] : enabled, size};
+    VExpr result = vala_call_binding(p, &binding, values, 3);
+    result.type = type;
+    result.owned_reference = true;
+    return result;
+}
+
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count) {
     const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
     bool set = record->collection == V_COLLECTION_SET;
+    if (record->collection == V_COLLECTION_VALUE_ARRAY)
+        return value_array_construct(p, type, record->element_type, name, args, count);
     if (record->collection != V_COLLECTION_HASH && !set) {
         bool sized_array = record->collection == V_COLLECTION_ARRAY && count == 1;
         if (name.len || (count && !sized_array))
@@ -612,7 +640,7 @@ bool vala_collection_release(VParser *p, VExpr value) {
     return true;
 }
 
-static VExpr pointer_array_data(VParser *p, VExpr receiver, VType element) {
+static VExpr collection_array_data(VParser *p, VExpr receiver, VType element, bool packed) {
     receiver = vala_rvalue(p, receiver);
     VType integer = VT(TY_I32), size = VT(TY_U32);
     VExpr length = {.type = size, .place = V_MEMORY, .wire = receiver.wire, .offset = (int32_t)cf_ptr_size()};
@@ -623,7 +651,7 @@ static VExpr pointer_array_data(VParser *p, VExpr receiver, VType element) {
     type.nullable = false;
     VExpr view = vala_value(type, pointer_field(p, receiver.wire, 0).wire);
     view.length = vala_convert(p, length, integer, true).wire;
-    if (element.stars || reference_element(p, element)) {
+    if (packed || element.stars || reference_element(p, element)) {
         if (receiver.owned_reference) view = vala_own(p, view);
         vala_discard(p, receiver);
         return view;
@@ -654,8 +682,9 @@ bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *res
     if (!vala_is_class(p, receiver.type)) return false;
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
     enum VCollection collection = record->collection;
-    if (collection == V_COLLECTION_ARRAY && cf_str_eq(name, CF_STR_LIT("data"))) {
-        *result = pointer_array_data(p, receiver, record->element_type);
+    bool packed = collection == V_COLLECTION_VALUE_ARRAY;
+    if ((collection == V_COLLECTION_ARRAY || packed) && cf_str_eq(name, CF_STR_LIT("data"))) {
+        *result = collection_array_data(p, receiver, record->element_type, packed);
         return true;
     }
     if (collection >= V_COLLECTION_GEE_LIST && cf_str_eq(name, CF_STR_LIT("size"))) {
@@ -667,7 +696,7 @@ bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *res
         *result = hash_method(p, vala_rvalue(p, receiver), CF_STR_LIT("size"), NULL, 0, false);
         return true;
     }
-    if (collection != V_COLLECTION_ARRAY) return false;
+    if (collection != V_COLLECTION_ARRAY && !packed) return false;
     VExpr length = {.type = VT(TY_U32), .place = V_MEMORY, .offset = (int32_t)cf_ptr_size(),
                     .wire = vala_rvalue(p, receiver).wire};
     *result = vala_rvalue(p, length);
@@ -857,8 +886,25 @@ static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr na
     return result;
 }
 
+static VExpr value_array_method(VParser *p, VExpr receiver, VType element, CfStr name, VExpr *args, uint8_t count) {
+    if (!cf_str_eq(name, CF_STR_LIT("append_val")) || count != 1 || args[0].argument_mode != V_IN)
+        cf_die(vala_line(p), "Vala: expected append_val with one GLib.Array element");
+    uint16_t address = vala_stack(p, vala_size(p, element), vala_align(p, element));
+    vala_assign(p, (VExpr){.type = element, .place = V_MEMORY, .wire = address}, args[0], true);
+    const VBinding append = {"GLib.Array.append_val", "g_array_append_vals", PTR,
+                             {PTR, PTR, TYPE(TY_U32)}, 3, false, V_BIND_GLIB};
+    VExpr values[] = {vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire),
+                      vala_value(VP(TY_VOID), address), vala_value(VT(TY_U32), vala_int(p, 1))};
+    vala_call_binding(p, &append, values, 3);
+    vala_discard(p, receiver);
+    return vala_value(VT(TY_VOID), V_NONE);
+}
+
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count) {
-    enum VCollection collection = p->unit->records[receiver.type.base - TY_STRUCT_BASE].collection;
+    const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
+    enum VCollection collection = record->collection;
+    if (collection == V_COLLECTION_VALUE_ARRAY)
+        return value_array_method(p, receiver, record->element_type, name, args, count);
     if (collection == V_COLLECTION_HASH || collection == V_COLLECTION_SET)
         return hash_method(p, receiver, name, args, count, storage.owned_reference);
     if (collection >= V_COLLECTION_GEE_LIST) return gee_method(p, receiver, name, args, count);

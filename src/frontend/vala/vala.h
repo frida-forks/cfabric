@@ -92,7 +92,8 @@ typedef struct {
 } VGlobalField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_SET, V_COLLECTION_LIST, V_COLLECTION_SLIST,
-                   V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
+                   V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_VALUE_ARRAY,
+                   V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
 
 typedef struct {
     CfStr name, space, member_space, native_prefix;
