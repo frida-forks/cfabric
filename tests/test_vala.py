@@ -4887,6 +4887,23 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_substring(directory, hosted):
+    source = fixture(directory, "substring.vala", """
+        int main () {
+            string word = "aλbc";
+            if (word.substring (1, 2) != "λ" || word.substring (-2) != "bc") return 1;
+            if (word.slice (1, -1) != "λb" || word[1:-1] != "λb") return 2;
+            if (word[:1] != "a" || word[3:] != "bc" || word.substring (5) != "") return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "substring"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_string_search(directory, hosted):
     source = fixture(directory, "string_search.vala", """
         int main () {
@@ -5212,6 +5229,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_substring(directory, hosted)
         test_string_search(directory, hosted)
         test_joinv(directory, hosted)
         test_string_replace(directory, hosted)

@@ -3,6 +3,7 @@
 #include <float.h>
 
 static VExpr expression(VParser *p, int minimum);
+static VExpr literal_string(VParser *p, const char *text);
 static VExpr compare(VParser *p, uint16_t a, uint16_t b, uint8_t cc, uint8_t flags);
 
 static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
@@ -314,6 +315,62 @@ void vala_chain_constructor(VParser *p) {
     vala_branch(p, OP_LABEL, V_NONE, initialized);
 }
 
+static uint16_t string_relative_offset(VParser *p, uint16_t offset, uint16_t length, uint16_t zero) {
+    uint16_t negative = compare(p, offset, zero, CC_LT, 0).wire;
+    uint16_t relative = vala_op(p, OP_ADD, length, offset);
+    return vala_node(p, OP_MUX, FLAG_PURE, 0, relative, offset, negative, 0);
+}
+
+static VExpr string_interval(VParser *p, VExpr value, VExpr start, VExpr end, bool slice) {
+    VType text = VT(V_STRING), word = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+    VType offset_type = VT(vala_builtin_type(CF_STR_LIT("long"), (CfStr){0}));
+    value = vala_rvalue(p, value);
+    VExpr borrowed = value;
+    borrowed.owned_reference = false;
+    const VBinding *strlen_fn = vala_binding(CF_STR_LIT("Posix.strlen"), false);
+    uint16_t length = vala_call_binding(p, strlen_fn, &borrowed, 1).wire;
+    uint16_t zero = vala_int(p, 0);
+    uint16_t offset = vala_convert(p, start, offset_type, false).wire;
+    offset = string_relative_offset(p, offset, length, zero);
+    uint16_t available = vala_op(p, OP_SUB, length, offset);
+    uint16_t count = available;
+    if (end.wire != V_NONE) {
+        uint16_t bound = vala_convert(p, end, offset_type, false).wire;
+        if (slice) {
+            uint16_t stop = string_relative_offset(p, bound, length, zero);
+            count = vala_op(p, OP_SUB, stop, offset);
+        } else {
+            uint16_t rest = compare(p, bound, zero, CC_LT, 0).wire;
+            count = vala_node(p, OP_MUX, FLAG_PURE, 0, available, bound, rest, 0);
+        }
+    }
+
+    VExpr output = {.type = text, .place = V_SLOT, .wire = vala_slot(p, text), .managed_string = true};
+    uint32_t invalid = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, compare(p, offset, length, CC_LS, 0).wire, invalid);
+    vala_branch(p, OP_BRZ, compare(p, count, available, CC_LS, 0).wire, invalid);
+    const char *symbol = vala_posix_profile() ? "strndup" : "g_strndup";
+    VBinding duplicate = {.path = symbol, .symbol = symbol, .result = text, .params = {text, word}, .count = 2,
+                          .flags = V_BIND_OWNED_RESULT | (vala_posix_profile() ? 0 : V_BIND_GLIB)};
+    VExpr args[] = {vala_value(text, vala_op(p, OP_ADD, value.wire, offset)), vala_value(word, count)};
+    vala_assign(p, output, vala_call_binding(p, &duplicate, args, 2), true);
+    vala_branch(p, OP_JMP, V_NONE, done);
+    vala_branch(p, OP_LABEL, V_NONE, invalid);
+    if (!vala_posix_profile()) {
+        VBinding warning = {.path = "g_return_if_fail_warning", .symbol = "g_return_if_fail_warning",
+                            .result = VT(TY_VOID), .params = {text, text, text}, .count = 3, .flags = V_BIND_GLIB};
+        VExpr diagnostic[] = {vala_value(text, zero), literal_string(p, slice ? "string.slice" : "string.substring"),
+                              literal_string(p, "requested range is inside the string")};
+        vala_call_binding(p, &warning, diagnostic, 3);
+    }
+    vala_assign(p, output, vala_value(text, zero), true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_discard(p, value);
+    VExpr result = vala_rvalue(p, output);
+    result.owned_reference = true;
+    return result;
+}
+
 static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
     if (value.type.array != 1) cf_die(vala_line(p), "Vala: slice requires a one-dimensional array");
     value = vala_rvalue(p, value);
@@ -353,6 +410,12 @@ static VExpr indexed(VParser *p, VExpr value) {
     VExpr index = vala_kind(p) == ':' ? vala_value(VT(TY_I32), vala_int(p, 0)) : vala_expr(p);
     index = collection ? hold_reference(p, index) : vala_rvalue(p, index);
     if (vala_take(p, ':')) {
+        if (string_index) {
+            VExpr end = vala_kind(p) == ']' ? vala_value(VT(TY_VOID), V_NONE) : vala_expr(p);
+            vala_expect(p, ']', "']' after slice");
+            p->temporaries = retained.parent;
+            return string_interval(p, value, index, end, true);
+        }
         VExpr slice = array_slice(p, value, index);
         p->temporaries = retained.parent;
         return slice;
@@ -736,6 +799,15 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             return vala_call_binding(p, binding, args, count);
         }
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
+            bool substring = cf_str_eq(name, CF_STR_LIT("substring")), slice = cf_str_eq(name, CF_STR_LIT("slice"));
+            if (substring || slice) {
+                VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
+                uint8_t count = arguments(p, args, 1);
+                if (count < (slice ? 3 : 2) || count > 3)
+                    cf_die(vala_line(p), "Vala: wrong number of '%.*s' arguments", CF_STR_FMT(name));
+                VExpr end = count == 3 ? args[2] : vala_value(VT(TY_VOID), V_NONE);
+                return string_interval(p, args[0], args[1], end, slice);
+            }
             VExpr value;
             if (string_trim(p, receiver, name, &value)) return value;
             if (vala_has_glib() && string_search(p, receiver, name, &value)) return value;
