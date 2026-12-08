@@ -6258,6 +6258,34 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_unowned_var_capture(directory, hosted):
+    source = fixture(directory, "unowned_var_capture.vala", """
+        class Channel : GLib.Object {
+            public signal void report ();
+            public int number = 42;
+        }
+        int seen;
+        void connect (Channel source) {
+            unowned var borrowed = source;
+            source.report.connect (() => { seen = borrowed.number; });
+        }
+        int main () {
+            Channel? source = new Channel ();
+            GLib.WeakRef weak_source = GLib.WeakRef (source);
+            connect (source);
+            source.report ();
+            source = null;
+            return weak_source.get () == null ? seen : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "unowned_var_capture"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_signal_closure_receiver(directory, hosted):
     source = fixture(directory, "signal_closure_receiver.vala", """
         public class Channel : GLib.Object {
@@ -7508,6 +7536,7 @@ def main():
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
         test_signal_closure_receiver(directory, hosted)
+        test_unowned_var_capture(directory, hosted)
         test_generic_array_sort(directory, hosted)
         test_generic_array_steal(directory, hosted)
         test_object_constructor_prelude(directory, hosted)

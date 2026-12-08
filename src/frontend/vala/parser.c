@@ -2473,8 +2473,12 @@ static bool declaration(VParser *p) {
         return true;
     }
     uint32_t start = p->pos;
+    const VToken *token = p->unit->tokens + p->pos;
+    bool borrowed = vala_word(token[0], CF_STR_LIT("unowned")) && vala_word(token[1], CF_STR_LIT("var"));
+    if (borrowed) p->pos++;
     bool inferred = vala_take_word(p, CF_STR_LIT("var"));
     VType declared = inferred ? VT(TY_VOID) : vala_type(p, false);
+    if (borrowed) declared.unowned = true;
     if (!inferred && (declared.base == UINT16_MAX || vala_kind(p) != V_ID)) {
         p->pos = start;
         return false;
@@ -2488,7 +2492,7 @@ static bool declaration(VParser *p) {
             init = vala_expected_expr(p, declared);
         }
         VType type = inferred ? init.type : declared;
-        if (inferred) type.unowned = false;
+        if (inferred) type.unowned = borrowed;
         if (vala_types_equal(type, VT(TY_VOID)) || type.base == V_NULL)
             cf_die(vala_line(p), "Vala: cannot declare a local with this type");
         VExpr target = {.type = type, .length = V_NONE, .managed_string = vala_owns_string(type)};
