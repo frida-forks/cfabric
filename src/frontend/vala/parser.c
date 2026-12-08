@@ -2551,7 +2551,7 @@ static void report_contract_failure(VParser *p, const VToken *keyword, bool prec
 
 void vala_failed_precondition(VParser *p) {
     VType type = p->function->result;
-    if (type.array) {
+    if (type.array && !p->async) {
         VExpr zero = vala_value(type, V_NONE);
         for (unsigned i = 0; i < type.array; i++) zero.lengths[i] = vala_int(p, 0);
         vala_write_array_lengths(p, zero, p->result_lengths);
@@ -2573,7 +2573,7 @@ void vala_failed_precondition(VParser *p) {
     }
     release_locals(p, 0);
     if (p->async) {
-        vala_async_complete(p, vala_value(type, wire));
+        vala_async_complete(p, vala_value(type.array ? VT(V_NULL) : type, wire));
         return;
     }
     vala_node(p, OP_RET, flags, 0, wire, V_NONE, V_NONE, 0);
@@ -2944,7 +2944,7 @@ static void emit_return(VParser *p, VExpr value) {
             cf_die(vala_line(p), "Vala: cannot return an owned value as unowned");
         if (delegate)
             vala_store_pointer(p, p->result, 0, value.length == V_NONE ? vala_int(p, 0) : value.length);
-        else if (type.array)
+        else if (type.array && !p->async)
             vala_write_array_lengths(p, value, p->result_lengths);
     }
     if (p->function->ensures) {
@@ -3289,8 +3289,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
             VExpr value = vala_async_parameter(p, param->type);
             if (captured_local(p, param->name, value.type))
                 cf_die(vala_line(p), "Vala: async parameters cannot be captured");
-            local(p, param->name, value, value.managed_string || value.managed_array || vala_owns_class(p, value.type) ||
-                                       vala_owns_value_box(value.type));
+            local(p, param->name, value, vala_owns_field(p, value.type));
         }
         goto body;
     }

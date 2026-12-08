@@ -2395,6 +2395,28 @@ def test_async(directory, hosted):
         return
     if run("pkg-config", "--exists", "gio-2.0").returncode:
         return
+    aggregate = fixture(directory, "async_aggregates.vala", """
+        delegate int Work (int value);
+        Work adjustment () {
+            int delta = 2;
+            return (value) => value + delta;
+        }
+        async int[] compute (int[] values, Work work) {
+            GLib.Idle.add (compute.callback);
+            yield;
+            int[] answer = {work (values[0]), values[1]};
+            return answer;
+        }
+        async int main () {
+            int[] result = yield compute ({20, 20}, adjustment ());
+            return result[0] + result[1];
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", aggregate), code=42)
+    if hosted:
+        executable = directory / "async_aggregates"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, aggregate))
+        expect(run(executable), code=42)
     present = fixture(directory, "async_present", "input")
     missing = directory / "async_missing"
     source = fixture(directory, "async.vala", f"""
