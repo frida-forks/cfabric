@@ -737,6 +737,16 @@ bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *res
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
     enum VCollection collection = record->collection;
     bool packed = collection == V_COLLECTION_VALUE_ARRAY;
+    if (vala_is_list(p, receiver.type) && cf_str_eq(name, CF_STR_LIT("data"))) {
+        receiver = vala_rvalue(p, receiver);
+        *result = vala_list_element(p, receiver.type, receiver.wire);
+        if (receiver.owned_reference && reference_element(p, result->type)) {
+            result->type.unowned = false;
+            *result = vala_own(p, *result);
+        }
+        vala_discard(p, receiver);
+        return true;
+    }
     if ((collection == V_COLLECTION_ARRAY || packed) && cf_str_eq(name, CF_STR_LIT("data"))) {
         *result = collection_array_data(p, receiver, record->element_type, packed);
         return true;

@@ -2571,6 +2571,28 @@ def test_string_membership(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_list_data(directory, hosted):
+    source = fixture(directory, "native_list_data.vala", """
+        SList<string> make_words () {
+            SList<string> words = new SList<string> ();
+            words.append ("word".dup ());
+            return (owned) words;
+        }
+        int main () {
+            SList<string> words = make_words ();
+            unowned string first = words.data;
+            return first == "word" && make_words ().data == "word" ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_list_data"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_list_results(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "json-glib-1.0").returncode:
@@ -7267,6 +7289,7 @@ def main():
         test_octal_escapes(directory, hosted)
         test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)
+        test_native_list_data(directory, hosted)
         test_json_boxed_ownership(directory, hosted)
         test_posix_bindings(directory, hosted)
         test_namespace_fields(directory, hosted)
