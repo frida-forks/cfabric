@@ -170,8 +170,9 @@ typedef struct {
 } VContractGuard;
 
 typedef struct {
-    uint16_t function, call;
+    uint16_t function;
     int line;
+    uint64_t known[CF_PARAM_WORDS], arguments[MAX_CALL_ARGS];
 } VContractCall;
 
 #define V_MAX_GENERIC_PARAMS 8
@@ -501,7 +502,8 @@ void vala_symbol(VParser *p, char *out, CfStr symbol);
 size_t vala_native_words(VParser *p, char *out, size_t used, size_t capacity, CfStr name);
 const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
 uint32_t vala_string(VToken token);
-bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value);
+bool vala_contract_value(VParser *p, uint16_t wire, uint64_t *value);
+bool vala_contract_guard(VParser *p, const Node *nodes, uint16_t wire, const VContractCall *call, uint64_t *value);
 VExpr vala_number(VParser *p, VToken token);
 uint16_t vala_builtin_type(CfStr name, CfStr space);
 VType vala_type(VParser *p, bool required);

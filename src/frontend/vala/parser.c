@@ -2619,7 +2619,7 @@ static void emit_contracts(VParser *p, uint32_t start, const VExpr *result, bool
                 pure_prefix &= (g_cf.nodes[i].flags & FLAG_PURE) != 0;
         }
         uint64_t value;
-        if (vala_contract_value(p, wire, NULL, 0, &value)) {
+        if (vala_contract_value(p, wire, &value)) {
             if (value) continue;
             fprintf(stderr, "cfabric: line %d: warning: Vala: %s in '%.*s' is false on this path\n",
                     token->line, precondition ? "precondition" : "postcondition",
@@ -4038,11 +4038,10 @@ static void check_contract_calls(VParser *p) {
     for (size_t i = 0; i < u->contract_call_count; i++) {
         const VContractCall *site = &u->contract_calls[i];
         const VFunction *fn = &u->functions[site->function];
-        const Node *call = &g_cf.nodes[site->call];
         for (uint32_t j = 0; j < fn->guard_count; j++) {
             const VContractGuard *guard = &u->contract_guards[fn->first_guard + j];
             uint64_t value;
-            if (!vala_contract_value(p, guard->wire, call - call->aux, call->aux, &value) || value)
+            if (!vala_contract_guard(p, g_cf.nodes, guard->wire, site, &value) || value)
                 continue;
             fprintf(stderr, "cfabric: line %d: warning: Vala: call to '%.*s' violates its precondition (line %d)\n",
                     site->line, CF_STR_FMT(fn->name), guard->line);

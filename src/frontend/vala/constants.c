@@ -299,23 +299,27 @@ static uint64_t fold(VParser *p, uint8_t op, uint8_t flags, uint8_t cc, uint64_t
     cf_die(vala_line(p), "Vala: division by zero in constant expression");
 }
 
-static bool contract_operand(VParser *p, uint16_t wire, const Node *args, uint8_t count,
+static bool contract_operand(VParser *p, const Node *nodes, uint16_t wire, const VContractCall *call,
                              unsigned *budget, uint64_t *value) {
     if (wire == V_NONE || !*budget) return false;
     --*budget;
-    const Node *node = &g_cf.nodes[wire];
+    const Node *node = &nodes[wire];
     if (node->flags & FLAG_FLOAT) return false;
     if (node->op == OP_CONST) {
         *value = g_cf.consts[node->imm];
         return true;
     }
-    if (node->op == OP_FFLOP_RD && (uint32_t)node->imm < count)
-        return contract_operand(p, args[node->imm].in0, NULL, 0, budget, value);
+    if (node->op == OP_FFLOP_RD && call && (uint32_t)node->imm < MAX_CALL_ARGS) {
+        uint32_t slot = node->imm;
+        if (!(call->known[slot / 64] & (UINT64_C(1) << (slot % 64)))) return false;
+        *value = call->arguments[slot];
+        return true;
+    }
 
     uint64_t a, b = 0;
     switch (node->op) {
     case OP_CMP: case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR:
-        if (!contract_operand(p, node->in1, args, count, budget, &b)) return false;
+        if (!contract_operand(p, nodes, node->in1, call, budget, &b)) return false;
         break;
     case OP_NEG: case OP_LNOT:
     case OP_SXTB: case OP_SXTH: case OP_SXTW: case OP_UXTB: case OP_UXTH: case OP_UXTW:
@@ -323,14 +327,18 @@ static bool contract_operand(VParser *p, uint16_t wire, const Node *args, uint8_
     default:
         return false;
     }
-    if (!contract_operand(p, node->in0, args, count, budget, &a)) return false;
+    if (!contract_operand(p, nodes, node->in0, call, budget, &a)) return false;
     *value = fold(p, node->op, node->flags, node->aux, a, b);
     return true;
 }
 
-bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value) {
+bool vala_contract_guard(VParser *p, const Node *nodes, uint16_t wire, const VContractCall *call, uint64_t *value) {
     unsigned budget = 64;
-    return contract_operand(p, wire, args, count, &budget, value);
+    return contract_operand(p, nodes, wire, call, &budget, value);
+}
+
+bool vala_contract_value(VParser *p, uint16_t wire, uint64_t *value) {
+    return vala_contract_guard(p, g_cf.nodes, wire, NULL, value);
 }
 
 uint16_t vala_fold_constant(VParser *p, uint8_t op, uint8_t flags, uint8_t cc,

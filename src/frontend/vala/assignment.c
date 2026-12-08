@@ -118,7 +118,7 @@ void vala_check_assignments(VParser *p) {
         }
         if (last->op == OP_JMP || last->op == OP_BRZ || last->op == OP_BRNZ) {
             uint64_t value;
-            if (last->op == OP_JMP || !vala_contract_value(p, last->in0, NULL, 0, &value)) {
+            if (last->op == OP_JMP || !vala_contract_value(p, last->in0, &value)) {
                 block->next[1] = labels[last->imm];
             } else if ((value != 0) == (last->op == OP_BRNZ)) {
                 block->next[0] = labels[last->imm];

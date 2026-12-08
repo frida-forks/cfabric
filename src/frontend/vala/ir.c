@@ -1107,7 +1107,6 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     } else if (function->abstract) {
         cf_die(vala_line(p), "Vala: cannot call an abstract base method");
     }
-    uint32_t call = g_cf.node_count + used;
     uint16_t wire = vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
     for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
     for (uint8_t i = 0; i < terminated_count; i++) vala_discard(p, terminated_arrays[i]);
@@ -1142,9 +1141,11 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         VUnit *u = p->unit;
         u->contract_calls = vala_grow(u->contract_calls, &u->contract_call_capacity,
                                      sizeof(*u->contract_calls), u->contract_call_count + 1);
-        u->contract_calls[u->contract_call_count++] = (VContractCall){
-            (uint16_t)(contracts - u->functions), (uint16_t)call, vala_line(p),
-        };
+        VContractCall *site = &u->contract_calls[u->contract_call_count++];
+        *site = (VContractCall){.function = (uint16_t)(contracts - u->functions), .line = vala_line(p)};
+        for (uint8_t i = 0; i < used; i++)
+            if (vala_contract_value(p, lowered[i].wire, &site->arguments[i]))
+                site->known[i / 64] |= UINT64_C(1) << (i % 64);
     }
     if (function->modifies_receiver) {
         VExpr head = vala_value(receiver.type, wire);
@@ -1222,7 +1223,7 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
 
 void vala_abort_unless(VParser *p, uint16_t condition) {
     uint64_t valid;
-    if (vala_contract_value(p, condition, NULL, 0, &valid) && valid) return;
+    if (vala_contract_value(p, condition, &valid) && valid) return;
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRNZ, condition, done);
     const VBinding abort_fn = {.path = "abort", .symbol = "abort", .result = VT(TY_VOID)};

@@ -452,7 +452,7 @@ static VExpr indexed(VParser *p, VExpr value) {
                 uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO,
                                               indices[i].wire, value.lengths[i], V_NONE, 0);
                 uint64_t proven;
-                if (!vala_contract_value(p, in_range, NULL, 0, &proven) || !proven)
+                if (!vala_contract_value(p, in_range, &proven) || !proven)
                     valid = valid == V_NONE ? in_range : vala_op(p, OP_AND, valid, in_range);
             }
             if (i) {
@@ -1079,7 +1079,7 @@ static VExpr assertion(VParser *p, VToken token, bool posix, bool unreachable) {
     uint32_t passed = 0;
     if (!unreachable) {
         uint64_t value;
-        if (vala_contract_value(p, predicate, NULL, 0, &value) && value) return result;
+        if (vala_contract_value(p, predicate, &value) && value) return result;
         passed = cf_new_label(token.line);
         vala_branch(p, OP_BRNZ, predicate, passed);
     }
