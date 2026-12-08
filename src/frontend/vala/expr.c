@@ -1868,19 +1868,20 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     }
     CfStr constant = cf_str(name, length);
     if (!strncmp(name, "Posix.", 6)) constant = cf_str(name + 6, length - 6);
-    if (constant.ptr != name || vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"))) {
-        int64_t bits;
-        if (vala_posix_constant(constant, &bits))
-            return vala_value(VT(TY_I32), vala_int(p, bits));
-        if (cf_str_eq(constant, CF_STR_LIT("errno")) &&
-            g_cf.target_arch == HOST_ARCH && g_cf.target_os == HOST_OS) {
-            const VBinding binding = {
-                .path = "Posix.errno", .result = VP(TY_I32),
-                .symbol = HOST_OS == CF_OS_DARWIN ? "__error" : "__errno_location",
-            };
-            uint16_t address = vala_call_binding(p, &binding, NULL, 0).wire;
-            return (VExpr){.type = VT(TY_I32), .place = V_MEMORY, .wire = address};
-        }
+    bool posix = constant.ptr != name || vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"));
+    int64_t bits;
+    if (posix && vala_posix_constant(constant, &bits))
+        return vala_value(VT(TY_I32), vala_int(p, bits));
+    bool glib_errno = vala_has_glib() && (!strcmp(name, "GLib.errno") || !strcmp(name, "errno"));
+    if ((glib_errno || (posix && cf_str_eq(constant, CF_STR_LIT("errno")))) &&
+        g_cf.target_arch == HOST_ARCH && g_cf.target_os == HOST_OS) {
+        const VBinding binding = {
+            .path = "errno", .result = VP(TY_I32),
+            .symbol = HOST_OS == CF_OS_DARWIN ? "__error" :
+                      HOST_OS == CF_OS_WINDOWS ? "_errno" : "__errno_location",
+        };
+        uint16_t address = vala_call_binding(p, &binding, NULL, 0).wire;
+        return (VExpr){.type = VT(TY_I32), .place = V_MEMORY, .wire = address};
     }
     cf_die(vala_line(p), "Vala: unknown name '%s'", name);
 }
