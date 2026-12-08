@@ -5265,6 +5265,7 @@ static void synth_parallel_sites(void) {
         uint16_t c0 = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, bw0, WIRE_NONE, 0);
         flush_dirty_flops();
         emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+        flush_and_invalidate_flops();
         emit_label(lbl_top);
 
         uint32_t prev_locals = s_local_count;
