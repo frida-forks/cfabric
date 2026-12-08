@@ -2961,6 +2961,7 @@ static void emit_return(VParser *p, VExpr value) {
         if (p->unit->params[p->function->params + i].mode != V_OUT) continue;
         VExpr output = local_var->value;
         vala_note_assignment(p, output, V_ASSIGN_READ);
+        if (p->async) continue;  /* The finish function transfers frame outputs. */
         if (output.type.array) {
             if (local_var->owns) output = vala_move(p, output);
             vala_write_array_output(p, output, local_var->out_parameter, local_var->out_lengths);
@@ -3286,10 +3287,18 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         vala_async_enter(p, &async);
         for (uint8_t i = 0; i < fn->count; i++) {
             const VParam *param = &p->unit->params[fn->params + i];
-            VExpr value = vala_async_parameter(p, param->type);
+            bool output = param->mode == V_OUT;
+            VType type = param->type;
+            if (output) type.stars--;
+            VExpr value = vala_async_parameter(p, type);
             if (captured_local(p, param->name, value.type))
                 cf_die(vala_line(p), "Vala: async parameters cannot be captured");
-            local(p, param->name, value, vala_owns_field(p, value.type));
+            if (output) {
+                value.assignment_out = true;
+                value.assignment_local = p->local_count + 1;
+            }
+            local(p, param->name, value, !output && vala_owns_field(p, value.type));
+            if (output) vala_note_assignment(p, value, V_ASSIGN_RESET);
         }
         goto body;
     }

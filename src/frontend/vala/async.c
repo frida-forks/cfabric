@@ -52,8 +52,15 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t co
         cf_die(vala_line(p), "Vala: unsupported async signature");
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
+        if (param->mode == V_OUT && !fn->external) {
+            VType output = param->type;
+            output.stars--;
+            if (!async_type(p, output)) cf_die(vala_line(p), "Vala: unsupported async output type");
+            fn->async_outputs++;
+            continue;
+        }
         bool aggregate = !fn->external && (param->type.array || vala_is_delegate(param->type));
-        if (param->mode != V_IN || (!async_type(p, param->type) && !aggregate) ||
+        if (param->mode != V_IN || fn->async_outputs || (!async_type(p, param->type) && !aggregate) ||
             (!fn->external && param->type.unowned &&
              (vala_is_class(p, param->type) || param->type.base == V_STRING || param->type.boxed_value)))
             cf_die(vala_line(p), "Vala: unsupported async parameter");
@@ -62,7 +69,7 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t co
     const CType void_type = vala_abi_type(VT(TY_VOID));
     const CType error_type = {.base = TY_VOID, .ptr_depth = 2};
     CType begin[MAX_CALL_ARGS];
-    uint8_t input = count - (fn->error_count != 0);
+    uint8_t input = count - (fn->error_count != 0) - fn->async_outputs;
     if (input > MAX_CALL_ARGS - 2) cf_die(vala_line(p), "Vala: too many async parameters");
     if (input) memcpy(begin, types, input * sizeof(*types));
     begin[input++] = pointer_type;
@@ -71,6 +78,10 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t co
     uint8_t outputs = 0;
     if (fn->receiver) finish[outputs++] = pointer_type;
     finish[outputs++] = pointer_type;
+    if (outputs + fn->async_outputs + fn->result.array + !!fn->error_count > MAX_CALL_ARGS)
+        cf_die(vala_line(p), "Vala: too many async finish parameters");
+    for (uint8_t i = fn->count - fn->async_outputs; i < fn->count; i++)
+        finish[outputs++] = vala_abi_type(p->unit->params[fn->params + i].type);
     for (unsigned i = 0; i < fn->result.array; i++) finish[outputs++] = vala_abi_type(VP(TY_I32));
     if (fn->error_count) finish[outputs++] = error_type;
     char name[CF_IDENT_SIZE];
@@ -142,12 +153,34 @@ void vala_async_enter(VParser *p, VAsyncState *state) {
     vala_branch(p, OP_LABEL, V_NONE, state->first);
 }
 
+static void async_output_storage(VParser *p, const VFunction *fn, uint16_t frame, VExpr *outputs) {
+    if (!fn->async_outputs) return;
+    uint16_t saved_frame = p->async->frame;
+    uint32_t saved_size = p->async->size;
+    p->async->frame = frame;
+    p->async->size = ASYNC_PARAMS;
+    uint8_t output = 0;
+    for (uint8_t i = 0; i < fn->count; i++) {
+        const VParam *param = &p->unit->params[fn->params + i];
+        VType type = param->type;
+        if (param->mode == V_OUT) {
+            type.stars--;
+            outputs[output++] = vala_async_parameter(p, type);
+        } else {
+            (void)vala_async_parameter(p, type);
+        }
+    }
+    p->async->frame = saved_frame;
+    p->async->size = saved_size;
+}
+
 static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
     IPCore *core = p->core = &g_cf.cores[fn->core];
     core->start_node = g_cf.node_count;
     uint16_t self = fn->receiver ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
     VExpr args[MAX_CALL_ARGS];
-    for (uint8_t i = 0; i < fn->count; i++) {
+    uint8_t inputs = fn->count - fn->async_outputs;
+    for (uint8_t i = 0; i < inputs; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         VType type = param->type;
         args[i] = vala_value(type, vala_read_parameter(p, type));
@@ -167,7 +200,7 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
     VAsyncState *state = p->async;
     state->frame = vala_allocate(p, size);
     state->size = ASYNC_PARAMS;
-    for (uint8_t i = 0; i < fn->count; i++) {
+    for (uint8_t i = 0; i < inputs; i++) {
         VExpr target = vala_async_parameter(p, args[i].type);
         vala_assign(p, target, args[i], true);
     }
@@ -186,6 +219,12 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
         result.owned_reference = true;
         vala_discard(p, result);
     }
+    VExpr outputs[MAX_CALL_ARGS];
+    async_output_storage(p, fn, frame, outputs);
+    for (uint8_t i = 0; i < fn->async_outputs; i++) {
+        outputs[i].owned_reference = async_owns(p, outputs[i].type);
+        vala_discard(p, outputs[i]);
+    }
     vala_free(p, frame);
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;
@@ -196,7 +235,8 @@ static void emit_finish(VParser *p, const VFunction *fn) {
     core->start_node = g_cf.node_count;
     VExpr source = pointer(fn->receiver ? vala_read_parameter(p, VP(TY_VOID)) : vala_int(p, 0));
     VExpr task = pointer(vala_read_parameter(p, VP(TY_VOID)));
-    uint16_t lengths[V_MAX_ARRAY_RANK];
+    uint16_t addresses[MAX_CALL_ARGS], lengths[V_MAX_ARRAY_RANK];
+    for (uint8_t i = 0; i < fn->async_outputs; i++) addresses[i] = vala_read_parameter(p, VP(TY_VOID));
     for (unsigned i = 0; i < fn->result.array; i++) lengths[i] = vala_read_parameter(p, VP(TY_I32));
     VType error_type = {.base = TY_VOID, .stars = 2};
     VExpr error = vala_value(error_type, fn->error_count ? vala_read_parameter(p, error_type) : vala_int(p, 0));
@@ -208,7 +248,8 @@ static void emit_finish(VParser *p, const VFunction *fn) {
     VExpr ok = native(p, "g_task_propagate_boolean", VT(TY_I32), (VExpr[]){task, error}, 2);
     VType type = fn->result;
     uint8_t flags = vala_flags(type);
-    if (!vala_types_equal(type, VT(TY_VOID))) {
+    bool returns = !vala_types_equal(type, VT(TY_VOID));
+    if (returns || fn->async_outputs) {
         uint32_t success = cf_new_label(vala_line(p));
         vala_branch(p, OP_BRNZ, ok.wire, success);
         uint16_t zero = flags ? vala_convert(p, vala_value(VT(TY_I32), vala_int(p, 0)), type, true).wire :
@@ -217,16 +258,29 @@ static void emit_finish(VParser *p, const VFunction *fn) {
             VExpr empty = vala_convert(p, vala_value(VT(V_NULL), zero), type, false);
             vala_write_array_lengths(p, empty, lengths);
         }
-        vala_node(p, OP_RET, flags, 0, zero, V_NONE, V_NONE, 0);
+        vala_node(p, OP_RET, flags, 0, returns ? zero : V_NONE, V_NONE, V_NONE, 0);
         vala_branch(p, OP_LABEL, V_NONE, success);
-        VExpr storage = finish_value(p, task_frame(p, task.wire).wire);
-        VExpr value = vala_rvalue(p, storage);
-        if (async_owns(p, type)) vala_assign(p, storage, vala_value(VT(V_NULL), vala_int(p, 0)), true);
-        if (type.array) vala_write_array_lengths(p, value, lengths);
-        vala_node(p, OP_RET, flags, 0, value.wire, V_NONE, V_NONE, 0);
-    } else {
-        vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+        uint16_t frame = task_frame(p, task.wire).wire;
+        VExpr outputs[MAX_CALL_ARGS];
+        async_output_storage(p, fn, frame, outputs);
+        for (uint8_t i = 0; i < fn->async_outputs; i++) {
+            uint32_t skip = cf_new_label(vala_line(p));
+            vala_branch(p, OP_BRZ, addresses[i], skip);
+            VExpr output = outputs[i];
+            VExpr target = frame_value(output.type, addresses[i], 0);
+            VExpr value = async_owns(p, output.type) ? vala_move(p, output) : vala_rvalue(p, output);
+            vala_assign(p, target, value, true);
+            vala_branch(p, OP_LABEL, V_NONE, skip);
+        }
+        if (returns) {
+            VExpr storage = finish_value(p, frame);
+            VExpr value = vala_rvalue(p, storage);
+            if (async_owns(p, type)) vala_assign(p, storage, vala_value(VT(V_NULL), vala_int(p, 0)), true);
+            if (type.array) vala_write_array_lengths(p, value, lengths);
+            vala_node(p, OP_RET, flags, 0, value.wire, V_NONE, V_NONE, 0);
+        }
     }
+    if (!returns) vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;
 }
 
@@ -398,25 +452,33 @@ void vala_emit_async_callback(VParser *p) {
     core->end_node = g_cf.node_count;
 }
 
-VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result) {
+VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result,
+                    const VExpr *outputs, uint8_t count) {
+    if (count != fn->async_outputs) cf_die(vala_line(p), "Vala: wrong number of async output arguments");
     VFunction finish = *fn;
     finish.async = false;
-    finish.count = 1;
+    finish.count = 1 + count;
     finish.core = fn->async_finish;
     finish.dispatch_origin = 0;
     if (finish.virtual_slot) finish.virtual_slot++;
     finish.params = (uint32_t)p->unit->param_count;
     VType type = VP(TY_VOID);
     p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
-                                sizeof(*p->unit->params), finish.params + 1);
+                                sizeof(*p->unit->params), finish.params + finish.count);
     p->unit->params[p->unit->param_count++] = (VParam){.type = type};
+    if (count) {
+        memcpy(p->unit->params + p->unit->param_count,
+               p->unit->params + fn->params + fn->count - count, count * sizeof(*p->unit->params));
+        p->unit->param_count += count;
+    }
     result = vala_rvalue(p, result);
     if (!vala_is_pointer(result.type) || result.argument_mode != V_IN)
         cf_die(vala_line(p), "Vala: async finish requires a result object");
-    VExpr argument = pointer(result.wire);
+    VExpr arguments[MAX_CALL_ARGS] = {pointer(result.wire)};
+    if (count) memcpy(arguments + 1, outputs, count * sizeof(*outputs));
     VTemporary temporary = {p->temporaries, &result};
     if (result.owned_reference) p->temporaries = &temporary;
-    VExpr value = vala_call_function(p, &finish, receiver, &argument, 1);
+    VExpr value = vala_call_function(p, &finish, receiver, arguments, finish.count);
     if (fn->external && vala_owns_string(value.type)) value.owned_reference = true;
     p->temporaries = temporary.parent;
     vala_discard(p, result);
@@ -478,7 +540,9 @@ void vala_async_pause(VParser *p) {
 
 VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *args, uint8_t count,
                       VExpr callback, bool wait) {
-    for (; count < fn->count; count++) {
+    uint8_t inputs = fn->count - fn->async_outputs;
+    uint8_t expected = wait ? fn->count : inputs;
+    for (; count < inputs; count++) {
         const VParam *param = &p->unit->params[fn->params + count];
         if (!param->initializer) break;
         VExpr previous[MAX_CALL_ARGS];
@@ -489,15 +553,15 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
         args[count] = vala_call_function(p, &p->unit->functions[param->default_function],
                                          vala_value(VT(TY_VOID), V_NONE), previous, count);
     }
-    if (count != fn->count)
+    if (count != expected)
         cf_die(vala_line(p), "Vala: wrong number of async arguments to '%.*s'", CF_STR_FMT(fn->name));
     VExpr lowered[MAX_CALL_ARGS];
     uint8_t slots[MAX_CALL_ARGS], used = 0;
     receiver = vala_rvalue(p, receiver);
     if (fn->receiver) lowered[used++] = pointer(receiver.wire);
-    for (uint8_t i = 0; i < count; i++) {
+    for (uint8_t i = 0; i < inputs; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
-        if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: async arguments are passed by value");
+        if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: expected an async input value");
         bool transfer = param->owned_value || param->owned_array;
         VExpr value = args[i];
         if (!transfer) value.owned_reference = false;
@@ -517,6 +581,13 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
             lowered[used++] = pointer(value.length == V_NONE ? vala_int(p, 0) : value.length);
     }
 
+    VExpr output_addresses[MAX_CALL_ARGS];
+    for (uint8_t i = inputs; i < count; i++) {
+        if (args[i].argument_mode != V_OUT) cf_die(vala_line(p), "Vala: expected an async output argument");
+        VType pointer_type = VP(TY_VOID);
+        output_addresses[i - inputs] = vala_async_local(p, pointer_type);
+        vala_assign(p, output_addresses[i - inputs], pointer(args[i].wire), true);
+    }
     VAsyncState *state = p->async;
     uint16_t ready = vala_int(p, 0), data = ready;
     if (wait) {
@@ -538,7 +609,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
         cf_die(vala_line(p), "Vala: cannot call an abstract base method");
     }
     vala_call_abi(p, op, target, VT(TY_VOID), lowered, used, used);
-    for (uint8_t i = 0; i < count; i++) {
+    for (uint8_t i = 0; i < inputs; i++) {
         vala_discard(p, lowered[slots[i]]);
         vala_discard(p, args[i]);
     }
@@ -549,5 +620,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     VExpr source = fn->receiver ? vala_value(VT(TY_STRUCT_BASE + fn->record), state->source) :
                                  vala_value(VT(TY_VOID), V_NONE);
     source.base_receiver = receiver.base_receiver;
-    return vala_async_end(p, fn, source, pointer(state->result));
+    for (uint8_t i = inputs; i < count; i++)
+        args[i].wire = vala_rvalue(p, output_addresses[i - inputs]).wire;
+    return vala_async_end(p, fn, source, pointer(state->result), args + inputs, count - inputs);
 }

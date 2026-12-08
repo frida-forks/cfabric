@@ -110,25 +110,32 @@ static VExpr invoke_async(VParser *p, VFunction *fn, VExpr receiver, CfStr opera
     VExpr args[MAX_CALL_ARGS];
     if (cf_str_eq(operation, CF_STR_LIT("end"))) {
         uint8_t count = arguments(p, args, 0);
-        if (count != 1) cf_die(vala_line(p), "Vala: async finish expects one result argument");
+        if (!count) cf_die(vala_line(p), "Vala: async finish requires a result object");
         p->temporaries = temporary.parent;
-        return vala_async_end(p, fn, receiver, args[0]);
+        return vala_async_end(p, fn, receiver, args[0], args + 1, count - 1);
     }
 
     VExpr callback = vala_value(VT(V_NULL), V_NONE);
     uint8_t count = 0;
+    uint8_t expected = wait ? fn->count : fn->count - fn->async_outputs;
     VTemporary temporaries[MAX_CALL_ARGS];
     vala_expect(p, '(', "'(' after async function");
     if (!vala_take(p, ')')) {
         do {
-            if (!wait && (count == fn->count || vala_lambda_start(p))) {
+            if (!wait && (count == expected || vala_lambda_start(p))) {
                 callback = vala_expected_expr(p, vala_async_callback_type(p));
                 if (callback.type.base != V_NULL && !vala_types_equal(callback.type, vala_async_callback_type(p)))
                     cf_die(vala_line(p), "Vala: expected an async ready callback");
                 break;
             }
-            if (count == fn->count) cf_die(vala_line(p), "Vala: too many async arguments");
-            args[count] = hold_reference(p, vala_expected_expr(p, p->unit->params[fn->params + count].type));
+            if (count == expected) cf_die(vala_line(p), "Vala: too many async arguments");
+            const VParam *param = &p->unit->params[fn->params + count];
+            enum VParamMode mode = vala_arg_mode(p);
+            if (mode != param->mode) cf_die(vala_line(p), "Vala: incorrect async argument direction");
+            VExpr value = vala_expected_expr(p, param->type);
+            args[count] = mode == V_OUT ? address_of(p, value, true) : hold_reference(p, value);
+            if (mode == V_OUT) args[count].assignment_local = value.assignment_local;
+            args[count].argument_mode = mode;
             track_temporary(p, &temporaries[count], &args[count]);
             count++;
         } while (vala_take(p, ','));

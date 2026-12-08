@@ -153,7 +153,7 @@ typedef struct {
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint16_t async_finish, async_resume, async_continue, async_finish_thunk;
     uint8_t count;
-    uint8_t abi_count, abi_order[MAX_CALL_ARGS], native_array_length;
+    uint8_t abi_count, abi_order[MAX_CALL_ARGS], native_array_length, async_outputs;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
@@ -618,7 +618,8 @@ VExpr vala_async_local(VParser *p, VType type);
 VExpr vala_async_parameter(VParser *p, VType type);
 VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *args, uint8_t count,
                       VExpr callback, bool wait);
-VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result);
+VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result,
+                    const VExpr *outputs, uint8_t count);
 VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority);
 void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);

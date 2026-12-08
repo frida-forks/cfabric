@@ -2417,6 +2417,29 @@ def test_async(directory, hosted):
         executable = directory / "async_aggregates"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, aggregate))
         expect(run(executable), code=42)
+    outputs = fixture(directory, "async_outputs.vala", """
+        async int[] compute (int x, out string text, out int number) throws GLib.Error {
+            GLib.Idle.add (compute.callback);
+            yield;
+            text = "answer";
+            number = x;
+            return {20, 2};
+        }
+        async int main () {
+            try {
+                string text = "before";
+                int number;
+                int[] result = yield compute (20, out text, out number);
+                if (text != "answer" || result.length != 2) return 1;
+                return number + result[0] + result[1];
+            } catch (GLib.Error error) { return 2; }
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", outputs), code=42)
+    if hosted:
+        executable = directory / "async_outputs"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, outputs))
+        expect(run(executable), code=42)
     present = fixture(directory, "async_present", "input")
     missing = directory / "async_missing"
     source = fixture(directory, "async.vala", f"""
