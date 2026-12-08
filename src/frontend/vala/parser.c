@@ -2071,8 +2071,8 @@ static void declarations(VParser *p, bool predeclare) {
             }
             CfStr previous_prefix = p->native_prefix, previous_header = p->native_header;
             CfStr previous_namespace = p->native_namespace, previous_prefix_space = p->native_prefix_space;
-            if (p->binding_source && (attr.lower_case_cprefix.len || attr.cprefix.len)) {
-                p->native_prefix = attr.lower_case_cprefix.len ? attr.lower_case_cprefix : attr.cprefix;
+            if (attr.lower_case_cprefix.ptr || (p->binding_source && attr.cprefix.len)) {
+                p->native_prefix = attr.lower_case_cprefix.ptr ? attr.lower_case_cprefix : attr.cprefix;
                 p->native_prefix_space = p->space;
             }
             if (attr.c_header.len) p->native_header = attr.c_header;

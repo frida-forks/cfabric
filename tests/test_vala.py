@@ -2475,6 +2475,24 @@ def test_native_consuming_calls(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_explicit_c_namespace_prefix(directory, hosted):
+    source = fixture(directory, "explicit_c_namespace_prefix.vala", """
+        [CCode (lower_case_cprefix = "ll")]
+        namespace Native {
+            public extern int64 abs (int64 x);
+        }
+        int main () {
+            return (int) Native.abs (-21) + (int) Math.fabs (-21.0);
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "explicit_c_namespace_prefix"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_glib_log_macros(directory, hosted):
     source = fixture(directory, "glib_log_macros.vala", """
         int main () {
@@ -7808,6 +7826,7 @@ def main():
         test_native_variadic_outputs(directory, hosted)
         test_emit_signal_by_name(directory, hosted)
         test_glib_log_macros(directory, hosted)
+        test_explicit_c_namespace_prefix(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)
         test_glib_string_hash(directory, hosted)
