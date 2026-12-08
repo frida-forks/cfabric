@@ -347,6 +347,17 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         return value;
     }
 
+    if (explicit_cast && vala_types_equal(type, VT(V_STRING)) && from.array == 1 &&
+        (vala_types_equal(vala_array_element(from), VT(TY_U8)) ||
+         vala_types_equal(vala_array_element(from), VT(TY_I8)))) {
+        VExpr string = vala_value(type, value.wire);
+        if (value.owned_reference) {
+            string = vala_own(p, string);
+            vala_discard(p, value);
+        }
+        return string;
+    }
+
     if (explicit_cast && vala_types_equal(from, VT(TY_BOOL)) && vala_is_numeric(type))
         from = VT(TY_I32);
     if (vala_is_enum(from) && vala_is_numeric(type) &&

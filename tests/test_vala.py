@@ -5015,6 +5015,25 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_byte_array_string_cast(directory, hosted):
+    source = fixture(directory, "byte_array_string_cast.vala", """
+        uint8[] payload () { return {97, 206, 187, 0, 98}; }
+        int main () {
+            uint8[] bytes = payload ();
+            unowned string view = (string) bytes;
+            string copy = (string) bytes;
+            bytes[0] = 98;
+            if (view != "bλ" || copy != "aλ") return 1;
+            return (string) payload () == "aλ" ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "byte_array_string_cast"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_byte_array_fields(directory, hosted):
     source = fixture(directory, "byte_array_fields.vala", """
         GLib.ByteArray bytes () {
@@ -5472,6 +5491,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_byte_array_string_cast(directory, hosted)
         test_byte_array_fields(directory, hosted)
         test_data_views(directory, hosted)
         test_glib_constants(directory)
