@@ -210,6 +210,9 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
     p->temporaries = temporary.parent;
     if (function->external && !function->receiver && count == 1 &&
+        cf_str_eq(function->space, CF_STR_LIT("GLib")) && cf_str_eq(function->name, CF_STR_LIT("N_")))
+        return vala_convert(p, args[0], VT(V_STRING), false);
+    if (function->external && !function->receiver && count == 1 &&
         cf_str_eq(function->space, CF_STR_LIT("GLib")) && cf_str_eq(function->name, CF_STR_LIT("_"))) {
         const VBinding translate = {.path = "_", .symbol = "g_dgettext",
                                     .result = {.base = V_STRING, .unowned = true},
