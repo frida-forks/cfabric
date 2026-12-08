@@ -7003,6 +7003,24 @@ def test_string_trim(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_floating_parsing(directory, hosted):
+    source = fixture(directory, "floating_parsing.vala", """
+        string amount () { return "21.25MiB"; }
+        int main () {
+            double value = double.parse (amount ());
+            float number = float.parse ("20.75");
+            if (value != 21.25 || number != 20.75f || double.parse ("missing") != 0.0) return 1;
+            return (int) (value + number);
+        }
+    """)
+    for profile in ((), ("--profile=posix",)):
+        expect(run(CFABRIC, *profile, source), code=42)
+        if hosted:
+            executable = directory / "floating_parsing"
+            expect(run(CFABRIC, *profile, "-o", executable, source))
+            expect(run(executable), code=42)
+
+
 def test_integer_parsing(directory, hosted):
     source = fixture(directory, "integer_parsing.vala", """
         int main () {
@@ -7566,6 +7584,7 @@ def main():
         test_string_replace(directory, hosted)
         test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
+        test_floating_parsing(directory, hosted)
         test_conditional_arrays(directory, hosted)
         test_conditional_structs(directory, hosted)
         test_constant_arrays(directory, hosted)

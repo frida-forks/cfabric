@@ -1731,7 +1731,7 @@ static VExpr integer_try_parse(VParser *p, const VBinding *parse, VType type) {
     return ok;
 }
 
-static bool integer_parsing(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
+static bool numeric_parsing(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
     bool checked = cf_str_eq(name, CF_STR_LIT("try_parse"));
     if (!checked && !cf_str_eq(name, CF_STR_LIT("parse"))) return false;
     uint16_t base;
@@ -1739,11 +1739,26 @@ static bool integer_parsing(VParser *p, CfStr prefix, CfStr owner, CfStr name, V
     else if (cf_str_eq(owner, CF_STR_LIT("uint"))) base = TY_U32;
     else if (cf_str_eq(owner, CF_STR_LIT("int64"))) base = TY_I64;
     else if (cf_str_eq(owner, CF_STR_LIT("uint64"))) base = TY_U64;
+    else if (!checked && cf_str_eq(owner, CF_STR_LIT("float"))) base = TY_F32;
+    else if (!checked && cf_str_eq(owner, CF_STR_LIT("double"))) base = TY_F64;
     else return false;
     CfStr space = vala_parent_namespace(prefix);
     if (space.len && !cf_str_eq(space, CF_STR_LIT("GLib"))) return false;
 
     VType type = VT(base);
+    if (vala_flags(type)) {
+        bool ascii = base == TY_F64 && !vala_posix_profile();
+        const char *symbol = base == TY_F32 ? "strtof" : ascii ? "g_ascii_strtod" : "strtod";
+        const VBinding parse = {.path = "floating-point parsing", .symbol = symbol, .result = type,
+                                .params = {VT(V_STRING), VP(TY_VOID)}, .count = 2,
+                                .flags = ascii ? V_BIND_GLIB : 0};
+        VExpr args[MAX_CALL_ARGS];
+        if (arguments(p, args, 0) != 1 || args[0].argument_mode != V_IN)
+            cf_die(vala_line(p), "Vala: floating-point parsing expects one string");
+        args[1] = vala_value(VP(TY_VOID), vala_int(p, 0));
+        *result = vala_call_binding(p, &parse, args, 2);
+        return true;
+    }
     if (!checked && base == TY_I32) {
         static const VBinding atoi_fn = {.path = "int.parse", .symbol = "atoi", .result = VT(TY_I32),
                                          .params = {VT(V_STRING)}, .count = 1};
@@ -1950,7 +1965,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             if (vala_is_numeric(type))
                 return numeric_ordering(p, type, vala_value(VT(TY_VOID), V_NONE), part);
         }
-        if (prefix.len && integer_parsing(p, prefix, previous, part, &builtin)) return builtin;
+        if (prefix.len && numeric_parsing(p, prefix, previous, part, &builtin)) return builtin;
         if (stdio_call(p, name, &builtin)) return builtin;
         if (g_cf.target_arch == HOST_ARCH && g_cf.target_os == HOST_OS &&
             (!strcmp(name, "Posix.realpath") || (!strcmp(name, "realpath") &&
