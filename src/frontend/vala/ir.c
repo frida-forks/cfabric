@@ -1286,6 +1286,20 @@ VExpr vala_ref_sink(VParser *p, VExpr object) {
     return object;
 }
 
+static VExpr boxed_reference_call(VParser *p, const VRecord *record, const char *symbol,
+                                  VType result, uint16_t address) {
+    if (!record->type_function)
+        cf_die(vala_line(p), "Vala: boxed ownership hooks for '%.*s' require a GType getter",
+               CF_STR_FMT(record->name));
+    VBinding getter = {.path = record->type_function, .symbol = record->type_function,
+                       .result = vala_gtype(), .flags = V_BIND_GOBJECT};
+    VBinding binding = {.path = symbol, .symbol = symbol, .result = result,
+                        .params = {vala_gtype(), VP(TY_VOID)}, .count = 2, .flags = V_BIND_GOBJECT};
+    VExpr type = vala_call_binding(p, &getter, NULL, 0);
+    VExpr args[] = {type, vala_value(VP(TY_VOID), address)};
+    return vala_call_binding(p, &binding, args, 2);
+}
+
 static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
     VRecord *record = &p->unit->records[value.type.base - TY_STRUCT_BASE];
     char name[CF_IDENT_SIZE];
@@ -1314,8 +1328,12 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
     }
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, address, done);
-    VExpr result = reference_call(p, symbol, use_result ? VP(TY_VOID) : VT(TY_VOID), address,
-                                  (record->collection || record->error_type) ? V_BIND_GLIB : record->gobject ? V_BIND_GOBJECT : 0);
+    VType result_type = use_result ? VP(TY_VOID) : VT(TY_VOID);
+    bool boxed = !strcmp(symbol, "g_boxed_copy") || !strcmp(symbol, "g_boxed_free");
+    uint8_t flags = (record->collection || record->error_type) ? V_BIND_GLIB :
+                    record->gobject ? V_BIND_GOBJECT : 0;
+    VExpr result = boxed ? boxed_reference_call(p, record, symbol, result_type, address) :
+                           reference_call(p, symbol, result_type, address, flags);
     if (copied) vala_assign(p, slot, result, true);
     vala_branch(p, OP_LABEL, V_NONE, done);
     return vala_value(value.type, copied ? vala_rvalue(p, slot).wire : address);

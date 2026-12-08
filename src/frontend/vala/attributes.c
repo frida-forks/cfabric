@@ -50,7 +50,8 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     else if (cf_str_eq(key, CF_STR_LIT("quark_function"))) text = &attr->quark_function;
     else if (cf_str_eq(key, CF_STR_LIT("ref_function"))) text = &attr->ref_function;
     else if (cf_str_eq(key, CF_STR_LIT("unref_function"))) text = &attr->unref_function;
-    else if (cf_str_eq(key, CF_STR_LIT("dup_function"))) text = &attr->dup_function;
+    else if (cf_str_eq(key, CF_STR_LIT("dup_function")) ||
+             (p->binding_source && cf_str_eq(key, CF_STR_LIT("copy_function")))) text = &attr->dup_function;
     else if (cf_str_eq(key, CF_STR_LIT("free_function"))) text = &attr->free_function;
     if (text) {
         *text = vala_peek(p).text;

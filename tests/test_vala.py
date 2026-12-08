@@ -1982,6 +1982,51 @@ def test_regex_literals(directory, hosted):
         assert diagnostic in result.stderr, result.stderr
 
 
+def test_json_boxed_ownership(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    valac = shutil.which("valac")
+    if not pkg_config or not valac or run(pkg_config, "--exists", "json-glib-1.0").returncode:
+        return
+
+    source = fixture(directory, "json_boxed_ownership.vala", r"""
+        Json.Node? rpc_result () throws GLib.Error {
+            var parser = new Json.Parser ();
+            parser.load_from_data ("{\"jsonrpc\":\"2.0\",\"result\":42}");
+            unowned Json.Node? result = parser.get_root ().get_object ().get_member ("result");
+            Json.Node? saved = result;
+            parser.load_from_data ("{}");
+            return saved;
+        }
+
+        int main () {
+            try {
+                Json.Node? node = rpc_result ();
+                if (node == null || node.get_int () != 42) return 1;
+                {
+                    Json.Node? alias = node;
+                    alias.set_int (41);
+                    if (node.get_int () != 41) return 2;
+                    var copy = node.copy ();
+                    if (copy.get_int () != 41) return 3;
+                }
+                Json.Node? empty = null;
+                Json.Node? copy_of_null = empty;
+                return copy_of_null == null ? (int) node.get_int () + 1 : 4;
+            } catch (GLib.Error error) { return 5; }
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    command = (CFABRIC, "--pkg", "json-glib-1.0")
+    expect(run(*command, source, env=env), code=42)
+    if hosted:
+        executable = directory / "json_boxed_ownership"
+        expect(run(*command, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+    reference = directory / "json_boxed_reference"
+    expect(run(valac, "--pkg", "json-glib-1.0", "-o", reference, source, cwd=directory))
+    expect(run(reference, env=env), code=42)
+
+
 def test_errors(directory, hosted):
     source = fixture(directory, "errors.vala", r"""
         public errordomain AuditError { BAD = 7, OTHER }
@@ -4759,6 +4804,7 @@ def main():
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
         test_native_enum_constants(directory, hosted)
+        test_json_boxed_ownership(directory, hosted)
         test_posix_bindings(directory, hosted)
         test_namespace_fields(directory, hosted)
         test_main_blocks(directory, hosted)

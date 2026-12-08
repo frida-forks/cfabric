@@ -392,7 +392,9 @@ CFabric links native entry points directly. For example, Vala code can call
 `GLib.File.read` on an imported interface and catch its errors. Registered
 enum and flags members with a GType getter are resolved through it at
 runtime. For native enums and flags without a getter, CFabric reads member
-values from the binding's C headers on the native host.
+values from the binding's C headers on the native host. Compact boxed types
+such as JSON-GLib's `Json.Node` use the VAPI's copy and free hooks. CFabric
+passes the binding's GType to `g_boxed_copy` and `g_boxed_free`.
 
 Source classes can implement imported interfaces such as `GLib.Initable` and
 override supported virtual methods declared by imported classes. CFabric
