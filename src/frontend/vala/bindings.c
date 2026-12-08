@@ -35,6 +35,7 @@ static const VBinding bindings[] = {
     {"Posix.exit", "exit", T(TY_VOID), {T(TY_I32)}, 1, false, false},
     {"Posix.malloc", "malloc", PTR, {T(TY_U64)}, 1, false, false},
     {"Posix.free", "free", T(TY_VOID), {PTR}, 1, false, false},
+    {"GLib.str_hash", "g_str_hash", T(TY_U32), {T(V_STRING)}, 1, false, V_BIND_GLIB},
     {"GLib.get_monotonic_time", "g_get_monotonic_time", T(TY_I64), {{0}}, 0, false, V_BIND_GLIB},
     {"GLib.get_real_time", "g_get_real_time", T(TY_I64), {{0}}, 0, false, V_BIND_GLIB},
     {"GLib.Environment.get_variable", "g_getenv", T(V_STRING), {T(V_STRING)}, 1, false, V_BIND_GLIB},
