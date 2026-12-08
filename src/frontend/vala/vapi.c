@@ -35,7 +35,8 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
         (attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
     bool compact = record->is_class && record->compact && !record->error_type;
     record->gobject = object;
-    if (!object && !compact && !((record->enum_kind || record->error_type) && attr.type_id.len)) return;
+    if (!object && !compact &&
+        !((record->enum_kind || record->error_type || record->native_c_layout) && attr.type_id.len)) return;
     CfStr type_id = attr.type_id;
     for (size_t i = 0; i < type_id.len; i++) {
         if (type_id.ptr[i] != '(') continue;
@@ -43,7 +44,7 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
         while (end && isspace((unsigned char)type_id.ptr[end - 1])) end--;
         vala_symbol(p, record->native_type_function, cf_str(type_id.ptr, end));
         record->type_function = record->native_type_function;
-        if ((object || compact) && !record->cprefix.len && end >= 9 &&
+        if ((object || compact || record->native_c_layout) && !record->cprefix.len && end >= 9 &&
             !memcmp(type_id.ptr + end - 9, "_get_type", 9))
             record->cprefix = cf_str(record->native_type_function, end - 8);
         if (!compact || record->cprefix.len) return;

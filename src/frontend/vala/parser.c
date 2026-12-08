@@ -810,8 +810,11 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     cf_die(vala_line(p), "Vala: unsupported ref or out parameter type");
                 type.stars++;
             }
-            if (external && vala_is_struct(p, type) && !p->unit->records[type.base - TY_STRUCT_BASE].native_gvalue)
-                cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
+            if (external && vala_is_struct(p, type)) {
+                const VRecord *aggregate = &p->unit->records[type.base - TY_STRUCT_BASE];
+                if (!aggregate->native_gvalue && !aggregate->native_c_layout)
+                    cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
+            }
             if (external && type.array) {
                 VType element = vala_array_element(type);
                 element.stars -= mode != V_IN;
@@ -1738,9 +1741,16 @@ static void define_record_base(VParser *p, uint16_t id) {
     p->record = id;
     record->first_interface = (uint32_t)p->unit->interface_count;
     if (vala_take(p, ':')) do {
+        VType base = vala_type(p, true);
+        if (record->native_c_layout && p->binding_source) {
+            if (record->parent != V_NO_RECORD || !vala_is_struct(p, base) ||
+                !p->unit->records[base.base - TY_STRUCT_BASE].native_c_layout)
+                cf_die(vala_line(p), "Vala: a native struct alias requires one native struct base");
+            record->parent = base.base - TY_STRUCT_BASE;
+            continue;
+        }
         if (!record->is_class || (record->foreign && !p->binding_source))
             cf_die(vala_line(p), "Vala: only source classes can inherit");
-        VType base = vala_type(p, true);
         if (!vala_is_class(p, base)) cf_die(vala_line(p), "Vala: a base class must be a class");
         uint16_t parent_id = base.base - TY_STRUCT_BASE;
         const VRecord *parent = &p->unit->records[parent_id];
@@ -1850,9 +1860,13 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;
     if (error_type) vala_error_domain(p, record, attr);
     if (p->binding_source) {
+        if (!record->is_class && !record->enum_kind && !record->error_type) {
+            const char *native_name = vala_native_struct_name(p->space, name);
+            record->native_c_layout = native_name ||
+                (cf_str_eq(p->space, CF_STR_LIT("Posix")) && cf_str_eq(name, CF_STR_LIT("Stat")));
+            if (native_name && !record->c_name.len) record->c_name = cf_str_cstr(native_name);
+        }
         vala_binding_record(p, record, attr);
-        record->native_c_layout = !record->is_class && !record->enum_kind && !record->error_type &&
-            cf_str_eq(p->space, CF_STR_LIT("Posix")) && cf_str_eq(name, CF_STR_LIT("Stat"));
         if (!record->is_class && !record->enum_kind && !record->error_type &&
             cf_str_eq(p->space, CF_STR_LIT("GLib"))) {
             if (cf_str_eq(name, CF_STR_LIT("Value"))) vala_define_gvalue(p, record);
@@ -2123,12 +2137,26 @@ static void mark_lock_fields(VParser *p) {
 
 static void layout(VParser *p, VRecord *record) {
     if (record->defined) return;
-    if (record->native_c_layout) {
-        vala_native_record_layout(p, record);
-        return;
-    }
     if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
     record->laying_out = true;
+    if (record->native_c_layout) {
+        VRecord *alias = record->parent == V_NO_RECORD ? NULL : &p->unit->records[record->parent];
+        if (alias) {
+            if (record->field_count) cf_die(vala_line(p), "Vala: native struct aliases cannot add fields");
+            layout(p, alias);
+            record->first_field = alias->first_field;
+            record->field_count = alias->field_count;
+        }
+        for (uint32_t i = 0; i < record->field_count; i++) {
+            VType field = p->unit->fields[record->first_field + i].type;
+            if (vala_is_struct(p, field)) layout(p, &p->unit->records[field.base - TY_STRUCT_BASE]);
+        }
+        vala_native_record_layout(p, record);
+        if (alias && (record->size != alias->size || record->align != alias->align))
+            cf_die(vala_line(p), "Vala: native struct alias does not match the layout of its base");
+        record->laying_out = false;
+        return;
+    }
     uint64_t size = 0, private_size = 0, class_private_size = 0;
     uint32_t alignment = 1;
     uint16_t id = (uint16_t)(record - p->unit->records);

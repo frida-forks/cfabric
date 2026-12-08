@@ -714,6 +714,7 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
 bool vala_posix_constant(CfStr name, int64_t *value);
+const char *vala_native_struct_name(CfStr space, CfStr name);
 void vala_native_record_layout(VParser *p, VRecord *record);
 int64_t vala_native_constant(VParser *p, CfStr header, CfStr name);
 uint32_t vala_native_string_constant(VParser *p, CfStr header, CfStr name);

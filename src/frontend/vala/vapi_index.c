@@ -11,6 +11,7 @@ typedef struct {
     CfStr name;
     enum BindingKind kind;
     bool usable, selected, required, iterator_bases, posix, compact;
+    bool native_layout;
 } BindingDeclaration;
 
 typedef struct {
@@ -127,7 +128,8 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
                 (cf_str_eq(decl.name, CF_STR_LIT("Value")) ||
                  cf_str_eq(decl.name, CF_STR_LIT("WeakRef")));
-            decl.usable |= posix_stat(&decl);
+            decl.native_layout = parent >= 0 && vala_native_struct_name(index->items[parent].name, decl.name);
+            decl.usable |= posix_stat(&decl) || decl.native_layout;
         }
         else if (parent >= 0 && index->items[parent].kind == B_NAMESPACE &&
                  vala_word(tokens[pos], CF_STR_LIT("const")))
@@ -215,12 +217,17 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         if (tokens[pos].kind == ';') pos++;
         if (decl.kind == B_OTHER && arguments && !initializer) decl.kind = B_METHOD;
         if (decl.kind == B_OTHER && !arguments && !initializer && !body && parent >= 0 &&
-            posix_stat(&index->items[parent]) && pos == decl.signature + 3 &&
-            tokens[decl.signature + 1].kind == V_ID) {
-            decl.kind = B_FIELD;
-            decl.name = tokens[decl.signature + 1].text;
-            uint16_t type = vala_builtin_type(tokens[decl.signature].text, CF_STR_LIT("Posix"));
-            decl.usable &= type >= TY_I8 && type <= TY_U64;
+            (posix_stat(&index->items[parent]) || index->items[parent].native_layout)) {
+            uint32_t type_end = decl.signature;
+            while (type_end + 2 < pos && tokens[type_end + 1].kind == '.') type_end += 2;
+            if (pos == type_end + 3 && tokens[type_end + 1].kind == V_ID) {
+                decl.kind = B_FIELD;
+                decl.name = tokens[type_end + 1].text;
+                CfStr type_name = tokens[type_end].text;
+                uint16_t type = vala_builtin_type(type_name, (CfStr){0});
+                decl.usable &= (type >= TY_I8 && type <= TY_U64) || type == TY_F32 || type == TY_F64 ||
+                    (type_end > decl.signature && vala_native_struct_name(tokens[type_end - 2].text, type_name));
+            }
         }
         if (decl.kind == B_OTHER && body && !arguments && !initializer && parent >= 0 &&
             index->items[parent].parent >= 0 &&
@@ -278,7 +285,7 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         index->items[index->count++] = decl;
         if (body && ((decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE) ||
                      (decl.kind == B_STRUCT && decl.usable &&
-                      (posix_stat(&decl) || cf_str_eq(decl.name, CF_STR_LIT("WeakRef")) ||
+                      (posix_stat(&decl) || decl.native_layout || cf_str_eq(decl.name, CF_STR_LIT("WeakRef")) ||
                        cf_str_eq(decl.name, CF_STR_LIT("Value"))))))
             index_scope(index, body + 1, close_group(tokens, body, '}') - 1, id);
     }
@@ -290,7 +297,7 @@ static void demand_types(Demand *demand, const VToken *tokens, uint32_t first, u
 }
 
 static bool supported_signature(const BindingDeclaration *decl, const VToken *tokens,
-                                const Demand *references, const Demand *structures) {
+                                const Demand *references, const Demand *structures, const Demand *native_layouts) {
     for (uint32_t i = decl->signature; i < decl->end; i++) {
         if (tokens[i].kind == V_ID && demanded(structures, tokens[i].text, DEMAND_TYPE) &&
             !demanded(references, tokens[i].text, DEMAND_TYPE)) {
@@ -300,7 +307,9 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
                 (decl->kind == B_DELEGATE || cf_str_eq(decl->name, CF_STR_LIT("get_property")) ||
                  cf_str_eq(decl->name, CF_STR_LIT("set_property")));
             bool stat = decl->posix && i > decl->parameters && vala_word(tokens[i], CF_STR_LIT("Stat"));
-            if (!gvalue_property && !stat) return false;
+            bool native_input = decl->kind != B_DELEGATE && i > decl->parameters &&
+                !vala_array_rank(tokens + i + 1) && demanded(native_layouts, tokens[i].text, DEMAND_TYPE);
+            if (!gvalue_property && !stat && !native_input) return false;
         }
         if (decl->kind == B_PROPERTY || !vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
@@ -375,9 +384,10 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     }
     if (!index.count) return;
     Demand demand = {0};
-    Demand references = {0}, posix_handles = {0}, structures = {0};
+    Demand references = {0}, posix_handles = {0}, structures = {0}, native_layouts = {0};
     for (size_t i = 0; i < index.count; i++) {
         const BindingDeclaration *decl = &index.items[i];
+        if (decl->native_layout) demand_add(&native_layouts, decl->name, DEMAND_TYPE);
         if (decl->kind == B_DELEGATE || decl->kind == B_CLASS || decl->kind == B_INTERFACE)
             demand_add(&references, decl->name, DEMAND_TYPE);
         else if (decl->kind == B_STRUCT &&
@@ -394,7 +404,7 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         if (!decl->usable || (decl->kind != B_METHOD && decl->kind != B_DELEGATE && decl->kind != B_PROPERTY)) continue;
         if (decl->posix) decl->usable = supported_posix_method(decl, unit->tokens, &posix_handles);
         if (decl->usable)
-            decl->usable = supported_signature(decl, unit->tokens, &references, &structures);
+            decl->usable = supported_signature(decl, unit->tokens, &references, &structures, &native_layouts);
     }
     /* A declaration cannot use a delegate whose own ABI was filtered out. */
     Demand usable_delegates = {0}, unsupported_delegates = {0};
@@ -420,6 +430,7 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     free(posix_handles.entries);
     free(references.entries);
     free(structures.entries);
+    free(native_layouts.entries);
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
     if (vala_posix_profile()) demand_add(&demand, CF_STR_LIT("Posix"), DEMAND_TYPE);

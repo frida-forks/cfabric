@@ -195,12 +195,30 @@ typedef struct {
     VRecord *record;
 } RecordProbe;
 
+const char *vala_native_struct_name(CfStr space, CfStr name) {
+    if (cf_str_eq(space, CF_STR_LIT("Gdk"))) {
+        if (cf_str_eq(name, CF_STR_LIT("RGBA"))) return "GdkRGBA";
+        if (cf_str_eq(name, CF_STR_LIT("Rectangle"))) return "GdkRectangle";
+    }
+    if (cf_str_eq(space, CF_STR_LIT("Cairo")) && cf_str_eq(name, CF_STR_LIT("RectangleInt")))
+        return "cairo_rectangle_int_t";
+    if (cf_str_eq(space, CF_STR_LIT("Gtk")) && cf_str_eq(name, CF_STR_LIT("TextIter"))) return "GtkTextIter";
+    if (cf_str_eq(space, CF_STR_LIT("Graphene"))) {
+        if (cf_str_eq(name, CF_STR_LIT("Point"))) return "graphene_point_t";
+        if (cf_str_eq(name, CF_STR_LIT("Size"))) return "graphene_size_t";
+        if (cf_str_eq(name, CF_STR_LIT("Rect"))) return "graphene_rect_t";
+    }
+    return NULL;
+}
+
 static bool write_record_layout(FILE *file, void *data) {
     const RecordProbe *probe = data;
     const VRecord *record = probe->record;
     CfStr type = record->c_name;
-    if (type.len <= 7 || memcmp(type.ptr, "struct ", 7) ||
-        !identifier(cf_str(type.ptr + 7, type.len - 7)) ||
+    CfStr identifier_name = type;
+    if (type.len > 7 && !memcmp(type.ptr, "struct ", 7))
+        identifier_name = cf_str(type.ptr + 7, type.len - 7);
+    if (!identifier(identifier_name) ||
         fputs("#include <stddef.h>\n", file) == EOF || !headers(file, record->c_header) ||
         fputs("#define CF_U32(x) ((x)&255), (((x)>>8)&255), (((x)>>16)&255), (((x)>>24)&255)\n", file) == EOF ||
         !start_probe_array(file)) return false;
@@ -235,10 +253,12 @@ static bool read_record_layout(FILE *file, void *data) {
         (record->align & (record->align - 1))) return false;
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &probe->parser->unit->fields[record->first_field + i];
-        uint32_t size;
-        if (!probe_u32(file, &field->offset) || !probe_u32(file, &size) ||
+        uint32_t size, offset;
+        if (!probe_u32(file, &offset) || !probe_u32(file, &size) ||
             size != vala_size(probe->parser, field->type) ||
-            size > record->size || field->offset > record->size - size) return false;
+            size > record->size || offset > record->size - size) return false;
+        if (record->parent != V_NO_RECORD && field->offset != offset) return false;
+        field->offset = offset;
     }
     return true;
 }
