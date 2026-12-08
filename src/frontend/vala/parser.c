@@ -1282,7 +1282,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
         (VType){.base = TY_STRUCT_BASE + p->record, .enum_kind = record->enum_kind};
     int64_t next = 0;
     unsigned flag = 0;
-    while (vala_kind(p) != '}' && !(record->error_type && vala_kind(p) == ';')) {
+    while (vala_kind(p) != '}' && !((p->binding_source || record->error_type) && vala_kind(p) == ';')) {
         VAttributes attr = vala_attributes(p);
         CfStr name = vala_name(p);
         if (vala_find_constant(p, p->space, p->record, name))
@@ -1311,7 +1311,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
         };
         if (!vala_take(p, ',')) break;
     }
-    if (record->error_type && vala_take(p, ';')) {
+    if ((p->binding_source || record->error_type) && vala_take(p, ';')) {
         while (vala_kind(p) != '}') {
             if (p->binding_source) {
                 skip_member(p);
