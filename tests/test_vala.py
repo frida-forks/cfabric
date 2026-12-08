@@ -2376,6 +2376,31 @@ def test_native_variadic_objects(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_emit_signal_by_name(directory, hosted):
+    source = fixture(directory, "emit_signal_by_name.vala", """
+        class Channel : Object {
+            public signal void reset ();
+            public signal void report (int amount);
+        }
+        int main () {
+            var channel = new Channel ();
+            int total = 100;
+            channel.reset.connect (() => { total = 0; });
+            channel.report.connect ((amount) => { total += amount; });
+            Signal.emit_by_name (channel, "reset");
+            GLib.Signal.emit_by_name (channel, "report", 42);
+            return total;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "emit_signal_by_name"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_variadic_outputs(directory, hosted):
     source = fixture(directory, "native_variadic_outputs.vala", """
         int main () {
@@ -7734,6 +7759,7 @@ def main():
         test_native_consuming_calls(directory, hosted)
         test_native_variadic_objects(directory, hosted)
         test_native_variadic_outputs(directory, hosted)
+        test_emit_signal_by_name(directory, hosted)
         test_glib_log_macros(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)

@@ -35,6 +35,8 @@ static const VBinding bindings[] = {
     {"Posix.exit", "exit", T(TY_VOID), {T(TY_I32)}, 1, false, false},
     {"Posix.malloc", "malloc", PTR, {T(TY_U64)}, 1, false, false},
     {"Posix.free", "free", T(TY_VOID), {PTR}, 1, false, false},
+    {"GLib.Signal.emit_by_name", "g_signal_emit_by_name", T(TY_VOID),
+     {PTR, T(V_STRING)}, 2, true, V_BIND_GOBJECT},
     {"GLib.Signal.stop_emission_by_name", "g_signal_stop_emission_by_name", T(TY_VOID),
      {PTR, T(V_STRING)}, 2, false, V_BIND_GOBJECT},
     {"GLib.strcmp", "g_strcmp0", T(TY_I32), {T(V_STRING), T(V_STRING)}, 2, false, V_BIND_GLIB},
