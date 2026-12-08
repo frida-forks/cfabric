@@ -4887,6 +4887,26 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_string_search(directory, hosted):
+    source = fixture(directory, "string_search.vala", """
+        int main () {
+            string text = "aλbλ";
+            if (!text.contains ("λb") || text.contains ("absent")) return 1;
+            if (text.index_of ("λ") != 1 || text.index_of ("λ", 3) != 4 ||
+                text.last_index_of ("λ") != 4 || text.index_of ("x") != -1) return 2;
+            unichar lambda = 955;
+            if (text.index_of_char (lambda) != 1 || text.last_index_of_char (lambda) != 4 ||
+                text.index_of_char (lambda, 3) != 4) return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_search"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_joinv(directory, hosted):
     source = fixture(directory, "joinv.vala", """
         int main () {
@@ -5192,6 +5212,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_string_search(directory, hosted)
         test_joinv(directory, hosted)
         test_string_replace(directory, hosted)
         test_string_trim(directory, hosted)

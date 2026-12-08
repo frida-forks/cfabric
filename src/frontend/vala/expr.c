@@ -447,6 +447,65 @@ static bool string_trim(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     return true;
 }
 
+static bool string_search(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
+    bool contains = cf_str_eq(name, CF_STR_LIT("contains"));
+    bool first = cf_str_eq(name, CF_STR_LIT("index_of"));
+    bool last = cf_str_eq(name, CF_STR_LIT("last_index_of"));
+    bool first_char = cf_str_eq(name, CF_STR_LIT("index_of_char"));
+    bool last_char = cf_str_eq(name, CF_STR_LIT("last_index_of_char"));
+    if (!contains && !first && !last && !first_char && !last_char) return false;
+
+    VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
+    uint8_t count = arguments(p, args, 1);
+    if (count < 2 || count > (contains ? 2 : 3))
+        cf_die(vala_line(p), "Vala: wrong number of '%.*s' arguments", CF_STR_FMT(name));
+    VType integer = VT(TY_I32), pointer = VP(TY_VOID);
+    VType word = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+    uint16_t base = args[0].wire, start = base, zero = vala_int(p, 0);
+    uint16_t missing = vala_int(p, -1);
+    VExpr offset = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    uint32_t done = cf_new_label(vala_line(p));
+    if (!contains) vala_assign(p, offset, vala_value(integer, missing), true);
+    if (count == 3) {
+        VExpr index = vala_convert(p, args[2], integer, false);
+        VExpr borrowed = args[0];
+        borrowed.owned_reference = false;
+        const VBinding *length = vala_binding(CF_STR_LIT("Posix.strlen"), false);
+        VExpr size = vala_call_binding(p, length, &borrowed, 1);
+        uint16_t in_range = compare(p, index.wire, size.wire, CC_LS, 0).wire;
+        vala_branch(p, OP_BRZ, in_range, done);
+        start = vala_op(p, OP_ADD, base, index.wire);
+    }
+
+    bool character = first_char || last_char;
+    const char *symbol = first_char ? "g_utf8_strchr" : last_char ? "g_utf8_strrchr" : last ? "g_strrstr" : "strstr";
+    VBinding search = {.path = symbol, .symbol = symbol, .result = pointer,
+                       .params = {pointer, VT(V_STRING)}, .count = 2,
+                       .flags = character || last ? V_BIND_GLIB : 0};
+    VExpr needle = args[1];
+    needle.owned_reference = false;
+    VExpr inputs[] = {vala_value(pointer, start), needle, {0}};
+    if (character) {
+        search.params[1] = VT(cf_ptr_size() == 4 ? TY_I32 : TY_I64);
+        search.params[2] = VT(TY_U32);
+        search.count = 3;
+        inputs[1] = vala_value(search.params[1], missing);
+        inputs[2] = needle;
+    }
+    VExpr found = vala_call_binding(p, &search, inputs, search.count);
+    if (contains) {
+        *result = compare(p, found.wire, zero, CC_NE, 0);
+    } else {
+        vala_branch(p, OP_BRZ, found.wire, done);
+        uint16_t delta = vala_op(p, OP_SUB, found.wire, base);
+        vala_assign(p, offset, vala_convert(p, vala_value(word, delta), integer, true), true);
+        vala_branch(p, OP_LABEL, V_NONE, done);
+        *result = vala_rvalue(p, offset);
+    }
+    for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
+    return true;
+}
+
 static VExpr string_replace(VParser *p, VExpr receiver) {
     VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
     if (arguments(p, args, 1) != 3)
@@ -677,8 +736,9 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             return vala_call_binding(p, binding, args, count);
         }
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
-            VExpr trimmed;
-            if (string_trim(p, receiver, name, &trimmed)) return trimmed;
+            VExpr value;
+            if (string_trim(p, receiver, name, &value)) return value;
+            if (vala_has_glib() && string_search(p, receiver, name, &value)) return value;
             if (vala_has_glib() && cf_str_eq(name, CF_STR_LIT("replace"))) return string_replace(p, receiver);
             int record = vala_find_record(p, (CfStr){0}, CF_STR_LIT("string"));
             if (record >= 0 && p->unit->records[record].binding_source) {
