@@ -32,10 +32,17 @@ Overview of classic 8-bit computer graphics hardware, focusing on Z80-based mach
 - **I/O Ports**:
   - `0x98`: VRAM data read/write (auto-increments internal 14-bit VDP address)
   - `0x99`: VDP control/register write (write low byte, then `(high & 0x3F) | 0x40` for VRAM write; or `val`, `0x80 | reg` for register write)
-- **Key Registers**:
-  - `R#2`: Name Table base (`val * 0x0400`)
-  - `R#4`: Pattern Generator Table base (`val * 0x0800`)
+- **Graphics 2 (`SCREEN 2`, 256×192)**:
+  - `R#0 = 0x02` (`M3=1`), `R#1 = 0xA2` (blanked during VRAM fill) → `0xE2` (display ON)
+  - `R#2 = 0x06` → Name Table at `0x1800–0x1AFF` (`32×24` tiles, `0..255` × 3 banks)
+  - `R#3 = 0xFF` → Color Table at `0x2000–0x37FF` (`6,144` bytes, `(fg << 4) | bg` per 8×1 line)
+  - `R#4 = 0x03` → Pattern Generator Table at `0x0000–0x17FF` (`6,144` bytes, `3 × 256 × 8` bytes)
+  - `R#7 = 0x01` → Backdrop = black
 - **Example**: [examples/mandelbrot_msx.c](file:///Users/lasarux/ai/projects/compilers/cfabric/examples/mandelbrot_msx.c)
+
+### 3. CP/M ASCII (`.com` via `cfabric --arch=z80 -o out.com`)
+- Uses BDOS `CALL 0x0005` (`C=2` for `putchar`, `C=0` for exit) at `ORG 0x0100`.
+- **Example**: [examples/mandelbrot_z80.c](file:///Users/lasarux/ai/projects/compilers/cfabric/examples/mandelbrot_z80.c) (72×23 Q4.6 fixed-point Mandelbrot)
 
 ### 3. Amstrad CPC
 - Uses a **Motorola 6845 CRTC** paired with a **Gate Array** for palette/mode selection (`Mode 0`: 160×200×16, `Mode 1`: 320×200×4, `Mode 2`: 640×200×2) mapped directly into Z80 RAM (`0xC000`–`0xFFFF` by default).
