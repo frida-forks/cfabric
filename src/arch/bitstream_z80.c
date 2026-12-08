@@ -179,6 +179,13 @@ static void z80_emit_core(IPCore *core) {
             z80_add_hl_rr(&s_b, Z80_RP_DE);
             z80_store_hl_slot(dst_slot);
             break;
+        case OP_SUB_IMM:
+            z80_load_slot_hl(g_cf.nodes[n->in0].next);
+            z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)n->imm);
+            z80_or_r(&s_b, Z80_R_A);
+            z80_sbc_hl_rr(&s_b, Z80_RP_DE);
+            z80_store_hl_slot(dst_slot);
+            break;
         case OP_SUB:
             z80_load_slot_hl(g_cf.nodes[n->in0].next);
             z80_load_slot_de(g_cf.nodes[n->in1].next);
@@ -342,7 +349,7 @@ static void z80_emit_core(IPCore *core) {
         case OP_BR_CMP_IMM: {
             z80_load_slot_hl(g_cf.nodes[n->in0].next);
             if (n->op == OP_BR_CMP_IMM) {
-                z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)(int16_t)n->in1);
+                z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)(int16_t)n->next);
             } else {
                 z80_load_slot_de(g_cf.nodes[n->in1].next);
             }
