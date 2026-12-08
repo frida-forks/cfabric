@@ -831,25 +831,28 @@ static VExpr numeric_ordering(VParser *p, VType type, VExpr receiver, CfStr name
     return numeric_choice(p, receiver, b, b, bounded, true);
 }
 
+static VExpr string_bytes(VParser *p, VExpr receiver, bool copy) {
+    receiver = vala_rvalue(p, receiver);
+    VExpr borrowed = receiver;
+    borrowed.owned_reference = false;
+    const VBinding *length = vala_binding(CF_STR_LIT("Posix.strlen"), false);
+    VExpr size = vala_convert(p, vala_call_binding(p, length, &borrowed, 1), VT(TY_I32), true);
+    VType bytes = {.base = copy ? TY_I8 : TY_U8, .byte_char = copy, .array = 1, .unowned = true};
+    VExpr view = vala_value(bytes, receiver.wire);
+    view.length = size.wire;
+    if (copy || receiver.owned_reference) view = vala_own(p, view);
+    else view.read_only = true;
+    vala_discard(p, receiver);
+    return view;
+}
+
 static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     CfStr name = vala_name(p);
     VExpr property;
     if (!arrow && vala_kind(p) != '(' && vala_collection_property(p, receiver, name, &property))
         return property;
-    if (!arrow && cf_str_eq(name, CF_STR_LIT("data")) && vala_types_equal(receiver.type, VT(V_STRING))) {
-        receiver = vala_rvalue(p, receiver);
-        VExpr borrowed = receiver;
-        borrowed.owned_reference = false;
-        const VBinding *length = vala_binding(CF_STR_LIT("Posix.strlen"), false);
-        VExpr size = vala_convert(p, vala_call_binding(p, length, &borrowed, 1), VT(TY_I32), true);
-        VType bytes = {.base = TY_U8, .array = 1, .unowned = true};
-        VExpr view = vala_value(bytes, receiver.wire);
-        view.length = size.wire;
-        if (receiver.owned_reference) view = vala_own(p, view);
-        else view.read_only = true;
-        vala_discard(p, receiver);
-        return view;
-    }
+    if (!arrow && cf_str_eq(name, CF_STR_LIT("data")) && vala_types_equal(receiver.type, VT(V_STRING)))
+        return string_bytes(p, receiver, false);
     if (cf_str_eq(name, CF_STR_LIT("length")) && !arrow) {
         if (receiver.type.array) {
             receiver = vala_rvalue(p, receiver);
@@ -886,6 +889,11 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             return vala_call_binding(p, binding, args, count);
         }
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
+            if (cf_str_eq(name, CF_STR_LIT("to_utf8"))) {
+                vala_expect(p, '(', "'('");
+                vala_expect(p, ')', "')' after to_utf8");
+                return string_bytes(p, receiver, true);
+            }
             bool substring = cf_str_eq(name, CF_STR_LIT("substring")), slice = cf_str_eq(name, CF_STR_LIT("slice"));
             if (substring || slice) {
                 VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};

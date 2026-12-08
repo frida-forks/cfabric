@@ -2052,6 +2052,25 @@ def test_regex_literals(directory, hosted):
         assert diagnostic in result.stderr, result.stderr
 
 
+def test_utf8_byte_copy(directory, hosted):
+    source = fixture(directory, "utf8_byte_copy.vala", """
+        int main () {
+            string word = "aλ";
+            char[] bytes = word.to_utf8 ();
+            if (bytes.length != 3 || (uint8) bytes[1] != 206) return 1;
+            bytes[0] = 'b';
+            if ((string) bytes != "bλ" || word != "aλ") return 2;
+            if ("".to_utf8 ().length != 0) return 3;
+            return (string) "%s".printf (word).to_utf8 () == "aλ" ? 42 : 4;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "utf8_byte_copy"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_character_methods(directory, hosted):
     source = fixture(directory, "character_methods.vala", """
         int main () {
@@ -5681,6 +5700,7 @@ def main():
         test_array_membership(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
+        test_utf8_byte_copy(directory, hosted)
         test_character_methods(directory, hosted)
         test_utf8_character_offsets(directory, hosted)
         test_string_membership(directory, hosted)
