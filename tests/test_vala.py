@@ -2444,6 +2444,30 @@ def test_nullable_values(directory, hosted):
         expect(run(exe), code=42)
 
 
+def test_generic_callbacks(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gio-2.0").returncode:
+        return
+    source = fixture(directory, "generic_callbacks.vala", """
+        int main () {
+            var cancellable = new GLib.Cancellable ();
+            int called = 0;
+            ulong handler = cancellable.connect ((sender) => {
+                if (sender.is_cancelled ()) called += 20;
+            });
+            cancellable.cancel ();
+            cancellable.disconnect (handler);
+            ulong immediate = cancellable.connect (() => { called += 22; });
+            return immediate == 0 ? called : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "generic_callbacks"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_thread_pool(directory, hosted):
     if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gobject-2.0").returncode:
         return
@@ -5263,6 +5287,7 @@ def main():
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)
+        test_generic_callbacks(directory, hosted)
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
         test_async_dispatch(directory, hosted)

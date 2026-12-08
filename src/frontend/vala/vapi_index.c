@@ -149,7 +149,9 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                             vala_word(tokens[i], CF_STR_LIT("out"))) unsupported = true;
                 }
                 for (uint32_t i = pos + 1; i < close; i++) {
-                    if (tokens[i].kind == '<') unsupported = true;
+                    if (tokens[i].kind == '<' &&
+                        (index->posix || !vala_word(tokens[i - 1], CF_STR_LIT("Func"))))
+                        unsupported = true;
                     if (async && ((tokens[i].kind == '[' && tokens[i + 1].kind == ']') ||
                                   vala_word(tokens[i], CF_STR_LIT("ref")) ||
                                   vala_word(tokens[i], CF_STR_LIT("out"))))
@@ -235,7 +237,8 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
         uint32_t suffix = type + 1;
         while (suffix < decl->end && (tokens[suffix].kind == '*' || tokens[suffix].kind == '?')) suffix++;
         bool array = suffix < decl->end && vala_array_rank(tokens + suffix);
-        if (!array && !demanded(references, tokens[type].text, DEMAND_TYPE)) return false;
+        bool generic_func = suffix < decl->end && tokens[suffix].kind == '<' && vala_word(tokens[type], CF_STR_LIT("Func"));
+        if (!array && !generic_func && !demanded(references, tokens[type].text, DEMAND_TYPE)) return false;
         i = type;
     }
     return true;

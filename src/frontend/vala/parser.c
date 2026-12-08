@@ -311,6 +311,37 @@ static VType nullable_type(VParser *p, VType type) {
     return type;
 }
 
+static int glib_func_type(VParser *p, CfStr space, CfStr name) {
+    CfStr glib = CF_STR_LIT("GLib");
+    if (!cf_str_eq(name, CF_STR_LIT("Func")) ||
+        (space.len ? !cf_str_eq(space, glib) : !vala_is_imported(p, glib)) || !vala_has_glib())
+        return -1;
+    vala_expect(p, '<', "'<' after GLib.Func");
+    VType element = vala_type(p, true);
+    vala_expect(p, '>', "'>' after GLib.Func element type");
+    if (element.array || element.boxed_value ||
+        !(element.stars || element.base == V_STRING || vala_is_class(p, element)))
+        cf_die(vala_line(p), "Vala: GLib.Func requires a reference or pointer element type");
+
+    CfStr specialized = CF_STR_LIT("<GLib.Func>");
+    VUnit *u = p->unit;
+    for (uint16_t i = 0; i < u->delegate_count; i++) {
+        const VDelegate *delegate = &u->delegates[i];
+        if (!cf_str_eq(delegate->name, specialized)) continue;
+        VType previous = u->params[delegate->params].type;
+        if (vala_types_equal(previous, element) && previous.unowned == element.unowned)
+            return i;
+    }
+    if (u->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
+    uint16_t id = u->delegate_count++;
+    u->delegates[id] = (VDelegate){.name = specialized, .space = glib, .result = VT(TY_VOID),
+                                  .count = 1, .target_index = 1, .params = (uint32_t)u->param_count,
+                                  .access = V_ACCESS_PUBLIC, .enclosing = V_NO_RECORD};
+    u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
+    u->params[u->param_count++] = (VParam){.type = element};
+    return id;
+}
+
 VType vala_type(VParser *p, bool required) {
     uint32_t start = p->pos;
     bool unowned = vala_take_word(p, CF_STR_LIT("unowned"));
@@ -363,6 +394,7 @@ VType vala_type(VParser *p, bool required) {
         if (record < 0 && vala_kind(p) == '<') {
             record = vala_collection_type(p, space, name);
             if (record < 0) record = vala_thread_pool_type(p, space, name);
+            if (record < 0) delegate = glib_func_type(p, space, name);
         }
         if (record >= 0) {
             const VRecord *decl = &p->unit->records[record];
@@ -685,6 +717,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .native_member = attr.vfunc_name.len ? attr.vfunc_name : name,
                       .native_header = attr.c_header};
     CType types[MAX_CALL_ARGS];
+    VParam params[MAX_CALL_ARGS];
     double positions[MAX_CALL_ARGS] = {0};
     uint8_t abi_count = 0;
     if (vala_is_struct(p, result) || vala_delegate_has_target(p, result))
@@ -775,9 +808,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (abi_count + 1 + lengths + delegate_target + native_delegate_ref + (scope == V_CALLBACK_NOTIFIED) +
                 (fn->receiver && fn->receiver_last) > MAX_CALL_ARGS)
                 cf_die(vala_line(p), "Vala: too many function parameters");
-            p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
-                                       sizeof(*p->unit->params), p->unit->param_count + 1);
-            p->unit->params[p->unit->param_count++] = (VParam){
+            params[fn->count] = (VParam){
                 .name = param_name, .type = type, .mode = mode,
                 .length_first = length_first, .no_length = no_length,
                 .initializer = initializer, .default_null = default_null,
@@ -795,7 +826,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     types[abi_count++] = vala_abi_type(length_type);
                 }
             positions[abi_count] = position;
-            const VParam *parameter = &p->unit->params[p->unit->param_count - 1];
+            const VParam *parameter = &params[fn->count - 1];
             types[abi_count++] = vala_abi_type(external && vala_native_bool_reference(parameter) ? VP(TY_I32) : type);
             if (!length_first)
                 for (unsigned i = 0; i < lengths; i++) {
@@ -814,6 +845,14 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             }
         } while (vala_take(p, ','));
         vala_expect(p, ')', "')'");
+    }
+    /* Specializing a delegate can add its own parameters during type parsing. */
+    fn->params = (uint32_t)p->unit->param_count;
+    if (fn->count) {
+        VUnit *u = p->unit;
+        u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + fn->count);
+        memcpy(u->params + u->param_count, params, fn->count * sizeof(*params));
+        u->param_count += fn->count;
     }
     declare_throws(p, mods, fallback, &fn->errors, &fn->error_count);
     if (fn->error_count && cf_str_eq(name, CF_STR_LIT("~")))
@@ -3600,11 +3639,18 @@ VExpr vala_lambda(VParser *p, VType type) {
     bool parens = vala_take(p, '(');
     uint32_t params = (uint32_t)p->unit->param_count;
     for (uint8_t i = 0; i < delegate->count; i++) {
-        if (i) vala_expect(p, ',', "',' between lambda parameters");
         VParam param = p->unit->params[delegate->params + i];
-        if (vala_arg_mode(p) != param.mode)
-            cf_die(vala_line(p), "Vala: lambda ref/out parameter does not match the delegate signature");
-        CfStr name = vala_name(p);
+        bool omitted = vala_kind(p) == (parens ? ')' : V_LAMBDA);
+        CfStr name = {0};
+        if (omitted) {
+            if (param.mode != V_IN)
+                cf_die(vala_line(p), "Vala: lambda cannot omit a ref or out parameter");
+        } else {
+            if (i) vala_expect(p, ',', "',' between lambda parameters");
+            if (vala_arg_mode(p) != param.mode)
+                cf_die(vala_line(p), "Vala: lambda ref/out parameter does not match the delegate signature");
+            name = vala_name(p);
+        }
         p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
                                    sizeof(*p->unit->params), p->unit->param_count + 1);
         param.name = name;
