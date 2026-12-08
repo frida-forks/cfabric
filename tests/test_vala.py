@@ -2557,6 +2557,26 @@ def test_async(directory, hosted):
         executable = directory / "async_resume_delegate"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, resumes))
         expect(run(executable), code=42)
+    utf8_input = fixture(directory, "async_lines.txt", "λ\nsecond\n")
+    native_outputs = fixture(directory, "native_async_outputs.vala", f"""
+        async int main () {{
+            try {{
+                var file = GLib.File.new_for_path ("{utf8_input}");
+                var stream = new GLib.DataInputStream (yield file.read_async ());
+                size_t length;
+                string? first = yield stream.read_line_utf8_async (0, null, out length);
+                if (first != "λ" || length != 2) return 1;
+                string? second = yield stream.read_line_utf8_async ();
+                if (second != "second") return 2;
+                return (yield stream.read_line_utf8_async (0, null, null)) == null ? 42 : 3;
+            }} catch (GLib.Error error) {{ return 4; }}
+        }}
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", native_outputs), code=42)
+    if hosted:
+        executable = directory / "native_async_outputs"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_outputs))
+        expect(run(executable), code=42)
     expressions = fixture(directory, "async_expressions.vala", """
         private int calls;
         string prefix () {
