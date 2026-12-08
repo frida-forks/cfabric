@@ -271,7 +271,7 @@ void vala_emit_collection_helpers(VParser *p) {
     }
 }
 
-static VExpr destroy_callback(VParser *p, VType type) {
+VExpr vala_destroy_notify(VParser *p, VType type) {
     static const VBinding release = {"g_free", "g_free", TYPE(TY_VOID), {PTR}, 1, false, V_BIND_GLIB};
     if (vala_is_gobject(p, type)) return object_callback(p, false);
     if (vala_is_class(p, type)) {
@@ -293,7 +293,7 @@ static void gee_generic_argument(VParser *p, VType type, VExpr *args, VType *typ
     if (vala_is_gobject(p, type)) args[1] = object_callback(p, true);
     else if (vala_types_equal(type, VT(V_STRING))) args[1] = vala_binding_address(p, &duplicate);
     else args[1] = vala_value(VP(TY_VOID), vala_int(p, 0));
-    args[2] = destroy_callback(p, type);
+    args[2] = vala_destroy_notify(p, type);
 }
 
 static VExpr gee_construct(VParser *p, VType type, const VRecord *record) {
@@ -355,7 +355,7 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
                                             {TYPE(TY_U32), PTR}, 2, false, V_BIND_GLIB};
             VExpr size = sized_array ? vala_convert(p, args[0], VT(TY_U32), false) :
                                        vala_value(VT(TY_U32), vala_int(p, 0));
-            VExpr params[] = {size, destroy_callback(p, record->element_type)};
+            VExpr params[] = {size, vala_destroy_notify(p, record->element_type)};
             result.wire = vala_call_binding(p, &array, params, 2).wire;
         }
         result.owned_reference = true;
@@ -367,9 +367,9 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
     static const VBinding create = {
         "g_hash_table_new_full", "g_hash_table_new_full", PTR, {PTR, PTR, PTR, PTR}, 4, false, V_BIND_GLIB,
     };
-    VExpr destroy_key = destroy_callback(p, record->key_type);
+    VExpr destroy_key = vala_destroy_notify(p, record->key_type);
     VExpr destroy_value = set ? vala_value(VP(TY_VOID), vala_int(p, 0)) :
-                                destroy_callback(p, record->element_type);
+                                vala_destroy_notify(p, record->element_type);
     VExpr params[] = {args[0], args[1], destroy_key, destroy_value};
     VExpr value = vala_call_binding(p, &create, params, 4);
     value.type = type;
@@ -646,7 +646,7 @@ bool vala_collection_release(VParser *p, VExpr value) {
         .params = {PTR, PTR}, .count = 1 + destroy_elements, .flags = V_BIND_GLIB,
     };
     VExpr args[2] = {vala_value(VP(TY_VOID), vala_rvalue(p, value).wire)};
-    if (destroy_elements) args[1] = destroy_callback(p, record->element_type);
+    if (destroy_elements) args[1] = vala_destroy_notify(p, record->element_type);
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, args[0].wire, done);
     vala_call_binding(p, &binding, args, binding.count);

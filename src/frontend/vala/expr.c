@@ -226,6 +226,62 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     return vala_call_function(p, function, receiver, args, count);
 }
 
+static VExpr object_data(VParser *p, VExpr receiver, CfStr name) {
+    bool set = cf_str_eq(name, CF_STR_LIT("set_data"));
+    bool steal = cf_str_eq(name, CF_STR_LIT("steal_data"));
+    VType type = VT(TY_VOID);
+    if (vala_take(p, '<')) {
+        type = vala_type(p, true);
+        vala_expect(p, '>', "'>' after object data type");
+    }
+    bool temporary_receiver = receiver.owned_reference;
+    receiver = hold_reference(p, receiver);
+    VExpr args[MAX_CALL_ARGS];
+    VTemporary temporary;
+    track_temporary(p, &temporary, &receiver);
+    uint8_t count = arguments(p, args, 0);
+    p->temporaries = temporary.parent;
+    if (count != (set ? 2 : 1)) cf_die(vala_line(p), "Vala: wrong number of object data arguments");
+    if (type.base == TY_VOID) type = set ? args[1].type : p->expected;
+    type.unowned = false;
+    VType ptr = VP(TY_VOID);
+    VType word = VT(cf_ptr_size() == 4 ? TY_I32 : TY_I64);
+    bool reference = vala_owns_storage(p, type);
+    bool integer = vala_types_equal(type, VT(TY_BOOL)) ||
+        ((vala_is_numeric(type) || vala_is_enum(type)) && !vala_flags(type) &&
+         vala_size(p, type) <= cf_ptr_size());
+    if (type.array || vala_is_struct(p, type) || vala_is_delegate(type) ||
+        !(reference || integer || type.stars))
+        cf_die(vala_line(p), "Vala: unsupported or missing object data type");
+    const char *symbol = set ? "g_object_set_data_full" : steal ? "g_object_steal_data" : "g_object_get_data";
+    VBinding binding = {.path = symbol, .symbol = symbol, .result = set ? VT(TY_VOID) : ptr,
+                       .params = {ptr, VT(V_STRING), ptr, ptr}, .count = set ? 4 : 2, .flags = V_BIND_GOBJECT};
+    VExpr values[4] = {vala_value(ptr, receiver.wire), args[0]};
+    if (set) {
+        if (args[1].argument_mode != V_IN) cf_die(vala_line(p), "Vala: set_data expects a value");
+        VExpr value = vala_convert(p, args[1], type, false);
+        if (reference) value = vala_own(p, value);
+        if (integer) value = vala_convert(p, value, word, true);
+        values[2] = vala_value(ptr, value.wire);
+        values[3] = reference ? vala_destroy_notify(p, type) : vala_value(ptr, vala_int(p, 0));
+    }
+    VExpr result = vala_call_binding(p, &binding, values, binding.count);
+    if (!set) {
+        if (integer) {
+            result = vala_convert(p, vala_value(word, result.wire), type, true);
+        } else {
+            result = vala_value(type, result.wire);
+            result.owned_reference = reference && steal;
+            if (reference && !steal) {
+                result.type.unowned = !temporary_receiver;
+                if (temporary_receiver) result = vala_own(p, result);
+            }
+        }
+    }
+    vala_discard(p, receiver);
+    return result;
+}
+
 static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
     if (!vala_can_access(p, signal.record, signal.private, signal.protected))
         cf_die(vala_line(p), "Vala: signal '%.*s' is inaccessible", CF_STR_FMT(signal.name));
@@ -1167,6 +1223,11 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         p->temporaries = temporary.parent;
         return vala_collection_method(p, storage, receiver, name, args, count);
     }
+    if (vala_is_gobject(p, receiver.type) &&
+        (vala_kind(p) == '<' || vala_kind(p) == '(') &&
+        (cf_str_eq(name, CF_STR_LIT("set_data")) || cf_str_eq(name, CF_STR_LIT("get_data")) ||
+         cf_str_eq(name, CF_STR_LIT("steal_data"))))
+        return object_data(p, receiver, name);
     VNativeSignal signal = vala_find_signal(p, record, name);
     if (signal.name.len && !receiver.base_receiver) return signal_access(p, receiver, signal);
     VField *field = vala_field(p, record, name);

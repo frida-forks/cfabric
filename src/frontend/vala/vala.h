@@ -712,6 +712,7 @@ uint16_t vala_read_parameter(VParser *p, VType type);
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 
 bool vala_native_signature_matches(const char *name, CType result, const CType *types, uint8_t count);
+VExpr vala_destroy_notify(VParser *p, VType type);
 VExpr vala_native_property(VParser *p, const VFunction *function, VExpr receiver, VExpr *args);
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);

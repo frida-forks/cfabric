@@ -6135,6 +6135,35 @@ def test_native_gtk_properties(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_object_data(directory, hosted):
+    source = fixture(directory, "object_data.vala", """
+        class Owner : GLib.Object {}
+        int main () {
+            var owner = new Owner ();
+            owner.set_data<int> ("number", -1);
+            owner.set_data<bool> ("flag", true);
+            owner.set_data<string> ("text", "message".dup ());
+            Owner? target = new Owner ();
+            WeakRef weak = WeakRef (target);
+            owner.set_data ("target", target);
+            target = null;
+            if (owner.get_data<int> ("number") != -1 || !owner.get_data<bool> ("flag") ||
+                owner.get_data<string> ("text") != "message" || weak.get () == null) return 1;
+            owner.set_data<Owner?> ("target", null);
+            if (weak.get () != null) return 2;
+            string text = owner.steal_data<string> ("text");
+            return text == "message" && owner.get_data<string?> ("text") == null ? 42 : 3;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "object_data"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_property_binding(directory, hosted):
     source = fixture(directory, "native_property_binding.vala", """
         class SourceWidget : GLib.Object {
@@ -6859,6 +6888,7 @@ def main():
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
         test_native_property_binding(directory, hosted)
+        test_object_data(directory, hosted)
         test_native_gtk_properties(directory, hosted)
         test_native_gtk_records(directory, hosted)
         test_get_native_object_class(directory, hosted)
