@@ -123,6 +123,8 @@ typedef struct {
     bool thread_pool, thread_pool_members;
 } VRecord;
 
+enum VSentinel { V_SENTINEL_NONE, V_SENTINEL_NULL, V_SENTINEL_INT };
+
 enum VParamMode { V_IN, V_REF, V_OUT };
 enum VCallbackScope { V_CALLBACK_CALL, V_CALLBACK_NOTIFIED, V_CALLBACK_ONCE };
 
@@ -163,7 +165,9 @@ typedef struct {
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed, native_array_terminated;
-    bool async, public_api, main_block, native_owned_string, variadic_sentinel;
+    bool async, public_api, main_block, native_owned_string;
+    enum VSentinel variadic_sentinel;
+    int32_t sentinel_value;
 } VFunction;
 
 typedef struct {
@@ -224,7 +228,9 @@ typedef struct {
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
     bool modifies_receiver, floating;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
-    bool sentinel_set, null_sentinel, format_function;
+    bool sentinel_set, format_function;
+    enum VSentinel sentinel;
+    int32_t sentinel_value;
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
     bool no_type_id;

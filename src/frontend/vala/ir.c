@@ -1093,7 +1093,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             lowered[used++] = vala_value(VP(length_type.base), address);
         }
     }
-    if (used + count - function->count + throws + function->variadic_sentinel > MAX_CALL_ARGS)
+    if (used + count - function->count + throws + (function->variadic_sentinel != V_SENTINEL_NONE) > MAX_CALL_ARGS)
         cf_die(vala_line(p), "Vala: too many call arguments");
     uint16_t error_address = V_NONE;
     if (throws) {
@@ -1109,8 +1109,10 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     for (uint8_t i = function->count; i < count; i++)
         lowered[used++] = variadic_arg(p, args[i]);
-    if (function->variadic_sentinel)
+    if (function->variadic_sentinel == V_SENTINEL_NULL)
         lowered[used++] = vala_value(VP(TY_VOID), vala_int(p, 0));
+    else if (function->variadic_sentinel == V_SENTINEL_INT)
+        lowered[used++] = vala_value(VT(TY_I32), vala_int(p, function->sentinel_value));
     VType abi_result = function->modifies_receiver ? VP(TY_VOID) : indirect ? VT(TY_VOID) : function->result;
     uint8_t op = function->external ? OP_EXTERN_CALL : OP_CORE_CALL;
     uint16_t target = function->core;

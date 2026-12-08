@@ -77,9 +77,16 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         VToken sentinel = vala_peek(p);
         vala_expect(p, V_TEXT, "quoted variadic sentinel");
         attr->sentinel_set = true;
-        attr->null_sentinel = cf_str_eq(sentinel.text, CF_STR_LIT("NULL"));
-        if (sentinel.text.len && !attr->null_sentinel)
-            cf_die(sentinel.line, "Vala: unsupported variadic sentinel");
+        if (cf_str_eq(sentinel.text, CF_STR_LIT("NULL"))) {
+            attr->sentinel = V_SENTINEL_NULL;
+        } else if (sentinel.text.len) {
+            char *end;
+            long long value = strtoll(sentinel.text.ptr, &end, 0);
+            if (end != sentinel.text.ptr + sentinel.text.len || value < INT32_MIN || value > INT32_MAX)
+                cf_die(sentinel.line, "Vala: unsupported variadic sentinel");
+            attr->sentinel = V_SENTINEL_INT;
+            attr->sentinel_value = (int32_t)value;
+        }
     } else if (cf_str_eq(key, CF_STR_LIT("error_pos"))) {
         attr->error_pos = position(p);
         attr->error_pos_set = true;
