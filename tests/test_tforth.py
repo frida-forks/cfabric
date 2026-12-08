@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Exercise Typed Forth diagnostics, checked slices, and the native C ABI."""
+
+import ctypes
+import os
+import platform
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPILER = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "cfabric"
+LIBRARY = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / (
+    "libcfabric.dylib" if sys.platform == "darwin" else "libcfabric.so"
+)
+EXAMPLES = ROOT / "examples" / "tforth"
+SUM_EXAMPLE = EXAMPLES / "sum.tforth"
+EXAMPLE_OUTPUTS = {
+    "c_interop.tforth": "Calling C functions\nabs(-42) = 42\n",
+    "factorial.tforth": "5! = 120\n",
+    "gcd.tforth": "gcd(1071, 462) = 21\n",
+    "ownership.tforth": "Updated slice value = 42\n",
+    "sum.tforth": "sum([10, 12, 20]) = 42\n",
+}
+I64 = ctypes.c_longlong
+
+
+def run(*args, expected=0, error="", stdout=None, no_opt=False, program=COMPILER):
+    env = os.environ.copy()
+    if no_opt:
+        env["CF_NO_OPT"] = "1"
+    else:
+        env.pop("CF_NO_OPT", None)
+    result = subprocess.run(
+        [program, *args], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == expected and error in result.stderr, result
+    if stdout is not None:
+        assert result.stdout == stdout, result
+    return result
+
+
+def test_cli():
+    cases = (
+        (": main( -- i64 ) 4 SQUARE 26 + ; : square ( i64 -- i64 ) dup * ;", 42),
+        (": main ( -- i64 ) 5 factorial ; "
+         ": factorial ( i64 -- i64 ) dup 1 > if dup 1 - factorial * else drop 1 then ;", 120),
+        (": main ( -- i64 ) 42 true if 1 1 - + then ;", 42),
+        (": main ( -- i64 ) 0 42 1 begin dup 0 > while 1 - -rot swap rot repeat "
+         "drop drop ;", 42),
+        (": main ( -- i64 ) 9223372036854775807 1 + -9223372036854775808 = "
+         "if 42 else 1 then ;", 42),
+        (": main ( -- i64 ) 1 slice-new true if 0 42 slice! then 0 slice@ swap drop ;", 42),
+        (": main ( -- i64 ) 1 slice-new 0 42 slice! take_first ; "
+         ": take_first ( owned-slice -- i64 ) 0 slice@ swap drop ;", 42),
+        (": main ( -- i64 ) 1 slice-new borrow false if dup drop then "
+         "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
+    )
+    for no_opt in (False, True):
+        for source, status in cases:
+            run("--lang=tforth", "-e", source, expected=status, no_opt=no_opt)
+        for name, stdout in EXAMPLE_OUTPUTS.items():
+            run(EXAMPLES / name, stdout=stdout, no_opt=no_opt)
+        run("-Dmain=renamed", "-Dabort=exit", SUM_EXAMPLE, no_opt=no_opt)
+        run("--lang=tforth", "-e", r': main ( -- i64 ) "(100%); \"quote\" \\ slash\t" type '
+            '-2147483648 i64>i32 i32>i64 . 0 ;',
+            stdout='(100%); "quote" \\ slash\t-2147483648\n', no_opt=no_opt)
+        for body in ("0 slice-new 0 slice@ swap drop", "1 slice-new -1 slice@ swap drop",
+                     "1 slice-new 1 42 slice! drop 0", "1 0 /", "-9223372036854775808 -1 mod",
+                     "2147483648 i64>i32 drop 0", "-2147483649 i64>i32 drop 0"):
+            run("--lang=tforth", "-e", f": main ( -- i64 ) {body} ;",
+                expected=-signal.SIGABRT, no_opt=no_opt)
+    run("--lang=typed-forth", "-e", ": main ( -- i64 ) 0 ;")
+
+    rejected = (
+        (": main ( -- i64 )\n dup ;", "line 2: tforth: stack underflow"),
+        (": main ( -- i64 ) 1 true + ;", "expects i64, got bool"),
+        (": main ( -- i64 ) 1 if 1 else 2 then ;", "expects bool, got i64"),
+        (": main ( -- i64 ) true if 1 then ;", "stack depth differs"),
+        (": main ( -- i64 ) true if true else 1 then ;", "stack types differ"),
+        (": main ( -- i64 ) 1 begin dup 0 > while drop true repeat ;", "stack types differ"),
+        (": main ( -- i64 ) true if 1 slice-new else 1 slice-new then drop 0 ;",
+         "ownership differs"),
+        (": main ( -- i64 ) 1 slice-new dup drop drop 0 ;", "cannot copy an owned-slice"),
+        (": main ( -- i64 ) 1 slice-new 0 over drop drop 0 ;", "cannot copy an owned-slice"),
+        (": main ( -- i64 ) 1 slice-new borrow swap drop drop 0 ;", "live borrow"),
+        (": main ( -- i64 ) 1 slice-new borrow swap 0 1 slice! drop drop 0 ;", "live borrow"),
+        (": main ( -- i64 ) 1 slice-new borrow dup drop swap drop drop 0 ;", "live borrow"),
+        (": main ( -- i64 ) 1 slice-new drop drop 0 ;", "stack underflow"),
+        (": main ( -- i64 ) 1 slice-new dispose drop 0 ; : dispose ( owned-slice -- ) drop ;",
+         "stack underflow"),
+        (": main ( -- i64 ) 1 slice-new borrow dispose 0 ; "
+         ": dispose ( owned-slice slice -- ) drop drop ;", "live borrow"),
+        (": main ( -- i64 ) 1 slice-new 0 ;", "leaves 2 stack values, expected 1"),
+        (": escape ( slice -- slice ) ;", "borrowed slice cannot be returned"),
+        (": main ( -- i64 ) 9223372036854775808 ;", "literal out of range"),
+        (": main ( -- i64 ) missing ;", "unknown word"),
+        (": main ( -- i64 ) 0 ; : main ( -- i64 ) 0 ;", "duplicate word"),
+        (": main ( -- i64 ) 0 ( unclosed", "unterminated comment"),
+        (": main ( -- i64 ) true if 0 ;", "expected 'then'"),
+        (': main ( -- i64 ) "unclosed', "unterminated string literal"),
+        (r': main ( -- i64 ) "NUL\0" type 0 ;', "unsupported string escape"),
+        ('extern puts ( cstr -- i32 ) ; : main ( -- i64 ) 1 puts drop 0 ;', "expects cstr, got i64"),
+        ("extern consume ( owned-slice -- ) ; : main ( -- i64 ) 0 ;", "cannot take slice arguments"),
+        ("extern strdup ( cstr -- cstr ) ; : main ( -- i64 ) 0 ;", "results must be i32, i64 or bool"),
+    )
+    for source, error in rejected:
+        run("--lang=tforth", "-e", source, expected=1, error=error)
+    run("--verilog", "--lang=tforth", "-e", ": main ( -- i64 ) 1 0 / ;",
+        expected=1, error="requires a hosted native target")
+
+
+def test_library():
+    lib = ctypes.CDLL(str(LIBRARY))
+    lib.cf_compile_typed_forth.argtypes = [ctypes.c_char_p]
+    lib.cf_compile_typed_forth.restype = ctypes.c_int
+    lib.cf_last_error.restype = ctypes.c_char_p
+    lib.cf_add_symbol.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+    lib.cf_add_symbol.restype = ctypes.c_int
+    lib.cf_get_fn.argtypes = [ctypes.c_char_p]
+    lib.cf_get_fn.restype = ctypes.c_void_p
+
+    assert lib.cf_compile_typed_forth(SUM_EXAMPLE.read_bytes()) == 0, lib.cf_last_error()
+    address = lib.cf_get_fn(b"sum_slice")
+    assert address
+    sum_slice = ctypes.CFUNCTYPE(I64, ctypes.POINTER(I64), I64)(address)
+    assert sum_slice((I64 * 4)(4, -7, 9, 36), 4) == 42
+    assert sum_slice(None, 0) == 0
+    assert lib.cf_compile_typed_forth(b": bad ( -- ) 1 slice-new dup ;") == -1
+    assert b"cannot copy an owned-slice" in lib.cf_last_error()
+    assert lib.cf_compile_typed_forth(b": is_negative ( i64 -- bool ) 0 < ;") == 0, lib.cf_last_error()
+    address = lib.cf_get_fn(b"is_negative")
+    assert address
+    is_negative = ctypes.CFUNCTYPE(ctypes.c_bool, I64)(address)
+    assert is_negative(-1) and not is_negative(1)
+    assert sum_slice((I64 * 1)(42), 1) == 42
+
+    @ctypes.CFUNCTYPE(I64, ctypes.c_char_p, ctypes.c_int, ctypes.c_bool)
+    def host_adjust(name, amount, enabled):
+        return amount + 54 if name == b"tforth" and enabled else 0
+
+    assert lib.cf_add_symbol(b"tforth_host_adjust", host_adjust) == 0
+    source = b"""
+        extern tforth_host_adjust ( cstr i32 bool -- i64 ) ;
+        : invoke_host ( i64 -- i64 )
+            i64>i32 true if "tforth" else "unknown" then swap true tforth_host_adjust
+        ;
+    """
+    assert lib.cf_compile_typed_forth(source) == 0, lib.cf_last_error()
+    address = lib.cf_get_fn(b"invoke_host")
+    assert address
+    invoke_host = ctypes.CFUNCTYPE(I64, I64)(address)
+    assert invoke_host(-12) == 42
+
+
+def test_native_output():
+    if platform.machine() not in ("arm64", "aarch64"):
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        binary = root / "sum"
+        for name, stdout in EXAMPLE_OUTPUTS.items():
+            run("-o", binary, EXAMPLES / name)
+            run(program=binary, stdout=stdout)
+
+        words = root / "words.tforth"
+        words.write_text(SUM_EXAMPLE.read_text().split(": main")[0])
+        main = root / "main.c"
+        main.write_text("""
+            extern long long sum_slice(const long long *, long long);
+            int main(void) {
+                long long data[] = {7, 15, 20};
+                return sum_slice(data, 3) != 42;
+            }
+        """)
+        run("--link", main, words)
+        obj = root / "words.o"
+        run("-c", "-o", obj, words)
+        run("-o", binary, main, obj)
+        run(program=binary)
+        run("-o", binary, main, words)
+        run(program=binary)
+
+        caller = root / "caller.tforth"
+        caller.write_text('''
+            extern c_adjust ( cstr i32 -- i64 ) ;
+            : main ( -- i64 )
+                "tforth" -12 i64>i32 c_adjust dup . 42 = if 0 else 1 then
+            ;
+        ''')
+        helper = root / "helper.c"
+        helper.write_text("""
+            long long c_adjust(const char *text, int delta) {
+                return text[0] == 't' ? 54LL + delta : 0;
+            }
+        """)
+        run("--link", caller, helper, stdout="42\n")
+        run("-o", binary, caller, helper)
+        run(program=binary, stdout="42\n")
+
+
+if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    test_cli()
+    test_library()
+    test_native_output()
+    print("Typed Forth CLI, ownership, JIT ABI, and native output checks passed")

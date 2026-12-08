@@ -230,7 +230,7 @@ static void configure_packages(void) {
 
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
-    bool vala_source = false, c_source = false, ts_source = false;
+    bool vala_source = false, c_source = false, ts_source = false, typed_forth_source = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -259,12 +259,14 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
                 vala_source |= source_suffix(arg, ".vala");
                 c_source |= source_suffix(arg, ".c") || source_suffix(arg, ".i");
                 ts_source |= CF_FRONTEND_TS && source_suffix(arg, ".ts");
+                typed_forth_source |= CF_FRONTEND_TYPED_FORTH && cf_frontend_detect(arg) == CF_LANG_TYPED_FORTH;
             }
             files++;
         }
     }
     return first_artifact || link_flag ||
-           (output && (artifact || (vala_source && c_source) || ((jobs || ts_source) && files > 1)));
+           (output && (artifact || (vala_source && c_source) ||
+                       ((jobs || ts_source || typed_forth_source) && files > 1)));
 }
 
 static enum {
@@ -797,7 +799,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         const char *suffix = strrchr(inputs[i], '.');
         bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
         CfLanguage language = input_language(inputs[i]);
-        if (!c_source && language != CF_LANG_VALA && language != CF_LANG_TS && language != CF_LANG_FAB)
+        if (!c_source && language != CF_LANG_VALA && language != CF_LANG_TS &&
+            language != CF_LANG_FAB && language != CF_LANG_TYPED_FORTH)
             continue;
         if (language == CF_LANG_VALA) {
             vala_paths[vala_count++] = inputs[i];

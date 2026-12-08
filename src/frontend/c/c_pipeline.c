@@ -7,14 +7,14 @@ static bool load_object_batch(void *context) {
     return cf_load_object_batch();
 }
 
-int cf_compile_pipeline(const char *src) {
+static int compile_c(const char *src, bool use_cli_defines) {
     int64_t t0 = cf_now_ns();
     int trace_phase = getenv("CF_LINK_TRACE") != NULL;
     int trace_step  = getenv("CF_JIT_TRACE") != NULL;
     (void)trace_phase; /* only used by the aarch64 object pipeline */
 
     if (trace_step) fprintf(stderr, "[step] lex\n");
-    cf_lex_and_preprocess(src);
+    cf_lex_and_preprocess(src, use_cli_defines);
     int64_t t_lex = cf_now_ns();
 #if CF_FRONTEND_CHECKED_C
     if (g_cf.cli_flags & CLI_CHECKED) {
@@ -52,4 +52,12 @@ int cf_compile_pipeline(const char *src) {
         return cf_codegen_object_batches(t0, t_lex, t_synth, load_object_batch, NULL);
     }
     return cf_codegen(t0, t_lex, t_synth);
+}
+
+int cf_compile_pipeline(const char *src) {
+    return compile_c(src, true);
+}
+
+int cf_compile_generated_c(const char *src) {
+    return compile_c(src, false);
 }

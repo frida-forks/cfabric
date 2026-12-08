@@ -1167,7 +1167,7 @@ void     cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips);
 void     cf_set_par_threads(int n);
 int      cf_hw_threads(void);
 
-void     cf_lex_and_preprocess(const char *src);
+void     cf_lex_and_preprocess(const char *src, bool use_cli_defines);
 bool     cf_write_dependencies(FILE *out, const char *src, const char *path, const char *target);
 void     cf_synth_program(void);
 uint32_t cf_array_dimension(uint32_t length, uint32_t next, int line);
@@ -1346,6 +1346,7 @@ void     cf_netlist_dump(FILE *f, const char *tu_label);
 bool     cf_ir_validate(const char *stage);
 
 int      cf_compile_pipeline(const char *src);
+int      cf_compile_generated_c(const char *src);
 int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
 int      cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
                                    bool (*load)(void *), void *context);

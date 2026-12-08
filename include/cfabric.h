@@ -25,6 +25,7 @@ extern "C" {
  * Returns 0 on success, -1 on error (inspect cf_last_error()). */
 int cf_compile(const char *c_src);
 int cf_compile_fab(const char *fab_src);
+int cf_compile_typed_forth(const char *source);
 int cf_compile_ts(const char *ts_src);
 int cf_compile_vala(const char *vala_src);
 typedef enum {
@@ -42,8 +43,8 @@ void *cf_get_fn(const char *name);
  *   int r = cf_fn(int, even_sum, int)(10); */
 #define cf_fn(ret, name, ...) ((ret (*)(__VA_ARGS__))cf_get_fn(#name))
 
-/* Register a host C/C++/Rust function or data symbol so JIT-compiled C code
- * can call it via `extern` declarations (checked before dlsym fallback).
+/* Register a host C/C++/Rust function or data symbol for JIT-compiled code
+ * to use via `extern` declarations (checked before dlsym fallback).
  * Returns 0 on success, -1 if table is full. */
 int cf_add_symbol(const char *name, void *addr);
 

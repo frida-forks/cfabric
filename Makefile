@@ -8,19 +8,19 @@ CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
 CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Iinclude -MMD -MP
 
-FRONTENDS ?= c fab vala ts
+FRONTENDS ?= c fab vala ts tforth
 LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
 CHECKED_C ?= $(if $(filter c,$(FRONTENDS)),1,0)
 
 ifeq ($(strip $(FRONTENDS)),)
-    $(error FRONTENDS must select at least one of c, fab, vala, ts)
+    $(error FRONTENDS must select at least one of c, fab, vala, ts, tforth)
 endif
-ifneq ($(filter-out c fab vala ts,$(FRONTENDS)),)
+ifneq ($(filter-out c fab vala ts tforth,$(FRONTENDS)),)
     $(error unknown frontend in FRONTENDS=$(FRONTENDS))
 endif
 ifeq ($(filter c,$(FRONTENDS)),)
-    ifneq ($(filter fab,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
-        $(error Fab, the legacy micro-languages, and checked C require the C frontend)
+    ifneq ($(filter fab tforth,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
+        $(error Fab, Typed Forth, the legacy micro-languages, and checked C require the C frontend)
     endif
 endif
 
@@ -28,6 +28,7 @@ FRONTEND_FLAGS := -DCF_FRONTEND_C=$(if $(filter c,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_FAB=$(if $(filter fab,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_VALA=$(if $(filter vala,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_TS=$(if $(filter ts,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_TYPED_FORTH=$(if $(filter tforth,$(FRONTENDS)),1,0) \
                   -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0) \
                   -DCF_FRONTEND_CHECKED_C=$(if $(filter 1,$(CHECKED_C)),1,0)
 FRONTEND_SRCS := src/frontend/frontend.c \
@@ -93,7 +94,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-ts test-checked check asan size fuzz install uninstall \
+.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-ts test-tforth test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         test-windows \
@@ -191,6 +192,7 @@ test: all x64
 	$(MAKE) test-checked
 	python3 tests/test_vala.py
 	python3 tests/test_ts.py
+	$(if $(filter tforth,$(FRONTENDS)),python3 tests/test_tforth.py)
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
@@ -380,6 +382,9 @@ test-vala: all
 test-ts: all
 	python3 tests/test_ts.py
 
+test-tforth: all
+	python3 tests/test_tforth.py
+
 CHECKED_TEST_OBJS := $(if $(filter 1,$(CHECKED_C)),,build/ir/checked.o)
 build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows build/test_checked_heap: build/%: tests/%.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(CHECKED_TEST_OBJS) ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
@@ -393,6 +398,7 @@ test-portable: all
 	$(MAKE) test-checked
 	python3 tests/test_vala.py
 	python3 tests/test_ts.py
+	$(if $(filter tforth,$(FRONTENDS)),python3 tests/test_tforth.py)
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py

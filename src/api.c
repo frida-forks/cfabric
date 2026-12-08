@@ -62,6 +62,10 @@ int cf_compile_fab(const char *fab_src) {
     return compile_jit(fab_src, CF_LANG_FAB);
 }
 
+int cf_compile_typed_forth(const char *source) {
+    return compile_jit(source, CF_LANG_TYPED_FORTH);
+}
+
 int cf_compile_ts(const char *ts_src) {
     return compile_jit(ts_src, CF_LANG_TS);
 }

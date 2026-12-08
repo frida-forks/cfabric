@@ -1,0 +1,15 @@
+( Find the greatest common divisor of two nonnegative integers. )
+: gcd ( i64 i64 -- i64 )
+    begin dup 0 <> while
+        ( Replace a b with b and the remainder of a divided by b. )
+        swap over mod
+    repeat
+    drop
+;
+
+: main ( -- i64 )
+    "gcd(1071, 462) = " type
+    1071 462 gcd dup . 21 =
+    42 0 gcd 42 =
+    and if 0 else 1 then
+;

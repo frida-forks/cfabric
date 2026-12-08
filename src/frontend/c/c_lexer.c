@@ -1819,7 +1819,7 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
     return len;
 }
 
-static void preprocess_source(const char *src) {
+static void preprocess_source(const char *src, bool use_cli_defines) {
     if (g_cf.allow_buffer_growth) {
         if (s_macros == s_static_macros) {
             s_macros = NULL;
@@ -1953,9 +1953,11 @@ static void preprocess_source(const char *src) {
         DEFINE_MACRO("__MACH__", "1");
 #endif
     }
-    for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
-        cf_pp_define_macro(cf_str_cstr(g_cf.cli_defs_name[i]),
-                     cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1, false, true);
+    if (use_cli_defines) {
+        for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
+            cf_pp_define_macro(cf_str_cstr(g_cf.cli_defs_name[i]),
+                               cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1, false, true);
+        }
     }
 
     if (getenv("CF_JIT_TRACE")) fprintf(stderr, "[step] pp start\n");
@@ -1986,7 +1988,7 @@ bool cf_write_dependencies(FILE *out, const char *src, const char *path, const c
     fputc(':', out);
     write_make_dependency(out, path);
     s_dependency_output = out;
-    preprocess_source(src);
+    preprocess_source(src, true);
     s_dependency_output = NULL;
     fputc('\n', out);
     return fflush(out) == 0 && !ferror(out);
@@ -2277,8 +2279,8 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
 #include "c_lexer_prefix.inc"
 #endif
 
-void cf_lex_and_preprocess(const char *src) {
-    preprocess_source(src);
+void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
+    preprocess_source(src, use_cli_defines);
     const char *base = g_cf.pp_buf;
     size_t start = 0;
     LexerCursor cursor = {.line = s_line_map_n ? (uint32_t)s_line_map[0].delta : 1u};

@@ -33,7 +33,8 @@ typedef enum {
     CF_LANG_ADA,
     CF_LANG_MOJO,
     CF_LANG_V,
-    CF_LANG_TS
+    CF_LANG_TS,
+    CF_LANG_TYPED_FORTH
 } CfLanguage;
 
 CfLanguage cf_frontend_detect(const char *path);
@@ -57,6 +58,9 @@ void vala_prepare_bindings(bool posix);
 #endif
 #if CF_FRONTEND_TS
 void ts_compile_pipeline(const char *source, const char *path);
+#endif
+#if CF_FRONTEND_TYPED_FORTH
+void typed_forth_compile_pipeline(const char *source, const char *path);
 #endif
 #if CF_LEGACY_MICRO
 void micro_compile(CfLanguage language, const char *source);
