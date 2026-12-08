@@ -2090,12 +2090,16 @@ static void array_initializer_level(VParser *p, unsigned rank, uint32_t *extents
     }
 }
 
-VExpr vala_array_initializer(VParser *p, VType type, const uint16_t *sizes) {
-    uint32_t extents[V_MAX_ARRAY_RANK];
+void vala_array_initializer_extents(VParser *p, VType type, uint32_t *extents) {
     for (unsigned i = 0; i < type.array; i++) extents[i] = UINT32_MAX;
     uint32_t start = p->pos;
     array_initializer_level(p, type.array, extents, NULL, NULL);
     p->pos = start;
+}
+
+VExpr vala_array_initializer(VParser *p, VType type, const uint16_t *sizes) {
+    uint32_t extents[V_MAX_ARRAY_RANK];
+    vala_array_initializer_extents(p, type, extents);
     VType element = vala_array_element(type);
     uint64_t bytes = vala_size(p, element);
     VExpr array = vala_value(type, V_NONE);

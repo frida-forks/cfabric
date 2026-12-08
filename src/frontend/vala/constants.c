@@ -64,6 +64,38 @@ VConstantDecl *vala_find_constant(VParser *p, CfStr space, uint16_t record, CfSt
     return NULL;
 }
 
+static void initialize_array_level(VParser *p, VType element, unsigned rank,
+                                   uint32_t size, uint32_t *offset) {
+    vala_expect(p, '{', "'{' in constant array initializer");
+    while (vala_kind(p) != '}') {
+        if (rank > 1) {
+            initialize_array_level(p, element, rank - 1, size, offset);
+        } else {
+            vala_initialize_global(*offset, vala_constant_expression(p, element));
+            *offset += size;
+        }
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after constant array initializer");
+}
+
+static void evaluate_array_constant(VParser *p, VConstantDecl *decl) {
+    VType type = decl->value.type, element = vala_array_element(type);
+    if (!vala_is_numeric(element) && !vala_is_enum(element) && !vala_types_equal(element, VT(TY_BOOL)) &&
+        !vala_types_equal(element, VT(V_STRING)))
+        cf_die(vala_line(p), "Vala: constant arrays require numeric, enum, bool, or string elements");
+    vala_array_initializer_extents(p, type, decl->array_extents);
+    uint32_t size = vala_size(p, element), bytes = size;
+    for (unsigned i = 0; i < type.array; i++) {
+        uint32_t extent = decl->array_extents[i];
+        if (extent == UINT32_MAX || (extent && bytes > (DATA_ARENA_SIZE - size) / extent))
+            cf_die(vala_line(p), "Vala: invalid or oversized constant array initializer");
+        bytes *= extent;
+    }
+    uint32_t offset = decl->array_offset = vala_global_storage(p, "array_constant", bytes + size, true);
+    initialize_array_level(p, element, type.array, size, &offset);
+}
+
 void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
     if (!decl->initializer) return;
     if (decl->evaluating) cf_die(vala_line(p), "Vala: circular constant '%.*s'", CF_STR_FMT(decl->name));
@@ -74,7 +106,8 @@ void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
     p->pos = decl->initializer;
     p->record = decl->record;
     p->space = decl->space;
-    decl->value = vala_constant_expression(p, decl->value.type);
+    if (decl->value.type.array) evaluate_array_constant(p, decl);
+    else decl->value = vala_constant_expression(p, decl->value.type);
     vala_expect(p, ';', "';' after constant declaration");
     p->pos = pos;
     p->record = record;
@@ -132,6 +165,15 @@ VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
         decl->native_header = (CfStr){0};
     }
     vala_evaluate_constant(p, decl);
+    if (decl->value.type.array) {
+        VType type = decl->value.type;
+        type.unowned = true;
+        VExpr array = vala_value(type, vala_global_address(p, decl->array_offset));
+        array.constant = array.read_only = true;
+        for (unsigned i = 0; i < type.array; i++)
+            array.lengths[i] = vala_int(p, decl->array_extents[i]);
+        return array;
+    }
     return vala_constant(p, decl->value);
 }
 

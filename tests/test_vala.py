@@ -4770,6 +4770,32 @@ def test_array_references(directory, hosted):
     assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
 
 
+def test_constant_arrays(directory, hosted):
+    source = fixture(directory, "constant_arrays.vala", """
+        class Keywords {
+            private const string PREFIX = "op";
+            private const string[] WORDS = {PREFIX + "en", "close"};
+            public static unowned string[] words () { return WORDS; }
+        }
+        const int[,] VALUES = {{11, 12}, {19, 20}};
+        const int[] EMPTY = {};
+        int main () {
+            unowned string[] words = Keywords.words ();
+            if (words.length != 2 || words[0] != "open" || words[1] != "close" || EMPTY.length != 0)
+                return 1;
+            string[] copy = words;
+            copy[0] = "changed";
+            if (words[0] != "open") return 2;
+            return VALUES[0, 1] + VALUES[1, 0] + VALUES[0, 0];
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "constant_arrays"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_multidimensional_arrays(directory, hosted):
     source = fixture(directory, "multidimensional.vala", """
         int[,] replace (int[,] input, ref int[,] changed, out int[,] output) {
@@ -4972,6 +4998,7 @@ def main():
         test_native_strv_properties(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
+        test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)

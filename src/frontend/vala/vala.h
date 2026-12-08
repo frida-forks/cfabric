@@ -67,7 +67,7 @@ enum VAccess { V_ACCESS_PUBLIC, V_ACCESS_PROTECTED, V_ACCESS_INTERNAL, V_ACCESS_
 typedef struct {
     CfStr name, space, native_enum, c_name, native_header;
     VConstant value;
-    uint32_t initializer;
+    uint32_t initializer, array_offset, array_extents[V_MAX_ARRAY_RANK];
     uint16_t record;
     bool private, protected, evaluating;
 } VConstantDecl;
@@ -523,6 +523,7 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);
+void vala_array_initializer_extents(VParser *p, VType type, uint32_t *extents);
 VExpr vala_array_initializer(VParser *p, VType type, const uint16_t *sizes);
 bool vala_lambda_start(const VParser *p);
 VExpr vala_lambda(VParser *p, VType type);

@@ -328,6 +328,8 @@ static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
     uint16_t offset = vala_op(p, OP_MUL, start.wire, vala_int(p, vala_size(p, element)));
     VExpr slice = vala_value(value.type, vala_op(p, OP_ADD, value.wire, offset));
     slice.type.unowned = true;
+    slice.constant = value.constant;
+    slice.read_only = value.read_only;
     slice.length = vala_op(p, OP_SUB, stop.wire, start.wire);
     if (value.owned_reference) {
         slice.type.unowned = false;

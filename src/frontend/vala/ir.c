@@ -1541,7 +1541,8 @@ VExpr vala_array_item(VParser *p, VExpr array, uint16_t index) {
     VType type = vala_array_element(array.type);
     uint16_t offset = array_bytes(p, array.type, index);
     return (VExpr){.type = type, .place = V_MEMORY, .length = V_NONE,
-                   .wire = vala_op(p, OP_ADD, array.wire, offset), .managed_string = vala_owns_string(type)};
+                   .wire = vala_op(p, OP_ADD, array.wire, offset), .managed_string = vala_owns_string(type),
+                   .constant = array.constant, .read_only = array.read_only};
 }
 
 uint16_t vala_array_count(VParser *p, VExpr array) {
