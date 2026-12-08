@@ -418,6 +418,35 @@ static VExpr indexed(VParser *p, VExpr value) {
     return result;
 }
 
+static bool string_trim(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
+    if (!vala_has_glib()) return false;
+    bool strip = cf_str_eq(name, CF_STR_LIT("strip"));
+    bool leading = strip || cf_str_eq(name, CF_STR_LIT("chug"));
+    bool trailing = strip || cf_str_eq(name, CF_STR_LIT("chomp"));
+    if (!leading && !trailing) return false;
+    vala_expect(p, '(', "'('");
+    vala_expect(p, ')', "')' after string trimming method");
+
+    receiver = vala_rvalue(p, receiver);
+    VExpr borrowed = receiver;
+    borrowed.owned_reference = false;
+    *result = vala_own(p, borrowed);
+    vala_discard(p, receiver);
+    borrowed = *result;
+    borrowed.owned_reference = false;
+    VBinding trim = {.path = "string.trim", .result = {.base = V_STRING, .unowned = true},
+                     .params = {VT(V_STRING)}, .count = 1, .flags = V_BIND_GLIB};
+    if (leading) {
+        trim.symbol = "g_strchug";
+        vala_call_binding(p, &trim, &borrowed, 1);
+    }
+    if (trailing) {
+        trim.symbol = "g_strchomp";
+        vala_call_binding(p, &trim, &borrowed, 1);
+    }
+    return true;
+}
+
 static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     CfStr name = vala_name(p);
     VExpr property;
@@ -454,6 +483,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             return vala_call_binding(p, binding, args, count);
         }
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
+            VExpr trimmed;
+            if (string_trim(p, receiver, name, &trimmed)) return trimmed;
             int record = vala_find_record(p, (CfStr){0}, CF_STR_LIT("string"));
             if (record >= 0 && p->unit->records[record].binding_source) {
                 VFunction *method = vala_function(p, (uint16_t)record, (CfStr){0}, name, false);

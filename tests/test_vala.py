@@ -4794,6 +4794,22 @@ def test_array_references(directory, hosted):
     assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
 
 
+def test_string_trim(directory, hosted):
+    source = fixture(directory, "string_trim.vala", """
+        int main () {
+            string original = " \\tHello\\r\\n";
+            if (original.strip () != "Hello" || original.chomp () != " \\tHello" ||
+                original.chug () != "Hello\\r\\n" || original != " \\tHello\\r\\n") return 1;
+            return ("%s".printf ("  \\n")).strip () == "" ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_trim"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_integer_parsing(directory, hosted):
     source = fixture(directory, "integer_parsing.vala", """
         int main () {
@@ -5046,6 +5062,7 @@ def main():
         test_native_strv_properties(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
+        test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
