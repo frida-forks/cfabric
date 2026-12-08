@@ -2052,6 +2052,24 @@ def test_regex_literals(directory, hosted):
         assert diagnostic in result.stderr, result.stderr
 
 
+def test_utf8_character_offsets(directory, hosted):
+    source = fixture(directory, "utf8_character_offsets.vala", """
+        int main () {
+            string word = "aλ猫";
+            if (word.index_of_nth_char (0) != 0 || word.index_of_nth_char (1) != 1)
+                return 1;
+            if (word.index_of_nth_char (2) != 3 || word.index_of_nth_char (3) != 6)
+                return 2;
+            return "%s!".printf (word).index_of_nth_char (4) == 7 ? 42 : 3;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "utf8_character_offsets"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_string_membership(directory, hosted):
     source = fixture(directory, "string_membership.vala", """
         int main () {
@@ -5617,6 +5635,7 @@ def main():
         test_array_membership(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
+        test_utf8_character_offsets(directory, hosted)
         test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)
         test_json_boxed_ownership(directory, hosted)

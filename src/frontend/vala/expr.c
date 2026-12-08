@@ -579,6 +579,23 @@ static bool string_search(VParser *p, VExpr receiver, CfStr name, VExpr *result)
     return true;
 }
 
+static VExpr string_character_offset(VParser *p, VExpr receiver) {
+    VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
+    if (arguments(p, args, 1) != 2)
+        cf_die(vala_line(p), "Vala: index_of_nth_char requires a character index");
+    VType index_type = VT(cf_long_size() == 4 ? TY_I32 : TY_I64);
+    const VBinding locate = {.path = "string.index_of_nth_char", .symbol = "g_utf8_offset_to_pointer",
+                             .result = VP(TY_VOID), .params = {VT(V_STRING), index_type},
+                             .count = 2, .flags = V_BIND_GLIB};
+    VExpr text = args[0];
+    text.owned_reference = false;
+    VExpr position = vala_call_binding(p, &locate, (VExpr[]){text, args[1]}, 2);
+    uint16_t delta = vala_op(p, OP_SUB, position.wire, text.wire);
+    vala_discard(p, args[0]);
+    VType word = VT(cf_ptr_size() == 4 ? TY_I32 : TY_I64);
+    return vala_convert(p, vala_value(word, delta), VT(TY_I32), true);
+}
+
 static VExpr string_replace(VParser *p, VExpr receiver) {
     VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
     if (arguments(p, args, 1) != 3)
@@ -834,6 +851,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             }
             VExpr value;
             if (string_trim(p, receiver, name, &value)) return value;
+            if (vala_has_glib() && cf_str_eq(name, CF_STR_LIT("index_of_nth_char")))
+                return string_character_offset(p, receiver);
             if (vala_has_glib() && string_search(p, receiver, name, &value)) return value;
             if (vala_has_glib() && cf_str_eq(name, CF_STR_LIT("replace"))) return string_replace(p, receiver);
             int record = vala_find_record(p, (CfStr){0}, CF_STR_LIT("string"));
