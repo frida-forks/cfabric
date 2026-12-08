@@ -5730,6 +5730,26 @@ def test_native_weakref(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_floating_variants(directory, hosted):
+    source = fixture(directory, "floating_variants.vala", """
+        int main () {
+            var builder = new VariantBuilder (new VariantType ("as"));
+            builder.add_value (new Variant.string ("ready"));
+            var value = builder.end ();
+            if (value.is_floating ()) return 1;
+            if (value.get_child_value (0).get_string () != "ready") return 2;
+            var dict = new VariantDict (null);
+            return dict.end ().is_floating () ? 3 : 42;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "floating_variants"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_gvalue(directory, hosted):
     source = fixture(directory, "native_gvalue.vala", """
         public class Named : GLib.Object {
@@ -6378,6 +6398,7 @@ def main():
         test_generic_array_sort(directory, hosted)
         test_object_constructor_prelude(directory, hosted)
         test_native_weakref(directory, hosted)
+        test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
         test_get_native_object_class(directory, hosted)
         test_param_spec_fields(directory, hosted)

@@ -732,7 +732,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .class_method = (mods & MOD_CLASS) != 0,
                       .receiver_last = external && attr.receiver_last,
                       .modifies_receiver = attr.modifies_receiver,
-                      .destroys_receiver = attr.destroys_receiver,
+                      .destroys_receiver = attr.destroys_receiver, .floating_result = attr.floating_result,
                       .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0,
                       .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0,
                       .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,
@@ -1810,7 +1810,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .ref_function = attr.ref_function, .unref_function = attr.unref_function,
         .dup_function = attr.dup_function, .free_function = attr.free_function,
         .ref_function_void = attr.ref_function_void, .release_core = -1, .parent = V_NO_RECORD,
-        .floating = attr.floating,
+        .ref_sink_function = attr.ref_sink_function,
     };
     if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;
     if (error_type) vala_error_domain(p, record, attr);

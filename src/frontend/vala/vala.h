@@ -94,7 +94,7 @@ enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_SET, V_COL
 
 typedef struct {
     CfStr name, space, member_space, native_prefix;
-    CfStr cprefix, ref_function, unref_function, dup_function, free_function;
+    CfStr cprefix, ref_function, unref_function, ref_sink_function, dup_function, free_function;
     CfStr c_header, c_class, c_name, c_namespace;
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
@@ -119,7 +119,7 @@ typedef struct {
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating, error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout;
+    bool error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout;
     bool thread_pool, thread_pool_members;
 } VRecord;
 
@@ -221,12 +221,12 @@ typedef struct {
 typedef struct {
     CfStr cname, cprefix, lower_case_cprefix, lower_case_csuffix, type_id, quark_function;
     CfStr c_header, c_class, vfunc_name, finish_name;
-    CfStr ref_function, unref_function, dup_function, free_function;
+    CfStr ref_function, unref_function, ref_sink_function, dup_function, free_function;
     CfStr array_length_type;
     double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos, error_pos;
     enum VCallbackScope scope;
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
-    bool modifies_receiver, floating, destroys_receiver;
+    bool modifies_receiver, floating_result, destroys_receiver;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
     bool sentinel_set, format_function;
     enum VSentinel sentinel;

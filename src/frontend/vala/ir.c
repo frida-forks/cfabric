@@ -941,6 +941,8 @@ uint16_t vala_terminated_array_length(VParser *p, VExpr array) {
     return vala_rvalue(p, count).wire;
 }
 
+static VExpr reference_call(VParser *p, const char *symbol, VType result, uint16_t pointer, uint8_t flags);
+
 static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver,
                            VExpr *args, uint8_t count, bool dispatch_body) {
     vala_require_runtime(p);
@@ -1205,11 +1207,27 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                                           result.lengths[i], V_NONE, V_NONE, 0);
         if (function->external) validate_native_array(p, result);
     }
-    bool floating = function->floating_result;
-    if (function->ctor && function->external)
-        for (uint16_t id = function->record; id != V_NO_RECORD; id = p->unit->records[id].parent)
-            floating |= p->unit->records[id].floating;
-    if (floating) result = vala_ref_sink(p, result);
+    if ((function->external && function->ctor) || function->floating_result) {
+        CfStr sink = {0};
+        if (vala_is_class(p, result.type)) {
+            for (uint16_t id = result.type.base - TY_STRUCT_BASE; id != V_NO_RECORD; id = p->unit->records[id].parent) {
+                sink = p->unit->records[id].ref_sink_function;
+                if (sink.len) break;
+            }
+        }
+        if (sink.len) {
+            char symbol[CF_IDENT_SIZE];
+            vala_symbol(p, symbol, sink);
+            uint32_t done = cf_new_label(vala_line(p));
+            vala_branch(p, OP_BRZ, result.wire, done);
+            reference_call(p, symbol, VP(TY_VOID), result.wire, 0);
+            vala_branch(p, OP_LABEL, V_NONE, done);
+        } else if (function->floating_result) {
+            if (!vala_is_gobject(p, result.type))
+                cf_die(vala_line(p), "Vala: floating native result requires a reference sink function");
+            result = vala_ref_sink(p, result);
+        }
+    }
     result.owned_reference = (indirect && vala_owns_storage(p, result.type)) ||
                              vala_owns_class(p, result.type) || vala_owns_value_box(result.type) ||
                              ((delegate_result || result.type.array) && !result.type.unowned) ||

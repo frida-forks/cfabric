@@ -51,6 +51,7 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     else if (cf_str_eq(key, CF_STR_LIT("quark_function"))) text = &attr->quark_function;
     else if (cf_str_eq(key, CF_STR_LIT("ref_function"))) text = &attr->ref_function;
     else if (cf_str_eq(key, CF_STR_LIT("unref_function"))) text = &attr->unref_function;
+    else if (cf_str_eq(key, CF_STR_LIT("ref_sink_function"))) text = &attr->ref_sink_function;
     else if (cf_str_eq(key, CF_STR_LIT("dup_function")) ||
              (p->binding_source && cf_str_eq(key, CF_STR_LIT("copy_function")))) text = &attr->dup_function;
     else if (cf_str_eq(key, CF_STR_LIT("free_function"))) text = &attr->free_function;
@@ -111,9 +112,8 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         else if (cf_str_eq(scope, CF_STR_LIT("notified"))) attr->scope = V_CALLBACK_NOTIFIED;
         else cf_die(vala_line(p), "Vala: unsupported callback scope '%.*s'", CF_STR_FMT(scope));
         attr->scope_set = true;
-    } else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("ref_sink_function"))) {
-        attr->floating = cf_str_eq(vala_peek(p).text, CF_STR_LIT("g_object_ref_sink"));
-        vala_expect(p, V_TEXT, "quoted reference sink function");
+    } else if (cf_str_eq(key, CF_STR_LIT("returns_floating_reference"))) {
+        attr->floating_result = boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("array_length_type"))) {
         attr->array_length_type = vala_peek(p).text;
         vala_expect(p, V_TEXT, "quoted array length type");
