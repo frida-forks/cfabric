@@ -6811,6 +6811,31 @@ def test_integer_parsing(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_conditional_structs(directory, hosted):
+    source = fixture(directory, "conditional_structs.vala", """
+        struct Entry { public string label; }
+        static int calls;
+        Entry make () {
+            calls++;
+            return Entry () { label = "later".dup () };
+        }
+        Entry choose (bool first, Entry source) { return first ? source : make (); }
+        int main () {
+            Entry original = Entry () { label = "before".dup () };
+            Entry first = choose (true, original);
+            original.label = "changed";
+            if (calls != 0 || first.label != "before") return 1;
+            return choose (false, original).label == "later" && calls == 1 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "conditional_structs"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_conditional_arrays(directory, hosted):
     source = fixture(directory, "conditional_arrays.vala", """
         string[] choose (bool left, string[] source) {
@@ -7236,6 +7261,7 @@ def main():
         test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
         test_conditional_arrays(directory, hosted)
+        test_conditional_structs(directory, hosted)
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
         test_nullable_indices(directory, hosted)
