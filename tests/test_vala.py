@@ -6384,6 +6384,26 @@ def test_native_gtk_properties(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_object_pointer_cast(directory, hosted):
+    source = fixture(directory, "object_pointer_cast.vala", """
+        class Tracker : Object {
+            public int number = 42;
+        }
+        int read (void* data) {
+            unowned Tracker tracker = (Tracker) data;
+            return tracker.number;
+        }
+        int main () { return read (new Tracker ()); }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "object_pointer_cast"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_object_data(directory, hosted):
     source = fixture(directory, "object_data.vala", """
         class Owner : GLib.Object {}
@@ -7251,6 +7271,7 @@ def main():
         test_borrowed_property_getters(directory, hosted)
         test_native_property_binding(directory, hosted)
         test_object_data(directory, hosted)
+        test_object_pointer_cast(directory, hosted)
         test_native_gtk_properties(directory, hosted)
         test_native_gtk_records(directory, hosted)
         test_native_gtk_key_constants(directory, hosted)

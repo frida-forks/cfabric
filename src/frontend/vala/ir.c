@@ -345,6 +345,10 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
     if (from.boxed_value && !from.stars && !from.array &&
         (!vala_is_pointer(type) || vala_is_struct(p, type)))
         return vala_convert(p, unbox_value(p, value), type, explicit_cast);
+    if (explicit_cast && vala_types_equal(from, VP(TY_VOID)) && vala_is_class(p, type)) {
+        type.unowned = true;
+        return vala_value(type, value.wire);
+    }
     if (explicit_cast && vala_is_class(p, from) && vala_is_class(p, type) &&
         !vala_is_compact(p, from) && !vala_is_compact(p, type) &&
         (vala_is_subtype(p, type, from) || p->unit->records[from.base - TY_STRUCT_BASE].interface ||
