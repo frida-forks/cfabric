@@ -155,8 +155,22 @@ static void z80_emit_core(IPCore *core) {
             z80_ld_rr_nn(&s_b, Z80_RP_HL, (uint16_t)g_cf.consts[n->imm]);
             z80_store_hl_slot(dst_slot);
             break;
+        case OP_FFLOP_RD:
+            z80_load_slot_hl(core->slots[n->imm].spill_idx);
+            z80_store_hl_slot(dst_slot);
+            break;
+        case OP_FFLOP_WR:
+            z80_load_slot_hl(g_cf.nodes[n->in0].next);
+            z80_store_hl_slot(core->slots[n->imm].spill_idx);
+            break;
         case OP_COPY:
             z80_load_slot_hl(g_cf.nodes[n->in0].next);
+            z80_store_hl_slot(dst_slot);
+            break;
+        case OP_ADD_IMM:
+            z80_load_slot_hl(g_cf.nodes[n->in0].next);
+            z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)n->imm);
+            z80_add_hl_rr(&s_b, Z80_RP_DE);
             z80_store_hl_slot(dst_slot);
             break;
         case OP_ADD:
@@ -324,6 +338,36 @@ static void z80_emit_core(IPCore *core) {
             z80_add_fixup(s_b.off - 2u, (uint32_t)n->imm, 2u);
             z80_store_hl_slot(dst_slot);
             break;
+        case OP_BR_CMP:
+        case OP_BR_CMP_IMM: {
+            z80_load_slot_hl(g_cf.nodes[n->in0].next);
+            if (n->op == OP_BR_CMP_IMM) {
+                z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)(int16_t)n->in1);
+            } else {
+                z80_load_slot_de(g_cf.nodes[n->in1].next);
+            }
+            z80_or_r(&s_b, Z80_R_A);
+            z80_sbc_hl_rr(&s_b, Z80_RP_DE);
+            if (n->aux == CC_EQ) {
+                z80_jp_cc(&s_b, Z80_CC_Z, 0u);
+            } else if (n->aux == CC_NE) {
+                z80_jp_cc(&s_b, Z80_CC_NZ, 0u);
+            } else if (n->aux == CC_LE) {
+                /* HL <= DE iff HL < DE || HL == DE */
+                z80_jp_cc(&s_b, Z80_CC_C, 0u);
+                z80_add_fixup(s_b.off - 2u, (uint32_t)n->imm, 0u);
+                z80_jp_cc(&s_b, Z80_CC_Z, 0u);
+            } else if (n->aux == CC_GT) {
+                /* HL > DE iff !C && !Z */
+                z80_jr_cc(&s_b, Z80_CC_C, 5);
+                z80_jr_cc(&s_b, Z80_CC_Z, 3);
+                z80_jp(&s_b, 0u);
+            } else {
+                z80_jp_cc(&s_b, Z80_CC_C, 0u);
+            }
+            z80_add_fixup(s_b.off - 2u, (uint32_t)n->imm, 0u);
+            break;
+        }
         case OP_JMP:
             z80_jp(&s_b, 0u);
             z80_add_fixup(s_b.off - 2u, (uint32_t)n->imm, 0u);
@@ -347,7 +391,7 @@ static void z80_emit_core(IPCore *core) {
             z80_ret(&s_b);
             break;
         default:
-            cf_die(0, "Z80: unsupported IR op %u", (unsigned)n->op);
+            cf_die(0, "Z80: unsupported IR op %u (%s)", (unsigned)n->op, cf_op_name(n->op));
         }
     }
 
