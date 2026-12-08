@@ -1038,16 +1038,22 @@ static VExpr hash_iter_next(VParser *p, const VRecord *iter, VExpr receiver, VEx
     return result;
 }
 
-VType vala_collection_foreach_type(VParser *p, VType type) {
+static const VBinding hash_iter_remove = {
+    "HashTableIter.remove", "g_hash_table_iter_remove", TYPE(TY_VOID), {PTR}, 1, false, V_BIND_GLIB,
+};
+
+VType vala_collection_foreach_type(VParser *p, VType type, bool remove) {
     VUnit *u = p->unit;
     VRecord *record = &u->records[type.base - TY_STRUCT_BASE];
-    if (!record->collection_visit) {
+    uint16_t *visitor = &record->collection_visit[remove];
+    if (!*visitor) {
         if (u->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
         uint16_t id = u->delegate_count++;
-        record->collection_visit = id + 1;
+        *visitor = id + 1;
         uint8_t count = record->collection == V_COLLECTION_SET ? 1 : 2;
-        u->delegates[id] = (VDelegate){.name = CF_STR_LIT("foreach"), .space = CF_STR_LIT("GLib"),
-            .enclosing = V_NO_RECORD, .result = VT(TY_VOID), .count = count,
+        u->delegates[id] = (VDelegate){.name = remove ? CF_STR_LIT("foreach_remove") : CF_STR_LIT("foreach"),
+            .space = CF_STR_LIT("GLib"), .enclosing = V_NO_RECORD,
+            .result = VT(remove ? TY_BOOL : TY_VOID), .count = count,
             .params = (uint32_t)u->param_count};
         u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + count);
         VType types[] = {record->key_type, record->element_type};
@@ -1057,12 +1063,12 @@ VType vala_collection_foreach_type(VParser *p, VType type) {
             u->params[u->param_count++] = (VParam){.type = item};
         }
     }
-    return VT(V_DELEGATE_BASE + record->collection_visit - 1);
+    return VT(V_DELEGATE_BASE + *visitor - 1);
 }
 
-void vala_collection_foreach(VParser *p, VExpr table, VExpr callback) {
+VExpr vala_collection_foreach(VParser *p, VExpr table, VExpr callback, bool remove) {
     const VRecord *record = &p->unit->records[table.type.base - TY_STRUCT_BASE];
-    callback = vala_convert(p, callback, vala_collection_foreach_type(p, table.type), false);
+    callback = vala_convert(p, callback, vala_collection_foreach_type(p, table.type, remove), false);
     uint16_t iter = collection_record(p, V_COLLECTION_HASH_ITER, CF_STR_LIT("HashTableIter"),
                                       record->key_type, record->element_type);
     uint16_t address = hash_iter_storage(p, &p->unit->records[iter], table.wire);
@@ -1073,6 +1079,12 @@ void vala_collection_foreach(VParser *p, VExpr table, VExpr callback) {
         vala_value(pointer, vala_stack(p, cf_ptr_size(), cf_ptr_size())),
         vala_value(pointer, count == 2 ? vala_stack(p, cf_ptr_size(), cf_ptr_size()) : vala_int(p, 0)),
     };
+    VType integer = VT(TY_U32);
+    VExpr removed = {.type = integer, .place = V_SLOT};
+    if (remove) {
+        removed.wire = vala_slot(p, integer);
+        vala_assign(p, removed, vala_value(integer, vala_int(p, 0)), true);
+    }
     uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
     vala_branch(p, OP_LABEL, V_NONE, loop);
     VExpr found = hash_iter_step(p, arguments);
@@ -1083,11 +1095,18 @@ void vala_collection_foreach(VParser *p, VExpr table, VExpr callback) {
         items[i] = element_result(p, types[i], vala_load_pointer(p, arguments[i + 1].wire, 0));
     VExpr borrowed = callback;
     borrowed.owned_reference = false;
-    vala_call_delegate(p, borrowed, items, count);
+    VExpr matched = vala_call_delegate(p, borrowed, items, count);
+    if (remove) {
+        vala_branch(p, OP_BRZ, matched.wire, loop);
+        vala_call_binding(p, &hash_iter_remove, arguments, 1);
+        uint16_t total = vala_rvalue(p, removed).wire;
+        vala_assign(p, removed, vala_value(integer, vala_op(p, OP_ADD, total, vala_int(p, 1))), false);
+    }
     vala_branch(p, OP_JMP, V_NONE, loop);
     vala_branch(p, OP_LABEL, V_NONE, done);
     vala_discard(p, callback);
     vala_discard(p, table);
+    return remove ? vala_rvalue(p, removed) : matched;
 }
 
 static VExpr hash_iter_method(VParser *p, const VRecord *record, VExpr receiver, CfStr name,
@@ -1096,7 +1115,7 @@ static VExpr hash_iter_method(VParser *p, const VRecord *record, VExpr receiver,
     if (cf_str_eq(name, CF_STR_LIT("next"))) return hash_iter_next(p, record, address, args, count);
     const char *symbol;
     VType result = VT(TY_VOID);
-    if (cf_str_eq(name, CF_STR_LIT("remove"))) symbol = "g_hash_table_iter_remove";
+    if (cf_str_eq(name, CF_STR_LIT("remove"))) symbol = hash_iter_remove.symbol;
     else if (cf_str_eq(name, CF_STR_LIT("steal"))) symbol = "g_hash_table_iter_steal";
     else if (cf_str_eq(name, CF_STR_LIT("get_hash_table"))) {
         symbol = "g_hash_table_iter_get_hash_table";

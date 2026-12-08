@@ -2082,6 +2082,38 @@ def test_hash_collection_foreach(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_hash_collection_foreach_remove(directory, hosted):
+    source = fixture(directory, "hash_collection_foreach_remove.vala", """
+        class Marker : Object {
+            public bool discard;
+            public Marker (bool discard) { this.discard = discard; }
+        }
+        int main () {
+            var entries = new HashTable<int, Marker> (direct_hash, direct_equal);
+            Marker? removed = new Marker (true);
+            WeakRef marker = WeakRef (removed);
+            entries.insert (1, removed);
+            entries.insert (42, new Marker (false));
+            entries.insert (100, new Marker (true));
+            removed = null;
+            int minimum = 5;
+            uint removed_count = entries.foreach_remove ((key, value) => key < minimum || value.discard);
+            if (removed_count != 2 || marker.get () != null) return 1;
+            if (entries.foreach_remove ((key, value) => false) != 0 || entries.size () != 1) return 2;
+            int total = 0;
+            entries.foreach ((key, value) => { total += key; });
+            return total;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "hash_collection_foreach_remove"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_unowned_struct_foreach(directory, hosted):
     source = fixture(directory, "unowned_struct_foreach.vala", """
         struct Entry {
@@ -7477,6 +7509,7 @@ def main():
         test_boxed_hash_keys(directory, hosted)
         test_hash_table_iterator(directory, hosted)
         test_hash_collection_foreach(directory, hosted)
+        test_hash_collection_foreach_remove(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
