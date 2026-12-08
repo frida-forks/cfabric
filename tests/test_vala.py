@@ -6680,7 +6680,15 @@ def test_native_gtk_key_constants(directory, hosted):
 def test_native_gtk_records(directory, hosted):
     if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
         return
-    source = fixture(directory, "native_gtk_records.vala", """
+    color_button = ""
+    if run("pkg-config", "--atleast-version=4.10", "gtk4").returncode == 0:
+        color_button = """
+            float red_channel (Gdk.RGBA color) { return color.red; }
+            public float color_button_red (Gtk.ColorDialogButton button) {
+                return red_channel (button.get_rgba ());
+            }
+        """
+    source = fixture(directory, "native_gtk_records.vala", color_button + """
         int alias_width (Gdk.Rectangle? rectangle) { return rectangle.width; }
         int main () {
             var color = Gdk.RGBA ();

@@ -342,9 +342,10 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
                 vala_word(tokens[i - 2], CF_STR_LIT("GLib")) &&
                 !vala_array_rank(tokens + i + 1 + nullable);
             bool stat = decl->posix && i > decl->parameters && vala_word(tokens[i], CF_STR_LIT("Stat"));
-            bool native_input = decl->kind != B_DELEGATE && i > decl->parameters &&
-                !vala_array_rank(tokens + i + 1) && demanded(native_layouts, tokens[i].text, DEMAND_TYPE);
-            if (!gvalue && !stat && !native_input) return false;
+            bool native_record = decl->kind != B_DELEGATE && (i > decl->parameters || borrowed_result) &&
+                !vala_array_rank(tokens + i + 1 + nullable) &&
+                demanded(native_layouts, tokens[i].text, DEMAND_TYPE);
+            if (!gvalue && !stat && !native_record) return false;
         }
         if (decl->kind == B_PROPERTY || !vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
