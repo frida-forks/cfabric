@@ -500,6 +500,63 @@ static VExpr literal_string(VParser *p, const char *text) {
                                        .bits = cf_store_literal(text, strlen(text) + 1)});
 }
 
+static VExpr string_joinv(VParser *p) {
+    VExpr args[MAX_CALL_ARGS];
+    if (arguments(p, args, 0) != 2 || args[0].argument_mode != V_IN || args[1].argument_mode != V_IN)
+        cf_die(vala_line(p), "Vala: string.joinv expects a separator and an array of strings");
+    VType text = VT(V_STRING), strings = {.base = V_STRING, .array = 1};
+    VType integer = VT(TY_I32), pointer = VP(TY_VOID);
+    VExpr separator = vala_convert(p, args[0], text, false);
+    VExpr source = vala_convert(p, args[1], strings, false);
+    VExpr empty = literal_string(p, "");
+    VExpr output = {.type = text, .place = V_SLOT, .wire = vala_slot(p, text), .managed_string = true};
+    VExpr vector = {.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
+    VExpr allocation = vector;
+    allocation.wire = vala_slot(p, pointer);
+    uint16_t zero = vala_int(p, 0);
+    vala_assign(p, allocation, vala_value(pointer, zero), true);
+    vala_assign(p, vector, vala_value(pointer, source.wire), true);
+    uint32_t use_empty = cf_new_label(vala_line(p)), join = cf_new_label(vala_line(p));
+    uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, source.wire, use_empty);
+    vala_branch(p, OP_BRNZ, compare(p, source.length, vala_int(p, -1), CC_EQ, 0).wire, join);
+
+    /* A slice need not end in a null pointer. Build a terminated vector
+     * and map null entries within a sized array to empty strings. */
+    VExpr terminated = vala_new_array(p, source);
+    vala_assign(p, allocation, vala_value(pointer, terminated.wire), true);
+    vala_assign(p, vector, vala_value(pointer, terminated.wire), true);
+    VExpr cursor = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    vala_assign(p, cursor, vala_value(integer, zero), true);
+    vala_branch(p, OP_LABEL, V_NONE, loop);
+    uint16_t index = vala_rvalue(p, cursor).wire;
+    vala_branch(p, OP_BRNZ, compare(p, index, source.length, CC_GE, 0).wire, join);
+    VExpr item = vala_rvalue(p, vala_array_item(p, source, index));
+    uint16_t present = compare(p, item.wire, zero, CC_NE, 0).wire;
+    uint16_t entry = vala_node(p, OP_MUX, FLAG_PURE, 0, item.wire, empty.wire, present, 0);
+    uint16_t offset = vala_op(p, OP_MUL, index, vala_int(p, cf_ptr_size()));
+    vala_store_pointer(p, vala_op(p, OP_ADD, terminated.wire, offset), 0, entry);
+    vala_assign(p, cursor, vala_value(integer, vala_op(p, OP_ADD, index, vala_int(p, 1))), false);
+    vala_branch(p, OP_JMP, V_NONE, loop);
+
+    vala_branch(p, OP_LABEL, V_NONE, join);
+    separator.owned_reference = false;
+    VBinding binding = {.path = "string.joinv", .symbol = "g_strjoinv", .result = text,
+                        .params = {text, pointer}, .count = 2, .flags = V_BIND_GLIB | V_BIND_OWNED_RESULT};
+    VExpr joined = vala_call_binding(p, &binding, (VExpr[]){separator, vala_rvalue(p, vector)}, 2);
+    vala_assign(p, output, joined, true);
+    vala_branch(p, OP_JMP, V_NONE, done);
+    vala_branch(p, OP_LABEL, V_NONE, use_empty);
+    vala_assign(p, output, empty, true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_free(p, vala_rvalue(p, allocation).wire);
+    vala_discard(p, args[0]);
+    vala_discard(p, args[1]);
+    VExpr result = vala_rvalue(p, output);
+    result.owned_reference = true;
+    return result;
+}
+
 static bool scalar_to_string(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     VType type = receiver.type;
     bool boolean = vala_types_equal(type, VT(TY_BOOL));
@@ -1294,6 +1351,8 @@ static VExpr builtin_name(VParser *p, CfStr first) {
                                (!vala_posix_profile() && !strcmp(name, "assert_not_reached"))))
             return assertion(p, token, false, true);
 
+        if (cf_str_eq(prefix, CF_STR_LIT("string")) && cf_str_eq(part, CF_STR_LIT("joinv")) && vala_has_glib())
+            return string_joinv(p);
         VExpr builtin;
         if (prefix.len && (cf_str_eq(part, CF_STR_LIT("min")) || cf_str_eq(part, CF_STR_LIT("max")))) {
             VType type = VT(vala_builtin_type(previous, vala_parent_namespace(prefix)));

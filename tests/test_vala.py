@@ -4887,6 +4887,23 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_joinv(directory, hosted):
+    source = fixture(directory, "joinv.vala", """
+        int main () {
+            string?[] values = {"first", null, "last", "extra"};
+            if (string.joinv ("/", values[0:3]) != "first//last") return 1;
+            if (string.joinv (null, values[0:3]) != "firstlast") return 2;
+            if (string.joinv ("/", null) != "" || string.joinv ("/", values[0:0]) != "") return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "joinv"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_string_replace(directory, hosted):
     source = fixture(directory, "string_replace.vala", r"""
         int main () {
@@ -5175,6 +5192,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_joinv(directory, hosted)
         test_string_replace(directory, hosted)
         test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
