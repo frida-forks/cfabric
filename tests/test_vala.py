@@ -4984,6 +4984,28 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_byte_array_fields(directory, hosted):
+    source = fixture(directory, "byte_array_fields.vala", """
+        GLib.ByteArray bytes () {
+            var value = new GLib.ByteArray ();
+            value.append ("aλ".data);
+            return value;
+        }
+        int main () {
+            var value = bytes ();
+            if (value.len != 3 || value.data[1] != 206) return 1;
+            uint8[] snapshot = bytes ().data;
+            return snapshot.length == 3 && snapshot[2] == 187 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "byte_array_fields"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_data_views(directory, hosted):
     source = fixture(directory, "data_views.vala", """
         GLib.GenericArray<string> strings () {
@@ -5419,6 +5441,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_byte_array_fields(directory, hosted)
         test_data_views(directory, hosted)
         test_glib_constants(directory)
         test_large_object(directory, hosted)

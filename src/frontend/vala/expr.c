@@ -855,8 +855,24 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!vala_is_struct(p, type) && !vala_is_class(p, type))
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
-    if (vala_kind(p) != '(' && p->unit->records[record].foreign &&
-        cf_str_eq(p->unit->records[record].c_name, CF_STR_LIT("GString"))) {
+    const VRecord *decl = &p->unit->records[record];
+    if (vala_kind(p) != '(' && decl->binding_source && cf_str_eq(decl->space, CF_STR_LIT("GLib")) &&
+        cf_str_eq(decl->name, CF_STR_LIT("ByteArray")) &&
+        (cf_str_eq(name, CF_STR_LIT("len")) || cf_str_eq(name, CF_STR_LIT("data")))) {
+        receiver = vala_rvalue(p, receiver);
+        VExpr field = {.type = VT(TY_U32), .place = V_MEMORY, .wire = receiver.wire,
+                       .offset = (int32_t)cf_ptr_size()};
+        VExpr value = vala_rvalue(p, field);
+        if (cf_str_eq(name, CF_STR_LIT("data"))) {
+            VType bytes = {.base = TY_U8, .array = 1, .unowned = true};
+            VExpr view = vala_value(bytes, vala_load_pointer(p, receiver.wire, 0));
+            view.length = vala_convert(p, value, VT(TY_I32), true).wire;
+            value = receiver.owned_reference ? vala_own(p, view) : view;
+        }
+        vala_discard(p, receiver);
+        return value;
+    }
+    if (vala_kind(p) != '(' && decl->foreign && cf_str_eq(decl->c_name, CF_STR_LIT("GString"))) {
         bool text = cf_str_eq(name, CF_STR_LIT("str"));
         bool length = cf_str_eq(name, CF_STR_LIT("len"));
         bool capacity = cf_str_eq(name, CF_STR_LIT("allocated_len"));
