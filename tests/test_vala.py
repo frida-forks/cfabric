@@ -2199,7 +2199,11 @@ def test_utf8_character_iteration(directory, hosted):
                 if (code != word.get_char (word.index_of_nth_char (count))) return 2;
                 count++;
             }
-            return count == 3 && index == 6 && code == 0 ? 42 : 3;
+            if (count != 3 || index != 6 || code != 0) return 3;
+            while (word.get_prev_char (ref index, out code)) {
+                if (code != word.get_char (word.index_of_nth_char (--count))) return 4;
+            }
+            return count == 0 && index == 0 && code == 0 ? 42 : 5;
         }
     """)
     expect(run(CFABRIC, source), code=42)
