@@ -349,12 +349,14 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
 
     if (explicit_cast && vala_types_equal(from, VT(TY_BOOL)) && vala_is_numeric(type))
         from = VT(TY_I32);
-    if (explicit_cast && vala_is_enum(from) && vala_is_numeric(type)) {
+    if (vala_is_enum(from) && vala_is_numeric(type) &&
+        (explicit_cast || (from.enum_kind <= 2 && !vala_flags(type)))) {
         value.type = vala_enum_integer(from);
-        return vala_convert(p, value, type, true);
+        return vala_convert(p, value, type, explicit_cast);
     }
-    if (explicit_cast && vala_is_enum(type) && vala_is_numeric(from)) {
-        value = vala_convert(p, value, vala_enum_integer(type), true);
+    if (vala_is_enum(type) && vala_is_numeric(from) &&
+        (explicit_cast || (type.enum_kind <= 2 && !vala_flags(from)))) {
+        value = vala_convert(p, value, vala_enum_integer(type), explicit_cast);
         value.type = type;
         return value;
     }

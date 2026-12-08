@@ -3374,7 +3374,11 @@ def test_enum_gtypes(directory, hosted):
             var direction = new Demo.Direction ();
             direction.direction = Demo.CompassPoint.next_point ();
             if (direction.direction.code () != 11 || Demo.CompassPoint.UNKNOWN.code () != -1) return 2;
+            int integer_direction = direction.direction;
+            direction.direction = integer_direction;
             direction.access = Demo.AccessBits.READ | Demo.AccessBits.WRITE;
+            uint64 integer_access = direction.access;
+            if (integer_access != 3) return 3;
             print ("%s %s %s %s %d\n", typeof (Demo.CompassPoint).name (), typeof (Demo.AccessBits).name (),
                    typeof (Demo.Renamed).name (), typeof (Demo.Untyped).name (),
                    (int) direction.check (direction.direction));
