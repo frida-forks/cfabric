@@ -764,6 +764,20 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     VExpr property;
     if (!arrow && vala_kind(p) != '(' && vala_collection_property(p, receiver, name, &property))
         return property;
+    if (!arrow && cf_str_eq(name, CF_STR_LIT("data")) && vala_types_equal(receiver.type, VT(V_STRING))) {
+        receiver = vala_rvalue(p, receiver);
+        VExpr borrowed = receiver;
+        borrowed.owned_reference = false;
+        const VBinding *length = vala_binding(CF_STR_LIT("Posix.strlen"), false);
+        VExpr size = vala_convert(p, vala_call_binding(p, length, &borrowed, 1), VT(TY_I32), true);
+        VType bytes = {.base = TY_U8, .array = 1, .unowned = true};
+        VExpr view = vala_value(bytes, receiver.wire);
+        view.length = size.wire;
+        if (receiver.owned_reference) view = vala_own(p, view);
+        else view.read_only = true;
+        vala_discard(p, receiver);
+        return view;
+    }
     if (cf_str_eq(name, CF_STR_LIT("length")) && !arrow) {
         if (receiver.type.array) {
             receiver = vala_rvalue(p, receiver);

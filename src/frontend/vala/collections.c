@@ -547,9 +547,52 @@ bool vala_collection_release(VParser *p, VExpr value) {
     return true;
 }
 
+static VExpr pointer_array_data(VParser *p, VExpr receiver, VType element) {
+    receiver = vala_rvalue(p, receiver);
+    VType integer = VT(TY_I32), size = VT(TY_U32);
+    VExpr length = {.type = size, .place = V_MEMORY, .wire = receiver.wire, .offset = (int32_t)cf_ptr_size()};
+    VType type = element;
+    type.array = 1;
+    type.unowned = true;
+    type.element_nullable = element.nullable;
+    type.nullable = false;
+    VExpr view = vala_value(type, pointer_field(p, receiver.wire, 0).wire);
+    view.length = vala_convert(p, length, integer, true).wire;
+    if (element.stars || reference_element(p, element)) {
+        if (receiver.owned_reference) view = vala_own(p, view);
+        vala_discard(p, receiver);
+        return view;
+    }
+
+    /* GPtrArray stores scalar elements in pointer-sized slots. Convert
+     * those entries into the packed layout of a Vala value array. */
+    VExpr copy = vala_new_array(p, view);
+    VExpr cursor = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    vala_assign(p, cursor, vala_value(integer, vala_int(p, 0)), true);
+    uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_LABEL, V_NONE, loop);
+    uint16_t index = vala_rvalue(p, cursor).wire;
+    uint16_t complete = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GE, index, view.length, V_NONE, 0);
+    vala_branch(p, OP_BRNZ, complete, done);
+    uint16_t offset = vala_op(p, OP_MUL, index, vala_int(p, cf_ptr_size()));
+    uint16_t address = vala_op(p, OP_ADD, view.wire, offset);
+    VExpr value = element_result(p, element, pointer_field(p, address, 0).wire);
+    vala_assign(p, vala_array_item(p, copy, index), value, true);
+    vala_assign(p, cursor, vala_value(integer, vala_op(p, OP_ADD, index, vala_int(p, 1))), false);
+    vala_branch(p, OP_JMP, V_NONE, loop);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_discard(p, receiver);
+    return copy;
+}
+
 bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     if (!vala_is_class(p, receiver.type)) return false;
-    enum VCollection collection = p->unit->records[receiver.type.base - TY_STRUCT_BASE].collection;
+    const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
+    enum VCollection collection = record->collection;
+    if (collection == V_COLLECTION_ARRAY && cf_str_eq(name, CF_STR_LIT("data"))) {
+        *result = pointer_array_data(p, receiver, record->element_type);
+        return true;
+    }
     if (collection >= V_COLLECTION_GEE_LIST && cf_str_eq(name, CF_STR_LIT("size"))) {
         *result = gee_method(p, receiver, name, NULL, 0);
         return true;

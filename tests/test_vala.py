@@ -4911,6 +4911,34 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_data_views(directory, hosted):
+    source = fixture(directory, "data_views.vala", """
+        GLib.GenericArray<string> strings () {
+            var values = new GLib.GenericArray<string> ();
+            values.add ("42");
+            return values;
+        }
+        int main () {
+            var values = strings ();
+            unowned string[] view = values.data;
+            string[] copied = strings ().data;
+            if (view.length != 1 || view[0] != "42" || copied[0] != "42") return 1;
+            var numbers = new GLib.GenericArray<int> ();
+            numbers.add (-1);
+            numbers.add (42);
+            int[] packed = numbers.data;
+            if (packed.length != 2 || packed[0] != -1 || packed[1] != 42) return 2;
+            uint8[] bytes = "%s".printf ("aλ").data;
+            return bytes.length == 3 && bytes[0] == 97 && bytes[1] == 206 && bytes[2] == 187 ? 42 : 3;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "data_views"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_glib_constants(directory):
     source = fixture(directory, "glib_constants.vala", """
         const string PATH = "top" + Path.DIR_SEPARATOR_S + "child";
@@ -5317,6 +5345,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_data_views(directory, hosted)
         test_glib_constants(directory)
         test_large_object(directory, hosted)
         test_substring(directory, hosted)
