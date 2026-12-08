@@ -1072,7 +1072,8 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
     uint16_t id = u->function_count++;
     bool abstract = (mods & MOD_ABSTRACT) != 0;
     VType result = setter ? VT(TY_VOID) : type;
-    if (result.array) result.unowned = !owned;
+    if (!owned && (result.array || vala_is_class(p, result) || vala_owns_string(result)))
+        result.unowned = true;
     u->functions[id] = (VFunction){
         .name = field->name,
         .record = p->record, .receiver = receiver, .space = p->space, .core = core,
@@ -3201,7 +3202,7 @@ static void emit_return(VParser *p, VExpr value) {
         if (vala_owns_class(p, type) || vala_owns_string(type) || vala_owns_value_box(type) ||
             ((delegate || type.array) && !type.unowned))
             value = vala_own(p, value);
-        else if (type.unowned && (value.owned_reference || value.managed_string))
+        else if (type.unowned && (value.owned_reference || (value.managed_string && !value.persistent_field)))
             cf_die(vala_line(p), "Vala: cannot return an owned value as unowned");
         if (delegate)
             vala_store_pointer(p, p->result, 0, value.length == V_NONE ? vala_int(p, 0) : value.length);

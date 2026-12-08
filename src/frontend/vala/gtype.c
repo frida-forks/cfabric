@@ -1297,7 +1297,8 @@ static void emit_property_bridge(VParser *p, const VRecord *record, bool setter)
             vala_call_function(p, function, receiver, &argument, 1);
         } else {
             VExpr result = vala_call_function(p, function, receiver, NULL, 0);
-            bool transfer = strv || vala_types_equal(field->type, VT(V_STRING)) || vala_is_gobject(p, field->type);
+            bool transfer = strv || (result.owned_reference &&
+                (vala_types_equal(field->type, VT(V_STRING)) || vala_is_gobject(p, field->type)));
             snprintf(symbol, sizeof(symbol), "g_value_%s_%s", transfer ? "take" : "set", type.suffix);
             VExpr argument = strv ? copy_property_strv(p, result) : vala_value(type.abi, result.wire);
             native(p, symbol, VT(TY_VOID), (VExpr[]){value, argument}, 2);

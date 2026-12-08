@@ -1266,8 +1266,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_is_struct(p, value.type) && !vala_is_struct(p, type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
         value = vala_rvalue(p, value);
-        if (field->getter && p->unit->functions[field->getter - 1].external &&
-            vala_can_retain_class(p, value.type))
+        if (field->getter && (vala_types_equal(value.type, VT(V_STRING)) ||
+                             (vala_is_class(p, value.type) && vala_can_retain_class(p, value.type))))
             value.type.unowned = false;
         if (value.type.array || vala_is_struct(p, value.type) || vala_owns_storage(p, value.type))
             value = vala_own(p, value);

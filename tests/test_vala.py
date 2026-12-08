@@ -6271,6 +6271,39 @@ def test_native_property_binding(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_borrowed_property_getters(directory, hosted):
+    source = fixture(directory, "borrowed_property_getters.vala", """
+        class Holder : Object {
+            public Object child { get; set; }
+            public Object forwarded { get { return child; } }
+            public string label { get; set; default = "known"; }
+            public string name { get { return label; } }
+            public Holder () { child = new Object (); }
+        }
+        int main () {
+            var holder = new Holder ();
+            unowned Object? borrowed = holder.forwarded;
+            unowned string name = holder.name;
+            WeakRef weak = WeakRef (borrowed);
+            if (borrowed != holder.child || name != "known") return 1;
+            {
+                Value stored = Value (typeof (Object));
+                holder.get_property ("forwarded", ref stored);
+                holder.child = new Object ();
+                if (weak.get () == null) return 2;
+            }
+            return weak.get () == null ? 42 : 3;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "borrowed_property_getters"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_implicit_gvalue(directory, hosted):
     source = fixture(directory, "implicit_gvalue.vala", """
         class Target : Object {
@@ -6990,6 +7023,7 @@ def main():
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
         test_implicit_gvalue(directory, hosted)
+        test_borrowed_property_getters(directory, hosted)
         test_native_property_binding(directory, hosted)
         test_object_data(directory, hosted)
         test_native_gtk_properties(directory, hosted)
