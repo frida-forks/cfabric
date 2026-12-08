@@ -2052,6 +2052,24 @@ def test_regex_literals(directory, hosted):
         assert diagnostic in result.stderr, result.stderr
 
 
+def test_character_methods(directory, hosted):
+    source = fixture(directory, "character_methods.vala", """
+        int main () {
+            string word = "7_Aλ";
+            if (!word[0].isdigit () || word[1].isalnum () || !word[2].isalpha ()) return 1;
+            if (word[3].isalpha () || word[2].tolower () != 'a' || word[0].digit_value () != 7) return 2;
+            unichar wide = 29483, mark = 769, letter = 955, invalid = 0x110000;
+            if (!wide.iswide () || !mark.iszerowidth () || invalid.validate ()) return 3;
+            return letter.isalpha () && letter.toupper ().to_string () == "Λ" ? 42 : 4;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "character_methods"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_utf8_character_offsets(directory, hosted):
     source = fixture(directory, "utf8_character_offsets.vala", """
         int main () {
@@ -5635,6 +5653,7 @@ def main():
         test_array_membership(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
+        test_character_methods(directory, hosted)
         test_utf8_character_offsets(directory, hosted)
         test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)

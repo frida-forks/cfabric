@@ -439,7 +439,7 @@ static VExpr indexed(VParser *p, VExpr value) {
     VType element = value.type;
     if (element.array) element.array = false;
     else if (element.stars) element.stars--;
-    else if (string_index) element = VT(TY_U8);
+    else if (string_index) element = (VType){.base = TY_I8, .byte_char = true};
     else cf_die(vala_line(p), "Vala: expected array, pointer, or string");
     if (vala_types_equal(element, VT(TY_VOID))) cf_die(vala_line(p), "Vala: cannot index void*");
     value = vala_rvalue(p, value);
@@ -706,6 +706,51 @@ static VExpr string_joinv(VParser *p) {
     return result;
 }
 
+static bool character_method(VParser *p, VExpr receiver, CfStr name, VExpr *out) {
+    VType type = receiver.type;
+    if (type.stars || type.array || type.boxed_value || !(type.byte_char || type.unicode_char) ||
+        !vala_has_glib()) return false;
+    static const char *const ascii_predicates[] = {
+        "isalnum", "isalpha", "iscntrl", "isdigit", "isgraph", "islower",
+        "isprint", "ispunct", "isspace", "isupper", "isxdigit",
+    };
+    static const char *const unicode_predicates[] = {
+        "validate", "ismark", "istitle", "isdefined", "iswide", "iswide_cjk", "iszerowidth",
+    };
+    uint16_t ascii_mask = 0;
+    for (size_t i = 0; i < sizeof(ascii_predicates) / sizeof(*ascii_predicates); i++)
+        if (cf_str_eq(name, cf_str_cstr(ascii_predicates[i]))) ascii_mask = 1u << i;
+    bool predicate = ascii_mask != 0;
+    if (type.unicode_char)
+        for (size_t i = 0; i < sizeof(unicode_predicates) / sizeof(*unicode_predicates); i++)
+            predicate |= cf_str_eq(name, cf_str_cstr(unicode_predicates[i]));
+    bool digit = cf_str_eq(name, CF_STR_LIT("digit_value")) || cf_str_eq(name, CF_STR_LIT("xdigit_value"));
+    bool letter = cf_str_eq(name, CF_STR_LIT("tolower")) || cf_str_eq(name, CF_STR_LIT("toupper")) ||
+                  (type.unicode_char && cf_str_eq(name, CF_STR_LIT("totitle")));
+    if (!predicate && !digit && !letter) return false;
+    receiver = vala_rvalue(p, receiver);
+    vala_expect(p, '(', "'('");
+    vala_expect(p, ')', "')' after character method");
+    if (type.byte_char && predicate) {
+        /* GLib's locale-independent ASCII predicates index its exported table. */
+        const VBinding table = {.path = "g_ascii_table", .symbol = "g_ascii_table",
+                                .result = VP(TY_VOID), .flags = V_BIND_GLIB};
+        uint16_t address = vala_load_pointer(p, vala_binding_address(p, &table).wire, 0);
+        uint16_t index = vala_convert(p, receiver, VT(TY_U8), true).wire;
+        uint16_t entry = vala_op(p, OP_ADD, address, vala_op(p, OP_ADD, index, index));
+        uint16_t flags = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U16, entry, V_NONE, V_NONE, 0);
+        uint16_t matched = vala_op(p, OP_AND, flags, vala_int(p, ascii_mask));
+        *out = compare(p, matched, vala_int(p, 0), CC_NE, 0);
+    } else {
+        char symbol[CF_IDENT_SIZE];
+        snprintf(symbol, sizeof(symbol), "%s%.*s", type.byte_char ? "g_ascii_" : "g_unichar_", CF_STR_FMT(name));
+        const VBinding bind = {.path = symbol, .symbol = symbol, .flags = V_BIND_GLIB, .params = {type},
+                               .count = 1, .result = predicate ? VT(TY_BOOL) : digit ? VT(TY_I32) : type};
+        *out = vala_call_binding(p, &bind, &receiver, 1);
+    }
+    return true;
+}
+
 static bool scalar_to_string(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     VType type = receiver.type;
     bool boolean = vala_types_equal(type, VT(TY_BOOL));
@@ -832,7 +877,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_is_numeric(receiver.type) && cf_str_eq(name, CF_STR_LIT("clamp")))
             return numeric_ordering(p, receiver.type, receiver, name);
         VExpr text;
-        if (scalar_to_string(p, receiver, name, &text)) return text;
+        if (scalar_to_string(p, receiver, name, &text) || character_method(p, receiver, name, &text))
+            return text;
         const VBinding *binding = vala_method_binding(receiver.type, name);
         if (binding) {
             VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
