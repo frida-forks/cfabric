@@ -1586,6 +1586,7 @@ uint16_t vala_array_count(VParser *p, VExpr array) {
 }
 
 uint16_t vala_array_length_address(VParser *p, VExpr storage, unsigned dimension) {
+    storage = vala_resolve_box(p, storage);
     return storage.inline_array_length ?
         vala_node(p, OP_ADD_IMM, FLAG_PURE, 0, storage.wire, V_NONE, V_NONE,
                   storage.offset + cf_ptr_size() + dimension * 4) :
@@ -1718,9 +1719,15 @@ uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy) {
     return address;
 }
 
+VExpr vala_box_place(VType type, uint16_t address) {
+    return (VExpr){.type = type, .place = V_MEMORY, .offset = V_CONTEXT_PAYLOAD, .boxed = true,
+                   .managed_string = vala_owns_string(type), .managed_array = type.array && !type.unowned,
+                   .inline_array_length = type.array != 0, .length = V_NONE, .wire = address};
+}
+
 VExpr vala_box(VParser *p, VType type) {
     uint16_t destroy = V_NONE;
-    if (vala_owns_storage(p, type)) {
+    if (vala_owns_field(p, type)) {
         VUnit *u = p->unit;
         size_t i = 0;
         while (i < u->box_cleanup_count && !vala_types_equal(u->box_cleanups[i].type, type)) i++;
@@ -1732,9 +1739,7 @@ VExpr vala_box(VParser *p, VType type) {
         }
         destroy = u->box_cleanups[i].core;
     }
-    return (VExpr){.type = type, .place = V_MEMORY, .offset = V_CONTEXT_PAYLOAD, .boxed = true,
-                   .managed_string = vala_owns_string(type),
-                   .length = V_NONE, .wire = vala_context_new(p, vala_size(p, type), destroy)};
+    return vala_box_place(type, vala_context_new(p, vala_field_size(p, type), destroy));
 }
 
 static uint16_t change_context_count(VParser *p, uint16_t pointer, int delta) {

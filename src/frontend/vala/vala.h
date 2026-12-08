@@ -549,6 +549,7 @@ uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t cou
 bool vala_delegate_has_target(VParser *p, VType type);
 bool vala_owns_storage(VParser *p, VType type);
 enum { V_CONTEXT_PAYLOAD = 16 };
+VExpr vala_box_place(VType type, uint16_t address);
 VExpr vala_box(VParser *p, VType type);
 void vala_box_retain(VParser *p, uint16_t pointer);
 void vala_box_release(VParser *p, uint16_t pointer);

@@ -2,11 +2,6 @@
 
 static VExpr pointer(uint16_t wire) { return vala_value(VP(TY_VOID), wire); }
 
-static VExpr payload(VType type, uint16_t context) {
-    return (VExpr){.type = type, .place = V_MEMORY, .wire = context, .offset = V_CONTEXT_PAYLOAD,
-                   .managed_string = vala_owns_string(type), .length = V_NONE};
-}
-
 static IPCore *begin_core(VParser *p, uint16_t id) {
     IPCore *core = p->core = &g_cf.cores[id];
     core->start_node = g_cf.node_count;
@@ -190,7 +185,7 @@ static void emit_native_callback(VParser *p, VType type, uint16_t core, bool onc
             args[i] = vala_convert(p, args[i], param->type, true);
         }
     }
-    VExpr callee = vala_rvalue(p, payload(type, context));
+    VExpr callee = vala_rvalue(p, vala_box_place(type, context));
     uint16_t result = vala_invoke_delegate(p, callee, args, delegate->count, error);
     write_callback_references(p, delegate, args, references, error.wire, true);
     vala_box_release(p, context);
@@ -260,7 +255,7 @@ static void emit_bound_delegate(VParser *p, const VBoundDelegate *bound) {
         g_cf.param_types[core->param_offset + delegate->count + 1] = vala_abi_type(error);
         p->error_out = vala_read_parameter(p, error);
     }
-    VExpr receiver = vala_rvalue(p, payload(bound->receiver, context));
+    VExpr receiver = vala_rvalue(p, vala_box_place(bound->receiver, context));
     receiver.base_receiver = bound->base_receiver;
     VExpr value = vala_call_function(p, &p->unit->functions[bound->method], receiver, args, delegate->count);
     end_core(p, value);
@@ -353,7 +348,7 @@ void vala_emit_delegates(VParser *p) {
     for (size_t i = 0; i < u->box_cleanup_count; i++) {
         VBoxCleanup box = u->box_cleanups[i];
         begin_core(p, box.core);
-        VExpr value = payload(box.type, vala_read_parameter(p, VP(TY_VOID)));
+        VExpr value = vala_box_place(box.type, vala_read_parameter(p, VP(TY_VOID)));
         value.owned_reference = true;
         vala_discard(p, value);
         end_core(p, empty);

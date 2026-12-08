@@ -2719,6 +2719,39 @@ def test_async(directory, hosted):
         executable = directory / "native_async_outputs"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_outputs))
         expect(run(executable), code=42)
+    captured_arrays = fixture(directory, "captured_arrays.vala", """
+        delegate void Update ();
+        async void later (Update update) {
+            GLib.Idle.add (later.callback);
+            yield;
+            update ();
+        }
+        Update updater (int[] borrowed) {
+            return () => { borrowed[0] = 42; };
+        }
+        async string[] gather (string[] input) {
+            string[] results = {};
+            yield later (() => { results = input; results += "end"; });
+            return results;
+        }
+        async int main () {
+            int[] numbers = {1};
+            Update set_number = updater (numbers);
+            set_number ();
+            if (numbers[0] != 42) return 1;
+            string[] words = yield gather ({"begin"});
+            if (words.length != 2 || words[0] != "begin" || words[1] != "end") return 2;
+            int[,] matrix = new int[2, 3];
+            Update set_corner = () => { matrix[1, 2] = 42; };
+            set_corner ();
+            return matrix.length[0] == 2 && matrix.length[1] == 3 ? matrix[1, 2] : 3;
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", captured_arrays), code=42)
+    if hosted:
+        executable = directory / "captured_arrays"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, captured_arrays))
+        expect(run(executable), code=42)
     native_buffers = fixture(directory, "native_async_buffers.vala", """
         uint8[] payload () { return {97, 206, 187, 98}; }
         async int main () {
