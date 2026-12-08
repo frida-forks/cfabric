@@ -520,6 +520,13 @@ static TsValue string_literal(TsParser *p, TsToken token) {
     return (TsValue){TS_TYPE_STRING, string_address(p, offset)};
 }
 
+static TsValue ascii_literal(TsParser *p, CfStr ascii) {
+    uint32_t offset = allocate_literal(ascii.len);
+    CfTsString *string = (CfTsString *)(g_cf.str_pool + offset);
+    for (size_t i = 0; i < ascii.len; i++) string->text[i] = (unsigned char)ascii.ptr[i];
+    return (TsValue){TS_TYPE_STRING, string_address(p, offset)};
+}
+
 static int find_method(const TsModule *module, TsToken method) {
     for (uint32_t i = 0; i < module->method_count; i++) {
         int id = native_methods[module->first_method + i];
@@ -637,6 +644,15 @@ static uint16_t compare(TsParser *p, int kind, TsValue a, TsValue b) {
 
 /* Conversion transfers ownership to the resulting string. */
 static TsValue to_string(TsParser *p, TsValue value, int line) {
+    if ((value.type == TY_F64 || value.type == TY_BOOL) && g_cf.nodes[value.wire].op == OP_CONST) {
+        int64_t bits = g_cf.consts[g_cf.nodes[value.wire].imm];
+        if (value.type == TY_BOOL) return ascii_literal(p, bits ? CF_STR_LIT("true") : CF_STR_LIT("false"));
+        double number;
+        memcpy(&number, &bits, sizeof(number));
+        char text[CF_TS_NUMBER_TEXT];
+        size_t length = cf_ts_format_number(number, text);
+        return ascii_literal(p, cf_str(text, length));
+    }
     switch (value.type) {
     case TS_TYPE_STRING: return value;
     case TY_F64: return runtime_call(p, CF_STR_LIT("__cf_ts_string_from_number"), TS_TYPE_STRING, &value, 1);

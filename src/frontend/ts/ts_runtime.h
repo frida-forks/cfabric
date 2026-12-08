@@ -12,6 +12,9 @@ typedef struct {
     uint16_t text[];
 } CfTsString;
 
+enum { CF_TS_NUMBER_TEXT = 32 };
+size_t cf_ts_format_number(double number, char *text);
+
 CfTsString *__cf_ts_string_retain(CfTsString *string);
 void __cf_ts_string_release(CfTsString *string);
 CfTsString *__cf_ts_string_join(const CfTsString *left, const CfTsString *right);

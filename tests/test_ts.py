@@ -84,6 +84,16 @@ STRING_SOURCE = r'''
         console.log("x" + 1 + 2);
         console.log(message + " " + true);
         console.log("a\0b" + "\uD83C" + "\uDF55");
+        console.log("n=" + 1000000000000001);
+        console.log(decorate("n=", 1000000000000001));
+        console.log(decorate("n=", -0));
+        console.log(decorate("n=", 1 / 0));
+        console.log(decorate("n=", 0 / 0));
+        console.log(decorate("n=", 1e-6));
+        console.log(decorate("n=", 1e-7));
+        console.log(decorate("n=", 1e20));
+        console.log(decorate("n=", 1e21));
+        console.log(decorate("n=", 5e-324));
         let i = 0;
         while (i < 3) {
             const result = decorate("", i);
@@ -92,7 +102,11 @@ STRING_SOURCE = r'''
         }
     }
 '''
-STRING_OUTPUT = "total= 42!\n3x\nx12\ntotal= 42! true\na\0b🍕\n2!\n"
+STRING_OUTPUT = (
+    "total= 42!\n3x\nx12\ntotal= 42! true\na\0b🍕\n"
+    "n=1000000000000001\nn=1000000000000001!\nn=0!\nn=Infinity!\nn=NaN!\n"
+    "n=0.000001!\nn=1e-7!\nn=100000000000000000000!\nn=1e+21!\nn=5e-324!\n2!\n"
+)
 
 
 def test_strings():

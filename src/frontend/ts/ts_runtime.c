@@ -4,6 +4,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define RYU_OPTIMIZE_SIZE
+#define d2s_buffered_n cf_ts_ryu_buffered_n
+#define d2s_buffered cf_ts_ryu_buffered
+#define d2s cf_ts_ryu_alloc
+#include "ryu/d2s.c"
+#undef d2s
+#undef d2s_buffered
+#undef d2s_buffered_n
+#undef RYU_OPTIMIZE_SIZE
+
 static CfTsString *new_string(size_t length) {
     if (length > (SIZE_MAX - sizeof(CfTsString)) / sizeof(uint16_t)) abort();
     CfTsString *string = malloc(sizeof(*string) + length * sizeof(*string->text));
@@ -41,11 +51,62 @@ static CfTsString *ascii_string(const char *text, size_t length) {
     return result;
 }
 
+/* Ryu supplies the shortest round-trip digits. Apply ECMAScript's rules
+ * for choosing fixed point, the exponent spelling, and negative zero. */
+size_t cf_ts_format_number(double number, char *text) {
+    if (number == 0) {
+        text[0] = '0';
+        return 1;
+    }
+
+    char shortest[25];
+    int size = cf_ts_ryu_buffered_n(number, shortest);
+    const char *end = shortest + size;
+    const char *exponent = memchr(shortest, 'E', (size_t)size);
+    if (!exponent) {
+        memcpy(text, shortest, (size_t)size);
+        return (size_t)size;
+    }
+    const char *exp_digits = exponent + 1;
+    bool negative_exp = *exp_digits == '-';
+    if (negative_exp) exp_digits++;
+    int exp = 0;
+    for (const char *s = exp_digits; s < end; s++) exp = 10 * exp + (*s - '0');
+    if (negative_exp) exp = -exp;
+
+    char *out = text;
+    const char *digits = shortest;
+    if (*digits == '-') *out++ = *digits++;
+    if (exp < -6 || exp >= 21) {
+        size_t length = (size_t)(exponent - digits);
+        memcpy(out, digits, length);
+        out += length;
+        *out++ = 'e';
+        *out++ = negative_exp ? '-' : '+';
+        length = (size_t)(end - exp_digits);
+        memcpy(out, exp_digits, length);
+        return (size_t)(out - text) + length;
+    }
+
+    int whole = exp + 1;
+    if (whole <= 0) {
+        *out++ = '0';
+        *out++ = '.';
+        while (whole < 0) { *out++ = '0'; whole++; }
+    }
+    for (; digits < exponent; digits++) {
+        if (*digits == '.') continue;
+        *out++ = *digits;
+        if (exp >= 0 && --whole == 0 && digits + 1 < exponent) *out++ = '.';
+    }
+    while (whole > 0) { *out++ = '0'; whole--; }
+    return (size_t)(out - text);
+}
+
 CfTsString *__cf_ts_string_from_number(double number) {
-    char text[32];
-    int length = snprintf(text, sizeof(text), "%.15g", number);
-    if (length < 0 || (size_t)length >= sizeof(text)) abort();
-    return ascii_string(text, (size_t)length);
+    char text[CF_TS_NUMBER_TEXT];
+    size_t length = cf_ts_format_number(number, text);
+    return ascii_string(text, length);
 }
 
 CfTsString *__cf_ts_string_from_bool(bool value) {
