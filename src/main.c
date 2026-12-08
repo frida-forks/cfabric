@@ -52,6 +52,7 @@ static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
     if (arch == ARCH_RV64)  return "RV64";
     if (arch == ARCH_XTENSA) return "Xtensa/ESP32";
+    if (arch == ARCH_Z80)    return "Z80";
     if (arch == ARCH_CUDA)  return "CUDA/PTX";
     if (arch == ARCH_HIP)   return "HIP/ROCm";
     if (arch == ARCH_METAL) return "Metal/MSL";
@@ -104,6 +105,7 @@ static void print_usage(void) {
         "  --target=x86_64-windows   Cross-compile Windows x64 (PE32+/COFF)\n"
         "  --os=windows              Target the Windows ABI (use with --arch=x64)\n"
         "  --arch=xtensa           ESP32/S2/S3 (Xtensa LX6/LX7); requires --bare-metal\n"
+        "  --arch=z80              Zilog Z80 (CP/M .COM or --bare-metal .bin)\n"
         "  --gpu=cuda|hip|metal    Emit PTX, HIP C or MSL kernel source (in-process)\n"
         "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
         "  --gpu-run               Launch the emitted kernel in-process and print args[255]\n"
@@ -1184,6 +1186,11 @@ int main(int argc, char **argv) {
             strcmp(a, "--arch=esp32s2") == 0 || strcmp(a, "--arch=esp32s3") == 0) {
             g_cf.target_arch = ARCH_XTENSA; continue;
         }
+        if (strcmp(a, "--arch=z80") == 0) {
+            g_cf.target_arch = ARCH_Z80;
+            g_cf.cli_flags |= CLI_BARE_METAL;
+            continue;
+        }
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
         }
@@ -1650,6 +1657,13 @@ int main(int argc, char **argv) {
                                    g_cf.cores[g_cf.main_core_id].jit_offset,
                                    init_off, g_cf.init_core_id >= 0,
                                    (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+        } else if (g_cf.target_arch == ARCH_Z80) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--arch=z80 requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_z80_write_com(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                g_cf.cores[g_cf.main_core_id].jit_offset,
+                                init_off, g_cf.init_core_id >= 0,
+                                (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             cf_bm_x64_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,

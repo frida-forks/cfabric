@@ -110,6 +110,7 @@
 #define ARCH_HIP          5   /* AMD: HIP C compiled in-process via hiprtc */
 #define ARCH_METAL        6   /* Apple: MSL compiled in-process via the Metal framework */
 #define ARCH_XTENSA       7   /* Espressif ESP32/S2/S3: Xtensa LX6/LX7, 32-bit ILP32 */
+#define ARCH_Z80          8   /* Zilog Z80: 8-bit CPU, 16-bit addressing */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -883,6 +884,9 @@ extern CFState g_cf;
  * separate question: Windows x64 is LLP64 (4-byte `long`, 8-byte pointers and
  * `size_t`) while the POSIX 64-bit targets are LP64.  Keep those decisions in
  * one place so the type system, struct layout and ABI cannot disagree. */
+static inline bool cf_target_ilp16(void) {
+    return g_cf.target_arch == ARCH_Z80;
+}
 static inline bool cf_target_ilp32(void) {
     return g_cf.target_arch == ARCH_XTENSA;
 }
@@ -890,9 +894,9 @@ static inline bool cf_target_windows(void) {
     return g_cf.target_os == CF_OS_WINDOWS;
 }
 static inline bool cf_target_llp64(void) {
-    return cf_target_windows() && !cf_target_ilp32();
+    return cf_target_windows() && !cf_target_ilp32() && !cf_target_ilp16();
 }
-static inline uint32_t cf_ptr_size(void) { return cf_target_ilp32() ? 4u : 8u; }
+static inline uint32_t cf_ptr_size(void) { return cf_target_ilp16() ? 2u : (cf_target_ilp32() ? 4u : 8u); }
 static inline uint32_t cf_long_size(void) {
     return (cf_target_ilp32() || cf_target_llp64()) ? 4u : 8u;
 }
@@ -1259,6 +1263,7 @@ uint32_t cf_link_entry_offset(void);
 int      cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset);
 void     cf_bitstream_emit_rv64(void);
 void     cf_bitstream_emit_xtensa(void);
+void     cf_bitstream_emit_z80(void);
 void     cf_bitstream_emit_wasm(void);
 /* GPU targets: emit PTX, HIP C or Metal Shading Language from the netlist. */
 /* The generated MSL parameter signals a buffer with a 32-bit byte count followed by text. */
@@ -1331,6 +1336,9 @@ void     cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_
 void     cf_bm_xtensa_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                                 uint32_t entry_off, uint32_t init_off, bool has_init,
                                 const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_z80_write_com(const char *out_path, const uint8_t *code, uint32_t code_len,
+                             uint32_t entry_off, uint32_t init_off, bool has_init,
+                             const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_verilog_emit(int out_fd);
 void     cf_verilog_emit_tb(int out_fd);
 
