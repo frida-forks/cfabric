@@ -66,12 +66,18 @@ to Zilog Z80 machine code for CP/M (`.com`, `ORG 0x0100`), ZX Spectrum 48K
 See [`docs/z80-8bit-graphics.md`](docs/z80-8bit-graphics.md), `make z80-mandelbrot`,
 and `make gb-mandelbrot`.
 
+![Z80 Mandelbrot on CP/M, ZX Spectrum 48K, and MSX1](docs/img/mandel_z80.png)
+
+![Game Boy SM83 Mandelbrot in gb_cli](docs/img/mandel_gb.png)
+
 **Experimental (6502):** `--arch=6502` compiles the 16-bit/8-bit integer C subset
 to MOS 6502 machine code using Zero Page (`$02..$0F`) virtual registers and a
 software frame stack for Commodore 64 (`.prg`), Apple II (`.a2`), and Apple I
 (`.a1` / Wozmon `.mon`). Validated against `ca65` (`make test-6502-enc`),
 `m6502_run` (`make test-6502-emu`), and VICE (`x64sc`).
 See [`docs/6502-targets.md`](docs/6502-targets.md) and `make 6502-mandelbrot`.
+
+![6502 Mandelbrot on Commodore 64, Apple II, and Apple I](docs/img/mandel_6502.png)
 
 **Experimental (68000):** `--arch=68000` (`--arch=m68k`) compiles the 32-bit
 big-endian ILP32 integer C subset to Motorola 68000 machine code using
@@ -80,6 +86,8 @@ position-independent `PC`-relative addressing and `A6` stack frames for Atari ST
 (`.bin`). Validated against `m68k-elf-as` (`make test-68k-enc`), `m68k_run`
 (`make test-68k-emu`), Hatari, and FS-UAE.
 See [`docs/68k-targets.md`](docs/68k-targets.md) and `make 68k-mandelbrot`.
+
+![68000 Mandelbrot on Atari ST and Commodore Amiga](docs/img/mandel_68k.png)
 
 **Code size:** `--density` selects each target's compact encoding. Today that
 means Xtensa 16-bit `.n` forms (including forward short branches), RV64 RVC
