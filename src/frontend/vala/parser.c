@@ -1397,7 +1397,8 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
     check_type_access(p, type, mods, V_ACCESS_PRIVATE, p->record, "member");
     if (local_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
     VField field = {.name = name, .type = type, .record = p->record,
-                    .private = !(mods & (MOD_PUBLIC | MOD_PROTECTED | MOD_INTERNAL)),
+                    .private = (mods & MOD_PRIVATE) ||
+                        (record->is_class && !(mods & (MOD_PUBLIC | MOD_PROTECTED | MOD_INTERNAL))),
                     .protected = (mods & MOD_PROTECTED) != 0,
                     .storage = true, .static_member = is_static, .class_member = class_member};
     if (vala_take(p, '{')) {

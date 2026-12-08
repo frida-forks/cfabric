@@ -6706,6 +6706,24 @@ def test_defaults_after_outputs(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_constant_struct_arrays(directory, hosted):
+    source = fixture(directory, "constant_struct_arrays.vala", """
+        struct Entry { unowned string name; int priority; }
+        const Entry[] entries = { {"base", 20}, {"helper", 22} };
+        int main () {
+            if (entries.length != 2 || entries[1].name != "helper") return 1;
+            int sum = 0;
+            foreach (Entry entry in entries) sum += entry.priority;
+            return sum;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "constant_struct_arrays"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_hex_escapes(directory):
     source = fixture(directory, "hex_escapes.vala", r"""
         const string sentinel = "\xEF\xBF\xBC";
@@ -6758,6 +6776,7 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
         test_defaults_after_outputs(directory, hosted)
+        test_constant_struct_arrays(directory, hosted)
         test_hex_escapes(directory)
         test_diagnostic_locations(directory)
         test_regex_literals(directory, hosted)

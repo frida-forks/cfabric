@@ -64,6 +64,22 @@ VConstantDecl *vala_find_constant(VParser *p, CfStr space, uint16_t record, CfSt
     return NULL;
 }
 
+static void initialize_constant_value(VParser *p, VType type, uint32_t offset) {
+    if (!vala_is_struct(p, type)) {
+        vala_initialize_global(offset, vala_constant_expression(p, type));
+        return;
+    }
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    vala_expect(p, '{', "'{' in constant struct initializer");
+    for (uint32_t i = 0; i < record->field_count && vala_kind(p) != '}'; i++) {
+        const VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->storage || field->static_member) continue;
+        initialize_constant_value(p, field->type, offset + field->offset);
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after constant struct initializer");
+}
+
 static void initialize_array_level(VParser *p, VType element, unsigned rank,
                                    uint32_t size, uint32_t *offset) {
     vala_expect(p, '{', "'{' in constant array initializer");
@@ -71,7 +87,7 @@ static void initialize_array_level(VParser *p, VType element, unsigned rank,
         if (rank > 1) {
             initialize_array_level(p, element, rank - 1, size, offset);
         } else {
-            vala_initialize_global(*offset, vala_constant_expression(p, element));
+            initialize_constant_value(p, element, *offset);
             *offset += size;
         }
         if (!vala_take(p, ',')) break;
@@ -82,8 +98,8 @@ static void initialize_array_level(VParser *p, VType element, unsigned rank,
 static void evaluate_array_constant(VParser *p, VConstantDecl *decl) {
     VType type = decl->value.type, element = vala_array_element(type);
     if (!vala_is_numeric(element) && !vala_is_enum(element) && !vala_types_equal(element, VT(TY_BOOL)) &&
-        !vala_types_equal(element, VT(V_STRING)))
-        cf_die(vala_line(p), "Vala: constant arrays require numeric, enum, bool, or string elements");
+        !vala_types_equal(element, VT(V_STRING)) && !vala_is_struct(p, element))
+        cf_die(vala_line(p), "Vala: unsupported constant array element type");
     vala_array_initializer_extents(p, type, decl->array_extents);
     uint32_t size = vala_size(p, element), bytes = size;
     for (unsigned i = 0; i < type.array; i++) {
