@@ -1340,15 +1340,15 @@ int main(int argc, char **argv) {
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
 #if CF_FRONTEND_VALA
-    if (posix_package && !(input_arg && input_language(input_arg) == CF_LANG_VALA) &&
-        !uses_vala_source(native_inputs, native_count) && !uses_vala_source(link_inputs, link_count)) {
+    bool vala_source = (input_arg && input_language(input_arg) == CF_LANG_VALA) ||
+        ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
+        uses_vala_source(native_inputs, native_count) || uses_vala_source(link_inputs, link_count);
+    if (vala_source) {
+        vala_prepare_bindings(posix_package);
+    } else if (posix_package) {
         if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
         cf_pkg_config_add(g_cf.packages, "posix");
     }
-    if ((input_arg && input_language(input_arg) == CF_LANG_VALA) ||
-        ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
-        uses_vala_source(native_inputs, native_count) || uses_vala_source(link_inputs, link_count))
-        vala_prepare_bindings();
 #endif
     configure_packages();
     if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))

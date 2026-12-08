@@ -99,7 +99,7 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         static const char *const metadata[] = {
             "gir_namespace", "gir_version", "type", "array_length_cname",
             "get_value_function", "set_value_function", "take_value_function", "param_spec_function",
-            "marshaller_type_name", "has_construct_function", "has_new_function",
+            "marshaller_type_name", "has_construct_function", "has_new_function", "feature_test_macro",
         };
         if (p->binding_source) for (size_t i = 0; i < sizeof(metadata) / sizeof(*metadata); i++) {
             if (!cf_str_eq(key, cf_str_cstr(metadata[i]))) continue;

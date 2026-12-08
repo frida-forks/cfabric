@@ -64,7 +64,7 @@ typedef struct {
 enum VAccess { V_ACCESS_PUBLIC, V_ACCESS_PROTECTED, V_ACCESS_INTERNAL, V_ACCESS_PRIVATE };
 
 typedef struct {
-    CfStr name, space, native_enum, c_name;
+    CfStr name, space, native_enum, c_name, native_header;
     VConstant value;
     uint32_t initializer;
     uint16_t record;
@@ -158,7 +158,7 @@ typedef struct {
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed, native_array_terminated;
-    bool async, public_api, main_block;
+    bool async, public_api, main_block, native_owned_string;
 } VFunction;
 
 typedef struct {
@@ -268,7 +268,7 @@ typedef struct {
 typedef struct {
     char *text;
     uint32_t first;
-    bool project;
+    bool project, posix;
 } VBindingSource;
 
 typedef struct {
@@ -498,6 +498,7 @@ const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
 uint32_t vala_string(VToken token);
 bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value);
 VExpr vala_number(VParser *p, VToken token);
+uint16_t vala_builtin_type(CfStr name, CfStr space);
 VType vala_type(VParser *p, bool required);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 bool vala_import_visible(const VParser *p, const VImport *import);
@@ -643,6 +644,8 @@ uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
+bool vala_posix_constant(CfStr name, int64_t *value);
+int64_t vala_native_constant(VParser *p, CfStr header, CfStr name);
 const VBinding *vala_method_binding(VType receiver, CfStr name);
 void vala_import_error(VParser *p);
 void vala_error_domain(VParser *p, VRecord *record, VAttributes attr);

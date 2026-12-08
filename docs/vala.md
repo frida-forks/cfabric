@@ -489,8 +489,17 @@ explicitly with `--pkg`. The library also exposes
 `cf_compile_vala_with_profile()`. Use
 [posix.vala](../examples/vala/posix.vala) as the libc reference and
 [gtkhello.vala](../examples/vala/gtkhello.vala) as the GObject reference.
-In a Vala build `--pkg posix` selects the built-in Posix bindings and can
-be combined with the GObject profile.
+On the native host, CFabric loads the installed `posix.vapi` in the POSIX
+profile. The GObject profile can opt in with `--pkg posix` and use qualified
+names or `using Posix;`. The loader also searches `--vapidir` for the
+binding. The functions supplied by libc need no `posix.pc` file.
+
+The binding adds calls such as `getgid()`, `pipe()`, and `opendir()`.
+The host C compiler supplies integer constants such as `O_CREAT` and
+`EBADF` from the installed headers. `Posix.errno` accesses libc's
+thread-local error value. The built-in subset remains available if
+`posix.vapi` is missing. C record layouts such as `Posix.Stat` and
+function-like C macros such as `S_ISDIR` still need binding support.
 
 `"value=%d".printf (42)` returns a formatted string. The POSIX profile
 uses libc `asprintf` for formatting where available. String templates

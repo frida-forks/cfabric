@@ -213,7 +213,7 @@ bool vala_can_call(VParser *p, const VFunction *fn) {
     return vala_can_access(p, fn->record, fn->private, fn->protected);
 }
 
-static uint16_t builtin_type(CfStr name, CfStr space) {
+uint16_t vala_builtin_type(CfStr name, CfStr space) {
     if ((!space.len || cf_str_eq(space, CF_STR_LIT("GLib"))) &&
         cf_str_eq(name, CF_STR_LIT("Type")) && vala_has_glib()) return V_GTYPE;
     static const struct { const char *name; uint16_t base; } types[] = {
@@ -223,7 +223,7 @@ static uint16_t builtin_type(CfStr name, CfStr space) {
         {"int32", TY_I32}, {"uint32", TY_U32}, {"unichar", TY_U32},
         {"int64", TY_I64}, {"uint64", TY_U64}, {"float", TY_F32}, {"double", TY_F64},
         {"string", V_STRING}, {"pid_t", TY_I32}, {"uid_t", TY_U32},
-        {"gid_t", TY_U32}, {"mode_t", TY_U32},
+        {"gid_t", TY_U32},
     };
     if ((!space.len || cf_str_eq(space, CF_STR_LIT("GLib"))) &&
         cf_str_eq(name, CF_STR_LIT("Quark")) && vala_has_glib()) return TY_U32;
@@ -237,6 +237,9 @@ static uint16_t builtin_type(CfStr name, CfStr space) {
         return cf_target_ilp32() || cf_target_llp64() ? TY_U32 : TY_U64;
     if (cf_str_eq(name, CF_STR_LIT("size_t"))) return cf_ptr_size() == 4 ? TY_U32 : TY_U64;
     if (cf_str_eq(name, CF_STR_LIT("ssize_t"))) return cf_ptr_size() == 4 ? TY_I32 : TY_I64;
+    if (cf_str_eq(name, CF_STR_LIT("mode_t"))) return g_cf.target_os == CF_OS_DARWIN ? TY_U16 : TY_U32;
+    if (cf_str_eq(name, CF_STR_LIT("off_t")) || cf_str_eq(name, CF_STR_LIT("time_t")))
+        return cf_ptr_size() == 4 ? TY_I32 : TY_I64;
     return UINT16_MAX;
 }
 
@@ -298,7 +301,7 @@ VType vala_type(VParser *p, bool required) {
         return VT(UINT16_MAX);
     }
     CfStr space = {0};
-    uint16_t base = builtin_type(name, space);
+    uint16_t base = vala_builtin_type(name, space);
     VType substitution = VT(UINT16_MAX);
     if (p->specialization) {
         const VSpecialization *spec = &p->unit->specializations[p->specialization - 1];
@@ -323,7 +326,7 @@ VType vala_type(VParser *p, bool required) {
             space = cf_str(scope, length);
             p->pos++;
             name = vala_name(p);
-            base = builtin_type(name, space);
+            base = vala_builtin_type(name, space);
             if (base == UINT16_MAX) record = vala_find_record(p, space, name);
         }
         int delegate = -1;
@@ -643,6 +646,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .native_array_length = native_array_length,
                       .native_array_terminated = native_array_terminated,
                       .async = (mods & MOD_ASYNC) != 0,
+                      .native_owned_string = p->binding_source && vala_owns_string(result) &&
+                          cf_str_eq(p->space, CF_STR_LIT("Posix")),
                       .public_api = access == V_ACCESS_PUBLIC && !external,
                       .export_name = attr.cname,
                       .native_member = attr.vfunc_name.len ? attr.vfunc_name : name,
@@ -881,22 +886,31 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     fn->body_end = p->pos;
 }
 
-static void declare_constant(VParser *p, uint16_t mods, CfStr symbol) {
-    if ((mods & MOD_EXTERN) || symbol.len)
+static void declare_constant(VParser *p, uint16_t mods, VAttributes attr) {
+    bool native = p->binding_source && cf_str_eq(p->space, CF_STR_LIT("Posix"));
+    if (!native && ((mods & MOD_EXTERN) || attr.cname.len))
         cf_die(vala_line(p), "Vala: external constants are unsupported");
     VType type = vala_type(p, true);
     CfStr name = vala_name(p);
     if (vala_find_constant(p, p->space, p->record, name))
         cf_die(vala_line(p), "Vala: duplicate constant '%.*s'", CF_STR_FMT(name));
-    vala_expect(p, '=', "'=' in constant declaration");
-    uint32_t initializer = p->pos;
-    skip_initializer(p, ';');
+    uint32_t initializer = 0;
+    if (vala_take(p, '=')) {
+        initializer = p->pos;
+        skip_initializer(p, ';');
+    } else if (!native || !attr.c_header.len) {
+        cf_die(vala_line(p), "Vala: expected '=' in constant declaration");
+    } else if (!vala_types_equal(type, VT(TY_BOOL)) && (!vala_is_numeric(type) || vala_flags(type))) {
+        cf_die(vala_line(p), "Vala: native constants require an integer type");
+    }
     vala_expect(p, ';', "';' after constant declaration");
     VUnit *u = p->unit;
     u->constants = vala_grow(u->constants, &u->constant_capacity, sizeof(*u->constants),
                              u->constant_count + 1);
     u->constants[u->constant_count++] = (VConstantDecl){
         .name = name, .space = p->space, .record = p->record, .initializer = initializer,
+        .c_name = attr.cname.len ? attr.cname : name,
+        .native_header = initializer ? (CfStr){0} : attr.c_header,
         .value.type = type, .private = p->record != V_NO_RECORD && !(mods & (MOD_PUBLIC | MOD_INTERNAL | MOD_PROTECTED)),
         .protected = (mods & MOD_PROTECTED) != 0,
     };
@@ -1111,7 +1125,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
     }
     if (vala_take_word(p, CF_STR_LIT("const"))) {
         if (class_member) cf_die(vala_line(p), "Vala: class members must be fields");
-        declare_constant(p, mods, (CfStr){0});
+        declare_constant(p, mods, (VAttributes){0});
         return;
     }
     if (vala_word(vala_peek(p), record->name)) {
@@ -1808,7 +1822,7 @@ static void declarations(VParser *p, bool predeclare) {
             if (vala_kind(p) == '{') skip_block(p);
             else if (!vala_take(p, ';')) cf_die(vala_line(p), "Vala: expected a declaration");
         } else if (vala_take_word(p, CF_STR_LIT("const"))) {
-            declare_constant(p, mods, attr.cname);
+            declare_constant(p, mods, attr);
         } else if (!generic_declaration(p, mods)) {
             VType result = vala_type(p, true);
             CfStr name = vala_name(p);
@@ -3900,8 +3914,14 @@ static void parse_sources(VParser *p, uint32_t source_end, bool predeclare) {
     }
     p->binding_source = false;
     for (p->pos = 0; p->pos < source_end;) {
+        uint32_t first = p->pos;
         declarations(p, predeclare);
         vala_expect(p, V_EOF, "end of source");
+        if (predeclare && vala_posix_profile() && vala_binding_package("posix")) {
+            VUnit *u = p->unit;
+            u->imports = vala_grow(u->imports, &u->import_capacity, sizeof(*u->imports), u->import_count + 1);
+            u->imports[u->import_count++] = (VImport){.name = CF_STR_LIT("Posix"), .first = first, .end = p->pos};
+        }
     }
 }
 

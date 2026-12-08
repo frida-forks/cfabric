@@ -53,7 +53,15 @@ static CfStr class_name(const VRecord *record, char *buffer) {
     return count < 0 || count >= CF_IDENT_SIZE ? (CfStr){0} : cf_str(buffer, (size_t)count);
 }
 
-static bool write_probe(VParser *p, FILE *file) {
+static bool start_probe_array(FILE *file) {
+    if (fputs("const unsigned char cfabric_vala_probe[] = {\n", file) == EOF) return false;
+    for (size_t i = 0; i < sizeof(marker); i++)
+        if (fprintf(file, "%u,", (unsigned)marker[i]) < 0) return false;
+    return true;
+}
+
+static bool write_slots(FILE *file, void *data) {
+    VParser *p = data;
     if (fputs("#include <stddef.h>\n", file) == EOF) return false;
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *method = &p->unit->functions[i];
@@ -72,10 +80,8 @@ static bool write_probe(VParser *p, FILE *file) {
         if (!seen && !headers(file, header)) return false;
     }
     if (fputs("#define CF_SLOT(T,M) offsetof(T,M) & 255, (offsetof(T,M)>>8) & 255, "
-              "(offsetof(T,M)>>16) & 255, (offsetof(T,M)>>24) & 255\n"
-              "const unsigned char cfabric_vala_slots[] = {\n", file) == EOF) return false;
-    for (size_t i = 0; i < sizeof(marker); i++)
-        if (fprintf(file, "%u,", (unsigned)marker[i]) < 0) return false;
+              "(offsetof(T,M)>>16) & 255, (offsetof(T,M)>>24) & 255\n", file) == EOF ||
+        !start_probe_array(file)) return false;
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *method = &p->unit->functions[i];
         if (!method->native_slot_needed || method->native_offset) continue;
@@ -112,17 +118,21 @@ static bool compile_probe(const char *source, const char *object) {
     return status == 0 && cf_wait_child(pid);
 }
 
-static bool read_probe(VParser *p, FILE *file) {
+static bool find_probe_array(FILE *file) {
     size_t matched = 0;
     int byte;
     while ((byte = fgetc(file)) != EOF) {
         if (byte == marker[matched]) {
-            if (++matched == sizeof(marker)) break;
+            if (++matched == sizeof(marker)) return true;
         } else {
             matched = byte == marker[0];
         }
     }
-    if (matched != sizeof(marker)) return false;
+    return false;
+}
+
+static bool read_slots(FILE *file, void *data) {
+    VParser *p = data;
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *method = &p->unit->functions[i];
         if (!method->native_slot_needed || method->native_offset) continue;
@@ -136,49 +146,84 @@ static bool read_probe(VParser *p, FILE *file) {
     return true;
 }
 
-void vala_prepare_native_slots(VParser *p) {
-    const VFunction *first = NULL;
-    for (uint16_t i = 0; i < p->unit->function_count; i++) {
-        const VFunction *method = &p->unit->functions[i];
-        if (method->native_slot_needed && !method->native_offset) {
-            first = method;
-            break;
-        }
-    }
-    if (!first) return;
+static bool run_probe(void *data, bool (*write)(FILE *, void *), bool (*read)(FILE *, void *)) {
     if (g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS)
-        cf_die(vala_line(p), "Vala: imported virtual overrides require the native hosted target");
+        return false;
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = "/tmp";
     char directory[PATH_MAX];
-    int length = snprintf(directory, sizeof(directory), "%s/cfabric-vtable-XXXXXX", tmp);
+    int length = snprintf(directory, sizeof(directory), "%s/cfabric-vala-XXXXXX", tmp);
     if (length < 0 || (size_t)length >= sizeof(directory) || !mkdtemp(directory))
-        cf_die(vala_line(p), "Vala: cannot create native vtable probe directory");
+        return false;
     char source[PATH_MAX + 16], object[PATH_MAX + 16];
     snprintf(source, sizeof(source), "%s/layout.c", directory);
     snprintf(object, sizeof(object), "%s/layout.o", directory);
-    /* Let the installed C headers evaluate offsetof. Only read data from the
-     * object file, so package code never runs in the compiler process. */
+    /* Read compiler-evaluated values from the object without executing code. */
     FILE *file = fopen(source, "w");
     bool ok = false;
     if (file) {
-        ok = write_probe(p, file);
+        ok = write(file, data);
         if (fclose(file)) ok = false;
     }
     if (ok) ok = compile_probe(source, object);
     if (ok) {
         file = fopen(object, "rb");
-        ok = file && read_probe(p, file);
+        ok = file && find_probe_array(file) && read(file, data);
         if (file) fclose(file);
     }
     unlink(source);
     unlink(object);
     rmdir(directory);
-    if (!ok) {
-        const VRecord *record = &p->unit->records[first->record];
+    return ok;
+}
+
+void vala_prepare_native_slots(VParser *p) {
+    for (uint16_t i = 0; i < p->unit->function_count; i++) {
+        const VFunction *method = &p->unit->functions[i];
+        if (!method->native_slot_needed || method->native_offset) continue;
+        if (g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS)
+            cf_die(vala_line(p), "Vala: imported virtual overrides require the native hosted target");
+        if (run_probe(p, write_slots, read_slots)) return;
+        const VRecord *record = &p->unit->records[method->record];
         cf_die(vala_line(p), "Vala: cannot determine the native vtable layout for '%.*s.%.*s'",
-               CF_STR_FMT(record->name), CF_STR_FMT(first->name));
+               CF_STR_FMT(record->name), CF_STR_FMT(method->name));
     }
+}
+
+typedef struct {
+    CfStr header, name;
+    int64_t value;
+} ConstantProbe;
+
+static bool write_constant(FILE *file, void *data) {
+    const ConstantProbe *probe = data;
+    if (!identifier(probe->name) ||
+        fputs("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n", file) == EOF ||
+        !headers(file, probe->header) || !start_probe_array(file)) return false;
+    for (unsigned shift = 0; shift < 64; shift += 8)
+        if (fprintf(file, "((unsigned long long)(%.*s) >> %u) & 255,\n",
+                    CF_STR_FMT(probe->name), shift) < 0) return false;
+    return fputs("};\n", file) != EOF;
+}
+
+static bool read_constant(FILE *file, void *data) {
+    ConstantProbe *probe = data;
+    uint64_t value = 0;
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        int byte = fgetc(file);
+        if (byte == EOF) return false;
+        value |= (uint64_t)byte << shift;
+    }
+    memcpy(&probe->value, &value, sizeof(value));
+    return true;
+}
+
+int64_t vala_native_constant(VParser *p, CfStr header, CfStr name) {
+    ConstantProbe probe = {.header = header, .name = name};
+    if (!run_probe(&probe, write_constant, read_constant))
+        cf_die(vala_line(p), "Vala: cannot resolve native constant '%.*s' from '%.*s'",
+               CF_STR_FMT(name), CF_STR_FMT(header));
+    return probe.value;
 }
 
 uint32_t vala_native_slot(VParser *p, const VFunction *function) {

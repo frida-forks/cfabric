@@ -1415,6 +1415,56 @@ unowned int[] bad (int[] a)
         assert result.returncode == -signal.SIGABRT, result
 
 
+def test_posix_bindings(directory, hosted):
+    bindings = directory / "posix-bindings"
+    bindings.mkdir()
+    fixture(bindings, "posix.vapi", """
+        namespace Posix {
+            [CCode (cname = "getgid", cheader_filename = "unistd.h")]
+            public gid_t fixture_group ();
+            [CCode (cname = "SEEK_END", cheader_filename = "stdio.h")]
+            public const int FIXTURE_END;
+        }
+    """)
+    bare = """int main () {
+        return fixture_group () == %d && FIXTURE_END == Posix.FIXTURE_END ? 42 : 1;
+    }""" % os.getgid()
+    expect(run(CFABRIC, "--profile=posix", "--vapidir", bindings, "--lang=vala", "-e", bare), code=42)
+    qualified = bare.replace("fixture_group ()", "Posix.fixture_group ()").replace(
+        "&& FIXTURE_END", "&& Posix.FIXTURE_END")
+    expect(run(CFABRIC, "--pkg", "posix", "--vapidir", bindings, "--lang=vala", "-e", qualified), code=42)
+
+    valac = shutil.which("valac")
+    if not valac:
+        return
+    source = fixture(directory, "stock_posix.vala", """
+        using Posix;
+        const int END = Posix.SEEK_END;
+        int main () {
+            gid_t gid = getgid ();
+            if (gid != Posix.getgid () || geteuid () != Posix.geteuid ()) return 1;
+            Posix.errno = 0;
+            if (lseek (-1, 0, END) != -1 || Posix.errno != Posix.EBADF) return 2;
+            int[] fds = new int[2];
+            if (pipe (fds) != 0) return 3;
+            if (Posix.close (fds[0]) != 0 || Posix.close (fds[1]) != 0) return 4;
+            var dir = opendir (".");
+            if (dir == null || dirfd (dir) < 0) return 5;
+            var copy = Posix.strdup ("ok");
+            return copy == "ok" ? 42 : 6;
+        }
+    """)
+    reference = directory / "stock_posix_reference"
+    expect(run(valac, "--profile=posix", "--directory", directory, "-o", reference, source, cwd=directory))
+    expect(run(reference), code=42)
+    for flags in (("--profile=posix",), ("--pkg=posix",)):
+        expect(run(CFABRIC, *flags, source), code=42)
+    if hosted:
+        executable = directory / "stock_posix"
+        expect(run(CFABRIC, "--profile=posix", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_library():
     name = "libcfabric.dylib" if sys.platform == "darwin" else "libcfabric.so"
     lib = ctypes.CDLL(str(ROOT / name))
@@ -1438,6 +1488,12 @@ def test_library():
     assert pid() == os.getpid()
     assert lib.cf_compile_vala(profile_source) == -1
     assert b"unknown function 'getpid'" in lib.cf_last_error()
+    if shutil.which("valac"):
+        source = b"uint group_id () { return getgid (); }"
+        assert lib.cf_compile_vala_with_profile(source, 1) == 0, lib.cf_last_error()
+        group_id = ctypes.CFUNCTYPE(ctypes.c_uint)(lib.cf_get_fn(b"group_id"))
+        assert group_id() == os.getgid()
+        assert lib.cf_compile_vala(source) == -1
     if lib.cf_compile(b"int twice(int x) { return x * 2; }") == 0:
         twice = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lib.cf_get_fn(b"twice"))
         assert twice(21) == 42
@@ -4589,6 +4645,7 @@ def main():
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
+        test_posix_bindings(directory, hosted)
         test_namespace_fields(directory, hosted)
         test_main_blocks(directory, hosted)
         test_assertions(directory, hosted)

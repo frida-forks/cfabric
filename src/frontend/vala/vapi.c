@@ -14,6 +14,7 @@ typedef struct {
 
 static BindingPackage *packages;
 static size_t package_count, package_capacity;
+static bool posix_requested;
 
 bool vala_binding_package(const char *name) {
     for (size_t i = 0; i < package_count; i++)
@@ -109,6 +110,8 @@ static bool search_data_dirs(char path[PATH_MAX], const char *dirs, const char *
 }
 
 static bool resolve_binding(const char *name, unsigned depth) {
+    bool posix = !strcmp(name, "posix");
+    if (posix && depth) posix_requested = true;
     if (vala_binding_package(name)) return true;
     if (depth >= 256) cf_die(0, "Vala: package dependencies are nested too deeply");
     char path[PATH_MAX];
@@ -139,10 +142,13 @@ static bool resolve_binding(const char *name, unsigned depth) {
     if (!found) return false;
 
     packages = vala_grow(packages, &package_capacity, sizeof(*packages), package_count + 1);
-    packages[package_count++] = (BindingPackage){copy_text(name), copy_text(path), project};
-    cf_pkg_config_allow_missing(g_cf.packages, name);
-    /* A package may describe declarations supplied by libc or by its .deps. */
-    cf_pkg_config_add(g_cf.packages, name);
+    packages[package_count++] = (BindingPackage){copy_text(name), copy_text(path), project || posix};
+    if (!posix) {
+        if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
+        cf_pkg_config_allow_missing(g_cf.packages, name);
+        /* A package may describe declarations supplied by libc or by its .deps. */
+        cf_pkg_config_add(g_cf.packages, name);
+    }
     memcpy(path + strlen(path) - 5, ".deps", 6);
     FILE *deps = open_optional(path);
     if (!deps) return true;
@@ -171,7 +177,15 @@ static bool resolve_binding(const char *name, unsigned depth) {
     return true;
 }
 
-void vala_prepare_bindings(void) {
+static bool load_posix(void) {
+    return (posix_requested || vala_posix_profile()) &&
+        g_cf.target_arch == HOST_ARCH && g_cf.target_os == HOST_OS &&
+        !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+}
+
+void vala_prepare_bindings(bool posix) {
+    posix_requested |= posix;
+    if (load_posix()) resolve_binding("posix", 0);
     size_t count;
     cf_pkg_config_requests(g_cf.packages, &count);
     for (size_t i = 0; i < count; i++) {
@@ -187,7 +201,8 @@ void vala_prepare_bindings(void) {
     }
 }
 
-static void load_binding(VUnit *unit, const char *path, bool project) {
+static void load_binding(VUnit *unit, const BindingPackage *package, bool posix) {
+    const char *path = package->path;
     FILE *file = open_optional(path);
     if (!file) cf_die(0, "Vala: binding '%s' disappeared", path);
     long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
@@ -199,7 +214,7 @@ static void load_binding(VUnit *unit, const char *path, bool project) {
                               sizeof(*unit->sources), unit->source_count + 1);
     VBindingSource *source = &unit->sources[unit->source_count++];
     *source = (VBindingSource){.first = (uint32_t)unit->token_count,
-                              .text = malloc((size_t)length + 1), .project = project};
+                              .text = malloc((size_t)length + 1), .project = package->project, .posix = posix};
     if (!source->text) {
         fclose(file);
         cf_die(0, "Vala: cannot allocate binding '%s'", path);
@@ -214,5 +229,10 @@ static void load_binding(VUnit *unit, const char *path, bool project) {
 void vala_load_bindings(VUnit *unit) {
     for (size_t i = 0; i < unit->source_count; i++) free(unit->sources[i].text);
     unit->source_count = 0;
-    for (size_t i = 0; i < package_count; i++) load_binding(unit, packages[i].path, packages[i].project);
+    bool posix = load_posix();
+    if (posix) resolve_binding("posix", 0);
+    for (size_t i = 0; i < package_count; i++) {
+        bool is_posix = !strcmp(packages[i].name, "posix");
+        if (!is_posix || posix) load_binding(unit, &packages[i], is_posix);
+    }
 }

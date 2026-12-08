@@ -124,6 +124,10 @@ VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
         cf_die(vala_line(p), "Vala: constant '%.*s' is %s", CF_STR_FMT(decl->name),
                decl->private ? "private" : "protected");
     if (decl->native_enum.len) return native_enum_value(p, decl);
+    if (decl->native_header.len) {
+        decl->value.bits = vala_native_constant(p, decl->native_header, decl->c_name);
+        decl->native_header = (CfStr){0};
+    }
     vala_evaluate_constant(p, decl);
     return vala_constant(p, decl->value);
 }

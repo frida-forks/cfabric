@@ -2,20 +2,22 @@
 
 #include <stdlib.h>
 
-enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_ERROR, B_METHOD, B_DELEGATE };
+enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_ERROR,
+                   B_METHOD, B_DELEGATE, B_CONSTANT };
 
 typedef struct {
     uint32_t first, signature, end, parameters;
     int parent;
     CfStr name;
     enum BindingKind kind;
-    bool usable, selected, required, iterator_bases;
+    bool usable, selected, required, iterator_bases, posix, compact;
 } BindingDeclaration;
 
 typedef struct {
     BindingDeclaration *items;
     size_t count, capacity;
     VUnit *unit;
+    bool posix;
 } BindingIndex;
 
 enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4, DEMAND_ITERATOR = 8 };
@@ -89,9 +91,10 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             pos++;
             continue;
         }
-        BindingDeclaration decl = {.first = pos, .parent = parent, .usable = true};
+        BindingDeclaration decl = {.first = pos, .parent = parent, .usable = true, .posix = index->posix};
         while (tokens[pos].kind == '[') {
             if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper"))) decl.usable = false;
+            decl.compact |= vala_word(tokens[pos + 1], CF_STR_LIT("Compact"));
             pos = close_group(tokens, pos, ']');
         }
         bool async = false;
@@ -106,6 +109,9 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         else if (vala_word(tokens[pos], CF_STR_LIT("enum"))) decl.kind = B_ENUM;
         else if (vala_word(tokens[pos], CF_STR_LIT("errordomain"))) decl.kind = B_ERROR;
         else if (vala_word(tokens[pos], CF_STR_LIT("delegate"))) decl.kind = B_DELEGATE;
+        else if (index->posix && parent >= 0 && index->items[parent].kind == B_NAMESPACE &&
+                 vala_word(tokens[pos], CF_STR_LIT("const")))
+            decl.kind = B_CONSTANT;
         if (decl.kind >= B_NAMESPACE && decl.kind <= B_ERROR) {
             decl.name = tokens[++pos].text;
             if (tokens[pos + 1].kind == '<') decl.usable = false;
@@ -164,6 +170,14 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 pos++;
             }
         }
+        if (decl.kind == B_CONSTANT) {
+            uint16_t base = vala_builtin_type(tokens[decl.signature + 1].text, CF_STR_LIT("Posix"));
+            int64_t value;
+            decl.name = tokens[decl.signature + 2].text;
+            decl.usable &= base >= TY_BOOL && base <= TY_U64 &&
+                           tokens[decl.signature + 2].kind == V_ID &&
+                           !vala_posix_constant(decl.name, &value);
+        }
         if (pos == decl.first) cf_die(tokens[pos].line, "Vala: expected a binding declaration");
         if (tokens[pos].kind == ';') pos++;
         if (decl.kind == B_OTHER && arguments && !initializer) decl.kind = B_METHOD;
@@ -171,10 +185,24 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_NAMESPACE) {
             CfStr owner = index->items[parent].name;
             bool glib = cf_str_eq(owner, CF_STR_LIT("GLib"));
-            if (((glib || cf_str_eq(owner, CF_STR_LIT("Posix"))) && cf_str_eq(decl.name, CF_STR_LIT("assert"))) ||
-                (glib && cf_str_eq(decl.name, CF_STR_LIT("assert_not_reached"))))
+            bool posix = cf_str_eq(owner, CF_STR_LIT("Posix"));
+            if ((glib && cf_str_eq(decl.name, CF_STR_LIT("assert_not_reached"))) ||
+                ((glib || posix) && cf_str_eq(decl.name, CF_STR_LIT("assert"))))
                 decl.usable = false;
+            if (index->posix && posix) {
+                char path[CF_IDENT_SIZE];
+                int length = snprintf(path, sizeof(path), "Posix.%.*s", CF_STR_FMT(decl.name));
+                if (length >= 0 && length < (int)sizeof(path) && vala_binding(cf_str(path, length), false))
+                    decl.usable = false;
+                /* The caller can supply realpath's result buffer. Its
+                 * ownership depends on that argument, which the VAPI omits. */
+                if (cf_str_eq(decl.name, CF_STR_LIT("realpath"))) decl.usable = false;
+            }
         }
+        /* The POSIX VAPI also describes primitive types and global print,
+         * which the frontend already provides. */
+        if (index->posix && parent < 0 && decl.kind != B_NAMESPACE) decl.usable = false;
+        if (index->posix && decl.kind == B_CLASS && !decl.compact) decl.usable = false;
         if (async) decl.required = false;
         decl.end = pos;
         if (body && decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE) decl.signature = body;
@@ -205,6 +233,37 @@ static bool supported_owned_parameters(const BindingDeclaration *decl, const VTo
     return true;
 }
 
+static bool supported_posix_type(const VToken *tokens, const Demand *handles) {
+    while (vala_word(*tokens, CF_STR_LIT("unowned")) || vala_word(*tokens, CF_STR_LIT("owned")) ||
+           vala_word(*tokens, CF_STR_LIT("ref")) || vala_word(*tokens, CF_STR_LIT("out")))
+        tokens++;
+    if (vala_word(*tokens, CF_STR_LIT("Posix")) && tokens[1].kind == '.') tokens += 2;
+    return tokens->kind == V_ID &&
+           (vala_builtin_type(tokens->text, CF_STR_LIT("Posix")) != UINT16_MAX ||
+            demanded(handles, tokens->text, DEMAND_TYPE));
+}
+
+static bool supported_posix_method(const BindingDeclaration *decl, const VToken *tokens, const Demand *handles) {
+    if (!decl->parameters) return false;
+    uint32_t type = decl->signature;
+    if (decl->kind == B_DELEGATE) type++;
+    if (!supported_posix_type(tokens + type, handles)) return false;
+    for (uint32_t pos = decl->parameters + 1; tokens[pos].kind != ')';) {
+        while (tokens[pos].kind == '[') pos = close_group(tokens, pos, ']');
+        if (tokens[pos].kind == V_DOTS) return true;
+        if (!supported_posix_type(tokens + pos, handles)) return false;
+        while (tokens[pos].kind != ',' && tokens[pos].kind != ')') {
+            int kind = tokens[pos].kind;
+            if (kind == '(' || kind == '[' || kind == '{')
+                pos = close_group(tokens, pos, kind == '(' ? ')' : kind == '[' ? ']' : '}');
+            else
+                pos++;
+        }
+        if (tokens[pos].kind == ',') pos++;
+    }
+    return true;
+}
+
 static bool iterator_method(CfStr name) {
     return cf_str_eq(name, CF_STR_LIT("next")) || cf_str_eq(name, CF_STR_LIT("get")) ||
            cf_str_eq(name, CF_STR_LIT("next_value"));
@@ -227,22 +286,34 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     for (size_t i = 0; i < unit->source_count; i++) {
         const VBindingSource *source = &unit->sources[i];
         if (!source->project) continue;
+        index.posix = source->posix;
         uint32_t end = source->first;
         while (unit->tokens[end].kind != V_EOF) end++;
         index_scope(&index, source->first, end, -1);
     }
     if (!index.count) return;
     Demand demand = {0};
-    Demand delegates = {0};
+    Demand delegates = {0}, posix_handles = {0};
     for (size_t i = 0; i < index.count; i++)
         if (index.items[i].kind == B_DELEGATE)
             demand_add(&delegates, index.items[i].name, DEMAND_TYPE);
-    for (size_t i = 0; i < index.count; i++)
-        if (index.items[i].kind == B_METHOD && index.items[i].usable)
-            index.items[i].usable = supported_owned_parameters(&index.items[i], unit->tokens, &delegates);
+    for (size_t i = 0; i < index.count; i++) {
+        const BindingDeclaration *decl = &index.items[i];
+        if (decl->posix && decl->usable && decl->kind == B_CLASS)
+            demand_add(&posix_handles, decl->name, DEMAND_TYPE);
+    }
+    for (size_t i = 0; i < index.count; i++) {
+        BindingDeclaration *decl = &index.items[i];
+        if (!decl->usable || (decl->kind != B_METHOD && decl->kind != B_DELEGATE)) continue;
+        if (decl->posix) decl->usable = supported_posix_method(decl, unit->tokens, &posix_handles);
+        if (decl->usable && decl->kind == B_METHOD)
+            decl->usable = supported_owned_parameters(decl, unit->tokens, &delegates);
+    }
+    free(posix_handles.entries);
     free(delegates.entries);
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
+    if (vala_posix_profile()) demand_add(&demand, CF_STR_LIT("Posix"), DEMAND_TYPE);
     bool foreach = false;
     for (uint32_t i = 0; i < source_end; i++) {
         const VToken *token = unit->tokens + i;

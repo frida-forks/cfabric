@@ -26,6 +26,7 @@ static const VBinding bindings[] = {
     {"Posix.chdir", "chdir", T(TY_I32), {T(V_STRING)}, 1, false, false},
     {"Posix.access", "access", T(TY_I32), {T(V_STRING), T(TY_I32)}, 2, false, false},
     {"Posix.open", "open", T(TY_I32), {T(V_STRING), T(TY_I32)}, 2, true, false},
+    {"Posix.openat", "openat", T(TY_I32), {T(TY_I32), T(V_STRING), T(TY_I32)}, 3, true, false},
     {"Posix.read", "read", T(TY_I64), {T(TY_I32), PTR, T(TY_U64)}, 3, false, false},
     {"Posix.write", "write", T(TY_I64), {T(TY_I32), PTR, T(TY_U64)}, 3, false, false},
     {"Posix.strlen", "strlen", T(TY_U64), {T(V_STRING)}, 1, false, false},
@@ -127,4 +128,20 @@ const VBinding *vala_binding(CfStr path, bool posix) {
             cf_str_eq(path, cf_str_cstr(entry->path + 5))) return entry;
     }
     return NULL;
+}
+
+bool vala_posix_constant(CfStr name, int64_t *value) {
+    static const struct { const char *name; int value; } constants[] = {
+        {"STDIN_FILENO", 0}, {"STDOUT_FILENO", 1}, {"STDERR_FILENO", 2},
+        {"EXIT_SUCCESS", 0}, {"EXIT_FAILURE", 1},
+        {"F_OK", 0}, {"X_OK", 1}, {"W_OK", 2}, {"R_OK", 4},
+        {"O_RDONLY", 0}, {"O_WRONLY", 1}, {"O_RDWR", 2},
+    };
+    for (size_t i = 0; i < sizeof(constants) / sizeof(*constants); i++) {
+        if (cf_str_eq(name, cf_str_cstr(constants[i].name))) {
+            *value = constants[i].value;
+            return true;
+        }
+    }
+    return false;
 }

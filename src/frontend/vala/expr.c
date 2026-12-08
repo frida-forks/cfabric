@@ -803,7 +803,8 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         }
 
         if (!strcmp(name, "assert")) return assertion(p, token, vala_posix_profile(), false);
-        if (!strcmp(name, "Posix.assert") && (vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"))))
+        if (!strcmp(name, "Posix.assert") &&
+            (vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix")) || vala_binding_package("posix")))
             return assertion(p, token, true, false);
         if (vala_has_glib() && !strcmp(name, "GLib.assert")) return assertion(p, token, false, false);
         if (vala_has_glib() && (!strcmp(name, "GLib.assert_not_reached") ||
@@ -829,18 +830,20 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             if (cf_str_eq(part, cf_str_cstr(priorities[i].name)))
                 return vala_value(VT(TY_I32), vala_int(p, priorities[i].value));
     }
-    static const struct { const char *name; int value; } constants[] = {
-        {"STDIN_FILENO", 0}, {"STDOUT_FILENO", 1}, {"STDERR_FILENO", 2},
-        {"EXIT_SUCCESS", 0}, {"EXIT_FAILURE", 1},
-        {"F_OK", 0}, {"X_OK", 1}, {"W_OK", 2}, {"R_OK", 4},
-        {"O_RDONLY", 0}, {"O_WRONLY", 1}, {"O_RDWR", 2},
-    };
     CfStr constant = cf_str(name, length);
     if (!strncmp(name, "Posix.", 6)) constant = cf_str(name + 6, length - 6);
     if (constant.ptr != name || vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"))) {
-        for (size_t i = 0; i < sizeof(constants) / sizeof(*constants); i++) {
-            if (cf_str_eq(constant, cf_str_cstr(constants[i].name)))
-                return vala_value(VT(TY_I32), vala_int(p, constants[i].value));
+        int64_t bits;
+        if (vala_posix_constant(constant, &bits))
+            return vala_value(VT(TY_I32), vala_int(p, bits));
+        if (cf_str_eq(constant, CF_STR_LIT("errno")) &&
+            g_cf.target_arch == HOST_ARCH && g_cf.target_os == HOST_OS) {
+            const VBinding binding = {
+                .path = "Posix.errno", .result = VP(TY_I32),
+                .symbol = HOST_OS == CF_OS_DARWIN ? "__error" : "__errno_location",
+            };
+            uint16_t address = vala_call_binding(p, &binding, NULL, 0).wire;
+            return (VExpr){.type = VT(TY_I32), .place = V_MEMORY, .wire = address};
         }
     }
     cf_die(vala_line(p), "Vala: unknown name '%s'", name);
