@@ -2300,6 +2300,67 @@ static VExpr primary(VParser *p) {
     return builtin_name(p, name);
 }
 
+static VExpr invoke_delegate(VParser *p, VExpr value) {
+    value = hold_reference(p, value);
+    const VDelegate *delegate = &p->unit->delegates[value.type.base - V_DELEGATE_BASE];
+    VExpr args[MAX_CALL_ARGS];
+    VTemporary temporary;
+    track_temporary(p, &temporary, &value);
+    uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count);
+    p->temporaries = temporary.parent;
+    return vala_call_delegate(p, value, args, count);
+}
+
+static VExpr null_member(VParser *p, VExpr receiver) {
+    vala_require_runtime(p);
+    receiver = vala_rvalue(p, receiver);
+    if (!vala_is_pointer(receiver.type) || vala_is_struct(p, receiver.type))
+        cf_die(vala_line(p), "Vala: '?.' requires a nullable receiver");
+    uint32_t missing = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, receiver.wire, missing);
+    VTemporary temporary;
+    track_temporary(p, &temporary, &receiver);
+    VExpr borrowed = receiver;
+    borrowed.owned_reference = false;
+    VExpr value = member(p, borrowed, false);
+    if (vala_kind(p) == '(' && vala_is_delegate(value.type)) value = invoke_delegate(p, value);
+    value = vala_rvalue(p, value);
+    p->temporaries = temporary.parent;
+    if (vala_types_equal(value.type, VT(TY_VOID))) {
+        vala_branch(p, OP_LABEL, V_NONE, missing);
+        vala_discard(p, receiver);
+        return value;
+    }
+
+    VType type = vala_nullable_type(p, value.type);
+    bool string = vala_types_equal(type, VT(V_STRING));
+    bool delegate = vala_delegate_has_target(p, type);
+    bool class = vala_is_class(p, type);
+    bool retainable = class && vala_can_retain_class(p, type);
+    if (value.owned_reference || type.boxed_value) type.unowned = false;
+    else if (p->expected.unowned && !receiver.owned_reference) type.unowned = true;
+    else if (retainable || (receiver.owned_reference && (string || type.array || delegate))) type.unowned = false;
+    else if (class && type.unowned && receiver.owned_reference)
+        cf_die(vala_line(p), "Vala: bind the receiver before borrowing this compact result");
+    VExpr result = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
+                    .managed_string = string && !type.unowned, .managed_array = type.array && !type.unowned};
+    for (unsigned i = 0; i < type.array; i++) result.lengths[i] = vala_slot(p, VT(TY_I32));
+    if (delegate) result.length = vala_slot(p, VP(TY_VOID));
+    vala_assign(p, result, value, true);
+
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_JMP, V_NONE, done);
+    vala_branch(p, OP_LABEL, V_NONE, missing);
+    vala_assign(p, result, vala_value(VT(V_NULL), vala_int(p, 0)), true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_discard(p, receiver);
+    result = vala_rvalue(p, result);
+    result.owned_reference = result.managed_string || result.managed_array || vala_owns_class(p, type) ||
+                             vala_owns_value_box(type) || (delegate && !type.unowned);
+    result.persistent_field = value.persistent_field && !result.owned_reference;
+    return result;
+}
+
 static VExpr unary(VParser *p) {
     int op = vala_kind(p);
     const VToken *token = &p->unit->tokens[p->pos];
@@ -2382,17 +2443,10 @@ static VExpr unary(VParser *p) {
     for (;;) {
         if (vala_take(p, '[')) value = indexed(p, value);
         else if (p->pos != p->member_limit && vala_take(p, '.')) value = member(p, value, false);
+        else if (vala_take(p, V_NULL_MEMBER)) value = null_member(p, value);
         else if (vala_take(p, V_ARROW)) value = member(p, value, true);
-        else if (vala_kind(p) == '(' && vala_is_delegate(value.type)) {
-            value = hold_reference(p, value);
-            const VDelegate *delegate = &p->unit->delegates[value.type.base - V_DELEGATE_BASE];
-            VExpr args[MAX_CALL_ARGS];
-            VTemporary temporary;
-            track_temporary(p, &temporary, &value);
-            uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count);
-            p->temporaries = temporary.parent;
-            value = vala_call_delegate(p, value, args, count);
-        } else if (vala_take(p, V_INC)) return update(p, value, false, true);
+        else if (vala_kind(p) == '(' && vala_is_delegate(value.type)) value = invoke_delegate(p, value);
+        else if (vala_take(p, V_INC)) return update(p, value, false, true);
         else if (vala_take(p, V_DEC)) return update(p, value, true, true);
         else return value;
     }

@@ -7,7 +7,7 @@ enum VTokenKind {
     V_EOF = 0, V_ID = 256, V_INT, V_REAL, V_TEXT, V_CHAR,
     V_EQ, V_NE, V_LE, V_GE, V_SHL, V_SHR, V_AND, V_OR, V_COALESCE, V_INC, V_DEC,
     V_ADD_EQ, V_SUB_EQ, V_MUL_EQ, V_DIV_EQ, V_MOD_EQ, V_LAMBDA,
-    V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW,
+    V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW, V_NULL_MEMBER,
     V_TEMPLATE, V_TEMPLATE_VALUE, V_TEMPLATE_BOUNDARY, V_TEMPLATE_END, V_VERBATIM, V_REGEX, V_MEMBERSHIP
 };
 
@@ -538,6 +538,7 @@ bool vala_contract_guard(VParser *p, const Node *nodes, uint16_t wire, const VCo
 VExpr vala_number(VParser *p, VToken token);
 uint16_t vala_builtin_type(CfStr name, CfStr space);
 VType vala_type(VParser *p, bool required);
+VType vala_nullable_type(VParser *p, VType type);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 bool vala_import_visible(const VParser *p, const VImport *import);
 bool vala_is_imported(const VParser *p, CfStr name);

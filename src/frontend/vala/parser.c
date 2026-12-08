@@ -303,7 +303,7 @@ static int find_delegate(VParser *p, CfStr space, CfStr name) {
     return found;
 }
 
-static VType nullable_type(VParser *p, VType type) {
+VType vala_nullable_type(VParser *p, VType type) {
     if (vala_is_numeric(type) || vala_is_enum(type) || vala_is_struct(p, type) ||
         vala_types_equal(type, VT(TY_BOOL)))
         type.boxed_value = true;
@@ -447,7 +447,7 @@ VType vala_type(VParser *p, bool required) {
     unsigned rank = vala_array_rank(p->unit->tokens + p->pos + element_nullable);
     if (rank && element_nullable) {
         p->pos++;
-        type = nullable_type(p, type);
+        type = vala_nullable_type(p, type);
     }
     if (rank) {
         if (type.array) cf_die(vala_line(p), "Vala: nested array types are unsupported");
@@ -464,7 +464,7 @@ VType vala_type(VParser *p, bool required) {
     }
     if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID ||
                                            p->unit->tokens[p->pos + 1].kind == ')')) {
-        type = nullable_type(p, type);
+        type = vala_nullable_type(p, type);
         p->pos++;
     }
     if (unowned && !type.array && !type.boxed_value && base != V_STRING &&

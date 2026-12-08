@@ -118,7 +118,7 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
         {"=>", V_LAMBDA}, {"<<=", V_SHL_EQ}, {">>=", V_SHR_EQ}, {"...", V_DOTS},
         {"==", V_EQ}, {"!=", V_NE}, {"<=", V_LE}, {">=", V_GE},
         {"<<", V_SHL}, {">>", V_SHR}, {"&&", V_AND}, {"||", V_OR},
-        {"??", V_COALESCE},
+        {"??", V_COALESCE}, {"?.", V_NULL_MEMBER},
         {"++", V_INC}, {"--", V_DEC}, {"+=", V_ADD_EQ}, {"-=", V_SUB_EQ},
         {"*=", V_MUL_EQ}, {"/=", V_DIV_EQ}, {"%=", V_MOD_EQ},
         {"&=", V_AND_EQ}, {"|=", V_OR_EQ}, {"^=", V_XOR_EQ}, {"->", V_ARROW},

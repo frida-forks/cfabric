@@ -7057,6 +7057,47 @@ def test_array_copy_method(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_nullable_member_access(directory, hosted):
+    source = fixture(directory, "nullable_member_access.vala", """
+        delegate int Lookup (int n);
+        class Item {
+            public Item? next;
+            public Lookup? lookup;
+            public int count { get; set; }
+            public Item? sibling (int n) { return n == 1 ? next : null; }
+            public void touch (int n) { count += n; }
+        }
+        Item? make_item () {
+            var item = new Item ();
+            item.next = new Item ();
+            item.next.count = 40;
+            item.next.lookup = n => n;
+            return item;
+        }
+        int main () {
+            Item? item = null;
+            int calls = 0;
+            Item? missing = item?.sibling (++calls);
+            item?.touch (++calls);
+            int? absent = item?.count;
+            int? absent_call = item?.lookup (++calls);
+            if (missing != null || absent != null || absent_call != null || calls != 0) return 1;
+            item = make_item ();
+            unowned Item? borrowed = item?.next;
+            if (borrowed == null || borrowed.count != 40) return 2;
+            Item? child = make_item ()?.sibling (++calls);
+            if (child == null || calls != 1) return 2;
+            child?.touch (child?.lookup (++calls) ?? 0);
+            return (child?.sibling (1)?.count ?? 0) + (child?.count ?? 3);
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "nullable_member_access"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_nullable_indices(directory, hosted):
     source = fixture(directory, "nullable_indices.vala", """
         int main () {
@@ -7442,6 +7483,7 @@ def main():
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
         test_nullable_indices(directory, hosted)
+        test_nullable_member_access(directory, hosted)
         test_array_copy_method(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
