@@ -2867,6 +2867,30 @@ def test_async(directory, hosted):
         executable = directory / "implicit_async_receiver"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, implicit_async_receiver))
         expect(run(executable), code=42)
+    implicit_signal_receiver = fixture(directory, "implicit_signal_receiver.vala", """
+        public class Emitter : GLib.Object {
+            public signal void report (int value);
+            public void schedule () {
+                GLib.Idle.add (() => {
+                    report (42);
+                    return GLib.Source.REMOVE;
+                });
+            }
+        }
+        int main () {
+            var source = new Emitter ();
+            int reported = 0;
+            source.report.connect ((value) => { reported = value; });
+            source.schedule ();
+            while (reported == 0) GLib.MainContext.default ().iteration (true);
+            return reported;
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", implicit_signal_receiver), code=42)
+    if hosted:
+        executable = directory / "implicit_signal_receiver"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, implicit_signal_receiver))
+        expect(run(executable), code=42)
     signal_resume = fixture(directory, "signal_resume.vala", """
         public class Emitter : GLib.Object {
             public signal void advance (int code);

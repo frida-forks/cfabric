@@ -3720,6 +3720,8 @@ static bool lambda_uses_receiver(VParser *p, uint32_t body, const VDelegate *del
         if (shadowed) continue;
         const VField *field = vala_field(p, p->record, name);
         if (field && !field->static_member) return true;
+        if ((token[1].kind == '(' || token[1].kind == '[' || token[1].kind == '.') &&
+            vala_find_signal(p, p->record, name).name.len) return true;
         bool async_call = token[1].kind == '.' && i + 3 < p->pos && token[3].kind == '(' &&
             (vala_word(token[2], CF_STR_LIT("begin")) || vala_word(token[2], CF_STR_LIT("end")));
         if (token[1].kind != '(' && !async_call) continue;
