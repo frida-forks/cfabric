@@ -5015,6 +5015,35 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_properties(directory, hosted):
+    source = fixture(directory, "native_properties.vala", """
+        int check () throws GLib.Error {
+            GLib.FileIOStream stream;
+            var file = GLib.File.new_tmp ("cfabric-native-property-XXXXXX", out stream);
+            GLib.FileUtils.unlink (file.get_path ());
+            GLib.OutputStream output = stream.output_stream;
+            if (output == null) return 1;
+            size_t written;
+            output.write_all ("test".data, out written);
+            string name = new GLib.SimpleAction ("label", null).name;
+            if (name != "label") return 4;
+            var socket = new GLib.Socket (GLib.SocketFamily.IPV4, GLib.SocketType.STREAM,
+                                          GLib.SocketProtocol.TCP);
+            socket.blocking = false;
+            return !socket.blocking && written == 4 ? 42 : 2;
+        }
+        int main () {
+            try { return check (); } catch (GLib.Error e) { return 3; }
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_properties"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_byte_array_string_cast(directory, hosted):
     source = fixture(directory, "byte_array_string_cast.vala", """
         uint8[] payload () { return {97, 206, 187, 0, 98}; }
@@ -5491,6 +5520,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_native_properties(directory, hosted)
         test_byte_array_string_cast(directory, hosted)
         test_byte_array_fields(directory, hosted)
         test_data_views(directory, hosted)

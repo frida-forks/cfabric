@@ -3,7 +3,7 @@
 #include <stdlib.h>
 
 enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_ERROR,
-                   B_METHOD, B_DELEGATE, B_CONSTANT, B_STRUCT };
+                   B_METHOD, B_DELEGATE, B_CONSTANT, B_STRUCT, B_PROPERTY };
 
 typedef struct {
     uint32_t first, signature, end, parameters;
@@ -20,7 +20,7 @@ typedef struct {
     bool posix;
 } BindingIndex;
 
-enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4, DEMAND_ITERATOR = 8 };
+enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4, DEMAND_ITERATOR = 8, DEMAND_MEMBER = 16 };
 typedef struct {
     CfStr name;
     uint8_t flags;
@@ -93,7 +93,8 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         }
         BindingDeclaration decl = {.first = pos, .parent = parent, .usable = true, .posix = index->posix};
         while (tokens[pos].kind == '[') {
-            if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper"))) decl.usable = false;
+            if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper")) ||
+                vala_word(tokens[pos + 1], CF_STR_LIT("NoAccessorMethod"))) decl.usable = false;
             decl.compact |= vala_word(tokens[pos + 1], CF_STR_LIT("Compact"));
             pos = close_group(tokens, pos, ']');
         }
@@ -193,6 +194,23 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         if (pos == decl.first) cf_die(tokens[pos].line, "Vala: expected a binding declaration");
         if (tokens[pos].kind == ';') pos++;
         if (decl.kind == B_OTHER && arguments && !initializer) decl.kind = B_METHOD;
+        if (decl.kind == B_OTHER && body && !arguments && !initializer && parent >= 0 &&
+            index->items[parent].parent >= 0 &&
+            (index->items[parent].kind == B_CLASS || index->items[parent].kind == B_INTERFACE) &&
+            tokens[body - 1].kind == V_ID) {
+            decl.kind = B_PROPERTY;
+            decl.name = tokens[body - 1].text;
+            for (uint32_t i = decl.signature; i < body; i++)
+                if (tokens[i].kind == '[' || tokens[i].kind == '<') unsupported = true;
+            for (uint32_t i = body + 1; i < pos - 1; i++) {
+                if (tokens[i].kind == '[') {
+                    i = close_group(tokens, i, ']') - 1;
+                    continue;
+                }
+                if (tokens[i].kind == '{' || vala_word(tokens[i], CF_STR_LIT("default"))) unsupported = true;
+            }
+        }
+        if (decl.kind == B_PROPERTY) decl.usable &= !unsupported && !index->posix;
         if (decl.kind == B_METHOD || decl.kind == B_DELEGATE) decl.usable &= !unsupported && !body;
         if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_NAMESPACE) {
             CfStr owner = index->items[parent].name;
@@ -237,7 +255,7 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
         if (tokens[i].kind == V_ID && demanded(structures, tokens[i].text, DEMAND_TYPE) &&
             !demanded(references, tokens[i].text, DEMAND_TYPE))
             return false;
-        if (!vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
+        if (decl->kind == B_PROPERTY || !vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
         while (type + 2 < decl->end && tokens[type + 1].kind == '.') type += 2;
         uint32_t suffix = type + 1;
@@ -326,7 +344,7 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     }
     for (size_t i = 0; i < index.count; i++) {
         BindingDeclaration *decl = &index.items[i];
-        if (!decl->usable || (decl->kind != B_METHOD && decl->kind != B_DELEGATE)) continue;
+        if (!decl->usable || (decl->kind != B_METHOD && decl->kind != B_DELEGATE && decl->kind != B_PROPERTY)) continue;
         if (decl->posix) decl->usable = supported_posix_method(decl, unit->tokens, &posix_handles);
         if (decl->usable)
             decl->usable = supported_signature(decl, unit->tokens, &references, &structures);
@@ -342,7 +360,9 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     bool foreach = false;
     for (uint32_t i = 0; i < source_end; i++) {
         const VToken *token = unit->tokens + i;
-        if (token->kind == V_ID) demand_add(&demand, token->text, DEMAND_SOURCE | DEMAND_TYPE);
+        if (token->kind == V_ID)
+            demand_add(&demand, token->text, DEMAND_SOURCE | DEMAND_TYPE |
+                       (i && token[-1].kind == '.' ? DEMAND_MEMBER : 0));
         if (i + 2 < source_end && vala_word(*token, CF_STR_LIT("Posix")) &&
             token[1].kind == '.' && token[2].kind == V_ID)
             demand_add(&qualified_posix, token[2].text, DEMAND_SOURCE | DEMAND_TYPE);
@@ -380,7 +400,8 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
                 continue;
             }
             if (decl->kind == B_OTHER) continue;
-            unsigned flags = decl->kind == B_METHOD ? DEMAND_SOURCE : DEMAND_TYPE;
+            unsigned flags = decl->kind == B_METHOD ? DEMAND_SOURCE :
+                             decl->kind == B_PROPERTY ? DEMAND_MEMBER : DEMAND_TYPE;
             bool required = decl->required && decl->kind == B_METHOD && decl->parent >= 0 &&
                 index.items[decl->parent].kind == B_INTERFACE &&
                 demanded(&demand, index.items[decl->parent].name, DEMAND_IMPLEMENT);

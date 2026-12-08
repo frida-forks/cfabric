@@ -1043,6 +1043,64 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
     return id + 1;
 }
 
+static uint16_t native_property_accessor(VParser *p, const VRecord *record, const VField *field,
+                                         VAttributes attr, bool setter, bool owned) {
+    VUnit *u = p->unit;
+    if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    VType result = setter ? VT(TY_VOID) : field->type;
+    if (!setter && !owned && (vala_is_class(p, result) || vala_owns_string(result) || result.boxed_value))
+        result.unowned = true;
+    char symbol[CF_IDENT_SIZE];
+    if (attr.cname.len) {
+        vala_symbol(p, symbol, attr.cname);
+    } else {
+        int n = snprintf(symbol, sizeof(symbol), "%.*s%s_%.*s",
+                         CF_STR_FMT(record->cprefix), setter ? "set" : "get", CF_STR_FMT(field->name));
+        if (n < 0 || (size_t)n >= sizeof(symbol))
+            cf_die(vala_line(p), "Vala: external property accessor name too long");
+    }
+    CType arguments[] = {vala_abi_type(VP(TY_VOID)), vala_abi_type(field->type)};
+    uint8_t count = 1 + setter;
+    uint16_t id = u->function_count++;
+    u->functions[id] = (VFunction){
+        .name = field->name, .record = p->record, .space = p->space, .receiver = true,
+        .core = (uint16_t)vala_extern(p, symbol, vala_abi_type(result), arguments, count, false),
+        .params = (uint32_t)u->param_count, .count = setter, .result = result,
+        .property_accessor = true, .setter = setter, .external = true,
+        .abi_count = count, .abi_order = {0, 1}, .native_owned_string = owned && vala_owns_string(result),
+        .private = field->private, .protected = field->protected,
+    };
+    if (setter) {
+        u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
+        u->params[u->param_count++] = (VParam){.type = field->type, .owned_value = owned};
+    }
+    return id + 1;
+}
+
+static void define_native_property(VParser *p, const VRecord *record, VField *field) {
+    if (field->static_member || field->type.array || vala_is_struct(p, field->type) ||
+        vala_is_delegate(field->type))
+        cf_die(vala_line(p), "Vala: unsupported external property type or storage");
+    field->property = true;
+    field->storage = false;
+    while (!vala_take(p, '}')) {
+        VAttributes attr = vala_attributes(p);
+        modifiers(p);
+        bool owned = vala_take_word(p, CF_STR_LIT("owned"));
+        bool setter = vala_take_word(p, CF_STR_LIT("set"));
+        bool construct = vala_take_word(p, CF_STR_LIT("construct"));
+        if (!setter && !construct && !vala_take_word(p, CF_STR_LIT("get")))
+            cf_die(vala_line(p), "Vala: expected an external property accessor");
+        vala_expect(p, ';', "';' after external property accessor");
+        if (construct && !setter) continue;
+        uint16_t *accessor = setter ? &field->setter : &field->getter;
+        if (*accessor) cf_die(vala_line(p), "Vala: duplicate external property accessor");
+        *accessor = native_property_accessor(p, record, field, attr, setter, owned);
+    }
+    field->readable = field->getter != 0;
+    field->writable = field->setter != 0;
+}
+
 static void define_property(VParser *p, VRecord *record, VField *field, uint16_t mods) {
     if (vala_is_struct(p, field->type) || vala_is_delegate(field->type))
         cf_die(vala_line(p), "Vala: property requires a scalar or class type");
@@ -1253,7 +1311,8 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
     }
     if (implemented_interface || (mods & (MOD_INLINE | MOD_ASYNC))) cf_die(vala_line(p), "Vala: expected a method");
     bool is_static = (mods & MOD_STATIC) != 0;
-    if (record->foreign || (mods & MOD_EXTERN) || vala_types_equal(type, VT(TY_VOID)) ||
+    bool native_property = p->binding_source && record->foreign && vala_kind(p) == '{';
+    if ((record->foreign && !native_property) || (mods & MOD_EXTERN) || vala_types_equal(type, VT(TY_VOID)) ||
         (is_static && !record->is_class))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
     if (record->compact && !record->opaque && !is_static && !(mods & (MOD_PUBLIC | MOD_INTERNAL)))
@@ -1266,7 +1325,8 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                     .storage = true, .static_member = is_static, .class_member = class_member};
     if (vala_take(p, '{')) {
         if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
-        define_property(p, record, &field, mods);
+        if (native_property) define_native_property(p, record, &field);
+        else define_property(p, record, &field, mods);
     } else {
         if ((record->interface && !is_static) || (mods & (MOD_ABSTRACT | MOD_OVERRIDE | MOD_VIRTUAL)))
             cf_die(vala_line(p), "Vala: expected a property declaration");
