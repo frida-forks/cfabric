@@ -60,8 +60,9 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, const doub
             continue;
         }
         bool aggregate = param->type.array || vala_is_delegate(param->type);
+        bool borrowed_compact = vala_is_compact(p, param->type) && !vala_can_retain_class(p, param->type);
         if (param->mode != V_IN || fn->async_outputs || (!async_type(p, param->type) && !aggregate) ||
-            (!fn->external && param->type.unowned &&
+            (!fn->external && param->type.unowned && !borrowed_compact &&
              (vala_is_class(p, param->type) || param->type.base == V_STRING || param->type.boxed_value)))
             cf_die(vala_line(p), "Vala: unsupported async parameter");
     }
@@ -605,6 +606,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     if (count != expected)
         cf_die(vala_line(p), "Vala: wrong number of async arguments to '%.*s'", CF_STR_FMT(fn->name));
     VExpr lowered[MAX_CALL_ARGS], converted[MAX_CALL_ARGS], terminated[MAX_CALL_ARGS];
+    bool keep_argument[MAX_CALL_ARGS] = {0};
     uint16_t callbacks[MAX_CALL_ARGS];
     uint8_t used = 0, callback_count = 0, terminated_count = 0;
     receiver = vala_rvalue(p, receiver);
@@ -616,6 +618,10 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
         VExpr value = args[i];
         if (!transfer) value.owned_reference = false;
         VType type = param->type;
+        bool borrowed_compact = !fn->external && type.unowned && vala_is_compact(p, type);
+        if (borrowed_compact && args[i].owned_reference && !wait)
+            cf_die(vala_line(p), "Vala: bind the borrowed async argument before calling begin");
+        keep_argument[i] = wait && ((fn->external && type.array) || borrowed_compact);
         if (type.boxed_value && !value.type.boxed_value) type.unowned = false;
         value = vala_convert(p, value, type, false);
         if (transfer) {
@@ -694,7 +700,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     vala_call_abi(p, op, target, VT(TY_VOID), lowered, used, used);
     for (uint8_t i = 0; i < inputs; i++) {
         vala_discard(p, converted[i]);
-        if (!(fn->external && wait && args[i].type.array)) vala_discard(p, args[i]);
+        if (!keep_argument[i]) vala_discard(p, args[i]);
     }
     if (fn->receiver) vala_discard(p, receiver);
     if (!wait) return vala_value(VT(TY_VOID), V_NONE);
@@ -702,9 +708,8 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     emit_suspend(p);
     for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
     for (uint8_t i = 0; i < terminated_count; i++) vala_discard(p, terminated[i]);
-    if (fn->external)
-        for (uint8_t i = 0; i < inputs; i++)
-            if (args[i].type.array) vala_discard(p, args[i]);
+    for (uint8_t i = 0; i < inputs; i++)
+        if (keep_argument[i]) vala_discard(p, args[i]);
     VExpr source = fn->receiver ? vala_value(VT(TY_STRUCT_BASE + fn->record), state->source) :
                                  vala_value(VT(TY_VOID), V_NONE);
     source.base_receiver = receiver.base_receiver;

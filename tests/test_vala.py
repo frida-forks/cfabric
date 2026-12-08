@@ -3527,6 +3527,29 @@ def test_async(directory, hosted):
     assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
 
 
+def test_async_borrowed_compact(directory, hosted):
+    source = fixture(directory, "async_borrowed_compact.vala", """
+        async int append (StringBuilder builder) {
+            Idle.add (append.callback);
+            yield;
+            builder.append ("ready");
+            return (int) builder.len;
+        }
+        async int main () {
+            var builder = new StringBuilder ("started");
+            if ((yield append (builder)) != 12 || builder.str != "startedready") return 1;
+            return (yield append (new StringBuilder ())) == 5 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "async_borrowed_compact"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_owned_async_arrays(directory, hosted):
     source = fixture(directory, "owned_async_arrays.vala", """
         async int sum (owned int[] numbers) {
@@ -7056,6 +7079,7 @@ def main():
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
         test_owned_async_arrays(directory, hosted)
+        test_async_borrowed_compact(directory, hosted)
         test_native_async_strv(directory, hosted)
         test_dbus_proxy(directory, hosted)
         test_native_async_progress(directory, hosted)

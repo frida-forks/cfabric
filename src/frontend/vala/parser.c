@@ -853,6 +853,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                                (vala_is_class(p, type) || vala_owns_string(type)) && !type.unowned;
             if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !owned_value)
                 cf_die(vala_line(p), "Vala: unsupported explicit owned parameter");
+            if (fn->async && !external && mode == V_IN && !owned_value &&
+                vala_is_compact(p, type) && !vala_can_retain_class(p, type))
+                type.unowned = true;
             if (external && !delegate_target && !native_delegate_ref &&
                 (param_attr.delegate_target_pos_set || param_attr.destroy_notify_pos_set))
                 cf_die(vala_line(p), "Vala: callback target positions require a stateful delegate");
