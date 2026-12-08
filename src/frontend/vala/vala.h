@@ -558,6 +558,7 @@ void vala_array_initializer_extents(VParser *p, VType type, uint32_t *extents);
 VExpr vala_array_initializer(VParser *p, VType type, const uint16_t *sizes);
 bool vala_lambda_start(const VParser *p);
 VExpr vala_lambda(VParser *p, VType type);
+bool vala_raw_callback(const VParser *p, VType type);
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver);
 VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count);
 uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count, VExpr error);

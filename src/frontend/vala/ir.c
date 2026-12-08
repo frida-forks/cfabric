@@ -329,6 +329,9 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         value.type = type;
         return value;
     }
+    if (explicit_cast && vala_raw_callback(p, type) && vala_is_delegate(from) &&
+        !vala_delegate_has_target(p, from))
+        return vala_value(type, value.wire);
     if (type.boxed_value && !type.stars && !type.array && !from.boxed_value && from.base != V_NULL) {
         if (type.unowned) cf_die(vala_line(p), "Vala: a new value box requires owning storage");
         return box_value(p, vala_convert(p, value, vala_box_contents(type), explicit_cast), type);
@@ -654,8 +657,9 @@ static VExpr variadic_arg(VParser *p, VExpr arg) {
 static VExpr convert_argument(VParser *p, VExpr *argument, VType type) {
     VExpr value = *argument;
     /* A void* parameter borrows the address. The caller still releases the
-     * original argument after the call, including an owned string temporary. */
-    if (vala_types_equal(type, VP(TY_VOID)) && (vala_types_equal(value.type, VT(V_STRING)) || value.type.array))
+     * original argument after the call. */
+    if (vala_types_equal(type, VP(TY_VOID)) &&
+        (vala_types_equal(value.type, VT(V_STRING)) || value.type.array || vala_is_class(p, value.type)))
         value.owned_reference = false;
     if (value.type.boxed_value && !type.boxed_value) value.owned_reference = false;
     if (type.boxed_value && !value.type.boxed_value) {
@@ -782,6 +786,13 @@ static void assign_output(VParser *p, VExpr argument, VExpr output) {
     vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
+bool vala_raw_callback(const VParser *p, VType type) {
+    if (!vala_is_delegate(type)) return false;
+    const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
+    return delegate->no_target && cf_str_eq(delegate->space, CF_STR_LIT("GLib")) &&
+           cf_str_eq(delegate->name, CF_STR_LIT("Callback"));
+}
+
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver) {
     vala_require_runtime(p);
     const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
@@ -790,6 +801,13 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr 
         cf_die(vala_line(p), "Vala: method and delegate have incompatible error declarations");
     if (!vala_can_call(p, function))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
+    if (vala_raw_callback(p, type)) {
+        if (function->receiver || function->entry || function->async || function->error_count ||
+            function->core == V_NONE)
+            cf_die(vala_line(p), "Vala: GLib.Callback requires a static function with a native address");
+        return vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, function->external,
+                                         V_NONE, V_NONE, V_NONE, function->core));
+    }
     if (function->entry || function->variadic || function->async ||
         function->count != delegate->count || !vala_types_equal(function->result, delegate->result))
         cf_die(vala_line(p), "Vala: function does not match the delegate signature");

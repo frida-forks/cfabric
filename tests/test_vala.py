@@ -4615,6 +4615,44 @@ def test_native_signal_weakref(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_signal_connect_object(directory, hosted):
+    source = fixture(directory, "native_signal_connect_object.vala", """
+        class PulseSource : GLib.Object {
+            public signal bool accept (int value);
+        }
+        class Target : GLib.Object {
+            public int seen;
+            public static bool receive (PulseSource source, int value, Target target) {
+                target.seen += value;
+                return target.seen == 42;
+            }
+            public static bool receive_swapped (Target target, int value, PulseSource source) {
+                return receive (source, value, target);
+            }
+        }
+        int main () {
+            var source = new PulseSource ();
+            Target? target = new Target ();
+            ulong handler = Signal.connect_object (source, "accept",
+                (Callback) Target.receive, target, (ConnectFlags) 0);
+            if (handler == 0 || !source.accept (42) || target.seen != 42) return 1;
+            target = null;
+            if (SignalHandler.is_connected (source, handler)) return 2;
+            var swapped = new Target ();
+            GLib.Signal.connect_object (source, "accept", (GLib.Callback) Target.receive_swapped,
+                                       swapped, ConnectFlags.SWAPPED | ConnectFlags.AFTER);
+            return source.accept (42) && swapped.seen == 42 ? 42 : 3;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_connect_object"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_signal_arrays(directory, hosted):
     source = fixture(directory, "native_signal_arrays.vala", """
         class Relay : GLib.Object {
@@ -6862,6 +6900,7 @@ def main():
         test_native_boxed_signal(directory, hosted)
         test_native_signal_weakref(directory, hosted)
         test_native_signal_arrays(directory, hosted)
+        test_native_signal_connect_object(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)

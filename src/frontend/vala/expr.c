@@ -1764,6 +1764,28 @@ static VExpr posix_realpath(VParser *p) {
     return vala_call_binding(p, &resolve, args, 2);
 }
 
+static VExpr signal_connect_object(VParser *p) {
+    VExpr args[MAX_CALL_ARGS];
+    if (arguments(p, args, 0) != 5)
+        cf_die(vala_line(p), "Vala: Signal.connect_object expects five arguments");
+    for (uint8_t i = 0; i < 5; i++)
+        if (args[i].argument_mode != V_IN)
+            cf_die(vala_line(p), "Vala: Signal.connect_object expects value arguments");
+    if (!vala_raw_callback(p, args[2].type) ||
+        (args[3].type.base != V_NULL && !vala_is_gobject(p, args[3].type)))
+        cf_die(vala_line(p), "Vala: Signal.connect_object requires a GLib.Callback and a GObject target");
+    VType pointer = VP(TY_VOID);
+    VType flags = VT(TY_U32);
+    const VBinding binding = {
+        .path = "Signal.connect_object", .symbol = "g_signal_connect_object",
+        .result = VT(cf_long_size() == 4 ? TY_U32 : TY_U64),
+        .params = {pointer, VT(V_STRING), pointer, pointer, flags},
+        .count = 5, .flags = V_BIND_GOBJECT,
+    };
+    args[4] = vala_convert(p, args[4], flags, true);
+    return vala_call_binding(p, &binding, args, 5);
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     VToken token = p->unit->tokens[p->pos - 1];
     char name[CF_IDENT_SIZE];
@@ -1905,6 +1927,9 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             (!strcmp(name, "Posix.realpath") || (!strcmp(name, "realpath") &&
              (vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"))))))
             return posix_realpath(p);
+        if (vala_has_glib() && (!strcmp(name, "GLib.Signal.connect_object") ||
+                                !strcmp(name, "Signal.connect_object")))
+            return signal_connect_object(p);
         const VBinding *binding = vala_binding(cf_str(name, length), vala_is_imported(p, CF_STR_LIT("Posix")));
         if (!binding) cf_die(vala_line(p), "Vala: unknown function '%s'", name);
         VExpr args[MAX_CALL_ARGS];
@@ -2280,9 +2305,12 @@ static VExpr unary(VParser *p) {
         uint32_t start = p->pos++;
         VType cast = vala_type(p, false);
         if (cast.base != UINT16_MAX && vala_take(p, ')')) {
+            VType saved = p->expected;
+            if (vala_raw_callback(p, cast)) p->expected = cast;
             vala_enter(p);
             VExpr value = unary(p);
             p->depth--;
+            p->expected = saved;
             return vala_convert(p, value, cast, true);
         }
         p->pos = start;
