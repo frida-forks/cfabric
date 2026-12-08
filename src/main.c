@@ -54,6 +54,7 @@ static const char *arch_label(int arch) {
     if (arch == ARCH_XTENSA) return "Xtensa/ESP32";
     if (arch == ARCH_Z80)    return "Z80";
     if (arch == ARCH_6502)   return "6502";
+    if (arch == ARCH_M68K)   return "68000";
     if (arch == ARCH_CUDA)  return "CUDA/PTX";
     if (arch == ARCH_HIP)   return "HIP/ROCm";
     if (arch == ARCH_METAL) return "Metal/MSL";
@@ -1278,6 +1279,11 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_BARE_METAL;
             continue;
         }
+        if (strcmp(a, "--arch=68000") == 0 || strcmp(a, "--arch=m68k") == 0) {
+            g_cf.target_arch = ARCH_M68K;
+            g_cf.cli_flags |= CLI_BARE_METAL;
+            continue;
+        }
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
         }
@@ -1473,6 +1479,21 @@ int main(int argc, char **argv) {
                 g_cf.m6502_target = 3u;
                 g_cf.m6502_code_base = 0x0310u;
                 g_cf.m6502_stack_top = 0x7FFFu;
+            }
+        }
+    }
+    if (g_cf.target_arch == ARCH_M68K) {
+        g_cf.m68k_target = 0u;
+        g_cf.m68k_code_base = 0x00001000u;
+        if (out_path) {
+            size_t olen = strlen(out_path);
+            if ((olen >= 4 && strcmp(out_path + olen - 4, ".prg") == 0) ||
+                (olen >= 4 && strcmp(out_path + olen - 4, ".tos") == 0)) {
+                g_cf.m68k_target = 1u;
+                g_cf.m68k_code_base = 0x00000000u; /* relocatable / PC-relative GEMDOS TEXT */
+            } else if (olen >= 4 && strcmp(out_path + olen - 4, ".adf") == 0) {
+                g_cf.m68k_target = 2u;
+                g_cf.m68k_code_base = 0x00020000u; /* Chip RAM load address */
             }
         }
     }
@@ -1794,6 +1815,13 @@ int main(int argc, char **argv) {
                              g_cf.cores[g_cf.main_core_id].jit_offset,
                              init_off, g_cf.init_core_id >= 0,
                              (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+        } else if (g_cf.target_arch == ARCH_M68K) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--arch=68000 requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_68k_write(out_path, g_cf.jit_buf, g_cf.jit_len,
+                            g_cf.cores[g_cf.main_core_id].jit_offset,
+                            init_off, g_cf.init_core_id >= 0,
+                            (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             cf_bm_x64_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,

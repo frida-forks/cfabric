@@ -2643,7 +2643,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 uint32_t arm_lim = (cs == 1) ? 16u : ((!cal_has_call && g_cf_node_heat[i] >= 10u) ? 18u : 14u);
                 uint32_t limit = (g_cf.target_arch == ARCH_RV64) ? 11u :
                                  (g_cf.target_arch == ARCH_ARM64) ? arm_lim :
-                                 (g_cf.target_arch == ARCH_XTENSA) ? 4u :
+                                 (g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K) ? 4u :
                                  (g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502) ? 2u : 7u;
                 if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
             } else if ((g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&

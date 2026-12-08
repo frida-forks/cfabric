@@ -70,6 +70,14 @@ software frame stack for Commodore 64 (`.prg`), Apple II (`.a2`), and Apple I
 `m6502_run` (`make test-6502-emu`), and VICE (`x64sc`).
 See [`docs/6502-targets.md`](docs/6502-targets.md) and `make 6502-mandelbrot`.
 
+**Experimental (68000):** `--arch=68000` (`--arch=m68k`) compiles the 32-bit
+big-endian ILP32 integer C subset to Motorola 68000 machine code using
+position-independent `PC`-relative addressing and `A6` stack frames for Atari ST
+(`.prg` / `.tos`), Commodore Amiga (`.adf` bootable floppy), and raw binaries
+(`.bin`). Validated against `m68k-elf-as` (`make test-68k-enc`), `m68k_run`
+(`make test-68k-emu`), Hatari, and FS-UAE.
+See [`docs/68k-targets.md`](docs/68k-targets.md) and `make 68k-mandelbrot`.
+
 **Code size:** `--density` selects each target's compact encoding. Today that
 means Xtensa 16-bit `.n` forms (including forward short branches), RV64 RVC
 (the full integer subset plus compressed loads/stores and branches), x86-64

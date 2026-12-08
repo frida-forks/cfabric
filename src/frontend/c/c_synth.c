@@ -5358,7 +5358,9 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
      * per-operation overflow checks; keep those loops scalar when enabled. */
     if (s_check_overflow) return false;
     if (g_cf.target_arch == ARCH_RV64) return false; /* RV64IMAFD baseline: scalar/unrolled path */
-    if (g_cf.target_arch == ARCH_XTENSA) return false; /* no SIMD on ESP32/S2/S3 */
+    if (g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_Z80 ||
+        g_cf.target_arch == ARCH_6502 || g_cf.target_arch == ARCH_M68K)
+        return false; /* no 128-bit SIMD on these targets */
     if (g_cf.target_arch == ARCH_WASM) return false; /* scalar MVP; Wasm SIMD is a later phase */
     if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
     if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
