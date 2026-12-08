@@ -130,6 +130,7 @@ typedef struct {
     VType type;
     enum VParamMode mode;
     bool length_first, no_length, default_null, native_delegate_ref, owned_array;
+    bool native_owned_class, native_terminated_array;
     uint32_t initializer;
     uint16_t default_function;
     enum VCallbackScope callback_scope;
@@ -269,6 +270,7 @@ typedef struct {
 
 typedef struct {
     char *text;
+    const char *path;
     uint32_t first;
     bool project, posix;
 } VBindingSource;
@@ -748,7 +750,10 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 #define V_NONE WIRE_NONE
 
 static inline const char *vala_source_path(const VUnit *u, uint32_t source) {
-    return source < u->input_count ? u->paths[source] : NULL;
+    if (source < u->input_count) return u->paths[source];
+    if (source < u->lex_source && u->lex_source - source <= u->source_count)
+        return u->sources[u->source_count - (u->lex_source - source)].path;
+    return NULL;
 }
 static inline VToken vala_peek(const VParser *p) {
     VToken token = p->unit->tokens[p->pos];

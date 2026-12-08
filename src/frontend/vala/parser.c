@@ -705,8 +705,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             bool no_length = external && type.array && ((!result.array && attr.no_length) || param_attr.no_length);
             if (no_length && mode != V_IN)
                 cf_die(vala_line(p), "Vala: ref and out arrays require a native length parameter");
-            if (param_attr.null_terminated && type.array)
-                cf_die(vala_line(p), "Vala: zero-terminated native array parameters are unsupported");
+            bool native_terminated_array = param_attr.null_terminated && type.array;
+            if (native_terminated_array &&
+                (!external || mode != V_IN || fn->async || owned || !vala_is_strv(type)))
+                cf_die(vala_line(p), "Vala: zero-terminated native array parameters require a borrowed string[]");
             bool delegate_target = vala_delegate_has_target(p, type);
             enum VCallbackScope scope = V_CALLBACK_CALL;
             if (external && delegate_target) {
@@ -719,8 +721,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (native_delegate_ref) scope = V_CALLBACK_NOTIFIED;
             if (owned && type.array && (type.unowned || fn->async))
                 cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
-            if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref)
-                cf_die(vala_line(p), "Vala: explicit owned parameters require an array or delegate");
+            bool native_owned_class = external && !fn->async && mode == V_IN && owned &&
+                                      vala_is_class(p, type) && !type.unowned;
+            if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !native_owned_class)
+                cf_die(vala_line(p), "Vala: unsupported explicit owned parameter");
             if (external && !delegate_target && !native_delegate_ref &&
                 (param_attr.delegate_target_pos_set || param_attr.destroy_notify_pos_set))
                 cf_die(vala_line(p), "Vala: callback target positions require a stateful delegate");
@@ -745,7 +749,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 .length_first = length_first, .no_length = no_length,
                 .initializer = initializer, .default_null = default_null,
                 .callback_scope = scope, .native_delegate_ref = native_delegate_ref,
-                .owned_array = owned && type.array,
+                .owned_array = owned && type.array, .native_owned_class = native_owned_class,
+                .native_terminated_array = native_terminated_array,
             };
             fn->count++;
             double position = param_attr.position_set ? param_attr.position : fn->count;
@@ -1601,7 +1606,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     if (foreign && !attr.compact && !p->binding_source)
         cf_die(vala_line(p), "Vala: external classes require [Compact]");
     if (attr.compact && !class_type) cf_die(vala_line(p), "Vala: Compact attribute requires a class");
-    if ((mods & MOD_ABSTRACT) && (!class_type || attr.compact || (foreign && !p->binding_source)))
+    if ((mods & MOD_ABSTRACT) && !p->binding_source && (!class_type || attr.compact || foreign))
         cf_die(vala_line(p), "Vala: only non-compact source classes can be abstract");
     if ((mods & MOD_SEALED) && (!class_type || (mods & MOD_ABSTRACT)))
         cf_die(vala_line(p), "Vala: only concrete classes can be sealed");

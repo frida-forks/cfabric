@@ -213,7 +213,7 @@ static void load_binding(VUnit *unit, const BindingPackage *package, bool posix)
     unit->sources = vala_grow(unit->sources, &unit->source_capacity,
                               sizeof(*unit->sources), unit->source_count + 1);
     VBindingSource *source = &unit->sources[unit->source_count++];
-    *source = (VBindingSource){.first = (uint32_t)unit->token_count,
+    *source = (VBindingSource){.first = (uint32_t)unit->token_count, .path = path,
                               .text = malloc((size_t)length + 1), .project = package->project, .posix = posix};
     if (!source->text) {
         fclose(file);

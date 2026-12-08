@@ -219,7 +219,8 @@ static void demand_types(Demand *demand, const VToken *tokens, uint32_t first, u
         if (tokens[i].kind == V_ID) demand_add(demand, tokens[i].text, DEMAND_TYPE);
 }
 
-static bool supported_owned_parameters(const BindingDeclaration *decl, const VToken *tokens, Demand *delegates) {
+static bool supported_owned_parameters(const BindingDeclaration *decl, const VToken *tokens,
+                                       const Demand *references) {
     for (uint32_t i = decl->signature; i < decl->end; i++) {
         if (!vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
@@ -227,7 +228,7 @@ static bool supported_owned_parameters(const BindingDeclaration *decl, const VTo
         uint32_t suffix = type + 1;
         while (suffix < decl->end && (tokens[suffix].kind == '*' || tokens[suffix].kind == '?')) suffix++;
         bool array = suffix < decl->end && vala_array_rank(tokens + suffix);
-        if (!array && !demanded(delegates, tokens[type].text, DEMAND_TYPE)) return false;
+        if (!array && !demanded(references, tokens[type].text, DEMAND_TYPE)) return false;
         i = type;
     }
     return true;
@@ -293,10 +294,11 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     }
     if (!index.count) return;
     Demand demand = {0};
-    Demand delegates = {0}, posix_handles = {0};
+    Demand references = {0}, posix_handles = {0};
     for (size_t i = 0; i < index.count; i++)
-        if (index.items[i].kind == B_DELEGATE)
-            demand_add(&delegates, index.items[i].name, DEMAND_TYPE);
+        if (index.items[i].kind == B_DELEGATE || index.items[i].kind == B_CLASS ||
+            index.items[i].kind == B_INTERFACE)
+            demand_add(&references, index.items[i].name, DEMAND_TYPE);
     for (size_t i = 0; i < index.count; i++) {
         const BindingDeclaration *decl = &index.items[i];
         if (decl->posix && decl->usable && decl->kind == B_CLASS)
@@ -307,10 +309,10 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         if (!decl->usable || (decl->kind != B_METHOD && decl->kind != B_DELEGATE)) continue;
         if (decl->posix) decl->usable = supported_posix_method(decl, unit->tokens, &posix_handles);
         if (decl->usable && decl->kind == B_METHOD)
-            decl->usable = supported_owned_parameters(decl, unit->tokens, &delegates);
+            decl->usable = supported_owned_parameters(decl, unit->tokens, &references);
     }
     free(posix_handles.entries);
-    free(delegates.entries);
+    free(references.entries);
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
     if (vala_posix_profile()) demand_add(&demand, CF_STR_LIT("Posix"), DEMAND_TYPE);

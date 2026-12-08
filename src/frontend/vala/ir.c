@@ -958,6 +958,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     VExpr lowered[MAX_CALL_ARGS];
     VExpr outputs[MAX_CALL_ARGS] = {0};
     uint16_t callbacks[MAX_CALL_ARGS];
+    VExpr terminated_arrays[MAX_CALL_ARGS];
+    uint8_t terminated_count = 0;
     uint16_t native_references[MAX_CALL_ARGS];
     uint16_t bool_references[MAX_CALL_ARGS];
     bool omitted_out[MAX_CALL_ARGS] = {0};
@@ -990,9 +992,18 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
-        if (param->owned_array) {
+        if (param->owned_array || param->native_owned_class) {
             arg = vala_own(p, arg);
             args[i].owned_reference = false;
+        }
+        if (param->native_terminated_array) {
+            /* Slices and borrowed arrays need not have a terminator. Keep the
+             * source and a terminated copy alive through the native call. */
+            VExpr borrowed = arg;
+            borrowed.owned_reference = false;
+            VExpr terminated = vala_own(p, borrowed);
+            terminated_arrays[terminated_count++] = terminated;
+            arg.wire = terminated.wire;
         }
         if (param->native_delegate_ref) {
             VType delegate = type;
@@ -1086,6 +1097,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint32_t call = g_cf.node_count + used;
     uint16_t wire = vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
     for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
+    for (uint8_t i = 0; i < terminated_count; i++) vala_discard(p, terminated_arrays[i]);
     for (uint8_t i = 0; i < function->count; i++) {
         if (omitted_out[i]) continue;
         const VParam *param = &p->unit->params[function->params + i];
