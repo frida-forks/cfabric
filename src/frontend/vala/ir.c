@@ -585,7 +585,15 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
     target.assignment_local = 0;
     uint8_t flags = vala_flags(target.type);
     if (vala_is_struct(p, target.type)) {
-        copy_record(p, target.type, vala_rvalue(p, target).wire, source.wire, initialize);
+        uint16_t address = vala_rvalue(p, target).wire;
+        if (target.type.unowned) {
+            const VRecord *record = &p->unit->records[target.type.base - TY_STRUCT_BASE];
+            if (source.owned_reference && record->managed_fields)
+                cf_die(vala_line(p), "Vala: bind the owning struct before borrowing it");
+            vala_copy(p, address, source.wire, record->size, record->align);
+        } else {
+            copy_record(p, target.type, address, source.wire, initialize);
+        }
         vala_discard(p, source);
         return;
     }
