@@ -229,7 +229,16 @@ static void check_accessor(VParser *p, uint16_t accessor, bool setter) {
                CF_STR_FMT(function->name), setter ? "setter" : "getter");
 }
 
+VExpr vala_resolve_box(VParser *p, VExpr value) {
+    if (value.box_frame_offset) {
+        value.wire = vala_load_pointer(p, value.wire, value.box_frame_offset);
+        value.box_frame_offset = 0;
+    }
+    return value;
+}
+
 VExpr vala_rvalue(VParser *p, VExpr value) {
+    value = vala_resolve_box(p, value);
     if (value.place != V_VALUE) {
         vala_note_assignment(p, value, V_ASSIGN_READ);
         value.assignment_local = 0;
@@ -549,6 +558,7 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         return;
     }
     source = vala_convert(p, source, target.type, false);
+    target = vala_resolve_box(p, target);
     vala_note_assignment(p, target, V_ASSIGN_WRITE);
     target.assignment_local = 0;
     uint8_t flags = vala_flags(target.type);

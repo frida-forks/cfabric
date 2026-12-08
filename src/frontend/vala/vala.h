@@ -377,6 +377,7 @@ typedef struct {
         uint16_t lengths[V_MAX_ARRAY_RANK]; /* Wires, slots, or addresses by place. */
     };
     int32_t offset;      /* field displacement for a memory place */
+    int32_t box_frame_offset; /* Nonzero when wire addresses the async frame holding the box. */
     uint16_t getter, setter;
     uint16_t assignment_local;
     uint32_t error_code;
@@ -621,6 +622,8 @@ void vala_async_enter(VParser *p, VAsyncState *state);
 void vala_async_leave(VParser *p);
 void vala_async_complete(VParser *p, VExpr value);
 VExpr vala_async_local(VParser *p, VType type);
+VExpr vala_async_box(VParser *p, VType type);
+VExpr vala_resolve_box(VParser *p, VExpr value);
 VExpr vala_async_parameter(VParser *p, VType type);
 VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *args, uint8_t count,
                       VExpr callback, bool wait);

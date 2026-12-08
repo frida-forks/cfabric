@@ -116,6 +116,15 @@ VExpr vala_async_local(VParser *p, VType type) {
     return frame_value(type, p->async->frame, offset);
 }
 
+VExpr vala_async_box(VParser *p, VType type) {
+    VExpr slot = vala_async_local(p, VP(TY_VOID));
+    VExpr box = vala_box(p, type);
+    vala_store_pointer(p, slot.wire, slot.offset, box.wire);
+    box.wire = slot.wire;
+    box.box_frame_offset = slot.offset;
+    return box;
+}
+
 VExpr vala_async_parameter(VParser *p, VType type) {
     return vala_async_local(p, type);
 }

@@ -2051,7 +2051,7 @@ static void release_locals(VParser *p, uint16_t first) {
         VLocal *binding = &p->locals[i - 1];
         if (binding->unlock) vala_mutex_call(p, binding->value.wire, "g_rec_mutex_unlock");
         if (binding->owns_box) {
-            vala_box_release(p, binding->value.wire);
+            vala_box_release(p, vala_resolve_box(p, binding->value).wire);
             continue;
         }
         if (!binding->owns) continue;
@@ -2243,9 +2243,7 @@ static bool declaration(VParser *p) {
         target.managed_array = type.array && !type.unowned &&
                                (memory || !init.stack_array || writes > 1);
         if (p->async) {
-            if (captured_local(p, name, type))
-                cf_die(vala_line(p), "Vala: async locals cannot be captured");
-            target = vala_async_local(p, type);
+            target = captured_local(p, name, type) ? vala_async_box(p, type) : vala_async_local(p, type);
         } else if (captured_local(p, name, type)) {
             target = vala_box(p, type);
         } else if (vala_is_struct(p, type)) {
@@ -2274,7 +2272,7 @@ static bool declaration(VParser *p) {
         bool owns = target.managed_array || vala_owns_storage(p, type);
         if (initialized) vala_assign(p, target, init, true);
         else if (owns && vala_is_struct(p, type)) {
-            vala_copy(p, target.wire, V_NONE, vala_size(p, type), vala_align(p, type));
+            vala_copy(p, vala_rvalue(p, target).wire, V_NONE, vala_size(p, type), vala_align(p, type));
         }
         else if (owns) {
             VExpr zero = vala_value(type, vala_int(p, 0));
@@ -2716,7 +2714,7 @@ static void foreach_item(VParser *p, CfStr name, VType type, VExpr source, uint3
     uint16_t locals = p->local_count;
     VExpr item;
     if (captured_local(p, name, type)) {
-        item = vala_box(p, type);
+        item = p->async ? vala_async_box(p, type) : vala_box(p, type);
     } else if (backs_memory(p, name) && !vala_is_struct(p, type)) {
         item = (VExpr){.type = type, .place = V_MEMORY,
                        .managed_string = vala_owns_string(type),
@@ -3302,14 +3300,25 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
             VType type = param->type;
             if (output) type.stars--;
             VExpr value = vala_async_parameter(p, type);
-            if (captured_local(p, param->name, value.type))
-                cf_die(vala_line(p), "Vala: async parameters cannot be captured");
             if (output) {
                 value.assignment_out = true;
                 value.assignment_local = p->local_count + 1;
             }
             local(p, param->name, value, !output && vala_owns_field(p, value.type));
             if (output) vala_note_assignment(p, value, V_ASSIGN_RESET);
+        }
+        /* The entry and finish thunks use the prefix of the frame for the
+         * declared parameters. Allocate box slots after that prefix. */
+        for (uint8_t i = 0; i < fn->count; i++) {
+            VLocal *binding = &p->locals[i];
+            VExpr source = binding->value;
+            if (!captured_local(p, binding->name, source.type)) continue;
+            if (source.assignment_out) cf_die(vala_line(p), "Vala: cannot capture an out parameter");
+            VExpr target = vala_async_box(p, source.type);
+            source.owned_reference = binding->owns;
+            vala_assign(p, target, source, true);
+            binding->value = target;
+            binding->owns_box = true;
         }
         goto body;
     }
@@ -3656,8 +3665,9 @@ VExpr vala_lambda(VParser *p, VType type) {
             for (uint16_t j = p->local_count; j > 0; j--) {
                 const VLocal *binding = &p->locals[j - 1];
                 if (!cf_str_eq(binding->name, capture.name)) continue;
-                vala_box_retain(p, binding->value.wire);
-                vala_store_pointer(p, context, (int32_t)capture.offset, binding->value.wire);
+                uint16_t box = vala_resolve_box(p, binding->value).wire;
+                vala_box_retain(p, box);
+                vala_store_pointer(p, context, (int32_t)capture.offset, box);
                 break;
             }
         }
@@ -3818,8 +3828,9 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
             const VLocal *local_var = &p->locals[j - 1];
             if (!cf_str_eq(local_var->name, capture.name)) continue;
             if (capture.boxed) {
-                vala_box_retain(p, local_var->value.wire);
-                vala_store_pointer(p, context, (int32_t)capture.offset, local_var->value.wire);
+                uint16_t box = vala_resolve_box(p, local_var->value).wire;
+                vala_box_retain(p, box);
+                vala_store_pointer(p, context, (int32_t)capture.offset, box);
             } else {
                 vala_assign(p, capture_place(capture, context), local_var->value, true);
             }

@@ -12,6 +12,7 @@ static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
     if (!by_reference && (value.type.array || vala_is_class(p, value.type) ||
                           vala_delegate_has_target(p, value.type)))
         cf_die(vala_line(p), "Vala: cannot take the address of a managed reference");
+    value = vala_resolve_box(p, value);
     VExpr storage = value;
     if (value.offset)
         value.wire = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0,
