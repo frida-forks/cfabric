@@ -2719,6 +2719,32 @@ def test_async(directory, hosted):
         executable = directory / "native_async_outputs"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_outputs))
         expect(run(executable), code=42)
+    signal_resume = fixture(directory, "signal_resume.vala", """
+        public class Emitter : GLib.Object {
+            public signal void advance (int code);
+        }
+        async int receive (Emitter source) {
+            GLib.SourceFunc resume = receive.callback;
+            int value = 0;
+            ulong handler = source.advance.connect ((code) => {
+                value = code;
+                resume ();
+            });
+            GLib.Idle.add (() => {
+                source.advance (42);
+                return GLib.Source.REMOVE;
+            });
+            yield;
+            source.disconnect (handler);
+            return value;
+        }
+        async int main () { return yield receive (new Emitter ()); }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", signal_resume), code=42)
+    if hosted:
+        executable = directory / "signal_resume"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, signal_resume))
+        expect(run(executable), code=42)
     captured_arrays = fixture(directory, "captured_arrays.vala", """
         delegate void Update ();
         async void later (Update update) {

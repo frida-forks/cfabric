@@ -3935,7 +3935,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         VCapture capture = {.name = local_var->name, .type = type, .offset = data_size,
                             .constant = local_var->constant, .boxed = value.boxed};
         if (!capture.constant.type.base) {
-            if ((type.array && !capture.boxed) || vala_is_struct(p, type) || vala_is_delegate(type) ||
+            if ((!capture.boxed && (type.array || vala_is_delegate(type))) || vala_is_struct(p, type) ||
                 (vala_is_compact(p, type) && !vala_can_retain_class(p, type)) ||
                 type.stars || type.base == V_STRING ||
                 (value.place == V_MEMORY && !value.read_only && !value.boxed))
