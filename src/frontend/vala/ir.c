@@ -670,6 +670,13 @@ static VExpr variadic_arg(VParser *p, VExpr arg) {
     return vala_convert(p, arg, type, false);
 }
 
+static VExpr copy_terminated_array(VParser *p, VExpr value, bool copy_elements) {
+    value.owned_reference = false;
+    /* Borrowed results can refer to an element, so copy only the table. */
+    if (!copy_elements) value.type = (VType){.base = TY_VOID, .stars = 1, .array = 1};
+    return vala_own(p, value);
+}
+
 static VExpr convert_argument(VParser *p, VExpr *argument, VType type) {
     VExpr value = *argument;
     /* A void* parameter borrows the address. The caller still releases the
@@ -1105,11 +1112,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         VExpr arg = convert_argument(p, &args[i], type);
         if (param->native_terminated_array) {
             /* An arbitrary Vala array or slice need not have a terminator. */
-            VExpr borrowed = arg;
-            borrowed.owned_reference = false;
-            /* Borrowed results can refer to an element, so copy only the table. */
-            if (!param->owned_array) borrowed.type = (VType){.base = TY_VOID, .stars = 1, .array = 1};
-            VExpr terminated = vala_own(p, borrowed);
+            VExpr terminated = copy_terminated_array(p, arg, param->owned_array);
             if (!param->owned_array) terminated_arrays[terminated_count++] = terminated;
             arg.wire = terminated.wire;
         } else if (param->owned_array || param->owned_value) {
@@ -1189,8 +1192,17 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         memcpy(original, lowered, fixed * sizeof(*lowered));
         for (uint8_t i = 0; i < fixed; i++) lowered[i] = original[function->abi_order[i]];
     }
-    for (uint8_t i = function->count; i < count; i++)
-        lowered[used++] = variadic_arg(p, args[i]);
+    bool property_values = function->external && function->core != V_NONE &&
+                           !strcmp(g_cf.externs[function->core].name, "g_object_set");
+    for (uint8_t i = function->count; i < count; i++) {
+        if (property_values && args[i].argument_mode == V_IN && vala_is_strv(args[i].type)) {
+            VExpr terminated = copy_terminated_array(p, args[i], false);
+            terminated_arrays[terminated_count++] = terminated;
+            lowered[used++] = vala_value(VP(TY_VOID), terminated.wire);
+        } else {
+            lowered[used++] = variadic_arg(p, args[i]);
+        }
+    }
     if (function->variadic_sentinel == V_SENTINEL_NULL)
         lowered[used++] = vala_value(VP(TY_VOID), vala_int(p, 0));
     else if (function->variadic_sentinel == V_SENTINEL_INT)

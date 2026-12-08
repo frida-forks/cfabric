@@ -5922,6 +5922,27 @@ def test_array_properties(directory, hosted):
     assert rejected.returncode and "cannot return an owning array as unowned" in rejected.stderr, rejected.stderr
 
 
+def test_variadic_strv_property(directory, hosted):
+    source = fixture(directory, "variadic_strv_property.vala", """
+        class ListObject : Object {
+            public string[] names { get; set; }
+        }
+        int main () {
+            ListObject target = new ListObject ();
+            string[] names = {"selected", "unused"};
+            target.set ("names", names[0:1]);
+            return target.names.length == 1 && target.names[0] == "selected" ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "variadic_strv_property"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_strv_properties(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -7163,6 +7184,7 @@ def main():
         test_array_fields(directory, hosted)
         test_array_properties(directory, hosted)
         test_native_strv_properties(directory, hosted)
+        test_variadic_strv_property(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
