@@ -2499,6 +2499,30 @@ def test_async(directory, hosted):
         executable = directory / "async_aggregates"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, aggregate))
         expect(run(executable), code=42)
+    expressions = fixture(directory, "async_expressions.vala", """
+        private int calls;
+        string prefix () {
+            calls++;
+            return "%d".printf (20);
+        }
+        int combine (string first, int second) { return int.parse (first) + second; }
+        async int deferred (int number) {
+            GLib.Idle.add (deferred.callback);
+            yield;
+            return number;
+        }
+        async int main () {
+            int result = combine (prefix (), yield deferred (20));
+            foreach (int number in new int[] {1, 1})
+                if ((yield deferred (number)) == 1) result++;
+            return calls == 1 ? result : 2;
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", expressions), code=42)
+    if hosted:
+        executable = directory / "async_expressions"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, expressions))
+        expect(run(executable), code=42)
     captures = fixture(directory, "async_captures.vala", """
         delegate int Next ();
         async int calculate (string initial, int value, int addend) {

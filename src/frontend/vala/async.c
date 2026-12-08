@@ -363,6 +363,7 @@ static void emit_source_callback(VParser *p, const VFunction *fn) {
 void vala_async_leave(VParser *p) {
     VAsyncState *state = p->async;
     IPCore *core = p->core;
+    vala_preserve_async_values(p);
     g_cf.nodes[state->dispatch_node].op = OP_JMP;
     for (size_t i = 0; i < state->count; i++)
         g_cf.nodes[state->points[i].suspend].op = OP_RET;
@@ -538,7 +539,7 @@ VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority
 }
 
 void vala_async_pause(VParser *p) {
-    if (!p->async || p->inside_finally || p->no_suspend)
+    if (!p->async || p->inside_finally)
         cf_die(vala_line(p), "Vala: yield is unavailable outside a suspendable async statement");
     set_resume_state(p);
     VType type = VT(TY_U32);

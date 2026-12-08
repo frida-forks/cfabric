@@ -2232,7 +2232,6 @@ static bool declaration(VParser *p) {
         if (!initialized && inferred) cf_die(vala_line(p), "Vala: inferred locals require an initializer");
         VExpr init = {0};
         if (initialized) {
-            p->yield_at = p->pos;
             init = vala_expected_expr(p, declared);
         }
         VType type = inferred ? init.type : declared;
@@ -3178,7 +3177,6 @@ static bool statement_inner(VParser *p) {
     if (vala_take_word(p, CF_STR_LIT("return"))) {
         if (p->inside_finally) cf_die(vala_line(p), "Vala: jump out of finally block is not permitted");
         VType type = p->function->result;
-        p->yield_at = p->pos;
         VExpr value = vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) : vala_expected_expr(p, type);
         vala_expect(p, ';', "';' after return");
         emit_return(p, value);
@@ -3225,10 +3223,7 @@ static bool statement_inner(VParser *p) {
         return true;
     }
     if (vala_take_word(p, CF_STR_LIT("foreach"))) {
-        bool no_suspend = p->no_suspend;
-        p->no_suspend = true;
         foreach_statement(p);
-        p->no_suspend = no_suspend;
         return true;
     }
     if (vala_take_word(p, CF_STR_LIT("switch"))) return switch_statement(p);
@@ -3244,7 +3239,6 @@ static bool statement_inner(VParser *p) {
         vala_branch(p, OP_JMP, V_NONE, stop ? scope->end : scope->next);
         return false;
     }
-    p->yield_at = p->pos;
     bool flows = true;
     if (!declaration(p)) {
         VExpr value = vala_expr(p);
@@ -3271,7 +3265,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     p->error_scope = p->finally_boundary = NULL;
     p->temporaries = NULL;
     p->inside_finally = p->constructor_object = false;
-    p->yielding = p->no_suspend = false;
+    p->yielding = false;
     p->space = fn->space;
     p->record = fn->record;
     p->class_context = fn->class_block || fn->class_method;

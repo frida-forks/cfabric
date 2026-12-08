@@ -451,8 +451,7 @@ typedef struct {
     const VTry *error_scope, *finally_boundary;
     uint16_t error_out;
     VAsyncState *async;
-    uint32_t yield_at;
-    bool yielding, no_suspend;
+    bool yielding;
     const struct VTemporary *temporaries;
     bool inside_finally, constructor_object;
     const VExpr *contract_result;
@@ -620,6 +619,7 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t ab
                        const char *symbol, CfStr finish_name);
 void vala_async_enter(VParser *p, VAsyncState *state);
 void vala_async_leave(VParser *p);
+void vala_preserve_async_values(VParser *p);
 void vala_async_complete(VParser *p, VExpr value);
 VExpr vala_async_local(VParser *p, VType type);
 VExpr vala_async_box(VParser *p, VType type);

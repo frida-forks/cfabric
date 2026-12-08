@@ -1530,8 +1530,7 @@ static VExpr unary(VParser *p) {
     const VToken *token = &p->unit->tokens[p->pos];
     if (vala_at_word(p, CF_STR_LIT("yield"))) {
         if (!p->async) cf_die(token->line, "Vala: yield requires an async function");
-        if (p->pos != p->yield_at || p->inside_finally || p->no_suspend || p->temporaries)
-            cf_die(token->line, "Vala: yield requires a standalone call, local initializer, or return value");
+        if (p->inside_finally) cf_die(token->line, "Vala: yield is unavailable inside finally");
         p->pos++;
         p->yielding = true;
         vala_enter(p);
@@ -1968,7 +1967,6 @@ static VExpr coalesce(VParser *p, VExpr left) {
 
 static VExpr expression(VParser *p, int minimum) {
     vala_enter(p);
-    uint32_t first = p->pos;
     VExpr left = unary(p);
     while (vala_kind(p) <= V_DOTS) {
         int op = vala_at_word(p, CF_STR_LIT("in")) ? V_MEMBERSHIP : vala_kind(p);
@@ -2012,9 +2010,6 @@ static VExpr expression(VParser *p, int minimum) {
             VExpr old = compound && !append ? vala_rvalue(p, left) : left;
             VType saved = p->expected;
             p->expected = left.type;
-            if (p->async && first == p->yield_at && op == '=' && left.place == V_MEMORY &&
-                left.wire == p->async->frame)
-                p->yield_at = p->pos;
             VExpr right = op == '=' && left.type.array && vala_kind(p) == '{' ?
                           vala_array_initializer(p, left.type, NULL) : expression(p, priority);
             p->expected = saved;
