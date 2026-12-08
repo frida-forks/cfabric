@@ -173,6 +173,28 @@ static bool posix_mode_test(VParser *p, const VFunction *function, VExpr *args, 
     return false;
 }
 
+static bool glib_log_macro(VParser *p, const VFunction *function, VExpr *args, uint8_t count, VExpr *result) {
+    if (!function->external || function->receiver || !cf_str_eq(function->space, CF_STR_LIT("GLib")))
+        return false;
+    static const char *const names[] = {"g_critical", "g_warning", "g_message", "g_info", "g_debug"};
+    const char *name = g_cf.externs[function->core].name;
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        if (strcmp(name, names[i])) continue;
+        if (!count || count > MAX_CALL_ARGS - 2)
+            cf_die(vala_line(p), "Vala: a logging call requires a format and optional values");
+        VType text = VT(V_STRING), flags = VT(TY_U32);
+        const VBinding log = {.path = name, .symbol = "g_log", .result = VT(TY_VOID),
+                              .params = {text, flags, text}, .count = 3,
+                              .variadic = true, .flags = V_BIND_GLIB};
+        VExpr values[MAX_CALL_ARGS] = {vala_value(text, vala_int(p, 0)),
+                                      vala_value(flags, vala_int(p, 1 << (i + 3)))};
+        memcpy(values + 2, args, count * sizeof(*values));
+        *result = vala_call_binding(p, &log, values, count + 2);
+        return true;
+    }
+    return false;
+}
+
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     if (function->async) return invoke_async(p, function, receiver, (CfStr){0});
     if (p->yielding) cf_die(vala_line(p), "Vala: yield requires an async call");
@@ -194,8 +216,9 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
                                     .flags = V_BIND_GLIB};
         return vala_call_binding(p, &translate, (VExpr[]){vala_value(VT(V_NULL), vala_int(p, 0)), args[0]}, 2);
     }
-    VExpr mode;
-    if (posix_mode_test(p, function, args, count, &mode)) return mode;
+    VExpr intrinsic;
+    if (posix_mode_test(p, function, args, count, &intrinsic) ||
+        glib_log_macro(p, function, args, count, &intrinsic)) return intrinsic;
     return vala_call_function(p, function, receiver, args, count);
 }
 

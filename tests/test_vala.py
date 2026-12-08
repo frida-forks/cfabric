@@ -2158,6 +2158,27 @@ def test_utf8_byte_copy(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_glib_log_macros(directory, hosted):
+    source = fixture(directory, "glib_log_macros.vala", """
+        int main () {
+            GLib.warning ("parsed: %d", 42);
+            debug ("selected: %s", "account");
+            return 42;
+        }
+    """)
+    env = {**os.environ, "G_MESSAGES_DEBUG": "all"}
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    result = run(*args, source, env=env)
+    assert result.returncode == 42 and "parsed: 42" in result.stderr, result
+    assert "selected: account" in result.stdout + result.stderr, result
+    if hosted:
+        executable = directory / "glib_log_macros"
+        expect(run(*args, "-o", executable, source))
+        result = run(executable, env=env)
+        assert result.returncode == 42 and "parsed: 42" in result.stderr, result
+        assert "selected: account" in result.stdout + result.stderr, result
+
+
 def test_native_namespace_prefixes(directory, hosted):
     source = fixture(directory, "native_namespace_prefixes.vala", """
         int check () throws GLib.Error {
@@ -6112,6 +6133,7 @@ def main():
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
         test_utf8_byte_copy(directory, hosted)
+        test_glib_log_macros(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)
         test_glib_string_hash(directory, hosted)
