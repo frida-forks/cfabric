@@ -3706,15 +3706,15 @@ static bool references_name(VParser *p, uint32_t first, uint32_t end, CfStr name
     return false;
 }
 
-static bool lambda_uses_receiver(VParser *p, uint32_t body, const VDelegate *delegate, uint32_t params) {
+static bool lambda_uses_receiver(VParser *p, uint32_t body, uint32_t end, uint8_t count, uint32_t params) {
     if (p->self == V_NONE) return false;
-    for (uint32_t i = body; i < p->pos; i++) {
+    for (uint32_t i = body; i < end; i++) {
         const VToken *token = &p->unit->tokens[i];
         if (token->kind != V_ID || token[-1].kind == '.') continue;
         CfStr name = token->text;
         if (cf_str_eq(name, CF_STR_LIT("this")) || cf_str_eq(name, CF_STR_LIT("base"))) return true;
         bool shadowed = false;
-        for (uint8_t j = 0; j < delegate->count; j++)
+        for (uint8_t j = 0; j < count; j++)
             shadowed |= cf_str_eq(name, p->unit->params[params + j].name);
         for (uint16_t j = 0; j < p->local_count; j++) shadowed |= cf_str_eq(name, p->locals[j].name);
         if (shadowed) continue;
@@ -3722,7 +3722,7 @@ static bool lambda_uses_receiver(VParser *p, uint32_t body, const VDelegate *del
         if (field && !field->static_member) return true;
         if ((token[1].kind == '(' || token[1].kind == '[' || token[1].kind == '.') &&
             vala_find_signal(p, p->record, name).name.len) return true;
-        bool async_call = token[1].kind == '.' && i + 3 < p->pos && token[3].kind == '(' &&
+        bool async_call = token[1].kind == '.' && i + 3 < end && token[3].kind == '(' &&
             (vala_word(token[2], CF_STR_LIT("begin")) || vala_word(token[2], CF_STR_LIT("end")));
         if (token[1].kind != '(' && !async_call) continue;
         const VFunction *fn = vala_function(p, p->record, (CfStr){0}, name, false);
@@ -3856,7 +3856,7 @@ VExpr vala_lambda(VParser *p, VType type) {
         async_owner = (CfStr){0};
     }
     uint16_t self_box = V_NONE;
-    if (lambda_uses_receiver(p, body, delegate, params)) {
+    if (lambda_uses_receiver(p, body, p->pos, delegate->count, params)) {
         VType self_type = VT(TY_STRUCT_BASE + p->record);
         if (delegate->no_target || !vala_is_class(p, self_type))
             cf_die(vala_line(p), "Vala: capturing the receiver requires a stateful class delegate");
@@ -4045,10 +4045,24 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         u->captures[u->capture_count++] = capture;
     }
 
+    if (lambda_uses_receiver(p, body, end, count, params)) {
+        VType type = vala_record_type(p, p->record);
+        if (!vala_is_class(p, type))
+            cf_die(vala_line(p), "Vala: a signal closure requires a class receiver");
+        bool same_sender = sender.wire == p->self && sender.place == V_VALUE;
+        VCapture capture = {.name = CF_STR_LIT("this"), .type = type, .offset = data_size, .sender = same_sender};
+        if (!same_sender) data_size += 8;
+        u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
+        u->captures[u->capture_count++] = capture;
+    }
     uint16_t context = data_size ? vala_allocate(p, data_size) : vala_int(p, 0);
     for (size_t i = first; i < u->capture_count; i++) {
         VCapture capture = u->captures[i];
         if (capture.sender || capture.constant.type.base) continue;
+        if (cf_str_eq(capture.name, CF_STR_LIT("this"))) {
+            vala_assign(p, capture_place(capture, context), vala_value(capture.type, p->self), true);
+            continue;
+        }
         for (uint16_t j = p->local_count; j > 0; j--) {
             const VLocal *local_var = &p->locals[j - 1];
             if (!cf_str_eq(local_var->name, capture.name)) continue;
@@ -4113,7 +4127,8 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
             value = vala_box_place(capture.type, vala_load_pointer(p, context, (int32_t)capture.offset));
         else
             value.read_only = true;
-        local(p, capture.name, value, false)->constant = capture.constant;
+        if (cf_str_eq(capture.name, CF_STR_LIT("this"))) p->self = vala_rvalue(p, value).wire;
+        else local(p, capture.name, value, false)->constant = capture.constant;
     }
     if (closure.expression_body) {
         VExpr value = vala_expected_expr(p, closure.result);

@@ -5427,6 +5427,41 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_signal_closure_receiver(directory, hosted):
+    source = fixture(directory, "signal_closure_receiver.vala", """
+        public class Channel : GLib.Object {
+            public signal void report (int value);
+            private int offset = 2;
+            public ulong watch (Channel source) {
+                return source.report.connect ((value) => { accept (value); });
+            }
+            public void watch_self () {
+                report.connect ((value) => { accept (value); });
+            }
+            private void accept (int value) { received = value + offset; }
+        }
+        private int received;
+        int main () {
+            Channel? observer = new Channel ();
+            var source = new Channel ();
+            var handle = observer.watch (source);
+            observer = null;
+            source.report (40);
+            source.disconnect (handle);
+            if (received != 42) return 1;
+            source.watch_self ();
+            source.report (41);
+            return received == 43 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "signal_closure_receiver"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_generic_array_sort(directory, hosted):
     source = fixture(directory, "generic_array_sort.vala", """
         public class Ranked : GLib.Object {
@@ -6078,6 +6113,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_signal_closure_receiver(directory, hosted)
         test_generic_array_sort(directory, hosted)
         test_object_constructor_prelude(directory, hosted)
         test_native_weakref(directory, hosted)
