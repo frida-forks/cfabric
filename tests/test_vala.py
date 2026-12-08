@@ -5005,6 +5005,20 @@ def test_native_terminated_arrays(directory, hosted):
         reference = directory / "reference_imported_languages"
         expect(run(valac, "--directory", directory, "-o", reference, languages, cwd=directory))
         expect(run(reference, env=env), code=42)
+        environment = fixture(directory, "owned_environ.vala", """
+            int main () {
+                string[] before = {"one=1", "two=2"};
+                string[] after = Environ.set_variable (before[0:1], "two", "42");
+                if (before[1] != "two=2" || Environ.get_variable (after, "one") != "1") return 1;
+                string[] reduced = Environ.unset_variable ((owned) after, "one");
+                return reduced.length == 1 && Environ.get_variable (reduced, "two") == "42" ? 42 : 2;
+            }
+        """)
+        expect(run(CFABRIC, "--pkg", "glib-2.0", environment), code=42)
+        if hosted:
+            executable = directory / "owned_environ"
+            expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, environment))
+            expect(run(executable), code=42)
     if not hosted:
         return
     bridge = fixture(directory, "terminated_arrays.c", """

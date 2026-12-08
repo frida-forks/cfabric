@@ -1036,18 +1036,18 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
-        if (param->owned_array || param->owned_value) {
-            arg = vala_own(p, arg);
-            args[i].owned_reference = false;
-        }
         if (param->native_terminated_array) {
-            /* Slices and borrowed arrays need not have a terminator. Keep the
-             * source and a terminated copy alive through the native call. */
+            /* An arbitrary Vala array or slice need not have a terminator. */
             VExpr borrowed = arg;
             borrowed.owned_reference = false;
+            /* Borrowed results can refer to an element, so copy only the table. */
+            if (!param->owned_array) borrowed.type = (VType){.base = TY_VOID, .stars = 1, .array = 1};
             VExpr terminated = vala_own(p, borrowed);
-            terminated_arrays[terminated_count++] = terminated;
+            if (!param->owned_array) terminated_arrays[terminated_count++] = terminated;
             arg.wire = terminated.wire;
+        } else if (param->owned_array || param->owned_value) {
+            arg = vala_own(p, arg);
+            args[i].owned_reference = false;
         }
         if (param->native_delegate_ref) {
             VType delegate = type;
@@ -1615,7 +1615,7 @@ static uint16_t array_bytes(VParser *p, VType type, uint16_t length) {
 }
 
 static bool array_has_pointer_terminator(VParser *p, VType element) {
-    return vala_owns_string(element) || vala_is_class(p, element) || vala_owns_value_box(element);
+    return element.stars || vala_owns_string(element) || vala_is_class(p, element) || vala_owns_value_box(element);
 }
 
 VExpr vala_array_item(VParser *p, VExpr array, uint16_t index) {
