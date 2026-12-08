@@ -104,8 +104,7 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         }
         BindingDeclaration decl = {.first = pos, .parent = parent, .usable = true, .posix = index->posix};
         while (tokens[pos].kind == '[') {
-            if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper")) ||
-                vala_word(tokens[pos + 1], CF_STR_LIT("NoAccessorMethod"))) decl.usable = false;
+            if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper"))) decl.usable = false;
             decl.compact |= vala_word(tokens[pos + 1], CF_STR_LIT("Compact"));
             pos = close_group(tokens, pos, ']');
         }

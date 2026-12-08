@@ -1098,6 +1098,38 @@ static void install_signals(VParser *p, uint16_t record, uint16_t klass) {
     }
 }
 
+VExpr vala_native_property(VParser *p, const VFunction *function, VExpr receiver, VExpr *args) {
+    VType type = function->setter ? p->unit->params[function->params].type : function->result;
+    VType abi = property_type(p, type).abi;
+    if (type.stars) abi = VP(TY_VOID);
+    if (vala_types_equal(abi, VT(TY_VOID)))
+        cf_die(vala_line(p), "Vala: unsupported GObject property type for '%.*s'", CF_STR_FMT(function->name));
+    const char *symbol = function->setter ? "g_object_set" : "g_object_get";
+    VType ptr = VP(TY_VOID);
+    const VBinding call = {.path = symbol, .symbol = symbol, .result = VT(TY_VOID),
+                           .params = {ptr, VT(V_STRING)}, .count = 2, .variadic = true, .flags = V_BIND_GOBJECT};
+    VExpr object = pointer(vala_rvalue(p, receiver).wire);
+    VExpr name = property_name(p, function->name);
+    VExpr nil = pointer(vala_int(p, 0));
+    VExpr result = vala_value(VT(TY_VOID), V_NONE);
+    if (function->setter) {
+        VExpr value = vala_convert(p, args[0], type, false);
+        vala_call_binding(p, &call, (VExpr[]){object, name, value, nil}, 4);
+    } else {
+        if (vala_types_equal(abi, VT(TY_BOOL))) abi = VT(TY_I32);
+        uint32_t size = vala_size(p, abi), align = vala_align(p, abi);
+        uint16_t address = vala_stack(p, size, align);
+        vala_copy(p, address, V_NONE, size, align);
+        vala_call_binding(p, &call, (VExpr[]){object, name, pointer(address), nil}, 4);
+        if (vala_is_pointer(type)) abi = type;
+        VExpr output = {.type = abi, .place = V_MEMORY, .wire = address};
+        result = vala_convert(p, output, type, true);
+        result.owned_reference = vala_owns_storage(p, type);
+    }
+    vala_discard(p, receiver);
+    return result;
+}
+
 static VExpr property_default(VParser *p, const VField *field, VType type) {
     if (field->initializer && !vala_is_gobject(p, field->type)) {
         uint32_t pos = p->pos;

@@ -5894,6 +5894,32 @@ def test_native_floating_variants(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_gtk_properties(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_gtk_properties.vala", """
+        int main () {
+            var buffer = new Gtk.EntryBuffer ();
+            buffer.set_text ({65});
+            if (buffer.text != "A") return 1;
+            buffer.text = "sample";
+            if (buffer.get_text () != "sample") return 2;
+            var str = new Gtk.StringObject ("complete");
+            if (str.get_string () != "complete") return 3;
+            var ip = new InetAddress.from_string ("192.0.2.1");
+            uint8* bytes = (uint8*) ip.bytes;
+            return bytes[0] == 192 ? 42 : 4;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4", "--pkg", "gio-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_gtk_properties"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_property_binding(directory, hosted):
     source = fixture(directory, "native_property_binding.vala", """
         class SourceWidget : GLib.Object {
@@ -6580,6 +6606,7 @@ def main():
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
         test_native_property_binding(directory, hosted)
+        test_native_gtk_properties(directory, hosted)
         test_get_native_object_class(directory, hosted)
         test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)

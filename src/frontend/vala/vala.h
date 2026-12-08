@@ -165,7 +165,7 @@ typedef struct {
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool parameter_default;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
-    bool property_accessor, setter, automatic_accessor, class_constructor;
+    bool property_accessor, setter, automatic_accessor, class_constructor, native_generic_property;
     bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed, native_array_terminated;
     bool async, public_api, main_block, native_owned_string, destroys_receiver;
@@ -236,7 +236,7 @@ typedef struct {
     int32_t sentinel_value;
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
-    bool no_type_id, no_notify;
+    bool no_type_id, no_notify, no_accessor_method;
     uint8_t signal_run;
 } VAttributes;
 
@@ -708,6 +708,8 @@ VExpr vala_append_array(VParser *p, VExpr target, VExpr element);
 uint16_t vala_read_parameter(VParser *p, VType type);
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 
+bool vala_native_signature_matches(const char *name, CType result, const CType *types, uint8_t count);
+VExpr vala_native_property(VParser *p, const VFunction *function, VExpr receiver, VExpr *args);
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);

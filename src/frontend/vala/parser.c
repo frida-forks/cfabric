@@ -1096,12 +1096,10 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
 }
 
 static uint16_t native_property_accessor(VParser *p, const VRecord *record, const VField *field,
-                                         VAttributes attr, bool setter, bool owned) {
+                                         VAttributes attr, bool setter, bool owned, bool generic) {
     VUnit *u = p->unit;
     if (u->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
     VType result = setter ? VT(TY_VOID) : field->type;
-    if (!setter && !owned && (vala_is_class(p, result) || vala_owns_string(result) || result.boxed_value))
-        result.unowned = true;
     char symbol[CF_IDENT_SIZE];
     if (attr.cname.len) {
         vala_symbol(p, symbol, attr.cname);
@@ -1113,12 +1111,18 @@ static uint16_t native_property_accessor(VParser *p, const VRecord *record, cons
     }
     CType arguments[] = {vala_abi_type(VP(TY_VOID)), vala_abi_type(field->type)};
     uint8_t count = 1 + setter;
+    /* The conventional method may have an extra ABI argument, such as a text length. */
+    generic |= attr.no_accessor_method || (record->gobject && !attr.cname.len &&
+        !vala_native_signature_matches(symbol, vala_abi_type(result), arguments, count));
+    if (!setter && !owned && !generic &&
+        (vala_is_class(p, result) || vala_owns_string(result) || result.boxed_value))
+        result.unowned = true;
     uint16_t id = u->function_count++;
     u->functions[id] = (VFunction){
         .name = field->name, .record = p->record, .space = p->space, .receiver = true,
-        .core = (uint16_t)vala_extern(p, symbol, vala_abi_type(result), arguments, count, false),
+        .core = generic ? V_NONE : (uint16_t)vala_extern(p, symbol, vala_abi_type(result), arguments, count, false),
         .params = (uint32_t)u->param_count, .count = setter, .result = result,
-        .property_accessor = true, .setter = setter, .external = true,
+        .property_accessor = true, .setter = setter, .external = true, .native_generic_property = generic,
         .abi_count = count, .abi_order = {0, 1}, .native_owned_string = owned && vala_owns_string(result),
         .private = field->private, .protected = field->protected,
     };
@@ -1129,7 +1133,7 @@ static uint16_t native_property_accessor(VParser *p, const VRecord *record, cons
     return id + 1;
 }
 
-static void define_native_property(VParser *p, const VRecord *record, VField *field) {
+static void define_native_property(VParser *p, const VRecord *record, VField *field, bool generic) {
     if (field->static_member || field->type.array || vala_is_struct(p, field->type) ||
         vala_is_delegate(field->type))
         cf_die(vala_line(p), "Vala: unsupported external property type or storage");
@@ -1147,7 +1151,7 @@ static void define_native_property(VParser *p, const VRecord *record, VField *fi
         if (construct && !setter) continue;
         uint16_t *accessor = setter ? &field->setter : &field->getter;
         if (*accessor) cf_die(vala_line(p), "Vala: duplicate external property accessor");
-        *accessor = native_property_accessor(p, record, field, attr, setter, owned);
+        *accessor = native_property_accessor(p, record, field, attr, setter, owned, generic);
     }
     field->readable = field->getter != 0;
     field->writable = field->setter != 0;
@@ -1377,7 +1381,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                     .storage = true, .static_member = is_static, .class_member = class_member};
     if (vala_take(p, '{')) {
         if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
-        if (native_property) define_native_property(p, record, &field);
+        if (native_property) define_native_property(p, record, &field, attr.no_accessor_method);
         else define_property(p, record, &field, mods);
         field.no_notify = attr.no_notify;
     } else {

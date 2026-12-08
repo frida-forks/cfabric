@@ -974,7 +974,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (count < function->count || (!function->variadic && count != function->count))
         cf_die(vala_line(p), "Vala: '%.*s' expects %u arguments, got %u",
                CF_STR_FMT(function->name), function->count, count);
-    if (function->external && function->receiver && !count &&
+    if (function->native_generic_property) return vala_native_property(p, function, receiver, args);
+    if (function->external && function->core != V_NONE && function->receiver && !count &&
         !strcmp(g_cf.externs[function->core].name, "G_OBJECT_GET_CLASS")) {
         uint16_t instance = vala_rvalue(p, receiver).wire;
         VExpr klass = vala_value(function->result, vala_load_pointer(p, instance, 0));
@@ -1267,21 +1268,30 @@ static bool same_native_abi(CType a, CType b) {
            (a.base == TY_I64 && b.base == TY_U64) || (a.base == TY_U64 && b.base == TY_I64);
 }
 
-int vala_extern(VParser *p, const char *name, CType result, const CType *types,
-                uint8_t count, bool variadic) {
+static int native_signature(const char *name, CType result, const CType *types, uint8_t count, bool variadic) {
     for (uint32_t i = 0; i < g_cf.extern_count; i++) {
         const ExternFn *external = &g_cf.externs[i];
         if (strcmp(name, external->name)) continue;
         if (external->num_params != count || external->is_variadic != variadic ||
-            !same_native_abi(external->ret_type, result))
-            cf_die(vala_line(p), "Vala: conflicting ABI for external symbol '%s'", name);
+            !same_native_abi(external->ret_type, result)) return -2;
         for (uint8_t j = 0; j < count; j++) {
             CType type = g_cf.param_types[external->param_offset + j];
-            if (!same_native_abi(type, types[j]))
-                cf_die(vala_line(p), "Vala: conflicting ABI for external symbol '%s'", name);
+            if (!same_native_abi(type, types[j])) return -2;
         }
         return (int)i;
     }
+    return -1;
+}
+
+bool vala_native_signature_matches(const char *name, CType result, const CType *types, uint8_t count) {
+    return native_signature(name, result, types, count, false) != -2;
+}
+
+int vala_extern(VParser *p, const char *name, CType result, const CType *types,
+                uint8_t count, bool variadic) {
+    int existing = native_signature(name, result, types, count, variadic);
+    if (existing >= 0) return existing;
+    if (existing == -2) cf_die(vala_line(p), "Vala: conflicting ABI for external symbol '%s'", name);
     if (g_cf.extern_count == MAX_EXTERNS) cf_die(vala_line(p), "Vala: too many external symbols");
     int id = (int)g_cf.extern_count++;
     ExternFn *external = &g_cf.externs[id];
