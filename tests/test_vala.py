@@ -5025,6 +5025,29 @@ def test_integer_parsing(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_conditional_arrays(directory, hosted):
+    source = fixture(directory, "conditional_arrays.vala", """
+        string[] choose (bool left, string[] source) {
+            return left ? source : new string[] {};
+        }
+        int main () {
+            string[] original = {"first", "second"};
+            string[] copied = choose (true, original);
+            copied[0] = "changed";
+            if (original[0] != "first" || copied.length != 2 || choose (false, original).length != 0)
+                return 1;
+            unowned string[] view = copied.length == 2 ? original : copied;
+            original[0] = "updated";
+            return view[0] == "updated" ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "conditional_arrays"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_constant_arrays(directory, hosted):
     source = fixture(directory, "constant_arrays.vala", """
         class Keywords {
@@ -5262,6 +5285,7 @@ def main():
         test_string_replace(directory, hosted)
         test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
+        test_conditional_arrays(directory, hosted)
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)

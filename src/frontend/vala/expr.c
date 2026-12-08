@@ -2228,12 +2228,17 @@ static VExpr conditional(VParser *p, VExpr condition) {
     if (vala_is_numeric(type) && vala_is_numeric(no.type)) type = common_numeric(type, no.type);
     else if (type.base == V_NULL) type = no.type;
     else if (no.type.boxed_value && vala_types_equal(type, vala_box_contents(no.type))) type = no.type;
-    if (type.array || vala_is_struct(p, type) || vala_types_equal(type, VT(TY_VOID)))
+    if (vala_is_struct(p, type) || vala_types_equal(type, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: conditional result must be scalar or a reference");
     bool string_result = vala_types_equal(type, VT(V_STRING));
     bool owns_string = string_result && (yes.owned_reference || no.owned_reference);
+    if (type.array) {
+        bool stable = !yes.owned_reference && !no.owned_reference && !yes.stack_array && !no.stack_array;
+        type.unowned = stable && (p->expected.unowned || (yes.type.unowned && no.type.unowned));
+    }
     VExpr slot = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
-                  .managed_string = owns_string};
+                  .managed_string = owns_string, .managed_array = type.array && !type.unowned};
+    for (unsigned i = 0; i < type.array; i++) slot.lengths[i] = vala_slot(p, VT(TY_I32));
     bool delegate = vala_delegate_has_target(p, type);
     if (delegate) slot.length = vala_slot(p, VP(TY_VOID));
     vala_assign(p, slot, no, true);
@@ -2242,8 +2247,8 @@ static VExpr conditional(VParser *p, VExpr condition) {
     vala_assign(p, slot, yes, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     VExpr value = vala_rvalue(p, slot);
-    value.owned_reference = owns_string || vala_owns_class(p, type) || vala_owns_value_box(type) ||
-                            (delegate && !type.unowned);
+    value.owned_reference = owns_string || slot.managed_array || vala_owns_class(p, type) ||
+                            vala_owns_value_box(type) || (delegate && !type.unowned);
     value.managed_string = string_result && (yes.managed_string || no.managed_string);
     return value;
 }
