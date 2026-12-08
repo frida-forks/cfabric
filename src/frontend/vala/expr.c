@@ -870,7 +870,8 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             }
             if (fn && fn->async) return invoke_async(p, fn, receiver, part);
         }
-        VFunction *function = prefix.len ? vala_function(p, V_NO_RECORD, scope, part, false) : NULL;
+        VFunction *function = prefix.len ? vala_function(p, V_NO_RECORD, scope, part, false) :
+            vala_posix_profile() ? NULL : vala_function(p, V_NO_RECORD, CF_STR_LIT("GLib"), part, false);
         CfStr global = {0};
         if (!function && prefix.len) {
             int record = vala_find_record(p, vala_parent_namespace(prefix), previous);

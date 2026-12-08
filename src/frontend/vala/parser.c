@@ -27,6 +27,7 @@ bool vala_import_visible(const VParser *p, const VImport *import) {
 }
 
 bool vala_is_imported(const VParser *p, CfStr name) {
+    if (!vala_posix_profile() && cf_str_eq(name, CF_STR_LIT("GLib"))) return true;
     for (size_t i = 0; i < p->unit->import_count; i++) {
         const VImport *import = &p->unit->imports[i];
         if (cf_str_eq(name, import->name) && vala_import_visible(p, import)) return true;
@@ -64,6 +65,14 @@ CfStr vala_qualified_space(const VParser *p, CfStr space) {
         if (relative > depth) {
             depth = relative;
             selected = candidate;
+        }
+    }
+    if (!depth && !vala_posix_profile()) {
+        for (uint16_t i = 0; i < p->unit->namespace_count; i++) {
+            if (!p->unit->namespace_declared[i]) continue;
+            CfStr candidate = cf_str_cstr(p->unit->namespaces[i]);
+            if (cf_str_eq(candidate, space)) return space;
+            if (vala_relative_space(CF_STR_LIT("GLib"), space, candidate)) selected = candidate;
         }
     }
     return selected;
@@ -1558,6 +1567,15 @@ static void define_record_base(VParser *p, uint16_t id) {
         if (parent->sealed && !p->binding_source) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
         if (parent->foreign && !parent->gobject && !p->binding_source)
             cf_die(vala_line(p), "Vala: this imported class cannot be inherited");
+        if (p->binding_source && parent->compact && !record->compact && !record->gobject) {
+            /* Some installed VAPIs mark only the root class compact. */
+            record->compact = true;
+            if (!record->ref_function.len) record->ref_function = parent->ref_function;
+            if (!record->unref_function.len) record->unref_function = parent->unref_function;
+            if (!record->dup_function.len) record->dup_function = parent->dup_function;
+            if (!record->free_function.len) record->free_function = parent->free_function;
+            if (!record->cprefix.len) vala_binding_record(p, record, (VAttributes){0});
+        }
         if (parent->compact != record->compact)
             cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
         if (parent->interface) {
