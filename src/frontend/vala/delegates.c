@@ -72,6 +72,25 @@ uint16_t vala_native_callback(VParser *p, VExpr value, enum VCallbackScope scope
     return scope == V_CALLBACK_CALL ? data.wire : V_NONE;
 }
 
+VExpr vala_native_closure(VParser *p, VExpr delegate) {
+    VUnit *u = p->unit;
+    if (!u->native_closure_cleanup)
+        u->native_closure_cleanup = vala_native_core(p, "native_closure_cleanup", 2) + 1;
+    VExpr args[3];
+    vala_native_callback(p, delegate, V_CALLBACK_NOTIFIED, args);
+    VType type = VP(TY_VOID);
+    VExpr result = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type)};
+    vala_assign(p, result, pointer(vala_int(p, 0)), true);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, args[0].wire, done);
+    args[2] = pointer(vala_core_pointer(p, u->native_closure_cleanup - 1));
+    const VBinding construct = {.path = "GClosure", .symbol = "g_cclosure_new", .result = type,
+                                .params = {type, type, type}, .count = 3, .flags = V_BIND_GOBJECT};
+    vala_assign(p, result, vala_call_binding(p, &construct, args, 3), true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    return vala_rvalue(p, result);
+}
+
 uint16_t vala_native_delegate_reference(VParser *p, VType type, uint16_t destination,
                                        enum VParamMode mode, VExpr *args) {
     uint32_t word = cf_ptr_size();
@@ -366,6 +385,13 @@ void vala_emit_delegates(VParser *p) {
         begin_core(p, u->native_callback_cleanup);
         uint16_t context = vala_read_parameter(p, VP(TY_VOID));
         vala_box_release(p, vala_load_pointer(p, context, V_CONTEXT_PAYLOAD + cf_ptr_size()));
+        end_core(p, empty);
+    }
+    if (u->native_closure_cleanup) {
+        begin_core(p, u->native_closure_cleanup - 1);
+        uint16_t data = vala_read_parameter(p, VP(TY_VOID));
+        (void)vala_read_parameter(p, VP(TY_VOID));
+        vala_box_release(p, data);
         end_core(p, empty);
     }
     if (u->native_import_cleanup != V_NONE) {

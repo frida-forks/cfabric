@@ -242,6 +242,12 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         if (decl.kind == B_PROPERTY) decl.usable &= !unsupported && !index->posix;
         if (decl.kind == B_METHOD || decl.kind == B_DELEGATE) decl.usable &= !unsupported && !body;
         if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_STRUCT &&
+            cf_str_eq(index->items[parent].name, CF_STR_LIT("Value"))) {
+            /* Project accessor methods; initialization and storage use the GValue ABI. */
+            decl.usable &= decl.name.len > 4 &&
+                (!memcmp(decl.name.ptr, "get_", 4) || !memcmp(decl.name.ptr, "set_", 4));
+        }
+        if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_STRUCT &&
             cf_str_eq(index->items[parent].name, CF_STR_LIT("WeakRef")) &&
             cf_str_eq(decl.name, CF_STR_LIT("WeakRef"))) decl.usable = false;
         if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_NAMESPACE) {
@@ -273,7 +279,8 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         index->items[index->count++] = decl;
         if (body && ((decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE) ||
                      (decl.kind == B_STRUCT && decl.usable &&
-                      (posix_stat(&decl) || cf_str_eq(decl.name, CF_STR_LIT("WeakRef"))))))
+                      (posix_stat(&decl) || cf_str_eq(decl.name, CF_STR_LIT("WeakRef")) ||
+                       cf_str_eq(decl.name, CF_STR_LIT("Value"))))))
             index_scope(index, body + 1, close_group(tokens, body, '}') - 1, id);
     }
 }
@@ -291,7 +298,7 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
             bool gvalue_property = i > decl->parameters && i >= decl->signature + 2 &&
                 vala_word(tokens[i], CF_STR_LIT("Value")) && tokens[i - 1].kind == '.' &&
                 vala_word(tokens[i - 2], CF_STR_LIT("GLib")) &&
-                (cf_str_eq(decl->name, CF_STR_LIT("get_property")) ||
+                (decl->kind == B_DELEGATE || cf_str_eq(decl->name, CF_STR_LIT("get_property")) ||
                  cf_str_eq(decl->name, CF_STR_LIT("set_property")));
             bool stat = decl->posix && i > decl->parameters && vala_word(tokens[i], CF_STR_LIT("Stat"));
             if (!gvalue_property && !stat) return false;
@@ -390,6 +397,27 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         if (decl->usable)
             decl->usable = supported_signature(decl, unit->tokens, &references, &structures);
     }
+    /* A declaration cannot use a delegate whose own ABI was filtered out. */
+    Demand usable_delegates = {0}, unsupported_delegates = {0};
+    for (size_t i = 0; i < index.count; i++) {
+        const BindingDeclaration *decl = &index.items[i];
+        if (decl->kind == B_DELEGATE)
+            demand_add(decl->usable ? &usable_delegates : &unsupported_delegates, decl->name, DEMAND_TYPE);
+    }
+    for (size_t i = 0; i < index.count; i++) {
+        BindingDeclaration *decl = &index.items[i];
+        if (!decl->usable || (decl->kind != B_METHOD && decl->kind != B_PROPERTY)) continue;
+        for (uint32_t j = decl->signature; j < decl->end; j++) {
+            const VToken *token = unit->tokens + j;
+            if (token->kind == V_ID && demanded(&unsupported_delegates, token->text, DEMAND_TYPE) &&
+                !demanded(&usable_delegates, token->text, DEMAND_TYPE)) {
+                decl->usable = false;
+                break;
+            }
+        }
+    }
+    free(usable_delegates.entries);
+    free(unsupported_delegates.entries);
     free(posix_handles.entries);
     free(references.entries);
     free(structures.entries);

@@ -815,6 +815,11 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 (!external || mode != V_IN || fn->async || owned || !vala_is_strv(type)))
                 cf_die(vala_line(p), "Vala: zero-terminated native array parameters require a borrowed string[]");
             bool delegate_target = vala_delegate_has_target(p, type);
+            if (param_attr.native_closure) {
+                if (!external || !delegate_target || !owned || mode != V_IN || fn->async)
+                    cf_die(vala_line(p), "Vala: GClosure requires an owned native callback parameter");
+                delegate_target = false;
+            }
             enum VCallbackScope scope = V_CALLBACK_CALL;
             if (external && delegate_target) {
                 if (fn->async)
@@ -853,7 +858,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 .native_length_base = length_base,
                 .callback_scope = scope, .native_delegate_ref = native_delegate_ref,
                 .owned_array = owned && type.array, .owned_value = owned_value,
-                .native_terminated_array = native_terminated_array,
+                .native_terminated_array = native_terminated_array, .native_closure = param_attr.native_closure,
             };
             fn->count++;
             double length = param_attr.length_pos_set ? param_attr.length_pos : position + 0.1;
@@ -1411,8 +1416,11 @@ static void declare_delegate(VParser *p, bool predeclare, VAttributes attr, uint
                 VType type = vala_type(p, true);
                 check_type_access(p, type, mods, delegate->access, p->record, "delegate parameter");
                 CfStr param = vala_name(p);
+                bool native_value = p->binding_source && vala_is_struct(p, type) &&
+                    p->unit->records[type.base - TY_STRUCT_BASE].native_gvalue;
                 if (delegate->count == MAX_CALL_ARGS - !delegate->no_target ||
-                    type.array || (mode == V_IN && vala_is_struct(p, type)) || vala_delegate_has_target(p, type) ||
+                    type.array || (mode == V_IN && vala_is_struct(p, type) && !native_value) ||
+                    vala_delegate_has_target(p, type) ||
                     vala_types_equal(type, VT(TY_VOID)))
                     cf_die(vala_line(p), "Vala: unsupported delegate parameter");
                 if (mode != V_IN) type.stars++;
@@ -1760,7 +1768,6 @@ static void define_record(VParser *p, uint16_t id) {
     p->pos = record->members;
     record->first_field = (uint32_t)p->unit->field_count;
     if (record->enum_kind || record->error_type) declare_enum_members(p, record);
-    else if (record->native_gvalue) skip_block(p);
     else record_members(p, record, false);
     p->record = enclosing;
 }
@@ -1836,7 +1843,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         }
     }
     skip_record_header(p);
-    if (enum_type || error_type || record->native_gvalue) {
+    if (enum_type || error_type) {
         skip_block(p);
     } else {
         p->record = id;
@@ -4230,7 +4237,7 @@ static void prepare_defaults(VParser *p) {
                 VParam prior = u->params[function->params + k];
                 /* The thunk uses the Vala ABI and only borrows its inputs. */
                 prior.no_length = prior.length_first = prior.native_terminated_array = false;
-                prior.native_delegate_ref = prior.owned_array = prior.owned_value = false;
+                prior.native_delegate_ref = prior.owned_array = prior.owned_value = prior.native_closure = false;
                 prior.native_length_base = TY_I32;
                 u->params[u->param_count++] = prior;
                 bool target = vala_delegate_has_target(p, prior.type);

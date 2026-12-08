@@ -134,7 +134,7 @@ typedef struct {
     CfStr name;
     VType type;
     enum VParamMode mode;
-    bool length_first, no_length, default_null, native_delegate_ref, owned_array;
+    bool length_first, no_length, default_null, native_delegate_ref, owned_array, native_closure;
     bool owned_value, native_terminated_array;
     uint32_t initializer;
     uint16_t default_function;
@@ -231,7 +231,7 @@ typedef struct {
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
     bool modifies_receiver, floating_result, destroys_receiver;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
-    bool sentinel_set, format_function;
+    bool sentinel_set, format_function, native_closure;
     enum VSentinel sentinel;
     int32_t sentinel_value;
     bool error_pos_set;
@@ -389,7 +389,7 @@ typedef struct {
     size_t bound_delegate_count, bound_delegate_capacity;
     VSignalMethod *signal_methods;
     size_t signal_method_count, signal_method_capacity;
-    uint16_t native_callback_cleanup, native_import_cleanup;
+    uint16_t native_callback_cleanup, native_import_cleanup, native_closure_cleanup;
     VNativeSignal *native_signals;
     size_t native_signal_count, native_signal_capacity;
     uint16_t async_callback, async_delegate, async_source_destroy;
@@ -572,6 +572,7 @@ uint16_t vala_context_destroy(VParser *p);
 void vala_emit_delegates(VParser *p);
 uint16_t vala_signal_method(VParser *p, VNativeSignal signal, const VSignalReference *reference);
 uint16_t vala_native_callback(VParser *p, VExpr delegate, enum VCallbackScope scope, VExpr *args);
+VExpr vala_native_closure(VParser *p, VExpr delegate);
 uint16_t vala_native_delegate_reference(VParser *p, VType type, uint16_t destination,
                                        enum VParamMode mode, VExpr *args);
 VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage);

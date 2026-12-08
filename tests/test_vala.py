@@ -5780,6 +5780,36 @@ def test_native_floating_variants(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_property_binding(directory, hosted):
+    source = fixture(directory, "native_property_binding.vala", """
+        class SourceWidget : GLib.Object {
+            public bool active { get; set; }
+        }
+        class DestinationWidget : GLib.Object {
+            public int count { get; set; }
+        }
+        int main () {
+            var source = new SourceWidget ();
+            var target = new DestinationWidget ();
+            int notifications = 0;
+            source.bind_property ("active", target, "count", BindingFlags.SYNC_CREATE,
+                (binding, from, ref to) => {
+                    notifications++;
+                    to.set_int (from.get_boolean () ? 42 : 0);
+                    return true;
+                });
+            source.active = true;
+            return notifications == 2 ? target.count : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_property_binding"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_gvalue(directory, hosted):
     source = fixture(directory, "native_gvalue.vala", """
         public class Named : GLib.Object {
@@ -6432,6 +6462,7 @@ def main():
         test_native_weakref(directory, hosted)
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
+        test_native_property_binding(directory, hosted)
         test_get_native_object_class(directory, hosted)
         test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)

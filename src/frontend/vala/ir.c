@@ -1077,7 +1077,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (param->length_first)
             for (unsigned j = 0; j < type.array; j++)
                 lowered[used++] = lengths[j];
-        if (vala_delegate_has_target(p, type)) {
+        if (param->native_closure) {
+            lowered[used++] = vala_native_closure(p, arg);
+        } else if (vala_delegate_has_target(p, type)) {
             if (function->external) {
                 uint16_t release = vala_native_callback(p, arg, param->callback_scope, lowered + used);
                 if (release != V_NONE) callbacks[callback_count++] = release;

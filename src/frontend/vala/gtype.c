@@ -759,6 +759,7 @@ static uint32_t gvalue_data_offset(VParser *p) {
 
 void vala_define_gvalue(VParser *p, VRecord *record) {
     record->native_gvalue = record->managed_fields = record->defined = true;
+    record->cprefix = CF_STR_LIT("g_value_");
     record->size = gvalue_data_offset(p) + 16;
     record->align = vala_align(p, VT(TY_I64));
 }
