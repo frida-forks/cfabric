@@ -2484,6 +2484,11 @@ static bool core_is_inlinable_impl(uint32_t cid, uint32_t caller_id, uint32_t si
         if (!tiny_hot && !small_hot)
             return false;
     }
+    /* x86-64 is register-starved: duplicating a medium leaf into a hot loop at
+     * several call sites costs more in spills and I-cache than the saved call
+     * (3-Body Orbit: 12.3 ms inlined vs 7.6 ms out of line). */
+    if (g_cf.target_arch == ARCH_X64 && site_heat >= 10u && cs > 1 && live > 64)
+        return false;
     if (!has_call) {
         if (live <= INLINE_MAX_LEAF_NODES) return true;
         if (live <= INLINE_MAX_SINGLE_LEAF && cs <= 3) return true;
@@ -5892,8 +5897,10 @@ static void pass_hoist_global_addrs(IPCore *core) {
         }
     }
 
-    if (g_cf.target_arch == ARCH_X64) {
-        /* x86-64: Check which OP_GLOB_ADDR nodes are used EXCLUSIVELY as in0 of MEM_LD/MEM_ST */
+    if (g_cf.target_arch == ARCH_X64 && !(g_cf.cli_flags & CLI_PIC)) {
+        /* x86-64: Check which OP_GLOB_ADDR nodes are used EXCLUSIVELY as in0 of MEM_LD/MEM_ST.
+         * Disabled for PIC: one hoisted base plus constant offsets is invalid once
+         * a global can be interposed (or copied into the executable). */
         for (uint32_t i = start; i < end; i++) {
             const Node *n = &g_cf.nodes[i];
             s_glob_elig[i] = (!(n->flags & FLAG_DEAD) && n->op == OP_GLOB_ADDR) ? 1 : 0;

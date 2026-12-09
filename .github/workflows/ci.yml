@@ -84,6 +84,31 @@ jobs:
           python3 tests/test_redeclarations.py
           python3 tests/test_boundaries.py
 
+  # The same sanitizer coverage on Linux x86-64, where the x86-64 backend is
+  # the one that actually executes natively.  The macOS job runs it under
+  # Rosetta, so a Linux run is the direct check of this ISA's code paths.
+  sanitizer-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang make
+
+      - name: Build with ASan + UBSan
+        run: make CC=clang asan
+
+      - name: Differential suites under sanitizers
+        run: |
+          python3 tests/run_tests.py
+          python3 tests/test_switch_dispatch.py
+          python3 tests/test_bulk_mem.py
+          python3 tests/test_correctness_fixes.py
+          python3 tests/test_redeclarations.py
+          python3 tests/test_boundaries.py
+
   # Optional-target oracles.  These are the suites that need a toolchain a
   # normal build does not: the LLVM assembler for RV64C, and QEMU for the RV64
   # and Xtensa bare-metal images.  The Espressif assembler oracle still skips

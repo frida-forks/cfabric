@@ -1382,6 +1382,8 @@ _pun_src = _load_punity_kernel()
 if _pun_src:
     BENCHMARKS["Punity 2D+DSP (31M px)"] = (1, 1, _pun_src)
 
+X64_SKIP = ()
+
 BENCHMARKS["Core War (80k cycles)"] = (5, 25, """
 #define CORE_SIZE 8000
 #define MAX_PROCS 64
@@ -1478,7 +1480,7 @@ def geomean(vals):
     return math.exp(sum(math.log(v) for v in vals) / len(vals))
 
 
-def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path):
+def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path, skip_names=()):
     has_tcc = tcc_path is not None
     n_runs = 5
     print(f"\n=== Hot-P-Core Batched In-Process Benchmark [{arch_label}] "
@@ -1497,6 +1499,9 @@ def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path):
 
     with tempfile.TemporaryDirectory() as td:
         for name, (w_iters, t_iters, kernel_src) in BENCHMARKS.items():
+            if name in skip_names:
+                print(f"  {name:<23} | SKIP: unsupported by this target")
+                continue
             cfile = os.path.join(td, "b.c")
             with open(cfile, "w") as f:
                 f.write(build_source(w_iters, t_iters, kernel_src))
@@ -1601,9 +1606,12 @@ def main():
         bench_suite("ARM64 Native", [CF_ARM], [], [], find_tcc(False))
         if os.path.exists(CF_X64):
             bench_suite("x86-64 (Rosetta 2)", ["arch", "-x86_64", CF_X64],
-                        ["-arch", "x86_64"], ["arch", "-x86_64"], find_tcc(True))
+                        ["-arch", "x86_64"], ["arch", "-x86_64"], find_tcc(True),
+                        skip_names=X64_SKIP)
     else:
-        bench_suite("x86-64 Native", [CF_ARM], [], [], find_tcc(False))
+        # Strict -std=c99 hides clock_gettime/struct timespec on glibc.
+        bench_suite("x86-64 Native", [CF_ARM], ["-D_GNU_SOURCE"], [], find_tcc(False),
+                    skip_names=X64_SKIP)
 
 
 if __name__ == "__main__":

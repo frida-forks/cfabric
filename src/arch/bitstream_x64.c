@@ -34,7 +34,13 @@ enum X64FixKind {
     XFIX_ABS_DATA,
     XFIX_ABS_STRING,
     XFIX_ABS_EXTERN,
-    XFIX_IMAGE_CODE64
+    XFIX_IMAGE_CODE64,
+    XFIX_PC_DATA,
+    XFIX_PC_STRING,
+    XFIX_GOT_GLOBAL,
+    XFIX_GOT_CORE,
+    XFIX_GOT_EXTERN,
+    XFIX_PLT_CORE
 };
 
 typedef struct {
@@ -46,6 +52,14 @@ typedef struct {
 } X64Fixup;
 
 #define X64_FP_POOL_MAX 2048
+
+/* Per-node use summary for the integer-constant immediate-store decision. */
+enum {
+    X64_USE_OTHER  = 1u, /* used as in0/in1: must be materialized */
+    X64_USE_IMM_ST = 2u, /* used as in2 of a byte/dword MEM_ST */
+    X64_USE_BAD    = 4u  /* used as in2 of anything else */
+};
+
 static uint32_t s_off;
 /* Bytes available from g_cf.jit_buf; see the note in bitstream_arm64.c. */
 static uint32_t s_end = JIT_BUF_SIZE;
@@ -69,6 +83,14 @@ static uint32_t x64_add_fp_pool(uint64_t val) {
 static int32_t  s_extra_flop_off;  /* spilled Flip-Flops (int or FP) */
 static int32_t  s_spill_off;       /* spilled combinational wires */
 static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
+static int32_t  s_va_off;          /* distance from rbp to the variadic save area */
+static uint32_t s_frame_below;     /* total bytes between rbp and rsp (steady state) */
+
+/* Register staging is addressed from rbp so a dynamic alloca (which lowers
+ * rsp) cannot move it.  Outgoing stack arguments stay rsp-relative. */
+static inline int32_t x64_stage_disp(uint32_t off) {
+    return (int32_t)off - (int32_t)s_frame_below;
+}
 static int32_t  s_param_off;       /* incoming int-arg staging (6 slots) */
 static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
 static uint32_t s_stage_base;      /* outgoing stack-arg extent (16-aligned): the staging
@@ -78,6 +100,11 @@ static uint8_t  s_saved_gprs[5];
 static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
 static bool     s_win64;
+static bool     s_dynamic_stack;   /* alloca: rsp is lowered during the body */
+/* Hosted ELF object on Linux x86-64: absolute references are left as
+ * relocations for the object writer instead of being patched to runtime
+ * addresses.  Distinct from s_win64, which targets a fixed-address PE image. */
+
 
 /* Each spill slot is 8 bytes on SysV.  Windows x64 has far fewer allocatable
  * XMM registers, so 128-bit vector values do spill there; reserve 16 bytes per
@@ -422,6 +449,8 @@ static void x_str_xmm16_rbp(int src, int32_t neg_off) {
 static int load_xint(uint16_t w, int scratch) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
+        if (g_cf_remat[w] && n->op == OP_CONST)
+            { x_mov_ri64(scratch, (uint64_t)g_cf.consts[n->imm]); return scratch; }
         x_ldr_rbp(scratch, s_spill_off + (int32_t)n->next * x64_spill_stride());
         return scratch;
     }
@@ -435,7 +464,7 @@ static int load_xint(uint16_t w, int scratch) {
 static bool spill_disp(uint16_t w, int32_t *disp) {
     if (w == WIRE_NONE) return false;
     const Node *m = &g_cf.nodes[w];
-    if (m->reg != REG_SPILLED) return false;
+    if (m->reg != REG_SPILLED || g_cf_remat[w]) return false;
     *disp = -(s_spill_off + (int32_t)m->next * x64_spill_stride());
     return true;
 }
@@ -454,6 +483,7 @@ static int dst_xint(const Node *n, int scratch) {
 }
 
 static void store_xint(const Node *n, int r) {
+    if (g_cf_remat[n - g_cf.nodes]) return;   /* re-materialised at each use */
     if (n->reg == REG_SPILLED) {
         x_str_rbp(r, s_spill_off + (int32_t)n->next * x64_spill_stride());
     }
@@ -540,7 +570,8 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     /* For indirect calls, save target fn ptr into [rsp + 144] before moving arguments */
     if (cn->op == OP_CALL_IND) {
         int fpr = load_xint(cn->in0, X_RAX);
-        rex(true, fpr, 0, X_RSP); eb(0x89); modrm_mem(fpr, X_RSP, -1, 0, (int32_t)s_indirect_off);
+        rex(true, fpr, 0, X_RBP); eb(0x89);
+        modrm_mem(fpr, X_RBP, -1, 0, x64_stage_disp((uint32_t)s_indirect_off));
     }
 
     /* Direct parallel move into the ABI argument registers when every int
@@ -666,13 +697,13 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             if (m->fp) {
                 if (m->via_scratch) {
                     /* park the value about to be destroyed in the stage slot */
-                    eb(0xF2); rex(false, m->dst, 0, X_RSP); eb(0x0F); eb(0x11);
-                    modrm_mem(m->dst, X_RSP, -1, 0, cycle_save_off);
+                    eb(0xF2); rex(false, m->dst, 0, X_RBP); eb(0x0F); eb(0x11);
+                    modrm_mem(m->dst, X_RBP, -1, 0, x64_stage_disp((uint32_t)cycle_save_off));
                 }
                 if (m->src == -2) {
                     /* redirected reader: load the parked value straight in */
-                    eb(0xF2); rex(false, m->dst, 0, X_RSP); eb(0x0F); eb(0x10);
-                    modrm_mem(m->dst, X_RSP, -1, 0, cycle_save_off);
+                    eb(0xF2); rex(false, m->dst, 0, X_RBP); eb(0x0F); eb(0x10);
+                    modrm_mem(m->dst, X_RBP, -1, 0, x64_stage_disp((uint32_t)cycle_save_off));
                 } else {
                     int xm = load_xfp(m->wire, m->dst);
                     x_movsd_rr(m->dst, xm, m->f32);
@@ -700,12 +731,12 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                     stage_va[pos] = variadic && an->next != 0xFFFFu;
                     if (afp) {
                         int xm = load_xfp(an->in0, 0);
-                        eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11);
-                        modrm_mem(xm, X_RSP, -1, 0, stage_slot[pos]);
+                        eb(0xF2); rex(false, xm, 0, X_RBP); eb(0x0F); eb(0x11);
+                        modrm_mem(xm, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[pos]));
                     } else {
                         int r = load_xint(an->in0, X_RAX);
-                        rex(true, r, 0, X_RSP); eb(0x89);
-                        modrm_mem(r, X_RSP, -1, 0, stage_slot[pos]);
+                        rex(true, r, 0, X_RBP); eb(0x89);
+                        modrm_mem(r, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[pos]));
                     }
                     if (pos + 1 > n_slots) n_slots = pos + 1;
                 } else {
@@ -723,17 +754,17 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             }
             for (int i = 0; i < n_slots; i++) {
                 if (stage_fp[i]) {
-                    eb(0xF2); rex(false, i, 0, X_RSP); eb(0x0F); eb(0x10);
-                    modrm_mem(i, X_RSP, -1, 0, stage_slot[i]);
+                    eb(0xF2); rex(false, i, 0, X_RBP); eb(0x0F); eb(0x10);
+                    modrm_mem(i, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[i]));
                     if (stage_va[i]) {
                         /* Win64 variadic doubles must also be present in the
                          * positional GPR slot for va_arg. */
-                        rex(true, X64_WIN_ARG_GPR[i], 0, X_RSP); eb(0x8B);
-                        modrm_mem(X64_WIN_ARG_GPR[i], X_RSP, -1, 0, stage_slot[i]);
+                        rex(true, X64_WIN_ARG_GPR[i], 0, X_RBP); eb(0x8B);
+                        modrm_mem(X64_WIN_ARG_GPR[i], X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[i]));
                     }
                 } else {
-                    rex(true, X64_WIN_ARG_GPR[i], 0, X_RSP); eb(0x8B);
-                    modrm_mem(X64_WIN_ARG_GPR[i], X_RSP, -1, 0, stage_slot[i]);
+                    rex(true, X64_WIN_ARG_GPR[i], 0, X_RBP); eb(0x8B);
+                    modrm_mem(X64_WIN_ARG_GPR[i], X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[i]));
                 }
             }
             n_fp = n_slots;
@@ -750,7 +781,8 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             if (afp) {
                 int xm = load_xfp(an->in0, 0);
                 int32_t soff;
-                if (ridx < 8) {
+                bool soff_rbp = ridx < 8;
+                if (soff_rbp) {
                     soff = (int32_t)(s_stage_base + 48u) + ridx * 8;
                     stage_fp[ridx] = soff;
                     stage_f32[ridx] = af32;
@@ -759,11 +791,14 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                     soff = stack_off;
                     stack_off += 8;
                 }
-                eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11); modrm_mem(xm, X_RSP, -1, 0, soff);
+                int sb = soff_rbp ? X_RBP : X_RSP;
+                int32_t sd = soff_rbp ? x64_stage_disp((uint32_t)soff) : soff;
+                eb(0xF2); rex(false, xm, 0, sb); eb(0x0F); eb(0x11); modrm_mem(xm, sb, -1, 0, sd);
             } else {
                 int r = load_xint(an->in0, X_RAX);
                 int32_t soff;
-                if (ridx < 6) {
+                bool soff_rbp = ridx < 6;
+                if (soff_rbp) {
                     soff = (int32_t)s_stage_base + ridx * 8;
                     stage_int[ridx] = soff;
                     if (ridx + 1 > n_int) n_int = ridx + 1;
@@ -771,17 +806,21 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                     soff = stack_off;
                     stack_off += 8;
                 }
-                rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
+                int sb = soff_rbp ? X_RBP : X_RSP;
+                int32_t sd = soff_rbp ? x64_stage_disp((uint32_t)soff) : soff;
+                rex(true, r, 0, sb); eb(0x89); modrm_mem(r, sb, -1, 0, sd);
             }
         }
         /* Load staged args cleanly into ABI registers */
         for (int i = 0; i < n_int; i++) {
             int dst = X64_ARG_GPR[i];
-            rex(true, dst, 0, X_RSP); eb(0x8B); modrm_mem(dst, X_RSP, -1, 0, stage_int[i]);
+            rex(true, dst, 0, X_RBP); eb(0x8B);
+            modrm_mem(dst, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_int[i]));
         }
         for (int i = 0; i < n_fp; i++) {
             eb(stage_f32[i] ? 0xF3 : 0xF2);
-            rex(false, i, 0, X_RSP); eb(0x0F); eb(0x10); modrm_mem(i, X_RSP, -1, 0, stage_fp[i]);
+            rex(false, i, 0, X_RBP); eb(0x0F); eb(0x10);
+            modrm_mem(i, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_fp[i]));
         }
         }
     }
@@ -791,8 +830,13 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             eb(0xE9); /* jmp rel32 body_offset */
             add_xfix(XFIX_TAIL_REL32, (uint32_t)cn->imm);
         } else {
-            if (!s_cur_x64_frameless && s_sub_rsp > 0) {
-                x64_add_rsp(s_sub_rsp);
+            if (!s_cur_x64_frameless) {
+                if (s_dynamic_stack) {
+                    rex(true, X_RSP, 0, X_RBP); eb(0x8D);
+                    modrm_mem(X_RSP, X_RBP, -1, 0, -(int32_t)(s_n_int_saved * 8));
+                } else if (s_sub_rsp > 0) {
+                    x64_add_rsp(s_sub_rsp);
+                }
             }
             for (int ri = s_n_int_saved - 1; ri >= 0; ri--) {
                 int r = s_saved_gprs[ri];
@@ -820,7 +864,8 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         }
     } else if (cn->op == OP_CALL_IND) {
         if (!s_win64) x_mov_ri64(X_RAX, (uint64_t)n_fp);
-        rex(true, X_R11, 0, X_RSP); eb(0x8B); modrm_mem(X_R11, X_RSP, -1, 0, (int32_t)s_indirect_off);
+        rex(true, X_R11, 0, X_RBP); eb(0x8B);
+        modrm_mem(X_R11, X_RBP, -1, 0, x64_stage_disp((uint32_t)s_indirect_off));
         rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
     } else {
         /* OP_EXTERN_CALL: SysV AMD64 variadic convention requires al = #xmm args */
@@ -845,7 +890,156 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     }
 }
 
+/* --- Atomics -------------------------------------------------------------
+ * PnR never hands rax/rcx/rdx to wires (see the X64 pools), so they are safe
+ * scratch here: rcx holds the object address, rdx the value, rax the
+ * cmpxchg accumulator.  Width comes from the node's MemKind. */
+static void x64_atom_mem(uint8_t mk, int reg, int base, bool lock,
+                         uint8_t op0, int op1) {
+    uint32_t w = cf_mem_width(mk);
+    if (lock) eb(0xF0);
+    if (w == 2) eb(0x66);
+    rex(w == 8, reg, 0, base);
+    eb(op0);
+    if (op1 >= 0) eb((uint8_t)op1);
+    modrm_mem(reg, base, -1, 0, 0);
+}
+
+static void x64_stage(uint16_t w, int target) {
+    int r = load_xint(w, target);
+    if (r != target) x_mov_rr(target, r);
+}
+
+static void x64_patch_rel8(uint32_t at, uint32_t target) {
+    g_cf.jit_buf[at] = (uint8_t)(int8_t)((int32_t)target - (int32_t)(at + 1));
+}
+
+static void x64_mov_rdx_rax(uint8_t mk) {
+    uint32_t w = cf_mem_width(mk);
+    if (w == 2) eb(0x66);
+    rex(w == 8, X_RDX, 0, X_RAX);
+    eb(w == 1 ? 0x8A : 0x8B);       /* mov rdx, rax (reg = destination) */
+    modrm_rr(X_RDX, X_RAX);
+}
+
+/* Canonicalise an atomic result in `reg` the way a typed MEM_LD would:
+ * sign/zero-extend sub-word and 32-bit values so the upper bits are not stale. */
+static void x64_extend_result(uint8_t mk, int reg) {
+    switch (mk) {
+    case MEM_U8:  rex(false, reg, 0, reg); eb(0x0F); eb(0xB6); modrm_rr(reg, reg); break;
+    case MEM_I8:  rex(false, reg, 0, reg); eb(0x0F); eb(0xBE); modrm_rr(reg, reg); break;
+    case MEM_U16: rex(false, reg, 0, reg); eb(0x0F); eb(0xB7); modrm_rr(reg, reg); break;
+    case MEM_I16: rex(false, reg, 0, reg); eb(0x0F); eb(0xBF); modrm_rr(reg, reg); break;
+    case MEM_U32: rex(false, reg, 0, reg); eb(0x89); modrm_rr(reg, reg); break;
+    case MEM_I32: rex(true,  reg, 0, reg); eb(0x63); modrm_rr(reg, reg); break;
+    default: break;   /* 64-bit needs nothing */
+    }
+}
+
+static void x64_alu_rdx_rsp(uint8_t mk, uint8_t op32, uint8_t op8) {
+    uint32_t w = cf_mem_width(mk);
+    if (w == 2) eb(0x66);
+    rex(w == 8, X_RDX, 0, X_RSP);
+    eb(w == 1 ? op8 : op32);
+    modrm_mem(X_RDX, X_RSP, -1, 0, 0);
+}
+
+static void emit_x64_atomic(const Node *n) {
+    uint8_t mk = (uint8_t)n->aux;
+    int order = n->imm & ((1 << ATOMIC_ORDER_BITS) - 1);
+
+    if (n->op == OP_ATOMIC_FENCE) {
+        if (order >= ATOMIC_SEQ_CST || order == ATOMIC_ACQ_REL) { eb(0x0F); eb(0xAE); eb(0xF0); }
+        else if (order == ATOMIC_ACQUIRE || order == ATOMIC_CONSUME) { eb(0x0F); eb(0xAE); eb(0xE8); }
+        else if (order == ATOMIC_RELEASE) { eb(0x0F); eb(0xAE); eb(0xF8); }
+        return;   /* relaxed fence is a compiler barrier only */
+    }
+    if (n->op == OP_ATOMIC_LD) {
+        x64_stage(n->in0, X_RCX);
+        int rd = dst_xint(n, X_RAX);
+        x64_atom_mem(mk, rd, X_RCX, false, 0x8B, -1);
+        x64_extend_result(mk, rd);
+        store_xint(n, rd);
+        return;
+    }
+    if (n->op == OP_ATOMIC_ST) {
+        x64_stage(n->in0, X_RCX);
+        int v = load_xint(n->in1, X_RDX);
+        x64_atom_mem(mk, v, X_RCX, false, 0x89, -1);
+        if (order == ATOMIC_SEQ_CST) { eb(0x0F); eb(0xAE); eb(0xF0); }
+        return;
+    }
+    if (n->op == OP_ATOMIC_ADD) {
+        x64_stage(n->in0, X_RCX);
+        x64_stage(n->in1, X_RDX);
+        x64_atom_mem(mk, X_RDX, X_RCX, true, 0x0F, 0xC1);   /* lock xadd */
+        x64_extend_result(mk, X_RDX);
+        int rd = dst_xint(n, X_RDX);
+        if (rd != X_RDX) x_mov_rr(rd, X_RDX);
+        store_xint(n, rd);
+        return;
+    }
+    if (n->op == OP_ATOMIC_CAS) {
+        x64_stage(n->in0, X_RCX);
+        x64_stage(n->in1, X_RDX);
+        x64_atom_mem(mk, X_RAX, X_RDX, false, 0x8B, -1);     /* mov expected, [rdx] */
+        eb(0x52);                                            /* push rdx (keep ptr) */
+        int d = load_xint(n->in2, X_RDX);
+        x64_atom_mem(mk, d, X_RCX, true, 0x0F, 0xB1);         /* lock cmpxchg */
+        eb(0x5A);                                            /* pop rdx: keeps flags */
+        eb(0x75); uint32_t jf = s_off; eb(0x00);              /* jne fail */
+        eb(0xB8); e32(1);                                    /* mov eax, 1 */
+        eb(0xEB); uint32_t jd = s_off; eb(0x00);              /* jmp done */
+        uint32_t fail = s_off;
+        x64_atom_mem(mk, X_RAX, X_RDX, false, 0x89, -1);      /* *expected = actual */
+        eb(0x31); eb(0xC0);                                   /* xor eax, eax */
+        uint32_t done = s_off;
+        x64_patch_rel8(jf, fail);
+        x64_patch_rel8(jd, done);
+        int rd = dst_xint(n, X_RAX);
+        if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+        store_xint(n, rd);
+        return;
+    }
+
+    /* OP_ATOMIC_RMW */
+    unsigned operation = (unsigned)n->imm >> ATOMIC_ORDER_BITS;
+    x64_stage(n->in0, X_RCX);
+    if (operation == ATOMIC_RMW_EXCHANGE) {
+        x64_stage(n->in1, X_RDX);
+        x64_atom_mem(mk, X_RDX, X_RCX, false, 0x87, -1);      /* xchg [rcx], rdx */
+        x64_extend_result(mk, X_RDX);
+        int rd = dst_xint(n, X_RDX);
+        if (rd != X_RDX) x_mov_rr(rd, X_RDX);
+        store_xint(n, rd);
+        return;
+    }
+    uint8_t op32, op8;
+    if (operation == ATOMIC_RMW_AND)      { op32 = 0x23; op8 = 0x22; }
+    else if (operation == ATOMIC_RMW_OR)  { op32 = 0x0B; op8 = 0x0A; }
+    else if (operation == ATOMIC_RMW_XOR) { op32 = 0x33; op8 = 0x32; }
+    else cf_die(0, "x86-64 backend: unsupported atomic RMW operation %u", operation);
+
+    /* Retry loop.  The value lives on the stack so rcx (base) and rax
+     * (expected) stay live across the cmpxchg. */
+    x64_stage(n->in1, X_RDX);
+    eb(0x52);                                                /* push rdx (value) */
+    x64_atom_mem(mk, X_RAX, X_RCX, false, 0x8B, -1);          /* mov rax, [rcx] */
+    uint32_t loop = s_off;
+    x64_mov_rdx_rax(mk);                                     /* mov rdx, rax */
+    x64_alu_rdx_rsp(mk, op32, op8);                          /* op rdx, [rsp] */
+    x64_atom_mem(mk, X_RDX, X_RCX, true, 0x0F, 0xB1);        /* lock cmpxchg */
+    eb(0x75); uint32_t jn = s_off;
+    eb((uint8_t)(int8_t)((int32_t)loop - (int32_t)(jn + 1)));/* jne loop */
+    eb(0x48); eb(0x83); eb(0xC4); eb(0x08);                  /* add rsp, 8 */
+    x64_extend_result(mk, X_RAX);
+    int rd = dst_xint(n, X_RAX);
+    if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+    store_xint(n, rd);
+}
+
 static void emit_one_core_x64(IPCore *core) {
+    s_dynamic_stack = core->dynamic_stack;
     core->jit_offset = s_off;
 
     /* Collect exact callee-saved GPRs actually assigned by PnR */
@@ -871,6 +1065,13 @@ static void emit_one_core_x64(IPCore *core) {
     cur = (cur + 15) & ~15;
     s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
     cur += (int32_t)core->local_mem_bytes;
+    /* SysV variadic register-save area: 6 GPRs + 8 XMM regs (48 + 128 bytes). */
+    s_va_off = 0;
+    if (core->uses_va_start) {
+        cur = (cur + 15) & ~15;
+        cur += 176;
+        s_va_off = cur;
+    }
     /* Incoming GPRs can overlap PnR destinations, so stage the integer parameters. */
     int n_int_params = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
@@ -921,9 +1122,11 @@ static void emit_one_core_x64(IPCore *core) {
                         ? ((s_indirect_off + 8u + 15u) & ~15u) : 0u;
     uint32_t total_below_rbp = (uint32_t)cur + call_stage;
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
+    s_frame_below = total_below_rbp;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
     bool frameless = (!core->has_calls && !has_any_tail && !has_large_block &&
+                      !core->uses_va_start && !core->dynamic_stack &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8 &&
                       (!s_win64 || core->num_params <= 4));
@@ -941,6 +1144,14 @@ static void emit_one_core_x64(IPCore *core) {
     }
     if (!frameless && s_sub_rsp > 0) {
         x64_sub_rsp(s_sub_rsp);
+    }
+    /* Save incoming argument registers for va_start before any parameter is
+     * moved into its PnR destination. */
+    if (core->uses_va_start && !s_win64) {
+        for (int k = 0; k < 6; k++)
+            x_str_rbp(X64_ARG_GPR[k], s_va_off - 8 * k);
+        for (int k = 0; k < 8; k++)
+            x_str_xmm16_rbp(k, s_va_off - (48 + 16 * k));
     }
 
     /* Tail-call re-entry lands right here (before parameter moves!) */
@@ -1102,6 +1313,30 @@ static void emit_one_core_x64(IPCore *core) {
     uint32_t pending_args[MAX_CALL_ARGS];
     uint32_t n_pending_args = 0;
 
+    /* One use-summary pass over the core, so the integer-constant case below
+     * does not rescan the remaining nodes per constant (quadratic on cores
+     * made of long CONST + MEM_ST runs, e.g. string-literal writes). */
+    uint32_t core_nodes = core->end_node - core->start_node;
+    uint8_t use_flags[core_nodes ? core_nodes : 1];
+    memset(use_flags, 0, core_nodes);
+    for (uint32_t u = core->start_node; u < core->end_node; u++) {
+        const Node *un = &g_cf.nodes[u];
+        if (un->flags & FLAG_DEAD) continue;
+        if (un->in0 >= core->start_node && un->in0 < core->end_node)
+            use_flags[un->in0 - core->start_node] |= X64_USE_OTHER;
+        if (un->in1 >= core->start_node && un->in1 < core->end_node)
+            use_flags[un->in1 - core->start_node] |= X64_USE_OTHER;
+        if (un->in2 >= core->start_node && un->in2 < core->end_node) {
+            uint8_t *uf = &use_flags[un->in2 - core->start_node];
+            uint8_t mk = MEM_AUX_KIND(un->aux);
+            if (un->op == OP_MEM_ST &&
+                (mk == MEM_I8 || mk == MEM_U8 || mk == MEM_I32 || mk == MEM_U32))
+                *uf |= X64_USE_IMM_ST;
+            else
+                *uf |= X64_USE_BAD;
+        }
+    }
+
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
@@ -1145,23 +1380,9 @@ static void emit_one_core_x64(IPCore *core) {
             } else {
                 /* Skip materializing small int const if exclusively stored via byte/dword OP_MEM_ST */
                 int64_t sval = (int64_t)val;
-                if (sval >= -2147483648LL && sval <= 2147483647LL && i + 1 < core->end_node) {
-                    bool only_imm_st = true;
-                    bool any_use = false;
-                    for (uint32_t u = i + 1; u < core->end_node; u++) {
-                        const Node *un = &g_cf.nodes[u];
-                        if (un->flags & FLAG_DEAD) continue;
-                        if (un->in0 == i || un->in1 == i) { only_imm_st = false; break; }
-                        if (un->in2 == i) {
-                            any_use = true;
-                            if (un->op != OP_MEM_ST) { only_imm_st = false; break; }
-                            uint8_t mk = MEM_AUX_KIND(un->aux);
-                            if (mk != MEM_I8 && mk != MEM_U8 && mk != MEM_I32 && mk != MEM_U32) {
-                                only_imm_st = false; break;
-                            }
-                        }
-                    }
-                    if (any_use && only_imm_st) break;
+                if (sval >= -2147483648LL && sval <= 2147483647LL) {
+                    uint8_t uf = use_flags[i - core->start_node];
+                    if ((uf & (X64_USE_OTHER | X64_USE_BAD)) == 0 && (uf & X64_USE_IMM_ST)) break;
                 }
                 int rd = dst_xint(n, X_RAX);
                 x_mov_ri64(rd, val);
@@ -1791,9 +2012,43 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
-        case OP_VA_BASE:
-            cf_die(0, "variadic function definitions are not implemented for x86-64 yet");
+        case OP_VA_BASE: {
+            int rd = dst_xint(n, X_RAX);
+            int32_t disp = (n->aux == VA_STACK)
+                         ? 16 + (int32_t)n->imm
+                         : (int32_t)(n->aux == VA_VR_TOP ? 48 : 0) - s_va_off;
+            rex(true, rd, 0, X_RBP); eb(0x8D); modrm_mem(rd, X_RBP, -1, 0, disp);
+            store_xint(n, rd);
             break;
+        }
+        case OP_TLS_ADDR: {
+            /* JIT only: a defined thread-local lives in the data arena and an
+             * extern one is resolved with dlsym for the running thread.  ELF
+             * objects need real TLS relocations and a .tdata/.tbss section. */
+            if (x64_native_object())
+                cf_die(0, "x86-64 native object TLS is not implemented yet");
+            int rd = dst_xint(n, X_RAX);
+            if (n->aux) {
+                x_mov_extern(rd, &g_cf.externs[n->imm]);
+            } else {
+                uint64_t base = (uint64_t)(uintptr_t)cf_jit_data_ptr();
+                uint32_t off = (n->imm < g_cf.global_count) ? g_cf.globals[n->imm].data_off : 0u;
+                x_mov_ri64(rd, base + off);
+            }
+            store_xint(n, rd);
+            break;
+        }
+        case OP_ALLOCA: {
+            int count = load_xint(n->in0, X_RAX);
+            if (count != X_RAX) x_mov_rr(X_RAX, count);
+            rex(true, 0, 0, X_RAX); eb(0x83); modrm_rr(0, X_RAX); eb(0x0F); /* add rax, 15 */
+            rex(true, 0, 0, X_RAX); eb(0x83); modrm_rr(4, X_RAX); eb(0xF0); /* and rax, -16 */
+            rex(true, X_RAX, 0, X_RSP); eb(0x29); modrm_rr(X_RAX, X_RSP);    /* sub rsp, rax */
+            int rd = dst_xint(n, X_RAX);
+            x_mov_rr(rd, X_RSP);
+            store_xint(n, rd);
+            break;
+        }
         case OP_STACK_ADDR: {
             int rd = dst_xint(n, X_RAX);
             int32_t disp = -(s_local_mem_off) + n->imm;
@@ -2279,6 +2534,11 @@ static void emit_one_core_x64(IPCore *core) {
             eb(0x66); eb(0xEF);
             eb(0xFA); eb(0xF4); /* cli; hlt */
             break;
+        case OP_ATOMIC_FENCE:
+        case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD:
+        case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
+            emit_x64_atomic(n);
+            break;
         default:
             /* See the equivalent arm in bitstream_arm64.c: an unhandled node silently
              * produces no code and miscompiles its consumers. Currently no synthesized
@@ -2292,8 +2552,13 @@ static void emit_one_core_x64(IPCore *core) {
     /* ---- Epilogue ---- */
     s_lbl_off[s_epi_lbl] = s_off;
     s_lbl_seen[s_epi_lbl] = 1;
-    if (!frameless && s_sub_rsp > 0) {
-        x64_add_rsp(s_sub_rsp);
+    if (!frameless) {
+        if (s_dynamic_stack) {
+            rex(true, X_RSP, 0, X_RBP); eb(0x8D);
+            modrm_mem(X_RSP, X_RBP, -1, 0, -(int32_t)(s_n_int_saved * 8));
+        } else if (s_sub_rsp > 0) {
+            x64_add_rsp(s_sub_rsp);
+        }
     }
     for (int i = s_n_int_saved - 1; i >= 0; i--) {
         int r = s_saved_gprs[i];
@@ -2361,8 +2626,14 @@ void cf_bitstream_emit_x64(void) {
         if (s_win64 && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
                         s_fixups[i].kind == XFIX_ABS_DATA ||
                         s_fixups[i].kind == XFIX_ABS_STRING ||
-                        s_fixups[i].kind == XFIX_ABS_EXTERN))
-            continue;   /* resolved against the PE image after its layout is known */
+                        s_fixups[i].kind == XFIX_ABS_EXTERN ||
+                        s_fixups[i].kind == XFIX_PC_DATA ||
+                        s_fixups[i].kind == XFIX_PC_STRING ||
+                        s_fixups[i].kind == XFIX_GOT_GLOBAL ||
+                        s_fixups[i].kind == XFIX_GOT_CORE ||
+                        s_fixups[i].kind == XFIX_GOT_EXTERN ||
+                        s_fixups[i].kind == XFIX_PLT_CORE))
+            continue;   /* resolved by the linker (PE image layout or ELF relocations) */
         if (s_fixups[i].kind == XFIX_CORE_ABS64) {
             uint64_t addr = ((g_cf.cli_flags & CLI_BARE_METAL) ? 0x00100200ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) +
                             (uint64_t)g_cf.cores[s_fixups[i].target_id].jit_offset;

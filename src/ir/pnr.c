@@ -210,6 +210,9 @@ static bool is_branch_op(uint8_t op) {
 static void pnr_mark_remat(uint32_t i) {
     if (getenv("CF_NO_REMAT")) return;
     const Node *n = &g_cf.nodes[i];
+    /* x86-64 currently only re-materialises integer constants: the emitter has
+     * no stack-load remat path, so a marked MEM_LD would read a stale slot. */
+    if (g_cf.target_arch == ARCH_X64 && n->op != OP_CONST) return;
     /* A constant has no liveness: re-materialising it at each use is never
      * stale and always cheaper than a spill round-trip.  FP constants are left
      * alone because their materialisation goes through the literal pool. */
@@ -1485,7 +1488,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
             n->reg  = REG_SPILLED;
             n->next = sp_slot;
-            if (target_arch == ARCH_ARM64) pnr_mark_remat(i);
+            if (target_arch == ARCH_ARM64 || target_arch == ARCH_X64) pnr_mark_remat(i);
             continue;
         }
 
@@ -1643,7 +1646,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 }
                 g_cf.nodes[ow].reg  = REG_SPILLED;
                 g_cf.nodes[ow].next = sp_slot;
-                if (target_arch == ARCH_ARM64) pnr_mark_remat(ow);
+                if (target_arch == ARCH_ARM64 || target_arch == ARCH_X64) pnr_mark_remat(ow);
                 f_arr[victim] = (int32_t)end_use;
                 o_arr[victim] = (int32_t)i;
                 n->reg = c_arr[victim];
@@ -1685,7 +1688,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
             n->reg  = REG_SPILLED;
             n->next = sp_slot;
-            if (target_arch == ARCH_ARM64) pnr_mark_remat(i);
+            if (target_arch == ARCH_ARM64 || target_arch == ARCH_X64) pnr_mark_remat(i);
         }
     }
 

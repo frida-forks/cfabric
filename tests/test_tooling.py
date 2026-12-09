@@ -278,6 +278,48 @@ def test_native_object(td):
     return True
 
 
+def test_native_pic_x64(td):
+    """x86-64 ELF PIC: shared library with GOT/PLT and symbol interposition."""
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        print("  [SKIP] x86-64 PIC shared-library test requires Linux x86-64")
+        return True
+    with open(os.path.join(td, "piclib.c"), "w") as f:
+        f.write(
+            "int exported = 9;\n"
+            "static int hidden = 4;\n"
+            "int public_fn(int x) { return x + hidden; }\n"
+            "int drive(int n) { return public_fn(n) + exported; }\n")
+    with open(os.path.join(td, "pichost.c"), "w") as f:
+        # The object path interposes functions through the PLT; data
+        # interposition (copy relocations) is not implemented, so `exported`
+        # keeps the library's value of 9.
+        f.write(
+            "#include <stdio.h>\n"
+            "int drive(int); int public_fn(int);\n"
+            "int public_fn(int x) { return x * 10; }\n"
+            "int main(void) { printf(\"%d\\n\", drive(3)); return 0; }\n")
+    cmds = (
+        [CF, "-fPIC", "-c", "piclib.c", "-o", "piclib.o"],
+        [CF, "-shared", "-Wl,-z,text", "-o", "libpic.so", "piclib.o"],
+        ["cc", "-o", "pichost", "pichost.c", "-L.", "-lpic", "-Wl,-rpath,$ORIGIN"],
+        [CF, "-fPIC", "-pie", "-o", "pichost-pie", "pichost.c", "-L.", "-lpic",
+         "-Wl,-rpath,$ORIGIN"],
+    )
+    for cmd in cmds:
+        r = run(cmd, cwd=td)
+        if r.returncode:
+            print(f"  [FAIL] x86-64 PIC {cmd}: {r.returncode} {r.stderr}")
+            return False
+    for binary in ("./pichost", "./pichost-pie"):
+        r = run([binary], cwd=td)
+        if r.returncode or r.stdout.strip() != "39":
+            print(f"  [FAIL] x86-64 PIC interposition ({binary}): "
+                  f"{r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+    print("  [PASS] x86-64 PIC shared library, PIE link and symbol interposition")
+    return True
+
+
 def test_macho_object(td):
     if sys.platform != "darwin" or os.uname().machine != "arm64":
         return True
@@ -1217,6 +1259,30 @@ def test_frame_padding_regression(td):
     return ok
 
 
+def test_x64_tls(td):
+    """x86-64 JIT TLS: a defined thread-local and extern errno."""
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        print("  [SKIP] x86-64 TLS test requires Linux x86-64")
+        return True
+    src = os.path.join(td, "tls.c")
+    with open(src, "w") as f:
+        f.write(
+            "#include <stdio.h>\n#include <errno.h>\n"
+            "static _Thread_local int t = 5;\n"
+            "int main(void) {\n"
+            "    t += 3; errno = 7;\n"
+            "    int *e = &errno; *e += 1;\n"
+            "    printf(\"%d %d\\n\", t, errno);\n"
+            "    return 0;\n"
+            "}\n")
+    r = run([CF, src], cwd=td)
+    if r.returncode or r.stdout != "8 8\n":
+        print(f"  [FAIL] x86-64 TLS: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        return False
+    print("  [PASS] x86-64 JIT TLS (defined thread-local and extern errno)")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -1229,6 +1295,10 @@ def main():
         if not test_native_executable(td):
             fails += 1
         if not test_native_object(td):
+            fails += 1
+        if not test_native_pic_x64(td):
+            fails += 1
+        if not test_x64_tls(td):
             fails += 1
         if not test_macho_object(td):
             fails += 1

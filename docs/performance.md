@@ -55,6 +55,82 @@ The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm6
 | **Quick Sort N=100k** | **2.86 ms** | **5.07 ms** | 22.0 ms | 8.45 ms | 92.4 ms | 8.62 ms | 111.1 ms | 5.25 ms | **1.67× faster** | **0.96× (beats `-O3`!)** |
 | **Geometric Mean (9 benches)** | **2.94 ms** | — | 22.8 ms | — | 89.1 ms | — | 112.1 ms | — | **1.94× faster** | **1.090× (`91.7%` of `-O3`)** |
 
+> Section 2 was collected through Rosetta 2. Section 2a below is the same
+> comparison on real x86-64 hardware.
+
+### 2a. Native Linux x86-64 compile-time matrix
+
+Collected on **AMD Ryzen 9 7950X3D (16 cores / 32 threads), Linux x86-64**
+with GCC 14.2.0, Clang 19.1.7 and TinyCC 0.9.27, via
+[`bench/compile_matrix.py`](../bench/compile_matrix.py) over all 46
+`tests/programs/*.c` plus the five C examples. Timings are the fastest of 5
+runs (first discarded); the host was shared (load ≈ 12–15), so absolute
+numbers are conservative and ratios are the meaningful result.
+
+| Engine | Compile geomean | vs. CFabric (wall) |
+| :--- | ---: | ---: |
+| **CFabric (in-process pipeline, `--stats`)** | **0.554 ms** | 1.94× |
+| **CFabric (wall, `--emit-only`, incl. process start)** | **1.076 ms** | — |
+| TinyCC 0.9.27 | 2.5 ms | **CFabric 2.3× faster** |
+| GCC 14.2 `-O2` | 33.1 ms | **CFabric 31× faster** |
+| Clang 19.1 `-O2` | 65.1 ms | **CFabric 60× faster** |
+
+Generated-code size (geomean over the same 46 programs): **CFabric 1423 B**
+vs TinyCC 2021 B, GCC 2100 B, Clang 2310 B — CFabric emits **0.70×** the bytes
+of the smallest of the three. Linked executable size: TinyCC 4801 B,
+GCC 16416 B, Clang 16716 B.
+
+CFabric is faster than TinyCC on 43 of 46 programs. The three exceptions are
+`38_fortran_selfhost.c` (8.1 ms vs 2.6), `28_switch_tree.c` (4.1 vs 2.3) and
+`examples/c/sudoku_dlx.c` (3.8 vs 2.4); profiling with
+`CF_LINK_TRACE`/`CF_OPT_TRACE` attributes the latter two to the optimizer
+(`opt` 3.4–3.9 ms).
+
+The first run of this matrix had a fourth, much larger outlier:
+`38_fortran_selfhost.c` at 126 ms, 123 of them in the x86-64 emitter. Its
+`vm_exec` core is a long run of `CONST` + `MEM_ST` pairs, and the
+per-constant forward use scan in `src/arch/bitstream_x64.c` was quadratic in
+the core size for that shape. Replacing it with a single per-core use-summary
+pass brought that program to **8.1 ms** (emit 0.43 ms) with byte-identical
+output, and improved the compile geomean from 0.704 ms to 0.554 ms.
+
+### 2b. Native Linux x86-64 runtime matrix
+
+Same host and harness as 2a (`make bench`), median of 5 batched runs. `vs TCC`
+is TCC time / CFabric time (higher = CFabric faster); `vs -O3` is CFabric time /
+Clang time (lower = CFabric faster). Punity runs here: variadic function
+definitions are supported on x86-64.
+
+| Benchmark | CF compile | CF run | TCC run | Clang -O0 | Clang -O3 | Run vs TCC (↑ = CF faster) | Run vs -O3 (↓ = CF faster) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mandelbrot 240x160 | 570 µs | **0.78 ms** | 1.03 ms | 1.60 ms | 0.77 ms | 1.32× | 1.01× |
+| Collatz 1..100k | 470 µs | **6.54 ms** | 13.90 ms | 15.16 ms | 6.59 ms | 2.13× | 0.99× |
+| Prime Sieve N=1M | 628 µs | **0.61 ms** | 3.24 ms | 6.09 ms | 0.70 ms | 5.27× | 0.88× |
+| Byte Sum N=1M | 507 µs | **0.21 ms** | 1.01 ms | 1.48 ms | 0.10 ms | 4.71× | 2.10× |
+| fib(35) | 621 µs | **17.93 ms** | 35.89 ms | 36.04 ms | 18.88 ms | 2.00× | 0.95× |
+| Raytracer 320x200 (f64) | 1118 µs | **2.96 ms** | 6.21 ms | 5.80 ms | 2.36 ms | 2.10× | 1.25× |
+| Sudoku MRV (3 hard) | 1563 µs | **1.24 ms** | 3.36 ms | 3.77 ms | 1.66 ms | 2.71× | 0.75× |
+| Sudoku DLX+FC (4 hard) | 2651 µs | **2.98 ms** | 7.47 ms | 6.64 ms | 2.65 ms | 2.51× | 1.12× |
+| Merge Sort N=100k | 776 µs | **3.90 ms** | 7.47 ms | 9.73 ms | 3.45 ms | 1.91× | 1.13× |
+| Quick Sort N=100k | 737 µs | **3.98 ms** | 5.55 ms | 6.93 ms | 3.72 ms | 1.39× | 1.07× |
+| Floyd-Warshall N=160 | 608 µs | **0.42 ms** | 5.41 ms | 5.61 ms | 1.73 ms | 12.88× | 0.24× |
+| Bytecode VM (switch) | 799 µs | **3.16 ms** | 5.11 ms | 5.38 ms | 1.94 ms | 1.62× | 1.63× |
+| Navier-Stokes 64x64 | 1274 µs | **5.60 ms** | 9.60 ms | 9.63 ms | 5.35 ms | 1.71× | 1.05× |
+| Navier-Stokes 3D 24^3 | 1381 µs | **12.02 ms** | 21.19 ms | 21.51 ms | 10.57 ms | 1.76× | 1.14× |
+| World3 Econ Sim (64x200y) | 1180 µs | **5.91 ms** | 6.97 ms | 7.43 ms | 3.16 ms | 1.18× | 1.87× |
+| FFT DFT N=256 | 794 µs | **0.95 ms** | 1.09 ms | 1.13 ms | 0.94 ms | 1.15× | 1.00× |
+| 3-Body Orbit (200k steps) | 1260 µs | **4.92 ms** | 11.31 ms | 10.89 ms | 3.67 ms | 2.30× | 1.34× |
+| Fortran Self-Host (BC1->BC2) | 7333 µs | **0.72 ms** | 1.27 ms | 1.35 ms | 1.01 ms | 1.77× | 0.71× |
+| Punity 2D+DSP (31M px) | 9254 µs | **12.88 ms** | 59.51 ms | 53.14 ms | 10.98 ms | 4.62× | 1.17× |
+| Core War (80k cycles) | 993 µs | **1.35 ms** | 2.36 ms | 2.55 ms | 0.94 ms | 1.75× | 1.44× |
+
+**Geometric mean: 2.28× faster than TinyCC, 1.060× vs Clang `-O3` (94.4% of
+`-O3` speed).** The largest remaining runtime gaps on x86-64 are World3 (1.87×
+slower than `-O3`), Bytecode VM (1.63×), Core War (1.44×) and 3-Body Orbit
+(1.34×); CFabric is far ahead of `-O3` on Floyd-Warshall (0.24×) and ahead on
+Fortran Self-Host (0.71×), Sudoku MRV (0.75×), Prime Sieve (0.88×) and
+`fib` (0.95×).
+
 ---
 
 ## 3. Compiler Overview Matrix

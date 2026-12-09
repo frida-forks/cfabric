@@ -34,6 +34,39 @@ jobs:
           path: build/fuzz_fail_*.c
           if-no-files-found: ignore
 
+  # On Linux the `native` fuzz target is the x86-64 backend itself, so this is
+  # the only job that fuzzes x86-64 natively (the macOS x64 slice is Rosetta).
+  fuzz-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang make
+
+      - name: Build
+        run: make CC=clang all
+
+      - name: Fuzz 200 cases natively on x86-64
+        run: |
+          python3 tests/fuzz_diff.py --cases 200 --seed "${{ matrix.seed }}" \
+                                     --targets native
+
+      - name: Save failing fuzz cases
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-linux-failures-seed-${{ matrix.seed }}
+          path: build/fuzz_fail_*.c
+          if-no-files-found: ignore
+
   # macOS has the Metal toolchain and Homebrew's QEMU/LLVM, so this job can
   # run the optional-target oracles that the Linux PR gate also covers plus
   # the Apple-specific GPU path.
