@@ -3878,16 +3878,15 @@ static void init_local_aggregate(uint32_t off, CType type) {
         can_pack_array_initializer()) {
         uint32_t first = g_cf.global_init_count;
         parse_glob_init_into(0, &type, false);
-        unsigned char *data = calloc(size, 1);
-        if (!data) cf_die((int)cur_line(), "cannot pack constant array initializer");
+        uint32_t offset = cf_reserve_literal(size);
+        unsigned char *data = (unsigned char *)g_cf.str_pool + offset;
+        memset(data, 0, size);
         for (uint32_t i = first; i < g_cf.global_init_count; i++) {
             const GlobalInit *init = &g_cf.global_inits[i];
             uint32_t width = cf_mem_width(init->mem_kind);
             if (init->data_off > size || width > size - init->data_off ||
-                (init->sym_kind != INIT_VALUE && init->sym_kind != INIT_MASKED_BYTE)) {
-                free(data);
+                (init->sym_kind != INIT_VALUE && init->sym_kind != INIT_MASKED_BYTE))
                 cf_die((int)cur_line(), "invalid constant array initializer");
-            }
             unsigned char *bytes = data + init->data_off;
             if (init->sym_kind == INIT_MASKED_BYTE) {
                 *bytes = (uint8_t)((*bytes & ~init->sym_id) | init->val);
@@ -3897,8 +3896,6 @@ static void init_local_aggregate(uint32_t off, CType type) {
             }
         }
         g_cf.global_init_count = first;
-        uint32_t offset = cf_store_literal(data, size);
-        free(data);
         uint16_t dest = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                                   WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
         uint16_t src = emit_node(OP_STR_ADDR, FLAG_PURE, 0,
