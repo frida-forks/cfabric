@@ -60,6 +60,8 @@ conformance or adding whole optional word sets.
   [2!](https://forth-standard.org/standard/core/TwoStore)
 - [x] Compile file-level words with one checked stack and an implicit entry
   point. Allow definitions and declarations between top-level expressions.
+- [x] Demonstrate a persistent integer stack and a fixed word set in a
+  TForth-written REPL. [REPL example](../../../examples/tforth/repl.tforth)
 - [ ] Add a checked top-level interpreter over the same compiler and verifier,
   then expose it in the REPL. Keep its data stack across input lines and
   publish new definitions and stack changes after successful checking. Keep

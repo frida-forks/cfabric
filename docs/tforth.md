@@ -16,7 +16,8 @@ Typed Forth uses `.tforth` files and the `tforth` frontend name.
 `.fth`, and `.4th`. To build with just C and Typed Forth, use
 `make FRONTENDS='c tforth' LEGACY_MICRO=0`.
 
-Each example prints its result and exits with status zero when its checks pass.
+The batch examples print their results and exit with status zero when their
+checks pass.
 
 | Example | Demonstrates |
 | --- | --- |
@@ -31,6 +32,7 @@ Each example prints its result and exits with status zero when its checks pass.
 | [strings.tforth](../examples/tforth/strings.tforth) | Passing a Forth string's address and length to a word that prints it. |
 | [stdlib/demo.tforth](../examples/tforth/stdlib/demo.tforth) | Linking reusable TForth math and text words. |
 | [json_demo.tforth](../examples/tforth/json_demo.tforth) | Validating JSON and printing a token from the input buffer. |
+| [repl.tforth](../examples/tforth/repl.tforth) | Reading and evaluating integer stack words interactively. |
 | [wrapping_counter.tforth](../examples/tforth/wrapping_counter.tforth) | Using explicit wrapping arithmetic at the signed integer boundary. |
 
 The `stdlib` examples use `extern` declarations to share typed words between
@@ -40,6 +42,18 @@ files. Run the demo with:
 ./cfabric --link examples/tforth/stdlib/demo.tforth \
     examples/tforth/stdlib/math.tforth examples/tforth/stdlib/text.tforth
 ```
+
+## Interactive example
+
+Run `./cfabric examples/tforth/repl.tforth` and enter `21`, then `DUP + .`
+on the next line. It prints `42`. Enter `BYE` or send EOF to quit.
+
+The example implements a small integer evaluator in TForth, using C's
+`getchar` for input. Its checked slice holds a 64-cell stack and a token
+buffer of up to 20 bytes. It accepts signed decimal `i64` values and the
+fixed words `+`, `-`, `*`, `.`, `DUP`, `DROP`, and `BYE`. Arithmetic wraps
+modulo 2⁶⁴. The roadmap tracks a full TForth REPL that can compile
+definitions entered interactively. [TForth roadmap](../src/frontend/tforth/ROADMAP.md#2-add-checked-forth-storage-and-interpreted-input)
 
 ## Words and control flow
 

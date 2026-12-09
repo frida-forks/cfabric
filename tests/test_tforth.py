@@ -24,6 +24,10 @@ STDLIB_INPUTS = tuple(STDLIB / name for name in ("demo.tforth", "math.tforth", "
 STDLIB_OUTPUT = "Hello from the TForth library!\n198\n42\n"
 JSON = STDLIB / "json.tforth"
 JSON_DEMO = EXAMPLES / "json_demo.tforth"
+REPL = EXAMPLES / "repl.tforth"
+REPL_BANNER = "TForth integer REPL (+ - * . DUP DROP BYE)\n"
+REPL_INPUT = "21\nDUP + .\n6 7 *\n4 - .\n99 DROP\nBYE\n0 .\n"
+REPL_OUTPUT = REPL_BANNER + "42\n38\n"
 EXAMPLE_OUTPUTS = {
     "c_interop.tforth": "Calling C functions\nabs(-42) = 42\n",
     "factorial.tforth": "5! = 120\n",
@@ -39,14 +43,14 @@ EXAMPLE_OUTPUTS = {
 I64 = ctypes.c_longlong
 
 
-def run(*args, expected=0, error="", stdout=None, no_opt=False, program=COMPILER):
+def run(*args, expected=0, error="", stdout=None, no_opt=False, program=COMPILER, input_text=None):
     env = os.environ.copy()
     if no_opt:
         env["CF_NO_OPT"] = "1"
     else:
         env.pop("CF_NO_OPT", None)
     result = subprocess.run(
-        [program, *args], env=env, capture_output=True, text=True, timeout=10
+        [program, *args], env=env, input=input_text, capture_output=True, text=True, timeout=10
     )
     assert result.returncode == expected and error in result.stderr, result
     if stdout is not None:
@@ -195,6 +199,19 @@ def test_cli():
         expected=1, error="requires a target with integer traps")
 
 
+def test_repl():
+    for no_opt in (False, True):
+        run(REPL, input_text=REPL_INPUT, stdout=REPL_OUTPUT, no_opt=no_opt)
+        run(REPL, input_text="21\t+21 + . -9223372036854775808 . 17 .",
+            stdout=REPL_BANNER + "42\n-9223372036854775808\n17\n", no_opt=no_opt)
+        run(REPL, input_text="1x + 9223372036854775808 -9223372036854775809 "
+            + "x" * 21 + " 9223372036854775807 1 + .",
+            stdout=REPL_BANNER + "Unknown word\nStack underflow\nInteger out of range\n"
+            "Integer out of range\nToken too long\n-9223372036854775808\n", no_opt=no_opt)
+        run(REPL, input_text="1 " * 64 + "2 DUP .",
+            stdout=REPL_BANNER + "Stack full\nStack full\n1\n", no_opt=no_opt)
+
+
 def test_library():
     lib = ctypes.CDLL(str(LIBRARY))
     lib.cf_compile.argtypes = [ctypes.c_char_p]
@@ -321,6 +338,8 @@ def test_native_output():
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run("-o", binary, EXAMPLES / name)
             run(program=binary, stdout=stdout)
+        run("-o", binary, REPL)
+        run(program=binary, input_text=REPL_INPUT, stdout=REPL_OUTPUT)
         run("-o", binary, *STDLIB_INPUTS)
         run(program=binary, stdout=STDLIB_OUTPUT)
         run("--gc-functions", "-o", binary, JSON_DEMO, JSON)
@@ -488,6 +507,7 @@ def test_wasm_arithmetic():
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
+    test_repl()
     test_library()
     test_native_output()
     test_abi_guards()

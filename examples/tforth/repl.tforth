@@ -1,0 +1,146 @@
+( An integer stack REPL. The slice holds 64 stack cells followed by 20 token bytes. )
+extern getchar ( -- i32 ) ;
+
+: repl_capacity ( -- i64 ) 64 ;
+: repl_token_limit ( -- i64 ) 20 ;
+: repl_read ( -- i64 ) getchar i32>i64 ;
+
+: repl_space ( i64 -- bool )
+    LOCALS| byte |
+    byte 32 = byte 9 >= byte 13 <= AND OR
+;
+
+: repl_skip_space ( i64 -- i64 )
+    BEGIN DUP repl_space WHILE DROP repl_read REPEAT
+;
+
+: repl_lower ( i64 -- i64 )
+    DUP 65 >= OVER 90 <= AND IF 32 + THEN
+;
+
+: repl_token_byte ( slice i64 -- i64 )
+    repl_capacity + slice@ SWAP DROP
+;
+
+: repl_matches ( slice i64 c-addr i64 -- bool )
+    LOCALS| size text length |
+    length size <> IF DROP FALSE EXIT THEN
+    0
+    BEGIN DUP length < WHILE
+        OVER OVER repl_token_byte
+        OVER text + C@ <> IF 2DROP FALSE EXIT THEN
+        1 +
+    REPEAT
+    2DROP TRUE
+;
+
+( Token codes are 0 for an integer, 1..7 for words, 8 for unknown, 9 for overflow. )
+( When converting, the caller has already checked the token. Accumulate )
+( negatively so the minimum signed integer fits as well. )
+: repl_decimal ( slice i64 bool i64 i64 i64 bool -- i64 )
+    LOCALS| negative digit value index convert length |
+    DUP 0 repl_token_byte DUP 45 = TO negative
+    43 = negative OR IF 1 TO index THEN
+    index length = IF DROP 8 EXIT THEN
+    BEGIN index length < WHILE
+        DUP index repl_token_byte 48 - TO digit
+        digit 0 < digit 9 > OR IF DROP 8 EXIT THEN
+        value -922337203685477580 < IF DROP 9 EXIT THEN
+        value -922337203685477580 = IF
+            negative IF 8 ELSE 7 THEN
+            digit < IF DROP 9 EXIT THEN
+        THEN
+        value 10 * digit - TO value
+        index 1 + TO index
+    REPEAT
+    DROP
+    convert IF
+        negative IF value ELSE 0 value - THEN
+    ELSE
+        0
+    THEN
+;
+
+: repl_number ( slice i64 bool -- i64 )
+    0 0 0 FALSE repl_decimal
+;
+
+: repl_opcode ( slice i64 -- i64 )
+    LOCALS| length |
+    DUP length S" +" repl_matches IF DROP 1 EXIT THEN
+    DUP length S" -" repl_matches IF DROP 2 EXIT THEN
+    DUP length S" *" repl_matches IF DROP 3 EXIT THEN
+    DUP length S" ." repl_matches IF DROP 4 EXIT THEN
+    DUP length S" dup" repl_matches IF DROP 5 EXIT THEN
+    DUP length S" drop" repl_matches IF DROP 6 EXIT THEN
+    DUP length S" bye" repl_matches IF DROP 7 EXIT THEN
+    length FALSE repl_number
+;
+
+: repl_error ( i64 i64 -- bool )
+    LOCALS| depth opcode |
+    opcode 8 = IF ." Unknown word" CR TRUE EXIT THEN
+    opcode 9 = IF ." Integer out of range" CR TRUE EXIT THEN
+    opcode 0 = opcode 5 = OR depth repl_capacity = AND IF
+        ." Stack full" CR TRUE EXIT
+    THEN
+    opcode 0 <> IF
+        opcode 3 <= IF 2 ELSE 1 THEN
+        depth > IF ." Stack underflow" CR TRUE EXIT THEN
+    THEN
+    FALSE
+;
+
+: repl_binary ( i64 i64 i64 -- i64 )
+    DUP 1 = IF DROP WRAP+ EXIT THEN
+    2 = IF WRAP- ELSE WRAP* THEN
+;
+
+: repl_loop ( owned-slice i64 i64 i64 i64 i64 -- )
+    LOCALS| right opcode length byte depth |
+    repl_read repl_skip_space TO byte
+    BEGIN byte 0 >= WHILE
+        0 TO length
+        BEGIN byte 0 >= byte repl_space NOT AND WHILE
+            length repl_token_limit < IF
+                repl_capacity length + byte repl_lower slice!
+                length 1 + TO length
+            ELSE
+                repl_token_limit 1 + TO length
+            THEN
+            repl_read TO byte
+        REPEAT
+
+        length repl_token_limit > IF
+            ." Token too long" CR
+        ELSE
+            borrow length repl_opcode TO opcode
+            opcode 7 = IF DROP EXIT THEN
+            opcode depth repl_error NOT IF
+                opcode 0 = IF
+                    borrow length TRUE repl_number depth SWAP slice!
+                    depth 1 + TO depth
+                ELSE
+                    opcode 3 <= IF
+                        depth 1 - slice@ TO right
+                        depth 1 - TO depth
+                        depth 1 - slice@ right opcode repl_binary
+                        depth 1 - SWAP slice!
+                    ELSE
+                        opcode 4 = IF depth 1 - TO depth depth slice@ . THEN
+                        opcode 5 = IF
+                            depth 1 - slice@ depth SWAP slice!
+                            depth 1 + TO depth
+                        THEN
+                        opcode 6 = IF depth 1 - TO depth THEN
+                    THEN
+                THEN
+            THEN
+        THEN
+        byte repl_skip_space TO byte
+    REPEAT
+    DROP
+;
+
+." TForth integer REPL (+ - * . DUP DROP BYE)" CR
+repl_capacity repl_token_limit + slice-new 0 0 0 0 0 repl_loop
