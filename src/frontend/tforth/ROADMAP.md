@@ -68,6 +68,7 @@ conformance or adding whole optional word sets.
   then expose it in the REPL. Keep its data stack across input lines and
   publish new definitions and stack changes after successful checking. Keep
   existing execution tokens tied to their definitions after redefinition.
+- [x] Compile escaped `S\"` and counted `C"` literals and add bounded `COUNT`.
 - [ ] Add interpretation semantics for `S"` after the interpreter can
   track how long transient input buffers live. Core defines compiled `S"`
   and `."`. The optional File-Access word set defines interpreted `S"`.
@@ -187,29 +188,26 @@ views are currently local to the borrowing word.
 
 ## 9. Build text and byte libraries on checked storage
 
-Build on the bounded address and length used by `S"` and `TYPE`. Add
-`/STRING`, `COMPARE`, and `SEARCH` as focused additions from the optional
-String word set. Typed UTF-8 views and owned strings can build on those
-byte operations and carry lifetimes through stack effects.
+`/STRING`, `COMPARE`, and `SEARCH` operate on the bounded byte ranges used by
+`S"` and `TYPE`. Borrowed UTF-8 views and owned strings use the same bounds
+and ownership checks.
 [Forth TYPE](https://forth-standard.org/standard/core/TYPE) ·
 [Forth String word set](https://forth-standard.org/standard/string)
 
-- [ ] Introduce borrowed `bytes<'a>` for arbitrary octets, `str<'a>` for
-  validated UTF-8, and an owned growable `string`. Each view carries a byte
-  length, supports embedded NUL, and can refer to an interior range.
-  Literals can have static lifetime. Validate UTF-8 at construction and
-  reject text slices whose endpoints split a code point.
+- [x] Add `/STRING`, `COMPARE`, and `SEARCH` over length-delimited bytes.
+- [x] Add validated `str` views and owned growable `string` values. Preserve
+  embedded NUL and check code point boundaries when slicing. Endow derived
+  views with the same borrow origin as their source.
   [Rust string representation and invariants](https://doc.rust-lang.org/std/primitive.str.html#representation)
+- [ ] Carry explicit lifetimes for returned byte and text views in stack
+  effects. Support ownership transfer for strings across word boundaries.
 - [ ] Add `u8` and a checked size type for lengths and offsets. Check signed
   inputs before conversion and check allocation-size arithmetic before
   creating a buffer.
-- [ ] Provide length-aware output, comparison, find, split, trim, and
-  checked slicing. Distinguish byte offsets from Unicode scalar iteration.
-  Start with exact byte equality for validated text. Add normalization and
-  grapheme traversal as explicitly named operations if needed.
-- [ ] Add a builder that borrows as `str` and transfers ownership on
-  completion. Use checked length arithmetic and reject mutation or resize
-  while a view into the builder is live.
+- [ ] Add split, trim, and Unicode scalar iteration on validated text.
+  Add normalization and grapheme traversal as explicitly named operations
+  if needed.
+- [ ] Add a string builder with spare capacity for repeated appends.
 - [ ] Preserve the current `cstr` literal surface during migration. Add an
   explicit conversion to a scoped C string that checks for interior NUL and
   allocates room for the terminator. Export length-aware foreign adapters

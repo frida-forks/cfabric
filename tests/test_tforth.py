@@ -111,6 +111,21 @@ def test_cli():
         ("1 slice-new borrow-mut 0 42 slice! drop 0 slice@ . drop", "42\n"),
         (": consume_bytes ( owned-bytes -- i64 ) bytes-len swap drop ; "
          "3 bytes-new consume_bytes .", "3\n"),
+        ("S\" hello\" 2 /string type cr S\" ab\" S\" abc\" compare . "
+         "S\" abc\" S\" ab\" compare . S\" \" S\" \" compare .", "llo\n-1\n1\n0\n"),
+        ("S\" hello world world\" S\" world\" search if type else 2drop then cr "
+         "S\" hello\" S\" missing\" search not if type else 2drop then cr "
+         "S\" hi\" S\" \" search if type else 2drop then cr", "world world\nhello\nhi\n"),
+        ('C" hello" count type cr C" " count swap drop . '
+         r'S\" A\zB\x21\q" type cr', 'hello\n0\nA\0B!"\n'),
+        (r'S\" \xc0\x80" utf8? not S\" \xed\xa0\x80" utf8? not and '
+         r'S\" \xf4\x90\x80\x80" utf8? not and S\" \xc2" utf8? not and '
+         r'S\" \xe1\xff\x80" utf8? not and if 42 . then', "42\n"),
+        ('S" a😀é" utf8 1 4 str-slice type cr S" café" utf8 str>bytes type cr '
+         r'S\" \z" utf8 type', "😀\ncafé\n\0"),
+        ('S" é" string-new S" 😀" string-append str-len . borrow type cr drop '
+         'S" " string-new S" " string-append borrow type drop', "6\né😀\n"),
+        (': display ( str -- ) type ; S" café" string-new borrow display drop', "café"),
         ("41 1+ . -1 1- . 0 0= -1 0< and 1 0< not and 1 0= not and if 42 . then",
          "42\n-2\n42\n"),
         ("65 emit space 195 emit 169 emit 0 emit cr", "A é\0\n"),
@@ -168,6 +183,15 @@ def test_cli():
         for source in ("-1 bytes-new drop", "0 bytes-new borrow-mut 65 swap c! drop",
                        "1 bytes-new borrow-mut 1 + 65 swap c! drop",
                        "1 bytes-new borrow-mut 256 swap c! drop"):
+            run("--lang=tforth", "-e", source, expected=-signal.SIGABRT, no_opt=no_opt)
+        for source in ('S" x" -1 /string 2drop', 'S" x" 2 /string 2drop',
+                       'S" abc" drop 4 S" a" search drop 2drop',
+                       'S" a" drop -1 S" b" compare drop',
+                       'S" abc" drop count 2drop',
+                       r'S\" \xc0\x80" utf8 drop',
+                       r'S\" \xed\xa0\x80" string-new drop',
+                       'S" é" utf8 1 1 str-slice drop', 'S" é" utf8 0 1 str-slice drop',
+                       'S" x" utf8 1 1 str-slice drop'):
             run("--lang=tforth", "-e", source, expected=-signal.SIGABRT, no_opt=no_opt)
         run("--lang=tforth", "-e", ': main ( -- i64 ) S" xé" drop CHAR+ C@ 1 CHARS - ;',
             expected=194, no_opt=no_opt)
@@ -231,6 +255,19 @@ def test_cli():
         ("1 slice-new borrow-mut swap 0 slice@ drop drop drop", "with a live borrow"),
         ("1 bytes-new borrow dispose : dispose ( owned-bytes c-addr -- ) drop drop ;",
          "with a live borrow"),
+        (r'S\" \xQ1" 2drop', "expected two hexadecimal digits after"),
+        (r'S\" \j" 2drop', "unsupported string escape"),
+        (r'S\" missing 2drop', "unterminated escaped string literal"),
+        ('C" ' + "a" * 256 + '" drop', "counted string exceeds 255 bytes"),
+        ("1 bytes-new borrow bytes-len 1 /string drop swap drop drop", "with a live borrow"),
+        ('1 bytes-new borrow bytes-len S" " search 2drop swap drop drop', "with a live borrow"),
+        ('S" x" string-new dup', "cannot copy a string"),
+        ('S" x" string-new borrow-mut', "borrow-mut requires an owned byte buffer or slice"),
+        ('S" x" string-new borrow 0 1 str-slice swap drop drop', "with a live borrow"),
+        ('S" x" string-new borrow str>bytes drop swap drop drop', "with a live borrow"),
+        ('S" x" string-new borrow swap S" y" string-append drop drop', "with a live borrow"),
+        ('S" x" string-new borrow str>bytes string-append drop', "with a live borrow"),
+        ('1 bytes-new borrow bytes-len utf8 swap borrow-mut', "with a live borrow"),
         ("true emit", "expects i64, got bool"),
         ("i", "'i' requires an enclosing DO or ?DO"),
         ("leave", "'leave' requires an enclosing DO or ?DO"),
@@ -455,6 +492,10 @@ def test_native_output():
             run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
+            run("--lang=tforth", "-o", binary, "-e", 'C" hello café" count S" café" search '
+                'if string-new S" !" string-append borrow type drop else 2drop then cr',
+                no_opt=no_opt)
+            run(program=binary, stdout="café!\n")
             run("--lang=tforth", "-o", binary, "-e", "2variable pair 3 4 pair 2! pair 2@ + . "
                 "1 bytes-new borrow-mut 'Y' swap c! borrow bytes-len type drop",
                 no_opt=no_opt)
@@ -529,6 +570,9 @@ def test_abi_guards():
             : print_bytes ( c-addr i64 -- i64 )
                 mark_entered type 0
             ;
+            : print_utf8 ( str -- i64 )
+                mark_entered type 0
+            ;
             : consume_with_bytes ( owned-slice c-addr -- i64 )
                 mark_entered drop drop 0
             ;
@@ -545,6 +589,7 @@ def test_abi_guards():
             extern long long share(const long long *, long long, const long long *, long long);
             extern long long inspect_text(const char *);
             extern long long print_bytes(const char *, long long, long long);
+            extern long long print_utf8(const char *, long long);
             extern long long consume_with_bytes(long long *, long long, const char *, long long);
 
             void mark_entered(void) { fputs("entered\n", stderr); }
@@ -552,6 +597,7 @@ def test_abi_guards():
             int main(int argc, char **argv) {
                 long long data[2] = {0, 0};
                 const char text[] = {'a', 0, 'b'};
+                const char invalid[] = {(char)0xed, (char)0xa0, (char)0x80};
                 switch (argv[1][0]) {
                 case 'n': return inspect(0, 1);
                 case 'l': return inspect(data, -1);
@@ -562,6 +608,8 @@ def test_abi_guards():
                 case 'd': return consume_two(data, 0, data, 0);
                 case 's': return inspect_text(0);
                 case 'b': return print_bytes(text, 3, 3);
+                case 't': return print_utf8(text, 3);
+                case 'u': return print_utf8(invalid, 3);
                 case 'p': return print_bytes(0, 1, 0);
                 case 'q': return print_bytes(text, -1, 0);
                 case 'o': return consume_with_bytes(data, 2, (const char *)data + 1, 1);
@@ -576,7 +624,8 @@ def test_abi_guards():
             args = ("--link", caller, words, "--")
             run(*args, "valid", error="entered", no_opt=no_opt)
             run(*args, "bytes", stdout="a\0b", no_opt=no_opt)
-            for mode in "nlmewadspqo":
+            run(*args, "text", stdout="a\0b", no_opt=no_opt)
+            for mode in "nlmewadspqou":
                 result = run(*args, mode, expected=-signal.SIGABRT, no_opt=no_opt)
                 assert "entered" not in result.stderr, result
             if platform.machine() in ("arm64", "aarch64"):
@@ -584,7 +633,8 @@ def test_abi_guards():
                 run("-o", binary, caller, words, no_opt=no_opt)
                 run("valid", program=binary, error="entered")
                 run("bytes", program=binary, stdout="a\0b")
-                for mode in "nlmewadspqo":
+                run("text", program=binary, stdout="a\0b")
+                for mode in "nlmewadspqou":
                     result = run(mode, program=binary, expected=-signal.SIGABRT)
                     assert "entered" not in result.stderr, result
 
