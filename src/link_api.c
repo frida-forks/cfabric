@@ -80,6 +80,7 @@ static int link_compile_tu(CfLanguage language, const char *path, uint32_t code_
         if (!source) return -1;
         cf_frontend_compile(language == CF_LANG_AUTO ? cf_frontend_detect(path) : language, source, path);
     }
+    if (cf_function_gc_discovering()) return 0;
 
     /* Optional per-TU netlist dump for tools/netlist_graph.py.  Append, so one
      * file accumulates every TU behind a banner that names it; the caller is
@@ -222,6 +223,7 @@ static void link_child_run(CfLanguage language, const char *const *paths, int n,
     g_cf.jit_len = 0;
 
     for (int i = w; i < n; i += workers) {
+        if (g_cf.cli_flags & CLI_GC_FUNCTIONS) cf_function_gc_unit(i);
         CfParTu *slot = &slots[i];
         uint32_t code_base = (uint32_t)i * CF_LINK_CODE_SLICE;
         uint32_t data_base = (uint32_t)i * CF_LINK_DATA_SLICE;
@@ -376,7 +378,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
     /* The pipeline must not inherit CLI modes (--bare-metal/--verilog); the
      * caller's flags are restored on the way out so `--stats` etc. still work. */
     uint32_t saved_cli_flags = g_cf.cli_flags;
-    g_cf.cli_flags = 0;
+    g_cf.cli_flags &= CLI_GC_FUNCTIONS;
     if (g_cf.target_os != CF_OS_WINDOWS) {
         g_cf.target_arch = HOST_ARCH;
         g_cf.target_os   = HOST_OS;
@@ -416,6 +418,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
         if (vala_paths) vala_clear_inputs();
 #endif
         free(vala_paths);
+        cf_function_gc_end();
         cf_link_end();   /* cf_die unwinds here from anywhere below */
         g_cf.cli_flags = saved_cli_flags;
         return -1;
@@ -438,6 +441,26 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
     int trace_tu = getenv("CF_LINK_TRACE") != NULL;
     uint32_t libraries = 0;
 
+    bool gc = (g_cf.cli_flags & CLI_GC_FUNCTIONS) != 0;
+    if (gc) {
+        cf_function_gc_begin(n);
+        for (int i = 0; i < n; i++) {
+            if (vala_count > 1 && i != first_vala && is_vala_path(language, paths[i])) continue;
+            cf_function_gc_unit(i);
+            TuLanded unused;
+            if (link_compile_tu(language, paths[i], 0, 0, &unused, 0,
+                                vala_paths, i == first_vala ? vala_count : 0) != 0) {
+                cf_function_gc_end();
+                free(vala_paths);
+                cf_link_end();
+                g_cf.cli_flags = saved_cli_flags;
+                return -1;
+            }
+        }
+        cf_function_gc_solve();
+        g_cf.jit_len = 0;
+    }
+
     s_parallel_linked = 0;
     int parallel = vala_count <= 1 && link_parallel_available(n);
     if (parallel && link_compile_parallel(language, paths, n, trace_tu, &libraries) == 0) {
@@ -454,6 +477,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
         }
         for (int i = 0; i < n; i++) {
             if (vala_count > 1 && i != first_vala && is_vala_path(language, paths[i])) continue;
+            if (gc) cf_function_gc_unit(i);
             int64_t tu_t0 = trace_tu ? cf_now_ns() : 0;
             TuLanded landed;
             uint32_t code_base = g_cf.jit_len;
@@ -461,6 +485,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
 
             if (link_compile_tu(language, paths[i], code_base, data_base, &landed, 1,
                                 vala_paths, i == first_vala ? vala_count : 0) != 0) {
+                cf_function_gc_end();
                 free(vala_paths);
                 cf_link_end();
                 g_cf.cli_flags = saved_cli_flags;
@@ -479,6 +504,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
         }
     }
 
+    cf_function_gc_end();
     cf_load_runtime_libraries(libraries, 0);
     if (cf_link_finalize() > 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),

@@ -828,7 +828,7 @@ void cf_bitstream_emit_6502(void) {
     m6502_emit_rt_sdiv16();
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
-        m6502_emit_core(&g_cf.cores[c]);
+        if (g_cf.cores[c].is_defined) m6502_emit_core(&g_cf.cores[c]);
     }
 
     for (uint32_t f = 0; f < s_core_fix_cnt; f++) {

@@ -170,7 +170,7 @@ enum CfTargetOs {
 #endif
 #define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
-#define CLI_GC_FUNCTIONS  (1u << 25) /* function-level garbage collection at native link time */
+#define CLI_GC_FUNCTIONS  (1u << 25) /* discard functions unreachable from output roots */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -872,6 +872,7 @@ typedef struct {
     uint32_t  stat_nodes_live;
     uint32_t  static_bss_size;
     bool      object_ir_batched;
+    bool      function_gc_prepared;
     bool      partial_object_ir;
 
     /* Error Trapping for libcfabric */
@@ -1391,6 +1392,15 @@ bool     cf_ir_validate(const char *stage);
 int      cf_compile_pipeline(const char *src);
 int      cf_compile_generated_c(const char *src, bool check_overflow);
 int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
+void     cf_function_gc_add_root(const char *name);
+const char *cf_function_gc_root(uint32_t index);
+void     cf_function_gc_begin(int units);
+void     cf_function_gc_unit(int unit);
+bool     cf_function_gc_discovering(void);
+void     cf_function_gc_solve(void);
+void     cf_function_gc_end(void);
+void     cf_function_gc_prepare(bool c_initializers);
+bool     cf_function_gc_init_live(uint32_t offset);
 int      cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
                                    bool (*load)(void *), void *context);
 

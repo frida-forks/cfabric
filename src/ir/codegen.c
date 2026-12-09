@@ -77,6 +77,8 @@ int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
 }
 
 int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
+    cf_function_gc_prepare(false);
+    if (cf_function_gc_discovering()) return 0;
     bool trace_phase = getenv("CF_LINK_TRACE") != NULL;
     bool trace_step = getenv("CF_JIT_TRACE") != NULL;
 

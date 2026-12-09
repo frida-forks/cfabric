@@ -45,6 +45,7 @@ void cf_reset_ir(void) {
     g_cf.stat_mux_gates = 0;
     g_cf.stat_tail_calls = 0;
     g_cf.object_ir_batched = false;
+    g_cf.function_gc_prepared = false;
     g_cf.partial_object_ir = false;
     s_param_type_count = 0;
     s_body_param_count = 0;

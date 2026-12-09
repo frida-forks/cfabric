@@ -1854,14 +1854,18 @@ void cf_bitstream_emit_wasm(void) {
     /* export section: the table is exported so host callbacks (qsort) can
      * invoke C comparators through call_indirect. */
     set_buf(s_sec, WASM_SEC_SIZE);
-    wuleb(ndef + 2u);
+    uint32_t exports = ndef ? 2u : 1u;
+    for (i = 0; i < ndef; i++)
+        if (!(g_cf.cli_flags & CLI_GC_FUNCTIONS) || !g_cf.cores[def_ids[i]].is_static) exports++;
+    wuleb(exports);
     for (i = 0; i < ndef; i++) {
+        if ((g_cf.cli_flags & CLI_GC_FUNCTIONS) && g_cf.cores[def_ids[i]].is_static) continue;
         wname(g_cf.cores[def_ids[i]].name);
         w8(0x00);
         wuleb((uint32_t)s_core_func[def_ids[i]]);
     }
     wname("memory"); w8(0x02); wuleb(0);
-    wname("table");  w8(0x01); wuleb(0);
+    if (ndef) { wname("table"); w8(0x01); wuleb(0); }
     section(7, s_sec, s_cur_len);
 
     /* start section */

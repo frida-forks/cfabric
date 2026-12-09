@@ -258,6 +258,30 @@ def main():
 
         fails += control_flow_case(td, node)
 
+        with open(src, "w") as f:
+            f.write("""
+                extern int absent_import(int);
+                static int unused(int x) { return absent_import(x); }
+                static int (*discarded_pointer)(int) = unused;
+                static int callback(int x) { return x + 1; }
+                static int (*live_pointer)(int) = callback;
+                int answer(int x) { return live_pointer(x); }
+            """)
+        r = subprocess.run([CF, "--wasm", "--gc-functions", "-o", wasm, src],
+                           capture_output=True, text=True, cwd=ROOT)
+        if r.returncode != 0:
+            print(f"  [FAIL] function collection compile: {r.stderr}")
+            return 1
+        r = subprocess.run([node, "-e",
+                            "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                            "const x = new WebAssembly.Instance(m).exports;"
+                            "if ('unused' in x || 'callback' in x || x.answer(41n) !== 42n) process.exit(1);",
+                            wasm], capture_output=True, text=True)
+        print(f"  [{'PASS' if r.returncode == 0 else 'FAIL'}] function collection")
+        if r.returncode != 0:
+            print(r.stderr)
+            fails += 1
+
     if fails:
         print(f"\n{fails} wasm test(s) FAILED")
         return 1

@@ -39,7 +39,7 @@ ifneq ($(CHECKED_C),1)
 endif
 
 CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
-             src/ir/builder.c src/ir/codegen.c src/ir/types.c \
+             src/ir/builder.c src/ir/codegen.c src/ir/function_gc.c src/ir/types.c \
              $(if $(filter 1,$(CHECKED_C)),src/ir/checked.c) \
              src/ir/opt.c \
              src/ir/timing.c \

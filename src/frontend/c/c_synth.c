@@ -9816,8 +9816,44 @@ void cf_synth_program(bool check_overflow) {
         }
     }
 
+    /* Forward-declared-but-undefined functions were converted to externs
+     * earlier; every call node now exists (Pass B is done), so remap the call
+     * sites to go through the extern resolver instead of branching to a core
+     * with no emitted body. */
+    for (uint32_t i = 0; i < g_cf.node_count; i++) {
+        Node *n = &g_cf.nodes[i];
+        int ei;
+        if (n->op == OP_CORE_ADDR && n->aux == 0) {
+            /* Address of a function that was declared but is not defined in
+             * this translation unit: in --link mode it lives in another TU
+             * (or libc), so treat it as an extern reference.  Emitting a
+             * fixup for it would patch the address of the *first* core in
+             * this TU instead -- which is why taking the address of an extern
+             * function used to yield that TU's code base. */
+            if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
+            if (g_cf.cores[n->imm].is_defined) continue;
+            ei = cf_synth_find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
+            if (ei >= 0) {
+                n->aux = 1;
+                n->imm = (int32_t)ei;
+            }
+            continue;
+        }
+        if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
+        if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
+        if (g_cf.cores[n->imm].is_defined) continue;
+        ei = cf_synth_find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
+        if (ei >= 0) {
+            n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
+            n->imm = (int32_t)ei;
+        }
+    }
+
+    cf_function_gc_prepare(true);
+
     /* ---- Emit __cf_init_globals core (covers globals + static function locals!) ---- */
-    if (g_cf.global_init_count > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {
+    if (g_cf.global_init_count > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ) &&
+        !cf_function_gc_discovering()) {
         if (g_cf.core_count >= MAX_CORES) cf_die(0, "too many functions for global initializer");
         int icid = (int)g_cf.core_count++;
         IPCore *ic = &g_cf.cores[icid];
@@ -9830,6 +9866,7 @@ void cf_synth_program(bool check_overflow) {
         ic->start_node = g_cf.node_count;
         for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
             const GlobalInit *init = &g_cf.global_inits[i];
+            if (!cf_function_gc_init_live(init->data_off)) continue;
             uint16_t ga = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)init->data_off);
             uint8_t mk = init->mem_kind;
@@ -9866,39 +9903,6 @@ void cf_synth_program(bool check_overflow) {
         emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
         ic->end_node = g_cf.node_count;
         g_cf.init_core_id = icid;
-    }
-
-    /* Forward-declared-but-undefined functions were converted to externs
-     * earlier; every call node now exists (Pass B is done), so remap the call
-     * sites to go through the extern resolver instead of branching to a core
-     * with no emitted body. */
-    for (uint32_t i = 0; i < g_cf.node_count; i++) {
-        Node *n = &g_cf.nodes[i];
-        int ei;
-        if (n->op == OP_CORE_ADDR && n->aux == 0) {
-            /* Address of a function that was declared but is not defined in
-             * this translation unit: in --link mode it lives in another TU
-             * (or libc), so treat it as an extern reference.  Emitting a
-             * fixup for it would patch the address of the *first* core in
-             * this TU instead -- which is why taking the address of an extern
-             * function used to yield that TU's code base. */
-            if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
-            if (g_cf.cores[n->imm].is_defined) continue;
-            ei = cf_synth_find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
-            if (ei >= 0) {
-                n->aux = 1;
-                n->imm = (int32_t)ei;
-            }
-            continue;
-        }
-        if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
-        if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
-        if (g_cf.cores[n->imm].is_defined) continue;
-        ei = cf_synth_find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
-        if (ei >= 0) {
-            n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
-            n->imm = (int32_t)ei;
-        }
     }
 
     if (g_cf.cli_flags & CLI_HOSTED_OBJ) {

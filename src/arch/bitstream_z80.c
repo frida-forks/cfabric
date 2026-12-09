@@ -758,7 +758,7 @@ void cf_bitstream_emit_z80(void) {
     s_core_fix_cnt = 0;
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
-        z80_emit_core(&g_cf.cores[c]);
+        if (g_cf.cores[c].is_defined) z80_emit_core(&g_cf.cores[c]);
     }
     for (uint32_t f = 0; f < s_core_fix_cnt; f++) {
         uint16_t addr = (s_core_fix[f].kind == 1u)

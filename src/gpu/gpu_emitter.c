@@ -1249,6 +1249,11 @@ static void select_entry_core(void) {
         if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
         s_entry_core = i;
         mark_core(i);
+        for (uint32_t r = 0; cf_function_gc_root(r); r++) {
+            const char *name = cf_function_gc_root(r);
+            for (uint32_t id = 0; id < g_cf.core_count; id++)
+                if (!strcmp(name, g_cf.cores[id].name)) mark_core(id);
+        }
         return;
     }
     cf_die(0, "GPU kernel '%s' not found (check --gpu-kernel)", s_kernel_filter);

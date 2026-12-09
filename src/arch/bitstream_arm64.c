@@ -1106,7 +1106,8 @@ static uint32_t try_emit_arm64_shrink_wrap(const IPCore *core, uint32_t *out_ski
 
 static void emit_one_core_arm64(IPCore *core) {
     uint32_t core_idx = (uint32_t)(core - g_cf.cores);
-    if ((g_cf.cli_flags & CLI_GC_FUNCTIONS) && (s_off & 4u))
+    if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
+        (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS) && (s_off & 4u))
         emit32(0xD503201Fu); /* Keep inline literals aligned when functions move independently. */
     core->jit_offset = s_off;
     s_dynamic_stack = core->dynamic_stack;
@@ -2812,7 +2813,8 @@ static void emit_one_core_arm64(IPCore *core) {
                  * by the assembler before the linker chooses its definition. */
                 a_reloc(16, RELOC_PUBLIC_CORE, (uint32_t)n->imm);
                 emit32(0xD63F0200u); /* blr x16 */
-            } else if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
+            } else if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
+                       (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) {
                 a_reloc(0, RELOC_CALL, (uint32_t)n->imm);
 #ifndef __APPLE__
             } else if (cf_preemptible_function(callee)) {
@@ -2834,7 +2836,8 @@ static void emit_one_core_arm64(IPCore *core) {
                 emit32(0x14000000u); /* b body_offset */
             } else {
                 if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
-                if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
+                if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
+                    (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) {
                     a_reloc(0, RELOC_TAIL, (uint32_t)n->imm);
                 } else {
                     add_fixup(AFIX_CORE_B26, (uint32_t)n->imm);

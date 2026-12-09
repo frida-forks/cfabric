@@ -32,7 +32,8 @@ enum X64FixKind {
     XFIX_FP_POOL32,
     XFIX_ABS_DATA,
     XFIX_ABS_STRING,
-    XFIX_ABS_EXTERN
+    XFIX_ABS_EXTERN,
+    XFIX_IMAGE_CODE64
 };
 
 typedef struct {
@@ -2298,6 +2299,11 @@ void cf_bitstream_emit_x64(void) {
     /* Patch uniform rel32 branches, calls, FP pool loads & abs64 core addresses */
     for (uint32_t i = fix_start; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
+        if (link && s_win64 && s_fixups[i].kind == XFIX_CORE_ABS64) {
+            s_fixups[i].kind = XFIX_IMAGE_CODE64;
+            s_fixups[i].target_id = g_cf.cores[s_fixups[i].target_id].jit_offset;
+            continue;
+        }
         if (s_win64 && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
                         s_fixups[i].kind == XFIX_ABS_DATA ||
                         s_fixups[i].kind == XFIX_ABS_STRING ||
@@ -2364,6 +2370,9 @@ void cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
         }
         case XFIX_CORE_ABS64:
             addr = text_va + g_cf.cores[s_fixups[i].target_id].jit_offset;
+            break;
+        case XFIX_IMAGE_CODE64:
+            addr = text_va + s_fixups[i].target_id;
             break;
         default:
             continue;

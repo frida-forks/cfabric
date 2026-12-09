@@ -357,6 +357,32 @@ def check_gc_functions(directory):
         f.write("int unused_translation_unit(void) { return 1; }\n")
     symbols = build_and_inspect("--gc-functions", extra=(extra,))
     assert "unused_translation_unit" not in symbols, symbols
+    symbols = build_and_inspect("--gc-functions", "--keep-function=keep_me", extra=(extra,))
+    assert "keep_me" in symbols and not unused & symbols, symbols
+
+
+def check_gc_inprocess(directory):
+    a = os.path.join(directory, "gc-link-main.c")
+    b = os.path.join(directory, "gc-link-library.c")
+    with open(a, "w") as f:
+        f.write("""
+            extern int answer(int);
+            int main(void) { return answer(40) != 42; }
+        """)
+    with open(b, "w") as f:
+        f.write("""
+            extern int absent_link_symbol(int);
+            static int used(int x) { return x + 2; }
+            static int (*live_pointer)(int) = used;
+            static int unused(int x) { return absent_link_symbol(x); }
+            int (*discarded_pointer)(int) = unused;
+            int answer(int x) { return live_pointer(x); }
+        """)
+    for jobs in (1, 2):
+        result = run([CF, "--gc-functions", "--link", f"--jobs={jobs}", a, b], directory)
+        assert result.returncode == 0, result
+    result = run([CF, "--gc-functions", "--keep-function=unused", "--link", a, b], directory)
+    assert result.returncode != 0 and "absent_link_symbol" in result.stderr, result
 
 
 def main():
@@ -367,6 +393,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         check_atomic_diagnostics(td)
         check_gc_functions(td)
+        check_gc_inprocess(td)
         src = os.path.join(td, "hosted.c")
         open(src, "w").write(SOURCE)
 

@@ -132,7 +132,8 @@ static void print_usage(void) {
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.s ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
-        "  --gc-functions        Discard unreachable functions in native ARM64 links\n"
+        "  --gc-functions        Discard unreachable functions from generated programs\n"
+        "  --keep-function=NAME  Keep a function and its dependencies with --gc-functions\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -251,10 +252,10 @@ static void die_trailing_args(int argc, char **argv, int start) {
     cf_die(0, "pass program arguments to the generated executable");
 }
 
-static bool needs_native_link(int argc, char **argv, bool *compile_only) {
+static bool needs_native_link(int argc, char **argv, bool *compile_only, bool *windows_link) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
     bool vala_source = false, c_source = false, ts_source = false, typed_forth_source = false;
-    bool asm_source = false, gc_functions = false;
+    bool asm_source = false, gc_functions = false, windows = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -266,6 +267,10 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
         if (!strcmp(arg, "--exe")) output = true;
         if (!strcmp(arg, "--gc-functions")) gc_functions = true;
+        if (!strcmp(arg, "--windows") || !strcmp(arg, "--os=windows") ||
+            !strcmp(arg, "--target=x86_64-windows") || !strcmp(arg, "--target=x64-windows") ||
+            !strcmp(arg, "--target=x86_64-pc-windows-msvc")) windows = true;
+        else if (!strncmp(arg, "--os=", 5)) windows = false;
         if (!strcmp(arg, "-o")) { output = true; i++; continue; }
         if (!strcmp(arg, "--jobs") || !strncmp(arg, "--jobs=", 7)) {
             jobs = true;
@@ -289,6 +294,10 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
             }
             files++;
         }
+    }
+    if (windows) {
+        *windows_link = gc_functions && output && files > 1 && !artifact && !link_flag;
+        return false;
     }
     return first_artifact || link_flag ||
            (output && (artifact || (vala_source && c_source) ||
@@ -317,6 +326,23 @@ static bool uses_macho_objects(void) {
 static char *native_gc_flag(void) {
     if (!(g_cf.cli_flags & CLI_GC_FUNCTIONS)) return NULL;
     return uses_macho_objects() ? "-Wl,-dead_strip" : "-Wl,--gc-sections";
+}
+
+static unsigned native_root_count(void) {
+    unsigned count = 0;
+    while (cf_function_gc_root(count)) count++;
+    return count;
+}
+
+static void native_root_flags(char **args, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        const char *name = cf_function_gc_root(i);
+        const char *prefix = uses_macho_objects() ? "-Wl,-u,_" : "-Wl,-u,";
+        size_t size = strlen(prefix) + strlen(name) + 1;
+        args[i] = malloc(size);
+        if (!args[i]) cf_die(0, "cannot allocate linker root");
+        snprintf(args[i], size, "%s%s", prefix, name);
+    }
 }
 
 static int wait_for_tool(pid_t pid, const char *action) {
@@ -628,16 +654,19 @@ static int link_hosted(char *const base[], const char *dir) {
 #else
     (void)dir;
 #endif
-    if (!count && !ts_archive[0]) return run_cc(base, "link executable");
+    unsigned roots = native_root_count();
+    if (!count && !roots && !ts_archive[0]) return run_cc(base, "link executable");
     size_t argc = 0;
     while (base[argc]) argc++;
-    char **args = calloc(argc + count + 2, sizeof(*args));
+    char **args = calloc(argc + count + roots + 2, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate package linker arguments");
     memcpy(args, base, argc * sizeof(*args));
-    if (count) memcpy(args + argc, libs, count * sizeof(*args));
-    if (ts_archive[0]) args[argc + count] = ts_archive;
+    native_root_flags(args + argc, roots);
+    if (count) memcpy(args + argc + roots, libs, count * sizeof(*args));
+    if (ts_archive[0]) args[argc + roots + count] = ts_archive;
     int rc = run_cc(args, "link executable");
     if (ts_archive[0]) unlink(ts_archive);
+    for (unsigned i = 0; i < roots; i++) free(args[argc + i]);
     free(args);
     return rc;
 }
@@ -765,7 +794,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 
     size_t pkg_count;
     char *const *pkg_libs = cf_pkg_config_libs(g_cf.packages, &pkg_count);
-    char **args = calloc((size_t)count + pkg_count + 16, sizeof(*args));
+    unsigned roots = native_root_count();
+    char **args = calloc((size_t)count + pkg_count + roots + 16, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate linker arguments");
     char temp_dir[PATH_MAX], binary[PATH_MAX + 16];
 #if CF_FRONTEND_VALA
@@ -804,6 +834,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     args[first++] = "cc";
     char *gc_flag = native_gc_flag();
     if (gc_flag) args[first++] = gc_flag;
+    int root_start = first;
+    native_root_flags(args + first, roots);
+    first += roots;
     if (shared) {
 #ifdef __APPLE__
         args[first++] = "-dynamiclib";
@@ -959,6 +992,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     if (par_rt_path[0]) unlink(par_rt_path);
     if (ts_archive[0]) unlink(ts_archive);
     rmdir(temp_dir);
+    for (unsigned i = 0; i < roots; i++) free(args[root_start + i]);
     free(args);
     return rc;
 }
@@ -1069,14 +1103,14 @@ int main(int argc, char **argv) {
     bool  shared = false;
     bool  compile_only = false;
     bool  checked_no_opt = false;
-    if (needs_native_link(argc, argv, &compile_only)) {
+    bool link_mode = false;
+    if (needs_native_link(argc, argv, &compile_only, &link_mode)) {
         native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
         if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
     }
     if (compile_only) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int   link_count = 0;
     int   link_jobs  = 0;   /* 0 = pick a default at link time */
-    bool  link_mode = false;
 #if CF_FRONTEND_VALA
     bool  posix_package = false;
 #endif
@@ -1118,6 +1152,10 @@ int main(int argc, char **argv) {
         /* In ordinary mode these remain compiler-driver compatibility flags. */
         if (strcmp(a, "-O0") == 0) { checked_no_opt = true; continue; }
         if (strcmp(a, "--gc-functions") == 0) { g_cf.cli_flags |= CLI_GC_FUNCTIONS; continue; }
+        if (strncmp(a, "--keep-function=", 16) == 0) {
+            cf_function_gc_add_root(a + 16);
+            continue;
+        }
         if (strcmp(a, "-O1") == 0 || strcmp(a, "-O2") == 0 || strcmp(a, "-O3") == 0 ||
             strcmp(a, "-Os") == 0 || strcmp(a, "-Og") == 0) {
             checked_no_opt = false;
@@ -1537,17 +1575,10 @@ int main(int argc, char **argv) {
     }
 #endif
     configure_packages();
-    if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
-#ifdef CF_HOSTED_ARM64
-        if (g_cf.target_arch != ARCH_ARM64 || g_cf.target_os == CF_OS_WINDOWS)
-            cf_die(0, "--gc-functions requires ARM64 object or executable output");
-        if (link_mode || special_output || dependency_scan ||
-            (!native_inputs && !out_path && !(g_cf.cli_flags & CLI_HOSTED)))
-            cf_die(0, "--gc-functions requires -c, --exe, or a native link");
-#else
-        cf_die(0, "--gc-functions requires a macOS or Linux ARM64 host");
-#endif
-    }
+    if (dependency_scan && (g_cf.cli_flags & CLI_GC_FUNCTIONS))
+        cf_die(0, "--gc-functions requires code generation");
+    if (cf_function_gc_root(0) && !(g_cf.cli_flags & CLI_GC_FUNCTIONS))
+        cf_die(0, "--keep-function requires --gc-functions");
     if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))
         cf_die(0, "--pkg currently requires the native hosted target");
     if (dependency_target && !dependency_scan) cf_die(0, "-MT requires -M");
@@ -1594,6 +1625,8 @@ int main(int argc, char **argv) {
         prog_arg_start = argc;
         if (gpu_mode) g_cf.cli_flags |= CLI_GPU_DUMP;
     }
+    if (link_mode && g_cf.target_os == CF_OS_WINDOWS)
+        g_cf.cli_flags &= ~CLI_HOSTED_EXE;
     if (link_mode && (g_cf.cli_flags & CLI_HOSTED)) {
         cf_die(0, "--link does not write an object or executable in this mode");
     }
