@@ -55,6 +55,40 @@ The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm6
 | **Quick Sort N=100k** | **2.86 ms** | **5.07 ms** | 22.0 ms | 8.45 ms | 92.4 ms | 8.62 ms | 111.1 ms | 5.25 ms | **1.67× faster** | **0.96× (beats `-O3`!)** |
 | **Geometric Mean (9 benches)** | **2.94 ms** | — | 22.8 ms | — | 89.1 ms | — | 112.1 ms | — | **1.94× faster** | **1.090× (`91.7%` of `-O3`)** |
 
+> Section 2 was collected through Rosetta 2. Section 2a below is the same
+> comparison on real x86-64 hardware.
+
+### 2a. Native Linux x86-64 compile-time matrix
+
+Collected on **AMD Ryzen 9 7950X3D (16 cores / 32 threads), Linux x86-64**
+with GCC 14.2.0, Clang 19.1.7 and TinyCC 0.9.27, via
+[`bench/compile_matrix.py`](../bench/compile_matrix.py) over all 46
+`tests/programs/*.c` plus the five C examples. Timings are the fastest of 5
+runs (first discarded); the host was shared (load ≈ 12–15), so absolute
+numbers are conservative and ratios are the meaningful result.
+
+| Engine | Compile geomean | vs. CFabric (wall) |
+| :--- | ---: | ---: |
+| **CFabric (in-process pipeline, `--stats`)** | **0.704 ms** | 1.95× |
+| **CFabric (wall, `--emit-only`, incl. process start)** | **1.373 ms** | — |
+| TinyCC 0.9.27 | 2.9 ms | **CFabric 2.1× faster** |
+| GCC 14.2 `-O2` | 37.6 ms | **CFabric 27× faster** |
+| Clang 19.1 `-O2` | 70.2 ms | **CFabric 51× faster** |
+
+Generated-code size (geomean over the same 46 programs): **CFabric 1423 B**
+vs TinyCC 2021 B, GCC 2100 B, Clang 2310 B — CFabric emits **0.70×** the bytes
+of the smallest of the three. Linked executable size: TinyCC 4801 B,
+GCC 16416 B, Clang 16716 B.
+
+CFabric is faster than TinyCC on 42 of 46 programs. The four exceptions are
+`38_fortran_selfhost.c` (125.8 ms vs 2.8 ms), `28_switch_tree.c` (7.2 vs 3.6),
+`examples/c/sudoku_dlx.c` (5.6 vs 3.3) and `34_frame_spill_layout.c`
+(3.5 vs 2.5). Profiling with `CF_LINK_TRACE`/`CF_OPT_TRACE` attributes the
+first three to the optimizer (`opt` 1.7–3.9 ms) and `38_fortran_selfhost.c`
+to the x86-64 emitter (123 ms of its 126 ms wall): its `vm_exec` core is a
+long run of `CONST` + `MEM_ST` pairs, and the per-constant forward use scan in
+`src/arch/bitstream_x64.c` is quadratic in the core size for that shape.
+
 ---
 
 ## 3. Compiler Overview Matrix
