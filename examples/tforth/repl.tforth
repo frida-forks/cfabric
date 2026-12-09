@@ -1,6 +1,13 @@
-( An integer stack REPL. The slice holds 64 stack cells followed by 20 token bytes. )
+( A checked stack REPL. The slice holds the stack, token bytes, and string buffers. )
 : repl_capacity ( -- i64 ) 64 ;
 : repl_token_limit ( -- i64 ) 20 ;
+: repl_string_limit ( -- i64 ) 4096 ;
+: repl_string_stride ( -- i64 ) repl_string_limit 2 + ;
+
+( Keep the two newest strings and use the third slot to read the next one. )
+: repl_string_slot ( i64 -- i64 )
+    3 MOD repl_string_stride * repl_capacity + repl_token_limit +
+;
 
 : repl_space ( i64 -- bool )
     LOCALS| byte |
@@ -79,6 +86,8 @@
     DUP length S\" .\"" repl_matches IF DROP 10 EXIT THEN
     DUP length S" cr" repl_matches IF DROP 11 EXIT THEN
     DUP length S" space" repl_matches IF DROP 12 EXIT THEN
+    DUP length S\" s\"" repl_matches IF DROP 13 EXIT THEN
+    DUP length S" type" repl_matches IF DROP 14 EXIT THEN
     length FALSE repl_number
 ;
 
@@ -89,8 +98,8 @@
     opcode 0 = opcode 5 = OR depth repl_capacity = AND IF
         ." Stack full" CR TRUE EXIT
     THEN
-    opcode 1 >= opcode 8 <= AND IF
-        opcode 3 <= IF 2 ELSE 1 THEN
+    opcode 1 >= opcode 8 <= AND opcode 14 = OR IF
+        opcode 3 <= opcode 14 = OR IF 2 ELSE 1 THEN
         depth > IF ." Stack underflow" CR TRUE EXIT THEN
     THEN
     FALSE
@@ -105,18 +114,55 @@
     DUP 0 < OVER 10 = OR SWAP 13 = OR
 ;
 
-( The delimiter after ." is already read. Skip it unless it ends the line. )
-: repl_print_text ( i64 -- i64 )
-    DUP repl_line_end IF EXIT THEN
-    DROP KEY
-    BEGIN DUP repl_line_end NOT WHILE
-        DUP 34 = IF DROP KEY EXIT THEN
-        EMIT KEY
-    REPEAT
+( Skip the separator before the payload, unless it ends the input line. )
+: repl_quote_start ( i64 -- i64 )
+    DUP repl_line_end NOT IF DROP KEY THEN
 ;
 
-: repl_loop ( owned-slice i64 i64 i64 i64 i64 -- )
-    LOCALS| right opcode length byte depth |
+: repl_quote_body ( i64 -- bool )
+    DUP repl_line_end NOT SWAP 34 <> AND
+;
+
+: repl_quote_next ( i64 -- i64 )
+    DUP 34 = IF DROP KEY THEN
+;
+
+: repl_print_text ( i64 -- i64 )
+    repl_quote_start
+    BEGIN DUP repl_quote_body WHILE
+        EMIT KEY
+    REPEAT
+    repl_quote_next
+;
+
+: repl_string_error ( i64 i64 i64 -- bool )
+    LOCALS| next length depth |
+    depth repl_capacity 2 - > IF ." Stack full" CR TRUE EXIT THEN
+    length repl_string_limit > IF ." String too long" CR TRUE EXIT THEN
+    next 9223372036854775807 repl_string_stride / >= IF
+        ." String address space exhausted" CR TRUE EXIT
+    THEN
+    FALSE
+;
+
+( The address encodes a string's sequence number and byte offset. )
+( Validate both before using the offset into a live string slot. )
+: repl_type_string ( slice i64 i64 i64 i64 i64 -- bool )
+    LOCALS| offset slot next count address |
+    address 0 < count 0 < OR IF DROP FALSE EXIT THEN
+    address repl_string_stride /
+    DUP next >= OVER next 2 - < OR IF 2DROP FALSE EXIT THEN
+    repl_string_slot TO slot
+    address repl_string_stride MOD TO offset
+    offset 0 = IF DROP FALSE EXIT THEN
+    slot slice@ offset 1 - - count < IF DROP FALSE EXIT THEN
+    slot offset + TO slot
+    count 0 ?DO slot I + slice@ EMIT LOOP
+    DROP TRUE
+;
+
+: repl_loop ( owned-slice i64 i64 i64 i64 i64 i64 i64 -- )
+    LOCALS| slot next right opcode length byte depth |
     KEY repl_skip_space TO byte
     BEGIN byte 0 >= WHILE
         0 TO length
@@ -159,6 +205,36 @@
                     10 OF byte repl_print_text TO byte ENDOF
                     11 OF CR ENDOF
                     12 OF SPACE ENDOF
+                    13 OF
+                        next repl_string_slot TO slot
+                        0 TO length
+                        byte repl_quote_start TO byte
+                        BEGIN byte repl_quote_body WHILE
+                            length repl_string_limit < IF
+                                slot 1 + length + byte slice!
+                                length 1 + TO length
+                            ELSE
+                                repl_string_limit 1 + TO length
+                            THEN
+                            KEY TO byte
+                        REPEAT
+                        byte repl_quote_next TO byte
+                        depth length next repl_string_error NOT IF
+                            slot length slice!
+                            depth next repl_string_stride * 1 + slice!
+                            depth 1 + length slice!
+                            depth 2 + TO depth
+                            next 1 + TO next
+                        THEN
+                    ENDOF
+                    14 OF
+                        depth 1 - slice@ TO length
+                        borrow depth 2 - slice@ length next 0 0 repl_type_string IF
+                            depth 2 - TO depth
+                        ELSE
+                            ." Invalid string range" CR
+                        THEN
+                    ENDOF
                     SWAP
                     depth 1 - slice@ TO right
                     depth 1 - TO depth
@@ -173,5 +249,5 @@
     DROP
 ;
 
-S\" TForth integer REPL (+ - * . DUP DROP .\" CR SPACE SPACES EMIT BYE)" TYPE CR
-repl_capacity repl_token_limit + slice-new 0 0 0 0 0 repl_loop
+S\" TForth REPL (+ - * . DUP DROP .\" S\" TYPE CR SPACE SPACES EMIT BYE)" TYPE CR
+0 repl_string_slot repl_string_stride 3 * + slice-new 0 0 0 0 0 0 0 repl_loop

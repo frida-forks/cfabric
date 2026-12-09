@@ -25,9 +25,13 @@ STDLIB_OUTPUT = "Hello from the TForth library!\n198\n42\n"
 JSON = STDLIB / "json.tforth"
 JSON_DEMO = EXAMPLES / "json_demo.tforth"
 REPL = EXAMPLES / "repl.tforth"
-REPL_BANNER = 'TForth integer REPL (+ - * . DUP DROP ." CR SPACE SPACES EMIT BYE)\n'
-REPL_INPUT = '21\n." Hello World" CR\nDUP + .\n6 7 *\n4 - .\n99 DROP\n." Hello World"\nBYE\n0 .\n'
-REPL_OUTPUT = REPL_BANNER + "Hello World\n42\n38\nHello World"
+REPL_BANNER = 'TForth REPL (+ - * . DUP DROP ." S" TYPE CR SPACE SPACES EMIT BYE)\n'
+REPL_INPUT = (
+    '21\n." Hello World" CR\nDUP + .\n6 7 *\n4 - .\n99 DROP\n'
+    'S" Hello WOrld" CR\nTYPE CR\nS" Hello WOrld" TYPE CR\n'
+    'S" First" s" Second"tYpE SPACE TYPE CR\n." Hello World"\nBYE\n0 .\n'
+)
+REPL_OUTPUT = REPL_BANNER + "Hello World\n42\n38\n\nHello WOrld\nHello WOrld\nSecond First\nHello World"
 EXAMPLE_OUTPUTS = {
     "c_interop.tforth": "Calling C functions\nabs(-42) = 42\n",
     "factorial.tforth": "5! = 120\n",
@@ -420,6 +424,17 @@ def test_repl():
         run(REPL, input_text="EMIT SPACES -1 EMIT . 256 EMIT . -2 SPACES 42 .",
             stdout=REPL_BANNER + "Stack underflow\nStack underflow\nByte out of range\n-1\n"
             "Byte out of range\n256\n42\n", no_opt=no_opt)
+        run(REPL, input_text='TYPE 0 0 TYPE DROP DROP S" "TYPE CR S" café" TYPE CR '
+            'S" abc" 1 - TYPE CR S" x" 1 + TYPE . DROP',
+            stdout=REPL_BANNER + "Stack underflow\nInvalid string range\n\ncafé\nab\n"
+            "Invalid string range\n2\n", no_opt=no_opt)
+        run(REPL, input_text='S" Old" S" Middle" S" New" TYPE SPACE TYPE CR TYPE DROP DROP',
+            stdout=REPL_BANNER + "New Middle\nInvalid string range\n", no_opt=no_opt)
+        run(REPL, input_text='S" First" S" Second" S" ' + "x" * 4097 + '"TYPE SPACE TYPE CR '
+            'S" ' + "y" * 4096 + '" 4095 - TYPE CR',
+            stdout=REPL_BANNER + "String too long\nSecond First\ny\n", no_opt=no_opt)
+        run(REPL, input_text="1 " * 62 + 'S" Fits" TYPE CR 7 S" too full" .',
+            stdout=REPL_BANNER + "Fits\nStack full\n7\n", no_opt=no_opt)
 
 
 def test_console_and_files():
