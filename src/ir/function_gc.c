@@ -18,6 +18,7 @@ typedef struct {
 typedef struct {
     size_t name_offset;
     uint32_t vertex;
+    uint16_t name_length;
 } GcSymbol;
 
 typedef CF_VEC(char) GcNames;
@@ -144,14 +145,18 @@ static void add_edge(uint32_t source, uint32_t target) {
 static void add_symbol(GcSymbol **symbols, size_t *capacity, size_t *count,
                        const char *name, uint32_t vertex) {
     *symbols = gc_reserve(*symbols, capacity, *count + 1, sizeof(**symbols));
-    size_t offset = s_names.count, length = strlen(name) + 1;
-    if (length > SIZE_MAX - offset) cf_die(0, "function reachability names are too large");
-    char *names = cf_vec_reserve(s_names.data, &s_names.capacity, offset + length, sizeof(*names));
-    if (!names) cf_die(0, "cannot grow function reachability names");
-    s_names.data = names;
-    memcpy(names + offset, name, length);
-    s_names.count = offset + length;
-    (*symbols)[(*count)++] = (GcSymbol){offset, vertex};
+    size_t offset = s_names.count, length = strlen(name);
+    if (length > UINT16_MAX || length > SIZE_MAX - offset)
+        cf_die(0, "function reachability names are too large");
+    size_t end = offset + length;
+    if (end > s_names.capacity) {
+        char *names = cf_vec_reserve(s_names.data, &s_names.capacity, end, sizeof(*names));
+        if (!names) cf_die(0, "cannot grow function reachability names");
+        s_names.data = names;
+    }
+    if (length) memcpy(s_names.data + offset, name, length);
+    s_names.count = end;
+    (*symbols)[(*count)++] = (GcSymbol){offset, vertex, (uint16_t)length};
 }
 
 static void add_external(const GcUnit *unit, uint32_t source, uint32_t id, bool *seen) {
@@ -261,13 +266,20 @@ static void collect_unit(bool c_initializers) {
     free(labels);
 }
 
-static const char *symbol_name(const GcSymbol *symbol) {
-    return s_names.data + symbol->name_offset;
+static CfStr symbol_name(const GcSymbol *symbol) {
+    const char *names = s_names.data ? s_names.data : "";
+    return cf_str(names + symbol->name_offset, symbol->name_length);
+}
+
+static int compare_names(CfStr a, CfStr b) {
+    size_t common = a.len < b.len ? a.len : b.len;
+    int order = memcmp(a.ptr, b.ptr, common);
+    return order ? order : (a.len > b.len) - (a.len < b.len);
 }
 
 static int compare_symbols(const void *left, const void *right) {
     const GcSymbol *a = left, *b = right;
-    int cmp = strcmp(symbol_name(a), symbol_name(b));
+    int cmp = compare_names(symbol_name(a), symbol_name(b));
     if (cmp) return cmp;
     return (a->vertex > b->vertex) - (a->vertex < b->vertex);
 }
@@ -277,14 +289,14 @@ void cf_function_gc_solve(void) {
     if (s_def_count > 1) qsort(s_definitions, s_def_count, sizeof(*s_definitions), compare_symbols);
     for (size_t i = 0; i < s_ref_count; i++) {
         const GcSymbol *ref = &s_references[i];
-        const char *name = symbol_name(ref);
+        CfStr name = symbol_name(ref);
         size_t low = 0, high = s_def_count;
         while (low < high) {
             size_t middle = low + (high - low) / 2;
-            if (strcmp(symbol_name(&s_definitions[middle]), name) < 0) low = middle + 1;
+            if (compare_names(symbol_name(&s_definitions[middle]), name) < 0) low = middle + 1;
             else high = middle;
         }
-        if (low < s_def_count && !strcmp(symbol_name(&s_definitions[low]), name))
+        if (low < s_def_count && cf_str_eq(symbol_name(&s_definitions[low]), name))
             add_edge(ref->vertex, s_definitions[low].vertex);
     }
     uint32_t *queue = malloc(s_vertex_count * sizeof(*queue));
