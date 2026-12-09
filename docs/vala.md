@@ -486,9 +486,11 @@ or a declared dependency.
 Installed VAPIs supply supported native functions, opaque compact classes,
 GObject classes, constructors, interfaces, and signals with supported signatures.
 CFabric links native entry points directly. For example, Vala code can call
-`GLib.File.read` on an imported interface and catch its errors. Registered
-enum and flags members with a GType getter are resolved through it at
-runtime. For native enums and flags without a getter, CFabric reads member
+`GLib.File.read` on an imported interface and catch its errors.
+GObject subclasses can use the default C names derived from their namespace
+and class even when a generated VAPI omits those names.
+CFabric resolves enum and flags members through their GType getter at runtime.
+For native enums and flags without a getter, it reads member
 values from the binding's C headers on the native host. Compact boxed types
 such as JSON-GLib's `Json.Node` use the VAPI's copy and free hooks. CFabric
 passes the binding's GType to `g_boxed_copy` and `g_boxed_free`.

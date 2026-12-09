@@ -4253,6 +4253,33 @@ def test_native_delegate_results(directory):
     expect(run(executable), code=42)
 
 
+def test_valac_borrowed_delegate_library(directory):
+    valac = shutil.which("valac")
+    pkg_config = shutil.which("pkg-config")
+    if sys.platform not in ("darwin", "linux") or platform.machine().lower() not in (
+            "arm64", "aarch64", "x86_64", "amd64"):
+        return
+    if not valac or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    directory = directory / "foreign-borrow"
+    directory.mkdir()
+    examples = ROOT / "examples/vala"
+    source = examples / "borrowed_delegate_library.vala"
+    client = examples / "borrowed_delegate_client.vala"
+    header = directory / "foreign_borrow.h"
+    library = directory / ("libforeign-borrow.dylib" if sys.platform == "darwin" else "libforeign-borrow.so")
+    expect(run(valac, "--library=foreign-borrow", "--vapi", directory / "foreign-borrow.vapi",
+               "-H", header, "-C", "--basedir", examples, "-d", directory, source, cwd=directory))
+    flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
+    shared = ("-dynamiclib",) if sys.platform == "darwin" else ("-shared", "-fPIC")
+    expect(run("cc", *shared, "-I", directory, "-o", library,
+               directory / "borrowed_delegate_library.c", *flags))
+    executable = directory / "client"
+    expect(run(CFABRIC, "--vapidir", directory, "--pkg", "foreign-borrow", "-o", executable,
+               client, library, f"-Wl,-rpath,{directory}"))
+    expect(run(executable), "borrowed delegate library: 42\n")
+
+
 def test_native_record_values(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "glib-2.0").returncode:
@@ -8868,6 +8895,7 @@ def main():
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)
         test_native_delegate_results(directory)
+        test_valac_borrowed_delegate_library(directory)
         test_native_record_values(directory, hosted)
         test_native_struct_values(directory)
         test_native_variadic_methods(directory)

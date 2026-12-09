@@ -14,6 +14,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `glib_callbacks.vala` | Bound methods and capturing lambdas passed to GLib idle sources | `42` |
 | `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
 | `native_delegate_results.vala` and `native_delegate_results.c` | Owned and borrowed C callback results, target lifetime, and a Vala callback returned through C | `native delegate results: 42` |
+| `borrowed_delegate_library.vala` and `borrowed_delegate_client.vala` | A `valac` library with generated GObject bindings and an inherited method returning a borrowed delegate | `borrowed delegate library: 42` |
 | `native_record_values.vala` and `native_record_values.c` | A record input across a C ABI, caller-allocated record results, and managed string fields | `native record values: 42 after` |
 | `native_struct_values.vala` and `native_values.c` | C structs passed and returned by value, including packed records and floating-point aggregates | `native struct values: 42` |
 | `native_variadic.vala` and `native_variadic.c` | Variadic calls in both directions, a copied `va_list`, a native `va_list` parameter, and mixed-width fixed stack arguments | `native variadic: 42` |
@@ -90,6 +91,34 @@ cc -c examples/c/vala/native_variadic.c -o /tmp/cfabric-vala-variadic.o
 ./cfabric --profile=posix --pkg native-variadic-demo --vapidir examples/vala \
     -o /tmp/cfabric-vala-variadic examples/vala/native_variadic.vala /tmp/cfabric-vala-variadic.o
 /tmp/cfabric-vala-variadic
+```
+
+Build a library with `valac` and use its generated VAPI from CFabric.
+
+```sh
+root=$PWD
+build=$(mktemp -d)
+(
+    cd "$build" || exit $?
+    valac -C -d . --library=foreign-borrow --vapi foreign-borrow.vapi -H foreign_borrow.h \
+        --basedir "$root/examples/vala" "$root/examples/vala/borrowed_delegate_library.vala" || exit $?
+    case "$(uname -s)" in
+        Darwin)
+            library=libforeign-borrow.dylib
+            cc -dynamiclib -I . borrowed_delegate_library.c \
+                $(pkg-config --cflags --libs gobject-2.0) -o "$library" || exit $?
+            ;;
+        *)
+            library=libforeign-borrow.so
+            cc -shared -fPIC -I . borrowed_delegate_library.c \
+                $(pkg-config --cflags --libs gobject-2.0) -o "$library" || exit $?
+            ;;
+    esac
+    "$root/cfabric" --vapidir . --pkg foreign-borrow -o borrowed-client \
+        "$root/examples/vala/borrowed_delegate_client.vala" "./$library" \
+        -Wl,-rpath,"$build" || exit $?
+    ./borrowed-client
+)
 ```
 
 Build a shared library and run both delegate clients on hosted macOS. The

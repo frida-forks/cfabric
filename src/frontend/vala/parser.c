@@ -1932,8 +1932,6 @@ static void define_record_base(VParser *p, uint16_t id) {
                 cf_die(vala_line(p), "Vala: a type can only have one base class");
             record->parent = parent_id;
             record->parent_type = base;
-            if (p->binding_source && parent->gobject && base.generic && !record->gobject)
-                vala_binding_record(p, record, (VAttributes){0});
         }
     } while (vala_take(p, ','));
     record->members = p->pos;
@@ -2057,14 +2055,32 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
 }
 
 static void define_record_bases(VParser *p) {
-    for (uint16_t id = 0; id < p->unit->record_count; id++) {
-        const VRecord *record = &p->unit->records[id];
+    VUnit *u = p->unit;
+    for (uint16_t id = 0; id < u->record_count; id++) {
+        const VRecord *record = &u->records[id];
         if (!record->declaration) continue;
         p->space = record->space;
         p->native_prefix = record->native_prefix;
         p->binding_source = record->binding_source;
         p->pos = record->declaration;
         define_record_base(p, id);
+    }
+    /* A generated VAPI can omit native names and list derived classes before their bases. */
+    for (uint16_t id = 0; id < u->record_count; id++) {
+        VRecord *record = &u->records[id];
+        if (!record->binding_source || record->interface || record->compact ||
+            record->gobject || record->no_type_id) continue;
+        uint16_t parent = record->parent;
+        for (uint16_t depth = 0; parent != V_NO_RECORD && depth < u->record_count; depth++) {
+            const VRecord *base = &u->records[parent];
+            if (base->gobject) {
+                p->pos = record->declaration;
+                record->gobject = true;
+                vala_binding_record(p, record, (VAttributes){0});
+                break;
+            }
+            parent = base->parent;
+        }
     }
     p->space = p->native_prefix = (CfStr){0};
     p->binding_source = false;
