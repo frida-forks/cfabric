@@ -3688,6 +3688,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         VParam *param = &p->unit->params[fn->params + i];
         VExpr value = parameter(p, param->type);
         if (vala_is_compact(p, value.type) && !param->owned_value) value.type.unowned = true;
+        if (value.type.base == V_TYPE_PARAMETER && !param->owned_value) value.type.unowned = true;
         if (param->type.array) {
             VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
             for (unsigned j = 0; j < param->type.array; j++)
@@ -3790,8 +3791,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
                              .managed_string = value.managed_string};
             vala_assign(p, storage, value, true);
             binding->value = storage;
-        } else if (!param->owned_value &&
-                   (vala_owns_value_box(value.type) || value.managed_string || vala_owns_parameter(value.type))) {
+        } else if (!param->owned_value && (vala_owns_value_box(value.type) || value.managed_string)) {
             vala_assign(p, value, value, true);
         } else if (!param->owned_value &&
                    (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned))) {

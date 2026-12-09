@@ -5422,6 +5422,93 @@ def test_generic_classes(directory, hosted):
         assert run(valac, "-C", "-d", directory, bad).returncode != 0
 
 
+def test_public_generic_classes(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    directory = directory / "public-generics"
+    directory.mkdir()
+    library = directory / ("libcfbox.dylib" if sys.platform == "darwin" else "libcfbox.so")
+    header = directory / "cfbox.h"
+    gir = directory / "CfBox-1.0.gir"
+    source = fixture(directory, "box.vala", """
+        namespace CfBox {
+            public class ValueBox<T> : GLib.Object {
+                private T value;
+                public ValueBox (T value) { this.value = value; }
+                public T read () { return value; }
+                public void write (T value) { this.value = value; }
+            }
+        }
+    """)
+    expect(run(CFABRIC, "--library=cfbox", "-H", header, "--gir", gir,
+               "-shared", "-o", library, source, cwd=directory))
+    assert "class ValueBox<T>" in (directory / "cfbox.vapi").read_text()
+    assert "introspectable=\"0\"" in gir.read_text()
+    gir_compiler = shutil.which("g-ir-compiler")
+    if gir_compiler:
+        expect(run(gir_compiler, gir, "-o", directory / "CfBox-1.0.typelib"))
+    bridge = fixture(directory, "consumer.c", """
+        #include "cfbox.h"
+        #include <string.h>
+
+        static int copies, releases;
+
+        static gpointer copy_value(gpointer value) {
+            copies++;
+            return g_strdup(value);
+        }
+
+        static void release_value(gpointer value) {
+            releases++;
+            g_free(value);
+        }
+
+        int main(void) {
+            char *text = g_strdup("initial");
+            CfBoxValueBox *box = cf_box_value_box_new(G_TYPE_STRING, copy_value, release_value, text);
+            g_free(text);
+            if (copies != 1 || releases || G_TYPE_FROM_INSTANCE(box) != cf_box_value_box_get_type()) return 1;
+            char *saved = cf_box_value_box_read(box);
+            cf_box_value_box_write(box, "replacement");
+            if (copies != 3 || releases != 1 || strcmp(saved, "initial")) return 2;
+            g_free(saved);
+            g_object_unref(box);
+            return releases == 2 ? 0 : 3;
+        }
+    """)
+    executable = directory / "consumer"
+    rpath = f"-Wl,-rpath,{directory}"
+    flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
+    expect(run("cc", "-o", executable, bridge, library, rpath, *flags))
+    expect(run(executable))
+    valac = shutil.which("valac")
+    if valac:
+        client = fixture(directory, "consumer.vala", """
+            class TrackedItem : Object {
+                public static bool destroyed;
+                ~TrackedItem () { destroyed = true; }
+            }
+            CfBox.ValueBox<TrackedItem> make () {
+                var item = new TrackedItem ();
+                return new CfBox.ValueBox<TrackedItem> (item);
+            }
+            void main () {
+                var text = new CfBox.ValueBox<string> ("hello");
+                assert (text.read () == "hello");
+                {
+                    var box = make ();
+                    assert (text.get_type () == box.get_type ());
+                    assert (box.read () != null && !TrackedItem.destroyed);
+                }
+                assert (TrackedItem.destroyed);
+            }
+        """)
+        expect(run(valac, "--vapidir", directory, "--pkg", "cfbox", "-o", executable,
+                   "-X", f"-I{directory}", "-X", library, "-X", rpath, client, cwd=directory))
+        expect(run(executable))
+
+
 def test_public_api(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -7980,6 +8067,7 @@ def main():
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)
         test_generic_classes(directory, hosted)
+        test_public_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)
