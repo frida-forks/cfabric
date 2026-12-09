@@ -183,6 +183,21 @@ def differential_cases():
         }
     """
 
+    out["preprocessor_defined_tokens"] = r"""
+        #include <stdio.h>
+        #define undefined 7
+        #define pre_defined 3
+        #define defined_name 9
+        #define ALIAS absent
+        #if undefined != 7 || pre_defined != 3 || defined_name != 9
+        #error defined inside an identifier must not be rewritten
+        #endif
+        #if !defined ALIAS || defined(absent) || !defined (undefined)
+        #error defined tests the original macro name
+        #endif
+        int main(void) { printf("%d\n", undefined + pre_defined + defined_name); return 0; }
+    """
+
     out["preprocessor_integer_conditions"] = r"""
         #include <stdio.h>
         #if -1 < 1U || (1 ? -1 : 0U) < 0 || (0 ? 1U : -1) < 0

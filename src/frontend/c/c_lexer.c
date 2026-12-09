@@ -45,7 +45,7 @@
 #define PP_STATIC_MACRO_TEXT (256u * 1024u)
 #define PP_STATIC_MACRO_PARAMS (256u * 1024u)
 #define PP_STATIC_BUF_COUNT  (2u + MAX_INC_DEPTH + 2u * (MAX_INC_DEPTH + 1u) + \
-                              MAX_MACRO_EXP_DEPTH + 3u)
+                              MAX_MACRO_EXP_DEPTH + 2u)
 #define PP_STATIC_ARENA_SIZE (PP_STATIC_OUTPUT + PP_STATIC_MACRO_TEXT + PP_STATIC_MACRO_PARAMS + \
                               PP_STATIC_BUF_COUNT * PP_STATIC_SLICE)
 static char   s_pp_arena[PP_STATIC_ARENA_SIZE];
@@ -72,7 +72,7 @@ static PpBuffer s_inc_text[MAX_INC_DEPTH];
 static PpBuffer s_inc_paths[MAX_INC_DEPTH + 1];
 static PpBuffer s_logical_lines[MAX_INC_DEPTH + 1];
 static PpBuffer s_substitutions[MAX_MACRO_EXP_DEPTH];
-static PpBuffer s_if_pre, s_if_exp;   /* #if condition rewriting / expansion */
+static PpBuffer s_if_exp;
 static PpBuffer s_pthread_initializer;
 
 typedef struct {
@@ -103,7 +103,6 @@ static void pp_apply_static_policy(void) {
     pp_detach_heap(&s_macro_text);
     pp_detach_heap(&s_macro_params);
     pp_detach_heap(&s_pp_output);
-    pp_detach_heap(&s_if_pre);
     pp_detach_heap(&s_if_exp);
     pp_detach_heap(&s_pthread_initializer);
     for (int i = 0; i < MAX_INC_DEPTH; i++) pp_detach_heap(&s_inc_text[i]);
@@ -526,8 +525,10 @@ typedef struct MacroExpansion {
     const struct MacroExpansion *outer;
 } MacroExpansion;
 
-static void expand_to_buf(CfStr input, int depth, PpBuffer *out, MacroTail *tail,
-                          const MacroExpansion *active, bool separate);
+enum MacroExpandFlags { EXPAND_SEPARATE = 1, EXPAND_CONDITION = 2 };
+
+static bool expand_to_buf(CfStr input, int depth, PpBuffer *out, MacroTail *tail,
+                          const MacroExpansion *active, unsigned flags);
 
 static bool next_to_paste(const char *start, const char *end, const char *left, const char *right) {
     while (left > start && is_pp_space(left[-1])) left--;
@@ -537,7 +538,7 @@ static bool next_to_paste(const char *start, const char *end, const char *left, 
 }
 
 static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, int nargs,
-                              int depth, const MacroExpansion *active) {
+                              int depth, const MacroExpansion *active, unsigned condition) {
     const char *p = body.ptr;
     const char *end = p + body.len;
     const char *segment = p;
@@ -611,7 +612,8 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
                     append_macro_chunk(out, cf_str_between(segment, start), separate);
                     bool has_va = nargs > m->num_params && args[m->num_params].len > 0;
                     if (has_va) {
-                        expand_to_buf(cf_str_between(opt_start, opt_end), depth + 1, out, NULL, active, true);
+                        expand_to_buf(cf_str_between(opt_start, opt_end), depth + 1, out,
+                                      NULL, active, EXPAND_SEPARATE | condition);
                     }
                     p = q;
                     segment = p;
@@ -628,7 +630,7 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
                 else if (paste) {
                     append_macro_chunk(out, arg, pending == PASTE_EMPTY);
                     placemarker = !arg.len && pending != PASTE_TOKEN;
-                } else expand_to_buf(arg, depth + 1, out, NULL, active, true);
+                } else expand_to_buf(arg, depth + 1, out, NULL, active, EXPAND_SEPARATE | condition);
                 segment = p;
                 separate = !paste;
             } else if (stringify) {
@@ -653,9 +655,28 @@ static bool macro_is_active(int index, const MacroExpansion *active) {
     return false;
 }
 
-static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *tail,
-                          const MacroExpansion *active, bool separate) {
+static const char *pp_defined_operand(const char *p, const char *end, CfStr *operand) {
+    p = pp_expr_skip_space(p, end);
+    bool paren = p < end && *p == '(';
+    if (paren) p = pp_expr_skip_space(p + 1, end);
+    const char *name = p;
+    if (p == end || !is_ident_start(*p)) cf_die(s_source_line, "expected identifier after defined");
+    do { p++; } while (p < end && is_ident_char(*p));
+    if (operand) *operand = cf_str_between(name, p);
+    if (paren) {
+        p = pp_expr_skip_space(p, end);
+        if (p == end || *p != ')') cf_die(s_source_line, "expected ')' after defined operand");
+        p++;
+    }
+    return p;
+}
+
+/* A top-level condition without substitutions can keep its source slice. */
+static bool expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *tail,
+                          const MacroExpansion *active, unsigned flags) {
     if (exp_depth == MAX_MACRO_EXP_DEPTH) cf_die(0, "macro expansion is too deep");
+    bool separate = flags & EXPAND_SEPARATE;
+    unsigned condition = flags & EXPAND_CONDITION;
     const char *p = input.ptr;
     const char *end = p + input.len;
     const char *segment = p;
@@ -664,6 +685,11 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
         if (is_ident_start(*p)) {
             do { p++; } while (p < end && is_ident_char(*p));
             CfStr name = cf_str_between(start, p);
+            if (condition && cf_str_eq(name, CF_STR_LIT("defined"))) {
+                /* Leave the operand for the evaluator without expanding it. */
+                p = pp_defined_operand(p, end, NULL);
+                continue;
+            }
             int idx = find_macro(name);
             if (idx >= 0 && !macro_is_active(idx, active)) {
                 if (cf_str_eq(name, CF_STR_LIT("__LINE__"))) {
@@ -696,12 +722,12 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
                     q = macro_args(q + 1, args_end, m, args, &nargs);
                     if (caller) caller->pos = q;
                     else p = q;
-                    text = substitute_macro(m, text, args, nargs, exp_depth, active);
+                    text = substitute_macro(m, text, args, nargs, exp_depth, active, condition);
                 }
                 append_macro_chunk(out, cf_str_between(segment, start), separate);
                 MacroTail next = {p, end, tail};
                 MacroExpansion expansion = {idx, active};
-                expand_to_buf(text, exp_depth + 1, out, &next, &expansion, true);
+                expand_to_buf(text, exp_depth + 1, out, &next, &expansion, EXPAND_SEPARATE | condition);
                 segment = p = next.pos;
                 separate = true;
             }
@@ -712,13 +738,15 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
             p = next != p ? next : p + 1;
         }
     }
+    if (condition && !exp_depth && segment == input.ptr) return false;
     append_macro_chunk(out, cf_str_between(segment, end), separate);
+    return true;
 }
 
 /* Expand straight into pp_buf, which backs identifier tokens. */
 static void expand_line_with_macros(CfStr line) {
     size_t start = s_pp_output.len;
-    expand_to_buf(line, 0, &s_pp_output, NULL, NULL, false);
+    expand_to_buf(line, 0, &s_pp_output, NULL, NULL, 0);
     /* A logical line has no newline of its own. Multiline macro bodies can
      * still introduce them, for example through a command-line definition. */
     if (s_macro_has_newlines) {
@@ -833,6 +861,11 @@ static PpInt pe_primary(PpExpr *expr, unsigned depth, bool evaluate) {
             do { p++; } while (p < end && is_ident_char(*p));
             expr->pos = p;
             CfStr name = cf_str_between(start, p);
+            if (cf_str_eq(name, CF_STR_LIT("defined"))) {
+                CfStr operand;
+                expr->pos = pp_defined_operand(p, end, &operand);
+                return (PpInt){evaluate && find_macro(operand) >= 0, false};
+            }
             /* After macro expansion, remaining identifiers are zero except C23 true. */
             return (PpInt){g_cf.c_std >= 23 && cf_str_eq(name, CF_STR_LIT("true")), false};
         }
@@ -965,36 +998,10 @@ static bool pe_evaluate(CfStr condition) {
 static bool eval_pp_if_cond(CfStr condition) {
     if (condition.len == 1 && condition.ptr[0] >= '0' && condition.ptr[0] <= '9')
         return condition.ptr[0] != '0';
-    const char *p = condition.ptr;
-    const char *end = p + condition.len;
-    const char *segment = p;
-    PpBuffer *pre = &s_if_pre, *exp = &s_if_exp;
-    pre->len = 0;
-    while (p < end) {
-        if (end - p >= 7 && memcmp(p, "defined", 7) == 0 &&
-            (end - p == 7 || !is_ident_char(p[7]))) {
-            pp_append(pre, cf_str_between(segment, p));
-            p += 7;
-            while (p < end && is_pp_space(*p)) p++;
-            bool has_p = p < end && *p == '(';
-            if (has_p) { p++; while (p < end && is_pp_space(*p)) p++; }
-            const char *st = p;
-            while (p < end && is_ident_char(*p)) p++;
-            bool is_def = (find_macro(cf_str_between(st, p)) >= 0);
-            if (has_p) { while (p < end && is_pp_space(*p)) p++; if (p < end && *p == ')') p++; }
-            pp_append(pre, is_def ? CF_STR_LIT("1") : CF_STR_LIT("0"));
-            segment = p;
-        } else {
-            p++;
-        }
-    }
-    if (segment != condition.ptr) {
-        pp_append(pre, cf_str_between(segment, end));
-        condition = cf_str(pre->data, pre->len);
-    }
-    exp->len = 0;
-    expand_to_buf(condition, 0, exp, NULL, NULL, false);
-    return pe_evaluate(exp->len ? cf_str(exp->data, exp->len) : CF_STR_LIT(""));
+    s_if_exp.len = 0;
+    if (expand_to_buf(condition, 0, &s_if_exp, NULL, NULL, EXPAND_CONDITION))
+        condition = s_if_exp.len ? cf_str(s_if_exp.data, s_if_exp.len) : CF_STR_LIT("");
+    return pe_evaluate(condition);
 }
 
 /* The dependency scan uses the same include lookup and conditional state as

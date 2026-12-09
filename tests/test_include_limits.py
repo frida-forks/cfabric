@@ -154,6 +154,16 @@ def main():
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
 
+        # A condition with only literals and defined needs no expansion buffer.
+        text = ('#define CONFIG 1\n#if defined(CONFIG)' + ' ' * (20 * 1024) + ' && 1\n'
+                'int main(void) { return 0; }\n#endif\n')
+        r = run([CF, "-e", text])
+        ok = r.returncode == 0
+        print(f"  [{'PASS' if ok else 'FAIL'}] long unexpanded condition works with static buffers")
+        if not ok:
+            print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
+            fails += 1
+
         token_src = os.path.join(td, "many_tokens.c")
         with open(token_src, "w") as f:
             f.write('#include <stdio.h>\nint main(void) {\n' + ';' * 140000
