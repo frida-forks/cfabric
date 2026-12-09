@@ -10,7 +10,11 @@ Methodology (eliminating Apple Silicon E-core / cold-start & process-spawn bias)
   - A `volatile int _bench_zero = 0` parameter and `volatile uint64_t _bench_sink` guard
     prevent Clang -O3 from hoisting, memoizing, or dead-code-eliminating iterations.
   - Checksums are verified bit-for-bit identical across all engines on every benchmark.
-  - Compile latencies are measured cleanly and separately for every engine.
+  - Compile latencies are measured **wall-to-wall and like-for-like**: one whole
+    process per engine producing a relocatable object (`-c -o`), so process
+    start, dynamic loading, system-header parsing and codegen are all counted
+    for CFabric, TinyCC and Clang.  CFabric's in-process --stats counter is NOT
+    used in the table (it starts after the compiler is resident).
 """
 import math
 import os
@@ -1507,19 +1511,29 @@ def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path, skip_name
                 f.write(build_source(w_iters, t_iters, kernel_src))
 
             # 1. CFabric (identical C99 source, in-process warmup + timed batch, 5 runs)
-            cf_comp, cf_exec = [], []
+            cf_exec = []
             cf_chk = ""
             for _ in range(n_runs):
                 r = subprocess.run(cf_cmd + ["--stats", cfile], capture_output=True, text=True)
                 assert r.returncode == 0, f"CFabric failed on {name}: {r.stderr}"
-                c_us = parse_cf_compile_us(r.stderr)
                 parts = r.stdout.strip().split()
                 assert len(parts) == 2, f"Unexpected CFabric output on {name}: {r.stdout!r}"
                 cf_chk = parts[0]
-                cf_comp.append(c_us)
                 cf_exec.append(float(parts[1]))
-            med_cf_comp = statistics.median(cf_comp)
             med_cf_exec = statistics.median(cf_exec)
+
+            # CFabric compile: wall-to-wall, same -c artifact as the others.
+            cf_obj = os.path.join(td, "cf_b.o")
+            cf_comp = []
+            for k in range(6):
+                t0 = time.perf_counter()
+                r = subprocess.run(cf_cmd + ["-c", "-o", cf_obj, cfile],
+                                   capture_output=True, text=True)
+                t1 = time.perf_counter()
+                assert r.returncode == 0, f"CFabric -c failed on {name}: {r.stderr}"
+                if k >= 1:
+                    cf_comp.append((t1 - t0) * 1000.0)
+            med_cf_comp = statistics.median(cf_comp)
 
             # 2. TinyCC (if available):
             #    - Compile latency: tcc -run -DBENCH_WARMUP=0 -DBENCH_TIMED=0 (exact same source, zero exec)
@@ -1527,14 +1541,14 @@ def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path, skip_name
             med_tcc_comp = 0.0
             med_tcc_exec = 0.0
             if has_tcc:
+                tcc_obj = os.path.join(td, "tcc_b.o")
                 tcc_ctimes = []
                 for k in range(6):
                     t0 = time.perf_counter()
-                    rr = subprocess.run(
-                        run_prefix + [tcc_path, "-DBENCH_WARMUP=0", "-DBENCH_TIMED=0", "-run", cfile],
-                        capture_output=True, text=True)
+                    rr = subprocess.run(run_prefix + [tcc_path, "-c", "-o", tcc_obj, cfile],
+                                        capture_output=True, text=True)
                     t1 = time.perf_counter()
-                    assert rr.returncode == 0, f"tcc -run (compile) failed on {name}: {rr.stderr}"
+                    assert rr.returncode == 0, f"tcc -c failed on {name}: {rr.stderr}"
                     if k >= 1:
                         tcc_ctimes.append((t1 - t0) * 1000.0)
                 med_tcc_comp = statistics.median(tcc_ctimes)
@@ -1554,16 +1568,20 @@ def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path, skip_name
             c_comps = {}
             for opt in ("-O0", "-O3"):
                 out_bin = os.path.join(td, f"b{opt}")
+                cobj = os.path.join(td, f"b{opt}.o")
                 ctimes = []
-                for k in range(4):
+                for k in range(6):
                     t0 = time.perf_counter()
-                    cc = subprocess.run(["clang", opt, "-std=c99"] + clang_flags + [cfile, "-lm", "-o", out_bin],
+                    cc = subprocess.run(["clang", opt, "-std=c99"] + clang_flags + ["-c", cfile, "-o", cobj],
                                         capture_output=True, text=True)
                     t1 = time.perf_counter()
                     assert cc.returncode == 0, cc.stderr
                     if k >= 1:
                         ctimes.append((t1 - t0) * 1000.0)
                 c_comps[opt] = statistics.median(ctimes)
+                cc = subprocess.run(["clang", opt, "-std=c99"] + clang_flags + [cfile, "-lm", "-o", out_bin],
+                                    capture_output=True, text=True)
+                assert cc.returncode == 0, cc.stderr
 
                 etimes = []
                 for _ in range(n_runs):
@@ -1579,13 +1597,13 @@ def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path, skip_name
             if has_tcc:
                 vs_tcc = med_tcc_exec / max(med_cf_exec, 1e-6)
                 ratios_vs_tcc.append(vs_tcc)
-                print(f"{name:<23} | {med_cf_comp:5.0f} us | {med_tcc_comp:5.1f} ms | "
+                print(f"{name:<23} | {med_cf_comp:5.2f} ms | {med_tcc_comp:5.1f} ms | "
                       f"{c_comps['-O0']:5.1f} ms | {c_comps['-O3']:5.1f} ms || "
                       f"{med_cf_exec:5.2f} ms | {med_tcc_exec:5.2f} ms | "
                       f"{c_meds['-O0']:5.2f} ms | {c_meds['-O3']:5.2f} ms | "
                       f"{vs_tcc:5.2f}x | {vs_o3:5.2f}x", flush=True)
             else:
-                print(f"{name:<23} | {med_cf_comp:5.0f} us | {c_comps['-O0']:5.1f} ms | {c_comps['-O3']:5.1f} ms || "
+                print(f"{name:<23} | {med_cf_comp:5.2f} ms | {c_comps['-O0']:5.1f} ms | {c_comps['-O3']:5.1f} ms || "
                       f"{med_cf_exec:5.2f} ms | {c_meds['-O0']:5.2f} ms | {c_meds['-O3']:5.2f} ms | {vs_o3:5.2f}x",
                       flush=True)
 

@@ -5,7 +5,7 @@ The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm6
   - **100% identical C99 source** across all 4 engines (`CFabric`, `TinyCC`, `Clang -O0`, `Clang -O3`), using the exact same in-process `clock_gettime(CLOCK_MONOTONIC)` timer (via CFabric's virtual `<time.h>` + `libc` FFI).
   - Each process executes an **in-process warmup loop (~25–50 ms)** so macOS XNU promotes every process onto a full-clock Apple Silicon Performance Core (P-core) with warm caches and branch predictors, eliminating short-process E-core / cold-start bias.
   - Followed by a **multi-iteration timed batch (~130–200 ms)** reporting per-iteration time (`batch_ms / TIMED_ITERS`), taking the **median of 5 independent batched runs** with `volatile` anti-hoisting/anti-DCE guards and verified bit-for-bit identical checksums across all engines.
-- **Compile latency**: cross-engine numbers are **wall-to-wall** — one process invocation per engine, including exec, dynamic loading, system headers, codegen and link. CFabric's `--stats` in-process figure (the `CFabric Compile` columns in the tables below) starts after the compiler is resident; it is reported only as an informational *core pipeline* number and must not be compared with TinyCC/Clang wall times. [`bench/compile_matrix.py`](../bench/compile_matrix.py) reports the wall-to-wall matrix plus a one-time empty-program baseline so the marginal per-line rate can be compared like for like.
+- **Compile latency**: measured **wall-to-wall and like-for-like** — one whole process per engine producing a relocatable object (`-c -o`), so exec, dynamic loading, system-header parsing and codegen are all counted for CFabric, TinyCC and Clang. CFabric's in-process `--stats` counter is not used in the tables below (it starts after the compiler is resident); where it appears elsewhere it is labelled *core pipeline* and is not comparable to wall. [`bench/compile_matrix.py`](../bench/compile_matrix.py) adds a one-time empty-program baseline for the marginal per-line rate.
 - **Toolchains**: CFabric (`cfabric` / `cfabric-x64`), TinyCC `mob` (`0.9.28rc`, built natively for ARM64 and x86-64), and Apple Clang 21 (`-O0` and `-O3`).
 
 > **RV64 note:** the RV64IMAFD backend is verified functionally (bare-metal QEMU kernel boot plus a 24-kernel differential suite against `clang -O2` in [`test_rv64_qemu.py`](../tests/test_rv64_qemu.py)), but it is **not** in the benchmark matrix below: no RISC-V hardware and no `qemu-riscv64` user-mode emulator are available here, so any RV64 timing would measure QEMU's TCG interpreter rather than the generated code. Representative RV64 code sizes from `--arch=rv64 --stats` are 392 B (`01_arith_and_unsigned`), 1040 B (`05_functions_recursion_tco`) and 4824 B (`15_simd_autovec`), between the ARM64 and x86-64 figures.
@@ -14,49 +14,49 @@ The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm6
 
 ## 1. ARM64 Native Matrix (Apple Silicon)
 
-| Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** | **Run vs. TCC** | **Run vs. `-O3`** |
+| Benchmark | **CFabric Compile** (wall) | **CFabric Run** | **TCC Compile** (wall) | **TCC Run** | **Clang `-O0` Compile** (wall) | **Clang `-O0` Run** | **Clang `-O3` Compile** (wall) | **Clang `-O3` Run** | **Run vs. TCC** | **Run vs. `-O3`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **0.25 ms** | **1.16 ms** | 10.6 ms | 1.68 ms | 93.5 ms | 1.69 ms | 101.9 ms | 1.16 ms | **1.45× faster** | **0.99× (beats `-O3`!)** |
-| **Collatz 1..100k** *(MUX)* | **0.21 ms** | 10.86 ms | 9.8 ms | 23.22 ms | 96.2 ms | 24.25 ms | 96.7 ms | **10.82 ms** | **2.14× faster** | **1.00× (tie)** |
-| **Prime Sieve N=1M** *(SIMD)* | **0.29 ms** | 1.05 ms | 9.9 ms | 5.25 ms | 92.2 ms | 6.72 ms | 105.2 ms | **1.00 ms** | **5.01× faster** | **1.05×** |
-| **`fib(35)`** *(TRE loop)* | **0.21 ms** | 32.73 ms | 9.9 ms | 44.98 ms | 95.0 ms | 49.90 ms | 96.0 ms | **27.13 ms** | **1.37× faster** | **1.21×** |
-| **Raytracer 320×200 (`f64`)** | **0.76 ms** | **2.25 ms** | 9.9 ms | 7.21 ms | 98.9 ms | 7.17 ms | 109.6 ms | 2.56 ms | **3.20× faster** | **0.88× (beats `-O3`!)** |
-| **Sudoku MRV (3 hard)** | **1.11 ms** | **2.06 ms** | 10.0 ms | 5.82 ms | 93.3 ms | 5.06 ms | 138.1 ms | 2.47 ms | **2.82× faster** | **0.83× (beats `-O3`!)** |
-| **Sudoku DLX+FC (4 hard)** | **1.82 ms** | 5.43 ms | 10.0 ms | 15.14 ms | 99.1 ms | 10.95 ms | 266.8 ms | **3.60 ms** | **2.79× faster** | **1.51×** |
-| **Merge Sort N=100k** *(SIMD)* | **0.39 ms** | 4.46 ms | 14.8 ms | 11.72 ms | 93.6 ms | 10.95 ms | 111.6 ms | **3.84 ms** | **2.63× faster** | **1.16×** |
-| **Quick Sort N=100k** | **0.37 ms** | **4.92 ms** | 10.0 ms | 9.17 ms | 94.8 ms | 8.40 ms | 108.1 ms | 5.03 ms | **1.87× faster** | **0.98× (beats `-O3`!)** |
-| **Geometric Mean (9 benches)** | **0.46 ms** | — | 10.5 ms | — | 95.2 ms | — | 119.3 ms | — | **2.40× faster** | **1.052× (`95.0%` of `-O3`)** |
+| **Mandelbrot 240x160** | 4.46 ms | 1.11 ms | 8.7 ms | 1.64 ms | 30.6 ms | 1.69 ms | 38.9 ms | 1.16 ms | **1.47×** | **0.96×** |
+| **Collatz 1..100k** | 4.32 ms | 10.83 ms | 8.8 ms | 23.18 ms | 31.1 ms | 24.15 ms | 37.1 ms | 10.77 ms | **2.14×** | **1.00×** |
+| **Prime Sieve N=1M** | 4.20 ms | 0.88 ms | 8.5 ms | 5.30 ms | 30.7 ms | 6.75 ms | 45.2 ms | 1.01 ms | **6.04×** | **0.86×** |
+| **Byte Sum N=1M** | 4.43 ms | 0.76 ms | 8.6 ms | 1.35 ms | 33.2 ms | 1.01 ms | 47.2 ms | 0.06 ms | **1.78×** | **11.96×** |
+| **fib(35)** | 4.81 ms | 27.99 ms | 8.9 ms | 45.84 ms | 32.7 ms | 50.46 ms | 35.2 ms | 27.73 ms | **1.64×** | **1.01×** |
+| **Raytracer 320x200 (f64)** | 5.49 ms | 2.16 ms | 9.3 ms | 7.30 ms | 34.8 ms | 7.25 ms | 47.1 ms | 2.53 ms | **3.39×** | **0.85×** |
+| **Sudoku MRV (3 hard)** | 5.97 ms | 1.99 ms | 9.4 ms | 5.97 ms | 34.3 ms | 5.16 ms | 77.0 ms | 2.54 ms | **3.00×** | **0.78×** |
+| **Sudoku DLX+FC (4 hard)** | 7.31 ms | 4.18 ms | 9.2 ms | 15.50 ms | 38.8 ms | 11.16 ms | 214.5 ms | 3.69 ms | **3.71×** | **1.13×** |
+| **Merge Sort N=100k** | 4.60 ms | 4.03 ms | 9.2 ms | 11.89 ms | 33.2 ms | 11.14 ms | 53.0 ms | 3.94 ms | **2.95×** | **1.02×** |
+| **Quick Sort N=100k** | 4.43 ms | 5.01 ms | 8.9 ms | 9.36 ms | 34.4 ms | 8.57 ms | 49.4 ms | 5.21 ms | **1.87×** | **0.96×** |
+| **Floyd-Warshall N=160** | 6.55 ms | 0.46 ms | 9.8 ms | 9.82 ms | 32.4 ms | 7.28 ms | 51.0 ms | 1.89 ms | **21.59×** | **0.24×** |
+| **Bytecode VM (switch)** | 4.62 ms | 2.60 ms | 8.7 ms | 11.51 ms | 33.0 ms | 11.41 ms | 43.5 ms | 4.35 ms | **4.42×** | **0.60×** |
+| **Navier-Stokes 64x64** | 5.75 ms | 5.63 ms | 9.5 ms | 15.10 ms | 35.2 ms | 13.51 ms | 84.3 ms | 5.44 ms | **2.68×** | **1.03×** |
+| **Navier-Stokes 3D 24^3** | 5.33 ms | 10.82 ms | 9.1 ms | 35.61 ms | 35.3 ms | 32.64 ms | 221.1 ms | 9.83 ms | **3.29×** | **1.10×** |
+| **World3 Econ Sim (64x200y)** | 5.34 ms | 4.81 ms | 9.5 ms | 9.41 ms | 34.6 ms | 9.48 ms | 54.1 ms | 4.05 ms | **1.96×** | **1.19×** |
+| **FFT DFT N=256** | 5.05 ms | 0.47 ms | 9.0 ms | 0.79 ms | 33.2 ms | 0.76 ms | 45.7 ms | 0.42 ms | **1.69×** | **1.10×** |
+| **3-Body Orbit (200k steps)** | 5.68 ms | 6.48 ms | 8.6 ms | 16.33 ms | 33.5 ms | 14.67 ms | 49.4 ms | 4.85 ms | **2.52×** | **1.33×** |
+| **Fortran Self-Host (BC1->BC2)** | 6.38 ms | 0.66 ms | 9.7 ms | 3.02 ms | 38.8 ms | 2.69 ms | 88.6 ms | 0.88 ms | **4.59×** | **0.75×** |
+| **Punity 2D+DSP (31M px)** | 14.36 ms | 10.85 ms | 12.0 ms | 86.21 ms | 67.1 ms | 74.93 ms | 316.3 ms | 14.15 ms | **7.94×** | **0.77×** |
+| **Core War (80k cycles)** | 5.00 ms | 1.01 ms | 9.3 ms | 3.89 ms | 34.0 ms | 2.80 ms | 45.9 ms | 1.11 ms | **3.86×** | **0.90×** |
+| **Geometric mean (20 benches)** | **5.46 ms** | — | **9.2 ms** | — | **35.0 ms** | — | **64.2 ms** | — | **3.18× faster** | **1.005× (99.5% of `-O3`)** |
 
-> **Re-validated after the Round 1–2 codegen passes (`2026-12-04`)**: on the
-> full `make bench` matrix, CFabric achieves **2.42× faster than TinyCC** and
-> **1.042× vs Clang `-O3` (96.0% of `-O3` speed)** on ARM64 native (beating
-> `-O3` on **Sudoku MRV `0.79×`**, **Raytracer `0.82×`**, **Quick Sort `0.97×`**,
-> and **Mandelbrot `0.98×`**), and **1.86× faster than TinyCC** / **1.139× vs
-> Clang `-O3` (87.8% of `-O3` speed)** on x86-64 via Rosetta 2 (beating `-O3`
-> on **Merge Sort `0.93×`**, **Prime Sieve `0.94×`**, and **Quick Sort `0.97×`**),
-> while compiling 37 programs in `0.458 ms` pipelined / `5.161 ms` wall (`make bench-compile`).
-> See [§8. Executable & Codegen Optimization Gains](#8-executable--codegen-optimization-gains)
-> for how each pass contributes to instruction density and runtime gains.
-
+> **Re-validated (`2026-12-09`), wall-to-wall.** Compile (`-c`) geomean on
+> ARM64 is **5.46 ms** vs TinyCC **9.2 ms** and Clang `-O3` **64.2 ms** — i.e.
+> **1.7× faster than TCC** and **~12× faster than Clang** end to end, with
+> process start, dynamic loading and system-header parsing counted for every
+> engine. Runtime is **3.18× faster than TinyCC** and **1.005× vs Clang `-O3`
+> (99.5% of `-O3` speed)** across the 20 benchmarks. See §2a for the native
+> Linux x86-64 wall-to-wall matrix.
 ---
 
-## 2. x86-64 Matrix (SysV AMD64 via Rosetta 2)
+## 2. x86-64 via Rosetta 2 — pending apples-to-apples re-run
 
-| Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** | **Run vs. TCC** | **Run vs. `-O3`** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **2.59 ms** | 1.21 ms | 23.0 ms | 1.50 ms | 87.0 ms | 1.62 ms | 98.0 ms | **1.13 ms** | **1.24× faster** | **1.06×** |
-| **Collatz 1..100k** *(MUX)* | **1.91 ms** | 14.50 ms | 22.8 ms | 18.15 ms | 89.6 ms | 17.54 ms | 94.0 ms | **13.99 ms** | **1.25× faster** | **1.04×** |
-| **Prime Sieve N=1M** *(SIMD)* | **2.11 ms** | **1.07 ms** | 22.8 ms | 4.22 ms | 86.6 ms | 3.36 ms | 101.2 ms | 1.13 ms | **3.95× faster** | **0.94× (beats `-O3`!)** |
-| **`fib(35)`** *(TRE loop)* | **2.39 ms** | 33.65 ms | 22.7 ms | 69.34 ms | 86.4 ms | 60.76 ms | 90.9 ms | **30.78 ms** | **2.06× faster** | **1.09×** |
-| **Raytracer 320×200 (`f64`)** | **3.77 ms** | 4.78 ms | 22.9 ms | 8.43 ms | 89.7 ms | 8.21 ms | 102.5 ms | **2.52 ms** | **1.76× faster** | **1.90×** |
-| **Sudoku MRV (3 hard)** | **3.64 ms** | **2.45 ms** | 22.5 ms | 5.38 ms | 90.1 ms | 4.96 ms | 121.0 ms | 2.76 ms | **2.20× faster** | **0.89× (beats `-O3`!)** |
-| **Sudoku DLX+FC (4 hard)** | **4.76 ms** | 5.39 ms | 23.3 ms | 13.64 ms | 91.6 ms | 10.36 ms | 215.9 ms | **4.11 ms** | **2.53× faster** | **1.31×** |
-| **Merge Sort N=100k** *(SIMD)* | **3.38 ms** | **5.53 ms** | 22.8 ms | 10.46 ms | 88.6 ms | 10.70 ms | 108.8 ms | 6.16 ms | **1.89× faster** | **0.90× (beats `-O3`!)** |
-| **Quick Sort N=100k** | **2.86 ms** | **5.07 ms** | 22.0 ms | 8.45 ms | 92.4 ms | 8.62 ms | 111.1 ms | 5.25 ms | **1.67× faster** | **0.96× (beats `-O3`!)** |
-| **Geometric Mean (9 benches)** | **2.94 ms** | — | 22.8 ms | — | 89.1 ms | — | 112.1 ms | — | **1.94× faster** | **1.090× (`91.7%` of `-O3`)** |
-
-> Section 2 was collected through Rosetta 2. Section 2a below is the same
-> comparison on real x86-64 hardware.
+The previous Rosetta 2 table mixed CFabric's in-process `--stats` compile
+counter with TinyCC/Clang wall times, so it was not comparable and has been
+removed. A native x86-64 TinyCC is now built (`/tmp/tcc-bench/x64/bin/tcc`,
+verified `-c`/`-run` under Rosetta) and CFabric's x64 `-c` path is fixed
+(symbol quoting and `-arch x86_64`), but the full Rosetta suite has not been
+re-run yet. Use §2a (native Linux x86-64, wall-to-wall) for current x86-64
+compile numbers; §2b keeps the native Linux runtime matrix, whose in-process
+timings are already like-for-like.
 
 ### 2a. Native Linux x86-64 compile-time matrix
 
