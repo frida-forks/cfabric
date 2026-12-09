@@ -2056,6 +2056,36 @@ static LVal va_member(uint16_t list, uint32_t off, uint8_t type) {
     return (LVal){LV_MEM, 0, list, WIRE_NONE, (int32_t)off, 0, make_type(type)};
 }
 
+/* x86-64 SysV va_list is a 24-byte __va_list_tag record.  va_list stays a
+ * pointer here, so back each one with a hidden frame record:
+ *   +0 gp_offset (u32)  +8 fp_offset (u32)
+ *  +16 overflow_arg_area (ptr)  +24 reg_save_area (ptr) */
+#define SYSV_VA_SIZE 24u
+static int32_t alloc_va_record(void) {
+    s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + 7u) & ~7u;
+    int32_t off = (int32_t)s_cur_core->local_mem_bytes;
+    s_cur_core->local_mem_bytes += SYSV_VA_SIZE;
+    return off;
+}
+
+static void store_va_field(int32_t off, uint32_t field, uint16_t value) {
+    uint16_t addr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                              WIRE_NONE, WIRE_NONE, WIRE_NONE, off + (int32_t)field);
+    emit_mem_store(va_member(addr, 0, field < 8 ? TY_U32 : TY_U64), value);
+}
+
+static void start_va_list_sysv(LVal lv, unsigned gp, unsigned fp, unsigned on_stack) {
+    s_cur_core->uses_va_start = 1;
+    int32_t off = alloc_va_record();
+    uint16_t rec = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, off);
+    if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, rec);
+    else emit_mem_store(lv, rec);
+    store_va_field(off, 0, emit_const_int((int)gp * 8));
+    store_va_field(off, 4, emit_const_int(48 + (int)fp * 16));
+    store_va_field(off, 8, va_base(VA_STACK, 8 * on_stack));
+    store_va_field(off, 16, va_base(VA_GR_TOP, 0));
+}
+
 static void start_va_list(LVal lv) {
     unsigned gp = 0, fp = 0;
     for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
@@ -2064,6 +2094,10 @@ static void start_va_list(LVal lv) {
         else gp++;
     }
     unsigned on_stack = (gp > 8 ? gp - 8 : 0) + (fp > 8 ? fp - 8 : 0);
+    if (g_cf.target_arch == ARCH_X64) {
+        start_va_list_sysv(lv, gp, fp, on_stack);
+        return;
+    }
     uint16_t stack = va_base(VA_STACK, 8 * on_stack);
     if (!uses_arm_va_record()) {
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, stack);
@@ -2101,6 +2135,29 @@ static uint16_t arm_va_arg_address(LVal lv, CType type) {
     return emit_node(OP_MUX, FLAG_PURE, 0, reg_addr, addr, from_reg, 0);
 }
 
+/* SysV va_arg: consume the next register slot while the bank has room,
+ * otherwise step the overflow (stack) area.  Returns the argument address. */
+static uint16_t sysv_va_arg_address(LVal lv, CType type) {
+    bool fp = ty_is_float(type);
+    uint16_t list = lval_to_rval(lv).wire;
+    LVal off_l = va_member(list, fp ? 4u : 0u, TY_U32);
+    LVal ov_l  = va_member(list, 8, TY_U64);
+    LVal rs_l  = va_member(list, 16, TY_U64);
+    uint32_t step  = fp ? 16u : 8u;
+    uint32_t limit = fp ? 160u : 40u;
+    uint16_t off = emit_mem_load(off_l);
+    uint16_t in_reg = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LE,
+                               off, emit_const_int((int64_t)limit), WIRE_NONE, 0);
+    uint16_t addr_reg = emit_node(OP_ADD, FLAG_PURE, 0, emit_mem_load(rs_l), off, WIRE_NONE, 0);
+    uint16_t next_off = emit_node(OP_ADD, FLAG_PURE, 0, off, emit_const_int((int64_t)step), WIRE_NONE, 0);
+    emit_mem_store(off_l, emit_node(OP_MUX, FLAG_PURE, 0, next_off, off, in_reg, 0));
+    uint16_t addr_stk = emit_mem_load(ov_l);
+    int64_t stk_step = ((int64_t)cf_type_size(type) + 7) & ~7LL;
+    uint16_t next_stk = emit_node(OP_ADD, FLAG_PURE, 0, addr_stk, emit_const_int(stk_step), WIRE_NONE, 0);
+    emit_mem_store(ov_l, emit_node(OP_MUX, FLAG_PURE, 0, addr_stk, next_stk, in_reg, 0));
+    return emit_node(OP_MUX, FLAG_PURE, 0, addr_reg, addr_stk, in_reg, 0);
+}
+
 static LVal synth_operand_lvalue(void) {
     LVal lv;
     if (peek_kind() == TOK_STAR) {
@@ -2116,8 +2173,8 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     bool start = cf_str_eq(name, CF_STR_LIT("va_start"));
     if (start && (!s_cur_core || !s_cur_core->is_variadic))
         cf_die((int)line, "va_start used in a non-variadic function");
-    if (g_cf.target_arch != ARCH_ARM64)
-        cf_die((int)line, "variadic definitions and va_list operations require ARM64");
+    if (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64)
+        cf_die((int)line, "variadic definitions and va_list operations require ARM64 or x86-64");
 
     LVal list = synth_operand_lvalue();
     if (list.kind == LV_NONE || !is_va_list(list.type))
@@ -2134,6 +2191,14 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
         uint16_t value = lval_to_rval(src).wire;
         if (uses_arm_va_record())
             emit_struct_copy(lval_address(list), value, (uint32_t)sizeof(ArmVaList));
+        else if (g_cf.target_arch == ARCH_X64) {
+            int32_t off = alloc_va_record();
+            uint16_t dst = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, off);
+            if (list.kind == LV_FLOP) write_flop((uint16_t)list.slot, dst);
+            else emit_mem_store(list, dst);
+            emit_struct_copy(dst, value, SYSV_VA_SIZE);
+        }
         else if (list.kind == LV_FLOP)
             write_flop((uint16_t)list.slot, value);
         else
@@ -2147,6 +2212,8 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
         uint16_t addr;
         if (uses_arm_va_record()) {
             addr = arm_va_arg_address(list, type);
+        } else if (g_cf.target_arch == ARCH_X64) {
+            addr = sysv_va_arg_address(list, type);
         } else {
             addr = lval_to_rval(list).wire;
             uint16_t next = emit_node(OP_ADD, FLAG_PURE, 0, addr, emit_const_int(8), WIRE_NONE, 0);

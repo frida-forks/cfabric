@@ -81,6 +81,7 @@ static uint32_t x64_add_fp_pool(uint64_t val) {
 static int32_t  s_extra_flop_off;  /* spilled Flip-Flops (int or FP) */
 static int32_t  s_spill_off;       /* spilled combinational wires */
 static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
+static int32_t  s_va_off;          /* distance from rbp to the variadic save area */
 static int32_t  s_param_off;       /* incoming int-arg staging (6 slots) */
 static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
 static uint32_t s_stage_base;      /* outgoing stack-arg extent (16-aligned): the staging
@@ -1045,6 +1046,13 @@ static void emit_one_core_x64(IPCore *core) {
     cur = (cur + 15) & ~15;
     s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
     cur += (int32_t)core->local_mem_bytes;
+    /* SysV variadic register-save area: 6 GPRs + 8 XMM regs (48 + 128 bytes). */
+    s_va_off = 0;
+    if (core->uses_va_start) {
+        cur = (cur + 15) & ~15;
+        cur += 176;
+        s_va_off = cur;
+    }
     /* Incoming GPRs can overlap PnR destinations, so stage the integer parameters. */
     int n_int_params = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
@@ -1098,6 +1106,7 @@ static void emit_one_core_x64(IPCore *core) {
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
     bool frameless = (!core->has_calls && !has_any_tail && !has_large_block &&
+                      !core->uses_va_start &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8 &&
                       (!s_win64 || core->num_params <= 4));
@@ -1115,6 +1124,14 @@ static void emit_one_core_x64(IPCore *core) {
     }
     if (!frameless && s_sub_rsp > 0) {
         x64_sub_rsp(s_sub_rsp);
+    }
+    /* Save incoming argument registers for va_start before any parameter is
+     * moved into its PnR destination. */
+    if (core->uses_va_start && !s_win64) {
+        for (int k = 0; k < 6; k++)
+            x_str_rbp(X64_ARG_GPR[k], s_va_off - 8 * k);
+        for (int k = 0; k < 8; k++)
+            x_str_xmm16_rbp(k, s_va_off - (48 + 16 * k));
     }
 
     /* Tail-call re-entry lands right here (before parameter moves!) */
@@ -1975,9 +1992,15 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
-        case OP_VA_BASE:
-            cf_die(0, "variadic function definitions are not implemented for x86-64 yet");
+        case OP_VA_BASE: {
+            int rd = dst_xint(n, X_RAX);
+            int32_t disp = (n->aux == VA_STACK)
+                         ? 16 + (int32_t)n->imm
+                         : (int32_t)(n->aux == VA_VR_TOP ? 48 : 0) - s_va_off;
+            rex(true, rd, 0, X_RBP); eb(0x8D); modrm_mem(rd, X_RBP, -1, 0, disp);
+            store_xint(n, rd);
             break;
+        }
         case OP_STACK_ADDR: {
             int rd = dst_xint(n, X_RAX);
             int32_t disp = -(s_local_mem_off) + n->imm;
