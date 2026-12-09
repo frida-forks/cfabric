@@ -297,6 +297,13 @@ static enum {
 } g_os_sel = OS_SEL_HOST;
 
 #ifdef CF_HOSTED_ARM64
+static bool uses_macho_objects(void) {
+#ifdef __APPLE__
+    if (g_os_sel == OS_SEL_HOST) return true;
+#endif
+    return g_os_sel == OS_SEL_MACOS || g_os_sel == OS_SEL_IOS;
+}
+
 static int wait_for_tool(pid_t pid, const char *action) {
     if (!cf_wait_child(pid)) {
         fprintf(stderr, "cfabric: could not %s\n", action);
@@ -556,12 +563,8 @@ static int write_hosted_object(const char *path) {
         fprintf(stderr, "cfabric: cannot create temporary object: %s\n", strerror(errno));
         return 1;
     }
-    bool use_macho = (g_os_sel == OS_SEL_MACOS || g_os_sel == OS_SEL_IOS);
-#ifdef __APPLE__
-    if (g_os_sel == OS_SEL_HOST) use_macho = true;
-#endif
     bool ok;
-    if (use_macho) {
+    if (uses_macho_objects()) {
         ok = cf_arm64_write_macho_platform(out, g_os_sel == OS_SEL_IOS ? 2u : 1u) && !ferror(out);
     } else {
         uint8_t osabi = 0;
@@ -1666,6 +1669,15 @@ int main(int argc, char **argv) {
         print_usage();
         return 1;
     }
+
+#ifdef CF_HOSTED_ARM64
+    /* Mach-O executables link the same symbol-based object format as -c.
+     * The requested output kind is still tracked by object. */
+    if ((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_arch == ARCH_ARM64 && uses_macho_objects()) {
+        g_cf.cli_flags &= ~CLI_HOSTED_EXE;
+        g_cf.cli_flags |= CLI_HOSTED_OBJ;
+    }
+#endif
 
     if (cf_fabric_init() != 0) {
         fprintf(stderr, "cfabric: failed to initialize JIT fabric\n");

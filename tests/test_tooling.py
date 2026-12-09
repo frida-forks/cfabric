@@ -67,23 +67,26 @@ def test_make_dependencies(td):
 
 
 def test_native_executable(td):
-    if sys.platform != "linux" or os.uname().machine != "aarch64":
-        print("  [SKIP] native executable emission requires Linux ARM64")
+    if (sys.platform, os.uname().machine) not in (("linux", "aarch64"), ("darwin", "arm64")):
+        print("  [SKIP] native executable emission requires Linux or macOS ARM64")
         return True
 
     src = os.path.join(td, "hosted.c")
     with open(src, "w") as f:
         f.write(
             '#include <stdio.h>\n#include <unistd.h>\n#include "errno.h"\n'
+            'static unsigned char buffer[160000];\n'
             'static int bias = 7;\n'
             'static int add(int n) { return n + bias; }\n'
             'static int (*fn)(int) = add;\n'
             'int main(int argc, char **argv) {\n'
+            '    if (buffer[argc] != 0) return 1;\n'
+            '    buffer[argc] = 8;\n'
             '    errno = EACCES;\n'
             '    int *error = &errno;\n'
             '    fprintf(stdout, "%s:%d:%d\\n", argv[1], fn(argc), errno);\n'
             '    if (close(-1) != -1 || *error != EBADF || errno != EBADF) return 1;\n'
-            '    return bias;\n'
+            '    return bias + buffer[argc] - 8;\n'
             '}\n'
         )
 
