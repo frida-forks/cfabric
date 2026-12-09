@@ -24,7 +24,8 @@ output names are `a.exe` for executables and `<source>.obj` for `-c`.
 The Windows target follows the Microsoft x64 ABI:
 
 - **LLP64**: `long` is 32-bit; pointers, `size_t`, `ptrdiff_t` and `intptr_t`
-  are 64-bit; `wchar_t` is 16-bit.
+  are 64-bit; `wchar_t` is 16-bit. `long double` is 64-bit (Microsoft's
+  ABI), not the x87 80-bit type SysV x86-64 uses.
 - Arguments use four positional slots (`rcx`/`rdx`/`r8`/`r9` for integers,
   `xmm0`–`xmm3` for floating point), a 32-byte shadow area, and stack
   arguments starting at `[rsp+32]`.

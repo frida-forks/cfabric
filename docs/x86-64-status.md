@@ -34,8 +34,8 @@ available natively on this host (see below).
   (success and failure) and thread fences, lowered to `lock xadd`,
   `lock cmpxchg`, `xchg` and `mfence/lfence/sfence`. Covered by
   `tests/programs/42_atomics.c`.
-- **128-bit `long double` (x87)**: `long double` is the native 80-bit x87
-  extended type in 16-byte objects (`LDBL_MANT_DIG == 64`), with x87
+- **`long double` (x87 80-bit, 16-byte object)**: `long double` is the
+  native x87 extended type (`LDBL_MANT_DIG == 64`), with x87
   arithmetic, comparisons, conversions and `isnan`/`isinf`/`isfinite`/
   `signbit`. The SysV memory-class ABI is implemented: arguments travel in
   the stack argument area (16-byte aligned), results return in `st(0)`, and

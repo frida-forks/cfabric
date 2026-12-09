@@ -22,6 +22,20 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **x86-64 `long double` (x87 80-bit)**
+  (`src/ir/cfabric_ir.h`, `src/frontend/c/c_synth.c`,
+  `src/arch/bitstream_x64.c`). On x86-64 SysV, `long double` is now the
+  native x87 extended type in a 16-byte object (`LDBL_MANT_DIG == 64`)
+  instead of an alias for `double`. Arithmetic, comparisons, truth tests and
+  conversions to/from `float`, `double`, `int64_t` and `uint64_t` are lowered
+  to x87 instructions via the new `OP_X87`; `isnan`/`isinf`/`isfinite`/
+  `signbit` read the 80-bit layout. The SysV memory-class ABI passes
+  arguments in the stack argument area (16-byte aligned) and returns in
+  `st(0)`, and variadic definitions read it from `overflow_arg_area`.
+  `<float.h>` now reports the x87 `LDBL_*` limits and
+  `__SIZEOF_LONG_DOUBLE__` is 16. Covered by
+  `tests/programs/45_long_double.c` and the native interop test in
+  `tests/test_tooling.py`.
 - **`--overflow-checks`: runtime signed-integer overflow traps
   (`src/frontend/c/c_synth.c`, `src/arch/bitstream_wasm.c`)**. Signed `int` and
   `long long` `+`, `-`, `*`, `/`, `%`, unary `-`, `++`/`--` and compound
