@@ -110,6 +110,7 @@ preserve the lifetime of passed values. [C interop contract](../../../docs/tfort
   it, and how long each view stays valid.
 - [ ] Test import signature mismatches and invalid handles alongside the
   existing descriptor guard tests.
+  [Default safety contract](#13-verify-ownership-and-borrowing-on-the-same-graph)
 
 ## 4. Carry ownership and lifetimes through stack effects
 
@@ -289,6 +290,164 @@ json-root   ( &'doc JsonDoc -- JsonRef<'doc> )
 json-get    ( JsonRef<'doc> str<'key> -- Result<Option<JsonRef<'doc>>, JsonTypeError> )
 ```
 
+## 12. Compile verified stack effects directly to native code
+
+TForth already erases the Forth data stack and user return stack for fixed
+stack effects. The frontend tracks both as vectors of typed values, refers
+to them as C locals or parameters, and emits parallel assignments at control
+flow joins. The C frontend then lowers to the CFabric netlist. Native code can
+still need call frames, register spills, addressable locals, and ABI argument
+slots. Statically known stack effects let us erase the stack machinery while
+computations on runtime inputs still execute normally.
+[TForth frontend](forth.c) · [Generated C pipeline](../c/c_pipeline.c)
+
+### ARM64 baseline
+
+On macOS ARM64 at `cbc071b`, `otool -tvV` showed the following instruction
+counts per word in Mach-O objects. Counts include the entire function body,
+including cold trap paths. They measure code size on one target.
+
+| Probe | Instructions | What the disassembly shows |
+| --- | ---: | --- |
+| `less`, CFabric TForth, default and `-O0` | 6 | Frameless leaf. `SWAP`, `>R`, and `R>` emit no stack loads or stores. The result is normalized twice. |
+| `shuffle`, CFabric TForth, default and `-O0` | 111 | Two wrapping operations expand into signed-bit reconstruction with redundant overflow guards, a frame, and cold diagnostic paths. |
+| `shuffle`, equivalent unsigned C, CFabric `--overflow-checks` | 4 | A register move, add, subtract, and return. The existing backend already emits compact modulo arithmetic. |
+| `shuffle`, equivalent unsigned C, Apple Clang 21 `-O2` | 3 | Add, subtract, and return. |
+
+The TForth objects matched their C reference expressions on 81 pairs of
+boundary inputs in each optimization mode. In `sum_slice`, the emitted loop
+still checks the slice pointer and both index bounds before each load. A proof
+that the counter starts at the slice length and decrements only when positive
+would establish `0 <= index < length`. The entry contract already requires a
+nonnull pointer for a nonempty slice. The accumulator can still overflow on
+arbitrary data, so its checked addition needs a trap path.
+[Sum example](../../../examples/tforth/sum.tforth) · [TForth regression suite](../../../tests/test_tforth.py)
+
+Reproduce the two scalar probes from the repository root.
+
+```sh
+probe_dir=$(mktemp -d)
+printf '%s\n' ': less ( i64 i64 -- bool ) swap >r r> < ;' > "$probe_dir/less.tforth"
+printf '%s\n' ': shuffle ( i64 i64 -- i64 ) swap >r 5 wrap+ r> wrap- ;' > "$probe_dir/shuffle.tforth"
+printf '%s\n' 'unsigned long long shuffle(unsigned long long a, unsigned long long b) { return b + 5ULL - a; }' > "$probe_dir/shuffle.c"
+for word in less shuffle; do
+    ./cfabric -c -o "$probe_dir/$word.o" "$probe_dir/$word.tforth"
+    ./cfabric -O0 -c -o "$probe_dir/$word-o0.o" "$probe_dir/$word.tforth"
+done
+./cfabric --overflow-checks -c -o "$probe_dir/cfabric-c.o" "$probe_dir/shuffle.c"
+clang -O2 -c -o "$probe_dir/clang-c.o" "$probe_dir/shuffle.c"
+otool -tvV "$probe_dir"/*.o
+```
+
+### Lowering and optimization
+
+Use a typed control-flow graph for checking and value flow. Within a basic
+block, `SWAP`, `ROT`, and the return stack words manipulate compile-time value
+IDs. `DUP` reuses a value ID after checking copyability. Join blocks take
+typed arguments for live values that differ by predecessor. Back-edges pass
+the next iteration's values. Lower edge arguments as parallel copies into
+netlist destinations, coalescing copies and preserving cycles such as a swap
+of two loop-carried values. Represent changing scalar locals with block
+arguments or promote them to single assignment after building the graph.
+
+Ertl's RAFTS compiled Forth through data-flow graphs and SSA. Factor used SSA,
+unboxing, copy coalescing, and modular arithmetic optimization while retaining
+its dynamic stack conventions. Wasmtime's Cranelift translator shows how
+typed stack code maps to blocks with explicit parameters and sealed
+predecessors. Gforth's stack caching is useful where an interpreter actually
+maintains a runtime stack. [RAFTS](https://bernsteinbear.com/assets/img/ertl92.pdf) ·
+[Factor compiler paper](https://factorcode.org/littledan/dls.pdf) ·
+[Wasmtime translator](https://docs.wasmtime.dev/api/src/wasmtime_internal_cranelift/translate/func_translator.rs.html) ·
+[Cranelift IR](https://github.com/bytecodealliance/wasmtime/blob/main/cranelift/docs/ir.md) ·
+[SSA construction](https://publikationen.bibliothek.kit.edu/1000038481) ·
+[Gforth stack caching](https://gforth.org/manual/1.0/Stack-caching.html)
+
+| Approach | Role in TForth |
+| --- | --- |
+| Improve generated C | Targeted fixes can recover the wrapping-arithmetic win and give the direct path a stronger baseline. C remains a useful differential reference during migration. |
+| Lower verified operations to CFabric's netlist | Preferred production path. Reuse register allocation, object output, and existing optimizations. Keep the typed CFG compact and preserve operation semantics until guards and cleanup are lowered. |
+| Compare with Clang/LLVM or Cranelift | Use matched kernels to measure code quality and compilation cost. Consider an alternate backend only if it fills a measured gap worth its integration and target costs. |
+
+- [ ] Prototype direct scalar lowering first. Cover wrapping arithmetic,
+  checked arithmetic, comparisons, branches, loop back-edges, and direct
+  calls. Carry TForth source spans into traps. Lower wrapping add, subtract,
+  and multiply as fixed-width bit operations. Keep checked overflow,
+  division faults, narrowing, and shifts explicit in the typed graph.
+- [ ] Keep internal calls typed. Use the existing scalar ABI initially and
+  represent multiple results in the graph before choosing their machine ABI.
+  Use the platform ABI for foreign adapters. Validate descriptors at foreign
+  entry points and use verified descriptor facts at internal calls. Inline
+  small words and specialize on constants with a code-size budget. Allow tail
+  calls when the ABI matches and the caller has no pending cleanup.
+- [ ] Lower literal `PICK` and `ROLL` as value selection and permutation.
+  Lower runtime indices over statically bounded, compatible slots as guarded
+  selects or branches. A typed `EXECUTE` can compile to an indirect call
+  with a fixed effect. Keep runtime source evaluation as an explicit checked
+  interpreter service. Compiled batch words with fixed effects need no
+  interpreter or persistent operand stack.
+- [ ] Use dominating range facts and immutable extents to elide proven checks.
+  Prototype with `sum_slice` and keep any guard whose proof is missing.
+  Treat traps, allocation, release, I/O, and unknown calls as effects.
+  Invalidate facts on calls or mutations that can change the backing storage
+  or extent. Pass alias facts to the optimizer only for the verified access
+  range and loan lifetime. If evaluating LLVM, prove its `noalias`, `nsw`,
+  and `inbounds` contracts independently. [LLVM language reference](https://llvm.org/docs/LangRef.html)
+
+## 13. Verify ownership and borrowing on the same graph
+
+Make memory safety the default contract for TForth. Safe code must use
+initialized storage, respect allocation lifetimes and bounds, and prevent
+overlapping conflicting access. Integer-to-pointer conversion and unchecked
+foreign imports belong at an explicit unsafe boundary. A safe native import
+needs a host-approved typed contract for effects, capture, and ownership
+transfer. A raw pointer and length check cannot establish a foreign
+allocation's true extent, lifetime, or allocator. Use trusted adapters or
+runtime-issued handles for that boundary. Apply the same rules to AOT, JIT,
+and checked REPL definitions before admitting them for execution. Safe
+concurrency requires verified ownership transfer and synchronization rules
+before it can expose mutable state across threads.
+[C interop contract](../../../docs/tforth.md#calling-c)
+
+| Model | What to use in TForth |
+| --- | --- |
+| Austral's lexical regions | A small starting contract with noncopyable resources and explicit borrow ends. It gives the first verifier predictable rules while loans remain local to a word. [Austral spec](https://austral-lang.org/spec/spec.html) |
+| Rust's non-lexical lifetimes (NLL) | Infer loan ends from uses along control flow and use declared lifetimes at word boundaries. Stack permutations preserve identity. Copies of a shared view contribute their own uses. [Rust compiler guide](https://rustc-dev-guide.rust-lang.org/borrow-check/region-inference.html) · [Oxide](https://arxiv.org/abs/1903.00982) |
+| Polonius Alpha | Propagate possible loans through origins at individual program points. This can admit a conditional borrowed return while allowing a mutation on the other branch. Rust enabled Alpha on nightly in August 2026. A November preprint verifies a forward formulation on a core subset. Add this precision when TForth has concrete false rejections that need it. [Rust tracking issue](https://github.com/rust-lang/rust/issues/160456) · [Verified Polonius preprint](https://arxiv.org/abs/2611.06319) |
+| RustBelt and Tree Borrows | Use RustBelt as a model for stating what trusted adapters owe safe callers. Tree Borrows models unsafe pointer accesses and helps explain when optimizations can rely on alias rules. The TForth static checker can start with ordinary shared and exclusive loans. [RustBelt](https://people.mpi-sws.org/~dreyer/papers/rustbelt/paper.pdf) · [Tree Borrows](https://plf.inf.ethz.ch/research/pldi25-tree-borrows.html) |
+
+- [ ] Reuse the shared checked IR's initialization, move, loan, and liveness
+  machinery where the semantics match. It already has a CFG worklist and an
+  option for last-use loan endings. Its current type set, call and result
+  shapes, and hosted ARM64 restriction for checked heap lowering leave gaps
+  for TForth. Check the adapter on a scalar and `owned-slice` subset before
+  committing to an IR expansion. [Checked IR](../../ir/checked.h) · [Verifier](../../ir/checked.c)
+- [ ] Model a loan with its source place or allocation, access kind, and
+  lifetime. Keep owners and exclusive references noncopyable. Verify moves,
+  initialization, and ownership consumed or transferred exactly once on each
+  normal return. Check conflicts on moves, writes, releases, and resize.
+  Shared aliases can read together. Exclusive loans suspend conflicting
+  access. Count references held on the data stack, the return stack, and in
+  locals or aggregates as those features become available. On a conflict,
+  report where the loan started and which later use keeps it live.
+- [ ] Verify owner transfers on each incoming edge and compute loan state to
+  a fixed point across loops. Initialization must hold on every incoming edge.
+  A reference at a join may name any origin permitted by its incoming values.
+  Keep the incoming owner/view relationship where it can be proved. Reject
+  a conflicting access if any feasible origin may still be borrowed. A new
+  allocation at the same loop site must never revive an old reference.
+- [ ] Add owner results and lifetime-parameterized stack effects before storing
+  borrowed views in variables or closures. Verify how each result's origin
+  relates to its inputs or static storage, including across module interfaces.
+  Then infer last-use loan ends with backward liveness and forward loan flow.
+  Add reborrows with parent suspension and a checked split operation that
+  proves the child ranges are disjoint. Defer general alias reasoning over
+  arbitrary indices until the core rules are specified and tested.
+- [ ] Specify the meanings of copy, move, loan creation, invalidation, and
+  cleanup in an executable reference model for the checked subset. Compare
+  accepted programs against optimized and unoptimized builds. Include
+  observable traps and I/O in the comparison. Bounded translation validation
+  is a model for testing targeted rewrites. [Alive2 paper](https://web.ist.utl.pt/nuno.lopes/pubs/alive2-pldi21.pdf)
+
 ## Acceptance tests
 
 Use `strings.tforth` as the initial example shared with a reference Forth.
@@ -331,3 +490,21 @@ Run `make test-tforth` for native output, ABI guards, and WebAssembly
 arithmetic coverage. Expand runtime coverage across hosted targets,
 including RV64 as runners become available.
 [TForth regression suite](../../../tests/test_tforth.py)
+
+For direct AOT, disassemble the scalar probes and verify there is no operand
+stack traffic or overflow trap on `shuffle`. Compare generated C and direct
+lowering with optimization on and off for recursive calls, loops with cyclic
+edge copies, dynamic indexed stack access, checked arithmetic failures, and
+bounded memory operations. Record per-word code bytes, compile time, and
+runtime for scalar kernels, `sum_slice`, and a multiword fixture. Use a C
+baseline with the same overflow and bounds semantics. Start with hosted
+ARM64, repeat on x86-64, and use WebAssembly to check portable scalar behavior.
+
+Add paired ownership cases for a valid borrow ending on one branch and an
+overlapping access while a copy remains live, including a copy on the return
+stack. Exercise nested exclusive reborrows, overlapping versus disjoint
+splits, stale views after release or resize, and cleanup on every normal exit
+including recoverable error returns. Test that safe imports reject mismatched
+signatures and invalid handles. Runtime tests should also cover valid inputs
+whose bounds or arithmetic cannot be proved statically and invalid inputs
+that must still trap after optimization.
