@@ -54,6 +54,21 @@ def oracle(path, td, tag):
 def differential_cases():
     out = {}
 
+    out["tentative_global_address_initializer"] = r"""
+        #include <stdio.h>
+        int value;
+        int *pointer = &value;
+        int values[2];
+        int *element = &values[1];
+        int value = 7;
+        int values[2] = {11, 13};
+        int main(void) {
+            printf("%d %d %d %d\n", pointer == &value, *pointer,
+                   element == &values[1], *element);
+            return 0;
+        }
+    """
+
     out["inline_assembly_barrier"] = r"""
         #include <stdio.h>
         static int input(int *n) { return (*n)++; }

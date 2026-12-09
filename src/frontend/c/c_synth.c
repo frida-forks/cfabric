@@ -9950,8 +9950,9 @@ void cf_synth_program(bool check_overflow) {
                 vw = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                                (int32_t)init->val);
             } else if (init->sym_kind == INIT_GLOBAL) {
+                uint32_t id = cf_global_definition(init->sym_id);
                 vw = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                               (int32_t)(g_cf.globals[init->sym_id].data_off + init->val));
+                               (int32_t)(g_cf.globals[id].data_off + init->val));
             } else if (init->sym_kind == INIT_LABEL) {
                 vw = emit_node(OP_LABEL_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, init->sym_id);
             } else if (init->sym_kind == INIT_MASKED_BYTE) {
