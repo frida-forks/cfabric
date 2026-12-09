@@ -4050,12 +4050,15 @@ def test_async_dispatch(directory, hosted):
 
 def test_native_callbacks(directory, hosted):
     examples = ROOT / "examples/vala"
-    if shutil.which("valac") and shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
+    valac = shutil.which("valac")
+    pkg_config = shutil.which("pkg-config")
+    has_glib = pkg_config and run(pkg_config, "--exists", "glib-2.0").returncode == 0
+    if valac and has_glib:
         for options in ({}, {"CF_NO_OPT": "1"}):
             expect(run(CFABRIC, "--pkg", "glib-2.0", examples / "glib_callbacks.vala",
                        env={**os.environ, **options}), "42\n")
         reference = directory / "glib_callbacks_reference"
-        expect(run("valac", "-o", reference, examples / "glib_callbacks.vala"))
+        expect(run(valac, "-o", reference, examples / "glib_callbacks.vala"))
         expect(run(reference), "42\n")
     if not hosted:
         return
@@ -4102,7 +4105,7 @@ def test_native_callbacks(directory, hosted):
             destroy = NULL;
             if (previous) previous(data);
         }
-        void cb_notified(void *data, Transform value, Destroy release) {
+        void cb_notified(void *data, Destroy release, Transform value) {
             if ((value == NULL) != (data == NULL) || (value == NULL) != (release == NULL)) abort();
             cb_clear();
             notified = value;
@@ -4187,10 +4190,16 @@ def test_native_callbacks(directory, hosted):
         executable = directory / "callback_abi"
         expect(run(*args, "-o", executable, source, object_file, env={**os.environ, **options}))
         expect(run(executable), code=42)
-    expect(run("cc", "-c", "-o", object_file, ROOT / "examples/c/vala/native_callbacks.c"))
+    bridge = ROOT / "examples/c/vala/native_callbacks.c"
+    source = examples / "native_callbacks.vala"
+    expect(run("cc", "-c", "-o", object_file, bridge))
     executable = directory / "native_callbacks_example"
-    expect(run(CFABRIC, "--profile=posix", "-o", executable, examples / "native_callbacks.vala", object_file))
+    expect(run(CFABRIC, "--profile=posix", "-o", executable, source, object_file))
     expect(run(executable), "40\n41\n42\n")
+    if valac and has_glib:
+        reference = directory / "native_callbacks_reference"
+        expect(run(valac, "-d", directory, "-o", reference, source, bridge))
+        expect(run(reference), "40\n41\n42\n")
 
 
 def test_native_delegate_results(directory):

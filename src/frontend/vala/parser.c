@@ -969,10 +969,13 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (delegate_target || native_delegate_ref) {
                 CType target_type = vala_abi_type(VP(TY_VOID));
                 target_type.ptr_depth += native_delegate_ref;
-                positions[abi_count] = param_attr.delegate_target_pos_set ? param_attr.delegate_target_pos : position + 0.1;
+                double target_pos = param_attr.delegate_target_pos_set
+                    ? param_attr.delegate_target_pos : position + 0.1;
+                positions[abi_count] = target_pos;
                 types[abi_count++] = target_type;
                 if (scope == V_CALLBACK_NOTIFIED) {
-                    positions[abi_count] = param_attr.destroy_notify_pos_set ? param_attr.destroy_notify_pos : position + 0.2;
+                    positions[abi_count] = param_attr.destroy_notify_pos_set
+                        ? param_attr.destroy_notify_pos : target_pos + 0.01;
                     types[abi_count++] = target_type;
                 }
             }
@@ -1029,10 +1032,11 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     } else if (external && delegate_result) {
         if (abi_count + 1 + !result.unowned > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         CType output = {.base = TY_VOID, .ptr_depth = 2};
-        positions[abi_count] = attr.delegate_target_pos_set ? attr.delegate_target_pos : -3;
+        double target_pos = attr.delegate_target_pos_set ? attr.delegate_target_pos : -3;
+        positions[abi_count] = target_pos;
         types[abi_count++] = output;
         if (!result.unowned) {
-            positions[abi_count] = attr.destroy_notify_pos_set ? attr.destroy_notify_pos : -2.9;
+            positions[abi_count] = attr.destroy_notify_pos_set ? attr.destroy_notify_pos : target_pos + 0.01;
             types[abi_count++] = output;
         }
     }

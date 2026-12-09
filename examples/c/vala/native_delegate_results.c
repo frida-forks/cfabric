@@ -29,8 +29,8 @@ NativeTransform make_transform(int offset, void **target, NativeTransformDestroy
     return apply;
 }
 
-NativeTransform make_positioned_transform(void **target, int first,
-                                          NativeTransformDestroy *destroy, int second) {
+NativeTransform make_positioned_transform(void **target, NativeTransformDestroy *destroy,
+                                          int first, int second) {
     return make_transform(first + second, target, destroy);
 }
 

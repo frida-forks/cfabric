@@ -11,7 +11,7 @@ int transform_now(int input, Transform transform, double scale, void *data) {
 	return transform(input, data, scale);
 }
 
-void save_transform(void *data, Transform transform, Destroy release) {
+void save_transform(void *data, Destroy release, Transform transform) {
 	if (release_pending) {
 		Destroy previous = release_pending;
 		void *previous_data = pending_data;

@@ -3,9 +3,8 @@ delegate int Transform (int number, double scale);
 
 [CCode (cheader_filename = "native_delegate_results.h")]
 extern Transform? make_transform (int offset);
-[CCode (cheader_filename = "native_delegate_results.h",
-        delegate_target_pos = 0.1, destroy_notify_pos = 1.5)]
-extern Transform? make_positioned_transform (int first, int second);
+[CCode (cheader_filename = "native_delegate_results.h", delegate_target_pos = 0.1)]
+extern Transform? make_positioned_transform ([CCode (pos = 0.15)] int first, int second);
 [CCode (cheader_filename = "native_delegate_results.h")]
 extern Transform? return_transform (owned Transform? transform);
 [CCode (cheader_filename = "native_delegate_results.h")]
