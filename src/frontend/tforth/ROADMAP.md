@@ -154,7 +154,8 @@ views are currently local to the borrowing word.
   a `Copy` constraint to preserve the ownership rule for user-defined types.
 - [x] Bind input types through `LOCALS|` and allow `TO` on scalar locals.
 - [ ] Add destructuring and owned locals. Moving an owner out of a local
-  marks it unavailable. Add `>R`, `R>`, and `R@` with a separate typed
+  marks it unavailable.
+- [x] Add `>R`, `R>`, and `R@` and their pair forms with a separate typed
   return stack checked at calls, joins, and exits.
   [Forth locals](https://forth-standard.org/standard/locals) ·
   [Forth return stack](https://forth-standard.org/standard/usage)

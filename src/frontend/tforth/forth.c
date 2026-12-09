@@ -80,6 +80,7 @@ typedef struct {
 
 typedef struct {
     ForthStack stack;
+    ForthStack returns;
     unsigned label;
     unsigned loop_depth;
     bool reached;
@@ -105,6 +106,7 @@ typedef struct {
     unsigned next_declaration;
     unsigned loop_depth;
     ForthStack stack;
+    ForthStack returns;
     ForthLocal bindings[FORTH_MAX_INPUTS];
     unsigned binding_count;
     bool reachable;
@@ -113,6 +115,7 @@ typedef struct {
 typedef enum {
     FORTH_DUP, FORTH_OVER, FORTH_PAIR_DUP, FORTH_PAIR_OVER, FORTH_SWAP, FORTH_ROT, FORTH_NROT, FORTH_PAIR_SWAP,
     FORTH_DROP, FORTH_PAIR_DROP, FORTH_NIP, FORTH_TUCK, FORTH_PICK, FORTH_ROLL, FORTH_QDUP,
+    FORTH_TO_R, FORTH_FROM_R, FORTH_COPY_R, FORTH_PAIR_TO_R, FORTH_PAIR_FROM_R, FORTH_PAIR_COPY_R,
     FORTH_ADD, FORTH_SUB, FORTH_MUL, FORTH_DIV, FORTH_MOD,
     FORTH_EQ, FORTH_NE, FORTH_LT, FORTH_LE, FORTH_GT, FORTH_GE,
     FORTH_AND, FORTH_OR, FORTH_XOR, FORTH_NOT, FORTH_TO_FLAG, FORTH_FROM_FLAG,
@@ -139,6 +142,8 @@ static const char *const primitive_names[] = {
     [FORTH_PAIR_DUP] = "2dup", [FORTH_PAIR_DROP] = "2drop", [FORTH_PAIR_OVER] = "2over",
     [FORTH_NIP] = "nip", [FORTH_TUCK] = "tuck",
     [FORTH_PICK] = "pick", [FORTH_ROLL] = "roll", [FORTH_QDUP] = "?dup",
+    [FORTH_TO_R] = ">r", [FORTH_FROM_R] = "r>", [FORTH_COPY_R] = "r@",
+    [FORTH_PAIR_TO_R] = "2>r", [FORTH_PAIR_FROM_R] = "2r>", [FORTH_PAIR_COPY_R] = "2r@",
     [FORTH_ADD] = "+", [FORTH_SUB] = "-", [FORTH_MUL] = "*", [FORTH_DIV] = "/",
     [FORTH_MOD] = "mod", [FORTH_EQ] = "=", [FORTH_NE] = "<>", [FORTH_LT] = "<",
     [FORTH_LE] = "<=", [FORTH_GT] = ">", [FORTH_GE] = ">=",
@@ -616,7 +621,7 @@ static bool local_is_mutable(ForthValue value) {
     return value.type == FORTH_I64 || value.type == FORTH_I32 || value.type == FORTH_BOOL;
 }
 
-static void check_owner_access(const ForthStack *stack, ForthValue owner, ForthToken token, bool exclusive) {
+static void check_stack_loans(const ForthStack *stack, ForthValue owner, ForthToken token, bool exclusive) {
     for (unsigned i = 0; i < stack->count; i++) {
         ForthValue value = stack->values[i];
         if (value.owner == owner.owner && !is_owner(value.type) &&
@@ -624,6 +629,11 @@ static void check_owner_access(const ForthStack *stack, ForthValue owner, ForthT
             cf_die(token.line, "tforth: cannot '%.*s' %s %s with a live borrow",
                    CF_STR_FMT(token.text), owner.type == FORTH_STRING ? "a" : "an", type_names[owner.type]);
     }
+}
+
+static void check_owner_access(const ForthBody *body, ForthValue owner, ForthToken token, bool exclusive) {
+    check_stack_loans(&body->stack, owner, token, exclusive);
+    check_stack_loans(&body->returns, owner, token, exclusive);
 }
 
 static void check_copy(ForthValue value, ForthToken token) {
@@ -645,11 +655,11 @@ static void require_hosted(ForthToken token) {
         cf_die(token.line, "tforth: '%.*s' requires a hosted native target", CF_STR_FMT(token.text));
 }
 
-static void discard(ForthStack *stack, ForthToken token) {
-    ForthValue value = pop(stack, token);
+static void discard(ForthBody *body, ForthToken token) {
+    ForthValue value = pop(&body->stack, token);
     if (is_owner(value.type)) {
         require_hosted(token);
-        check_owner_access(stack, value, token, true);
+        check_owner_access(body, value, token, true);
         emit("free(__tf_p%u);\n", value.id);
     }
 }
@@ -667,7 +677,7 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
     for (unsigned i = 0; i < word->input_count; i++) {
         ForthValue value = peek(&body->stack, word->input_count - 1 - i, token);
         args[i] = expect_type(value, word->inputs[i], token);
-        if (is_owner(value.type)) check_owner_access(&body->stack, value, token, true);
+        if (is_owner(value.type)) check_owner_access(body, value, token, true);
     }
     body->stack.count -= word->input_count;
     if (word->result != FORTH_VOID) {
@@ -945,7 +955,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         bool exclusive = primitive == FORTH_BORROW_MUT;
         if (exclusive && owner.type == FORTH_STRING)
             cf_die(token.line, "tforth: borrow-mut requires an owned byte buffer or slice");
-        check_owner_access(stack, owner, token, exclusive);
+        check_owner_access(body, owner, token, exclusive);
         ForthType type = exclusive ? FORTH_MUT_SLICE : FORTH_SLICE;
         if (owner.type == FORTH_OWNED_BYTES) type = exclusive ? FORTH_MUT_CADDR : FORTH_CADDR;
         if (owner.type == FORTH_STRING) type = FORTH_STR;
@@ -972,7 +982,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
     case FORTH_GET: {
         ForthValue index = pop_type(stack, FORTH_I64, token);
         ForthValue slice = pop_slice(body, token);
-        if (is_owner(slice.type)) check_owner_access(stack, slice, token, false);
+        if (is_owner(slice.type)) check_owner_access(body, slice, token, false);
         ForthValue result = new_value(body, FORTH_I64, token);
         check_bounds(slice, index);
         emit("long long __tf_v%u = __tf_p%u[__tf_v%u];\n", result.id, slice.id, index.id);
@@ -986,7 +996,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         ForthValue slice = pop_slice(body, token);
         if (slice.type == FORTH_SLICE)
             cf_die(token.line, "tforth: 'slice!' requires an owned-slice or mut-slice");
-        if (is_owner(slice.type)) check_owner_access(stack, slice, token, true);
+        if (is_owner(slice.type)) check_owner_access(body, slice, token, true);
         check_bounds(slice, index);
         emit("__tf_p%u[__tf_v%u] = __tf_v%u;\n", slice.id, index.id, value.id);
         push(stack, slice, token);
@@ -1129,7 +1139,7 @@ static void emit_owned_string(ForthBody *body, ForthToken token, bool append) {
      * whose backing allocation this operation may invalidate. */
     if (append) {
         ForthValue old = expect_type(peek(&body->stack, 2, token), FORTH_STRING, token);
-        check_owner_access(&body->stack, old, token, true);
+        check_owner_access(body, old, token, true);
     }
     ForthByteRange input = pop_byte_range(body, token);
     emit_utf8_guard(input.address.id, input.count.id, false);
@@ -1470,7 +1480,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
         break;
     case FORTH_NIP:
         reorder_stack(stack, token, (const unsigned[]){1, 0}, 2);
-        discard(stack, token);
+        discard(body, token);
         break;
     case FORTH_TUCK:
         (void)peek(stack, 1, token);
@@ -1489,12 +1499,31 @@ static void emit_atom(ForthBody *body, ForthToken token) {
         if (value.integer) duplicate(stack, 0, token);
         break;
     }
+    case FORTH_TO_R:
+    case FORTH_FROM_R:
+    case FORTH_COPY_R:
+    case FORTH_PAIR_TO_R:
+    case FORTH_PAIR_FROM_R:
+    case FORTH_PAIR_COPY_R: {
+        bool to_return = primitive == FORTH_TO_R || primitive == FORTH_PAIR_TO_R;
+        bool copy = primitive == FORTH_COPY_R || primitive == FORTH_PAIR_COPY_R;
+        unsigned count = primitive >= FORTH_PAIR_TO_R ? 2 : 1;
+        ForthStack *source = to_return ? stack : &body->returns;
+        ForthStack *dest = to_return ? &body->returns : stack;
+        for (unsigned i = count; i > 0; i--) {
+            ForthValue value = peek(source, i - 1, token);
+            if (copy) check_copy(value, token);
+            push(dest, value, token);
+        }
+        if (!copy) source->count -= count;
+        break;
+    }
     case FORTH_PAIR_DROP:
         (void)peek(stack, 1, token);
-        discard(stack, token);
+        discard(body, token);
         /* Fall through to drop the remaining item. */
     case FORTH_DROP:
-        discard(stack, token);
+        discard(body, token);
         break;
     case FORTH_TRUE:
     case FORTH_FALSE:
@@ -1662,12 +1691,12 @@ static void check_join(const ForthStack *a, const ForthStack *b, ForthToken toke
     }
 }
 
-static ForthStack capture_stack(ForthBody *body, ForthToken token) {
+static ForthStack capture_stack(ForthBody *body, const ForthStack *stack, ForthToken token) {
     /* Each edge gets its own storage while keeping the types and ownership of
      * the logical stack. Loop back-edges can then assign all slots in parallel. */
-    ForthStack captured = {.count = body->stack.count};
+    ForthStack captured = {.count = stack->count};
     for (unsigned i = 0; i < captured.count; i++) {
-        ForthValue source = body->stack.values[i];
+        ForthValue source = stack->values[i];
         ForthValue dest = copy_value(body, source, token);
         captured.values[i] = dest;
         declare_value(dest);
@@ -1676,9 +1705,20 @@ static ForthStack capture_stack(ForthBody *body, ForthToken token) {
     return captured;
 }
 
+static void assign_stack(const ForthStack *dest, const ForthStack *source) {
+    for (unsigned i = 0; i < dest->count; i++) assign(dest->values[i], source->values[i]);
+}
+
+static void check_return_join(const ForthStack *a, const ForthStack *b, ForthToken token) {
+    if (a->count != b->count)
+        cf_die(token.line, "tforth: return stack depth differs at '%.*s'", CF_STR_FMT(token.text));
+    check_join(a, b, token);
+}
+
 static void join_stack(ForthBody *body, ForthJoin *join, ForthToken token) {
     if (!join->reached) {
-        join->stack = capture_stack(body, token);
+        join->stack = capture_stack(body, &body->stack, token);
+        join->returns = capture_stack(body, &body->returns, token);
         join->loop_depth = body->loop_depth;
         join->reached = true;
         return;
@@ -1686,8 +1726,9 @@ static void join_stack(ForthBody *body, ForthJoin *join, ForthToken token) {
     if (join->loop_depth != body->loop_depth)
         cf_die(token.line, "tforth: counted-loop state differs at '%.*s'", CF_STR_FMT(token.text));
     check_join(&join->stack, &body->stack, token);
-    for (unsigned i = 0; i < join->stack.count; i++)
-        assign(join->stack.values[i], body->stack.values[i]);
+    check_return_join(&join->returns, &body->returns, token);
+    assign_stack(&join->stack, &body->stack);
+    assign_stack(&join->returns, &body->returns);
 }
 
 static void finish_join(ForthBody *body, const ForthJoin *join) {
@@ -1695,23 +1736,30 @@ static void finish_join(ForthBody *body, const ForthJoin *join) {
     if (join->reached) {
         emit("__tf_l%u:;\n", join->label);
         body->stack = join->stack;
+        body->returns = join->returns;
         body->loop_depth = join->loop_depth;
     }
 }
 
-static void emit_back_edge(ForthBody *body, const ForthStack *entry, unsigned loop_depth,
+static void emit_back_edge(ForthBody *body, const ForthStack *entry, const ForthStack *return_entry,
+                          unsigned loop_depth,
                           unsigned begin, ForthToken token) {
     if (body->loop_depth != loop_depth)
         cf_die(token.line, "tforth: counted-loop state differs at '%.*s'", CF_STR_FMT(token.text));
     check_join(entry, &body->stack, token);
-    ForthStack next = capture_stack(body, token);
-    for (unsigned i = 0; i < entry->count; i++) assign(entry->values[i], next.values[i]);
+    check_return_join(return_entry, &body->returns, token);
+    ForthStack next = capture_stack(body, &body->stack, token);
+    ForthStack next_returns = capture_stack(body, &body->returns, token);
+    assign_stack(entry, &next);
+    assign_stack(return_entry, &next_returns);
     emit("goto __tf_l%u;\n", begin);
 }
 
 static ForthToken emit_sequence(ForthBody *body, unsigned depth);
 
 static void emit_return(ForthBody *body, ForthToken token) {
+    if (body->returns.count)
+        cf_die(token.line, "tforth: return stack must be empty at '%.*s'", CF_STR_FMT(token.text));
     const ForthWord *word = body->word;
     ForthType type = word ? word->result : FORTH_VOID;
     unsigned expected = type != FORTH_VOID;
@@ -1738,16 +1786,19 @@ static void emit_if(ForthBody *body, ForthToken token, unsigned depth) {
         emit("if (!__tf_v%u) goto __tf_l%u;\n", condition.id, otherwise);
     }
     ForthStack entry = body->stack;
+    ForthStack return_entry = body->returns;
     ForthToken delimiter = emit_sequence(body, depth + 1);
     bool then_reaches_join = body->reachable;
     unsigned then_loops = body->loop_depth;
-    ForthStack joined;
+    ForthStack joined, joined_returns;
     if (then_reaches_join) {
-        joined = capture_stack(body, delimiter);
+        joined = capture_stack(body, &body->stack, delimiter);
+        joined_returns = capture_stack(body, &body->returns, delimiter);
         emit("goto __tf_l%u;\n", done);
     }
     if (incoming) emit("__tf_l%u:;\n", otherwise);
     body->stack = entry;
+    body->returns = return_entry;
     body->loop_depth = incoming_loops;
     body->reachable = incoming;
     if (is_token(delimiter, "else")) delimiter = emit_sequence(body, depth + 1);
@@ -1757,10 +1808,13 @@ static void emit_if(ForthBody *body, ForthToken token, unsigned depth) {
             if (body->loop_depth != then_loops)
                 cf_die(delimiter.line, "tforth: counted-loop state differs at 'then'");
             check_join(&joined, &body->stack, delimiter);
-            for (unsigned i = 0; i < joined.count; i++) assign(joined.values[i], body->stack.values[i]);
+            check_return_join(&joined_returns, &body->returns, delimiter);
+            assign_stack(&joined, &body->stack);
+            assign_stack(&joined_returns, &body->returns);
         }
         emit("__tf_l%u:;\n", done);
         body->stack = joined;
+        body->returns = joined_returns;
         body->loop_depth = then_loops;
         body->reachable = true;
     }
@@ -1769,15 +1823,17 @@ static void emit_if(ForthBody *body, ForthToken token, unsigned depth) {
 static void emit_begin(ForthBody *body, ForthToken token, unsigned depth) {
     unsigned begin = body->next_label++, done = body->next_label++;
     unsigned entry_loops = body->loop_depth;
-    ForthStack entry;
+    ForthStack entry, return_entry;
     if (body->reachable) {
-        entry = capture_stack(body, token);
+        entry = capture_stack(body, &body->stack, token);
+        return_entry = capture_stack(body, &body->returns, token);
         body->stack = entry;
+        body->returns = return_entry;
         emit("__tf_l%u:;\n", begin);
     }
     ForthToken delimiter = emit_sequence(body, depth + 1);
     if (is_token(delimiter, "again")) {
-        if (body->reachable) emit_back_edge(body, &entry, entry_loops, begin, delimiter);
+        if (body->reachable) emit_back_edge(body, &entry, &return_entry, entry_loops, begin, delimiter);
         body->reachable = false;
         return;
     }
@@ -1792,14 +1848,16 @@ static void emit_begin(ForthBody *body, ForthToken token, unsigned depth) {
     /* A terminating test can leave aliases of loop inputs. The exit sees
      * those values before any back-edge assignments. */
     ForthStack exit_stack = body->stack;
+    ForthStack exit_returns = body->returns;
     unsigned exit_loops = body->loop_depth;
     if (pre_test) {
         delimiter = emit_sequence(body, depth + 1);
         if (!is_token(delimiter, "repeat")) cf_die(delimiter.line, "tforth: expected 'repeat'");
     }
-    if (body->reachable) emit_back_edge(body, &entry, entry_loops, begin, delimiter);
+    if (body->reachable) emit_back_edge(body, &entry, &return_entry, entry_loops, begin, delimiter);
     if (reaches_test) emit("__tf_l%u:;\n", done);
     body->stack = exit_stack;
+    body->returns = exit_returns;
     body->loop_depth = exit_loops;
     body->reachable = reaches_test;
 }
@@ -1809,7 +1867,7 @@ static void emit_do(ForthBody *body, ForthToken token, unsigned depth, bool cond
     unsigned outer_depth = body->loop_depth;
     ForthDoLoop *lexical_outer = body->do_loop;
     ForthDoLoop loop = {.outer = active_do(body), .exit.label = body->next_label++, .depth = outer_depth + 1};
-    ForthStack entry;
+    ForthStack entry, return_entry;
     ForthValue limit;
     if (body->reachable) {
         ForthValue start = pop_type(&body->stack, FORTH_I64, token);
@@ -1821,8 +1879,10 @@ static void emit_do(ForthBody *body, ForthToken token, unsigned depth, bool cond
             join_stack(body, &loop.exit, token);
             emit("if (__tf_v%u == __tf_v%u) goto __tf_l%u;\n", start.id, limit.id, loop.exit.label);
         }
-        entry = capture_stack(body, token);
+        entry = capture_stack(body, &body->stack, token);
+        return_entry = capture_stack(body, &body->returns, token);
         body->stack = entry;
+        body->returns = return_entry;
         emit("__tf_l%u:;\n", begin);
     }
     body->do_loop = &loop;
@@ -1857,7 +1917,7 @@ static void emit_do(ForthBody *body, ForthToken token, unsigned depth, bool cond
                  "else __tf_v%u = __tf_v%u + 1LL;\n", index, index, index, index);
             emit("if (__tf_v%u == __tf_v%u) goto __tf_l%u;\n", index, limit.id, finished);
         }
-        emit_back_edge(body, &entry, loop.depth, begin, delimiter);
+        emit_back_edge(body, &entry, &return_entry, loop.depth, begin, delimiter);
         emit("__tf_l%u:;\n", finished);
         body->loop_depth = outer_depth;
         join_stack(body, &loop.exit, delimiter);
@@ -1887,10 +1947,11 @@ static void emit_case(ForthBody *body, ForthToken token, unsigned depth) {
         bool unmatched_reachable = body->reachable;
         unsigned unmatched_loops = body->loop_depth;
         unsigned next = body->next_label++;
-        ForthStack unmatched;
+        ForthStack unmatched, unmatched_returns;
         if (unmatched_reachable) {
             ForthValue match = pop_type(&body->stack, type, delimiter);
             unmatched = body->stack;
+            unmatched_returns = body->returns;
             ForthValue selector = pop_type(&body->stack, type, delimiter);
             emit("if (__tf_v%u != __tf_v%u) goto __tf_l%u;\n", selector.id, match.id, next);
         }
@@ -1903,6 +1964,7 @@ static void emit_case(ForthBody *body, ForthToken token, unsigned depth) {
         if (unmatched_reachable) {
             emit("__tf_l%u:;\n", next);
             body->stack = unmatched;
+            body->returns = unmatched_returns;
             body->loop_depth = unmatched_loops;
         }
         body->reachable = unmatched_reachable;

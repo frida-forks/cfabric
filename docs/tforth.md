@@ -159,6 +159,12 @@ require a hosted target and a stack of copyable values of one type and
 borrow origin. `?DUP` duplicates a known nonzero integer. TForth needs
 its value at compile time to determine the resulting stack depth.
 
+`>R` and `R>` move values between the data and return stacks. `R@` copies
+the top return value. `2>R`, `2R>`, and `2R@` handle pairs in the same
+order. Each word has its own return stack and must empty it on every
+return. Branches and loops check both stacks. A view on the return stack
+still borrows its owner, and copy operations obey the same rules as `DUP`.
+
 `. ( i64 -- )` prints a decimal integer followed by a newline.
 `i32>i64` widens a signed integer.
 `i64>i32` checks the range and traps on overflow. Checked arithmetic and

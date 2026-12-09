@@ -88,6 +88,12 @@ def test_cli():
          "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
     )
     output_cases = (
+        ("40 >r 2 r@ + . r> . 1 2 2>r 2r@ . . 2r> . .", "42\n40\n2\n1\n2\n1\n"),
+        ("true if 40 >r else 7 >r then 2 r> + . "
+         "10 >r 3 0 do r> i + >r loop r> .", "42\n13\n"),
+        ("40 >r 2 begin r> 1+ >r 1- dup 0= until drop r> .", "42\n"),
+        (": add_on_return ( i64 -- i64 ) >r 2 r> + ; 40 add_on_return . "
+         "1 slice-new borrow >r r@ drop r> drop drop", "42\n"),
         ("0 10 0 do i + 3 +loop . 0 0 10 do i + -3 +loop . "
          "3 0 do 1 0 do j . loop loop", "18\n22\n0\n1\n2\n"),
         ("-9223372036854775807 9223372036854775807 do i . 2 +loop "
@@ -244,6 +250,14 @@ def test_cli():
     run("--overflow-checks", "--lang=tforth", "-e", ": main ( -- i64 ) 1 1 - ;")
 
     rejected = (
+        ("r>", "stack underflow at 'r>'"),
+        ("42 >r", "return stack must be empty"),
+        ("1 slice-new >r r@", "cannot copy an owned-slice"),
+        ("1 slice-new borrow >r drop", "with a live borrow"),
+        ("1 slice-new borrow >r 0 42 slice!", "with a live borrow"),
+        ("true if 1 >r then", "return stack depth differs at 'then'"),
+        ("1 0 do 1 >r loop", "return stack depth differs at 'loop'"),
+        ("1 case 1 of 1 >r endof endcase", "return stack depth differs at 'endcase'"),
         ("unloop", "requires an enclosing DO or ?DO"),
         ("2 0 do j drop loop", "J requires two enclosing counted loops"),
         ("2 0 do unloop loop", "counted loop removed by UNLOOP"),
