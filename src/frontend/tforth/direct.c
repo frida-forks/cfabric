@@ -1,0 +1,258 @@
+#include "direct.h"
+
+typedef struct {
+    uint16_t parameter, value;
+} TfArgument;
+
+typedef struct {
+    uint16_t first, count;
+} TfArguments;
+
+typedef struct {
+    uint16_t first_op, end_op;
+    TfArguments parameters, arguments;
+    uint16_t target, otherwise, value;
+    uint8_t terminator;
+    bool has_predecessor;
+} TfBlock;
+
+typedef struct {
+    int64_t immediate;
+    int line;
+    uint16_t result, left, right;
+    uint8_t op, aux;
+    bool checked;
+} TfOperation;
+
+/* Compilation is serialized, like the rest of the TForth frontend. These
+ * buffers can be reused after a diagnostic unwinds the parser. */
+static struct {
+    TfBlock blocks[MAX_NODES];
+    TfOperation ops[MAX_NODES];
+    TfArgument args[MAX_NODES];
+    uint16_t layout[MAX_NODES];
+    uint8_t types[MAX_LOCALS];
+    uint16_t slots[MAX_LOCALS];
+    uint16_t block_count, op_count, arg_count, first_arg, layout_count, current;
+    IPCore *core;
+} graph;
+
+unsigned cf_tf_block(int line) {
+    if (graph.block_count == MAX_NODES) cf_die(line, "tforth: too many scalar blocks");
+    unsigned id = graph.block_count++;
+    graph.blocks[id] = (TfBlock){0};
+    return id;
+}
+
+void cf_tf_enter(unsigned block, int line) {
+    if (graph.current != WIRE_NONE) cf_tf_jump(block, line);
+    graph.current = block;
+    graph.blocks[block].first_op = graph.op_count;
+    graph.layout[graph.layout_count++] = block;
+}
+
+void cf_tf_start(IPCore *core) {
+    graph.core = core;
+    graph.block_count = graph.op_count = graph.arg_count = graph.first_arg = graph.layout_count = 0;
+    graph.current = WIRE_NONE;
+    memset(graph.types, TY_VOID, sizeof(graph.types));
+    memset(graph.slots, 0xff, sizeof(graph.slots));
+    for (unsigned i = 0; i < core->num_params; i++)
+        graph.types[i] = g_cf.param_types[core->param_offset + i].base;
+    cf_tf_enter(cf_tf_block(0), 0);
+}
+
+void cf_tf_pass(unsigned parameter, unsigned value, uint8_t type, int line) {
+    if (graph.arg_count == MAX_NODES) cf_die(line, "tforth: too many scalar edge arguments");
+    if (graph.types[value] != type || (graph.types[parameter] != TY_VOID && graph.types[parameter] != type))
+        cf_die(line, "tforth: scalar edge argument type does not match its block parameter");
+    graph.types[parameter] = type;
+    graph.args[graph.arg_count++] = (TfArgument){parameter, value};
+}
+
+static void finish_block(uint8_t terminator, unsigned target, unsigned value) {
+    TfBlock *block = &graph.blocks[graph.current];
+    block->terminator = terminator;
+    block->target = target;
+    block->value = value;
+    block->end_op = graph.op_count;
+    graph.current = WIRE_NONE;
+}
+
+void cf_tf_jump(unsigned block, int line) {
+    TfArguments args = {graph.first_arg, graph.arg_count - graph.first_arg};
+    graph.blocks[graph.current].arguments = args;
+    graph.first_arg = graph.arg_count;
+    TfBlock *target = &graph.blocks[block];
+    if (!target->has_predecessor) {
+        target->has_predecessor = true;
+        target->parameters = args;
+    } else {
+        if (target->parameters.count != args.count)
+            cf_die(line, "tforth: wrong number of scalar edge arguments");
+        for (unsigned i = 0; i < args.count; i++) {
+            if (graph.args[target->parameters.first + i].parameter != graph.args[args.first + i].parameter)
+                cf_die(line, "tforth: scalar edge argument does not match its block parameter");
+        }
+    }
+    finish_block(OP_JMP, block, WIRE_NONE);
+}
+
+void cf_tf_branch(unsigned block, unsigned condition, bool when_zero, int line) {
+    unsigned fallthrough = cf_tf_block(line);
+    graph.blocks[graph.current].otherwise = fallthrough;
+    finish_block(when_zero ? OP_BRZ : OP_BRNZ, block, condition);
+    cf_tf_enter(fallthrough, line);
+}
+
+void cf_tf_return(unsigned value) {
+    finish_block(OP_RET, 0, value);
+}
+
+void cf_tf_value(unsigned result, uint8_t type, uint8_t op, uint8_t aux,
+                 unsigned left, unsigned right, int64_t immediate, bool checked, int line) {
+    if (graph.op_count == MAX_NODES) cf_die(line, "tforth: too many scalar operations");
+    if (result != WIRE_NONE) graph.types[result] = type;
+    graph.ops[graph.op_count++] = (TfOperation){immediate, line, result, left, right, op, aux, checked};
+}
+
+static uint16_t node(uint8_t op, uint8_t flags, uint8_t aux, uint16_t left, uint16_t right, int32_t imm) {
+    if (g_cf.node_count == MAX_NODES) cf_die(0, "tforth: scalar netlist node limit exceeded");
+    return cf_ir_append(op, flags, aux, left, right, WIRE_NONE, imm);
+}
+
+static uint16_t constant(int64_t value) {
+    return node(OP_CONST, FLAG_PURE | (value >= 0 ? FLAG_NONNEG : 0), 0,
+                WIRE_NONE, WIRE_NONE, cf_add_const(value));
+}
+
+static uint8_t value_flags(uint16_t value) {
+    return value != WIRE_NONE && graph.types[value] == TY_BOOL ? FLAG_BOOL | FLAG_NONNEG : 0;
+}
+
+static uint16_t slot_for(uint16_t value) {
+    if (graph.slots[value] == WIRE_NONE) {
+        graph.slots[value] = cf_add_core_slot(graph.core, (FlopSlot){0});
+        cf_flop_count(graph.core, false);
+    }
+    return graph.slots[value];
+}
+
+static unsigned trap_writer(void) {
+    const char *name = g_cf.target_os == CF_OS_WINDOWS ? "_write" : "write";
+    for (unsigned i = 0; i < g_cf.extern_count; i++)
+        if (!strcmp(g_cf.externs[i].name, name)) return i;
+    if (g_cf.extern_count == MAX_EXTERNS) cf_die(0, "tforth: too many runtime symbols");
+    unsigned id = g_cf.extern_count++;
+    ExternFn *writer = &g_cf.externs[id];
+    *writer = (ExternFn){.ret_type.base = TY_I64, .num_params = 3, .param_offset = cf_reserve_param_types(3)};
+    strcpy(writer->name, name);
+    CType *params = g_cf.param_types + writer->param_offset;
+    params[0] = (CType){.base = TY_I32};
+    params[1] = (CType){.base = TY_VOID, .ptr_depth = 1};
+    params[2] = (CType){.base = TY_I64};
+    return id;
+}
+
+static void lower_guard(uint16_t condition, const TfOperation *op) {
+    uint32_t ok = cf_new_label(op->line);
+    node(OP_BRZ, 0, 0, condition, WIRE_NONE, ok);
+    if (g_cf.target_arch != ARCH_WASM) {
+        char message[CF_IDENT_SIZE + 96];
+        const char *reason = op->op == OP_SXTW ? "integer conversion out of range" : "signed integer overflow";
+        int length = snprintf(message, sizeof(message), "cfabric: %s in %s at line %d\n",
+                              reason, graph.core->name, op->line);
+        uint16_t fd = constant(2);
+        uint16_t text = node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
+                             cf_store_literal(message, (size_t)length));
+        uint16_t args[] = {fd, text, constant(length)};
+        for (unsigned i = 0; i < 3; i++)
+            g_cf.nodes[node(OP_ARG, 0, i, args[i], WIRE_NONE, 0)].next = UINT16_MAX;
+        node(OP_EXTERN_CALL, 0, 3, WIRE_NONE, WIRE_NONE, trap_writer());
+        graph.core->has_calls = true;
+    }
+    node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, 0);
+    node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, ok);
+}
+
+static uint16_t wire_for(const uint16_t *wires, uint16_t value) {
+    if (value == WIRE_NONE) return WIRE_NONE;
+    if (wires[value] == WIRE_NONE) cf_die(0, "tforth: undefined scalar value in direct lowering");
+    return wires[value];
+}
+
+static void lower_operation(const TfOperation *op, uint16_t *wires) {
+    uint16_t left = wire_for(wires, op->left), right = wire_for(wires, op->right);
+    uint8_t flags = value_flags(op->result);
+    uint16_t wire;
+    switch (op->op) {
+    case OP_CONST:
+        wire = node(OP_CONST, FLAG_PURE | flags | (op->immediate >= 0 ? FLAG_NONNEG : 0), 0,
+                    WIRE_NONE, WIRE_NONE, cf_add_const(op->immediate));
+        break;
+    case OP_ARG:
+        wire = node(OP_ARG, 0, op->aux, left, WIRE_NONE, (int32_t)op->immediate);
+        g_cf.nodes[wire].next = UINT16_MAX;
+        break;
+    case OP_CORE_CALL:
+        wire = node(OP_CORE_CALL, flags, op->aux, WIRE_NONE, WIRE_NONE, (int32_t)op->immediate);
+        graph.core->has_calls = true;
+        if (op->result != WIRE_NONE && graph.types[op->result] == TY_I32)
+            wire = node(OP_SXTW, FLAG_PURE, 0, wire, WIRE_NONE, 0);
+        break;
+    default:
+        wire = node(op->op, FLAG_PURE | flags, op->aux, left, right, (int32_t)op->immediate);
+        break;
+    }
+    if (op->checked) {
+        uint16_t overflow = op->op == OP_SXTW ?
+            node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, left, wire, 0) :
+            cf_ir_i64_overflow(op->op, left, right, wire);
+        lower_guard(overflow, op);
+    }
+    if (op->result != WIRE_NONE) wires[op->result] = wire;
+}
+
+void cf_tf_lower(void) {
+    uint16_t wires[MAX_LOCALS];
+    memset(wires, 0xff, sizeof(wires));
+    const uint32_t label_base = g_cf.label_count;
+    if (graph.block_count > cf_label_limit() - label_base) cf_die(0, "tforth: too many scalar labels");
+    g_cf.label_count += graph.block_count;
+    graph.core->start_node = g_cf.node_count;
+    for (unsigned i = 0; i < graph.core->num_params; i++) {
+        uint16_t wire = node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, slot_for(i));
+        if (graph.types[i] == TY_I32) wire = node(OP_SXTW, FLAG_PURE, 0, wire, WIRE_NONE, 0);
+        if (graph.types[i] == TY_BOOL) {
+            if (g_cf.target_arch != ARCH_WASM)
+                wire = node(OP_UXTB, FLAG_PURE | FLAG_NONNEG, 0, wire, WIRE_NONE, 0);
+            wire = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, wire, constant(0), 0);
+        }
+        wires[i] = wire;
+    }
+    for (unsigned i = 0; i < graph.layout_count; i++) {
+        unsigned id = graph.layout[i];
+        const TfBlock *block = &graph.blocks[id];
+        unsigned next = i + 1 < graph.layout_count ? graph.layout[i + 1] : WIRE_NONE;
+        if (id) node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, label_base + id);
+        for (unsigned a = 0; a < block->parameters.count; a++) {
+            uint16_t param = graph.args[block->parameters.first + a].parameter;
+            wires[param] = node(OP_FFLOP_RD, FLAG_PURE | value_flags(param), 0,
+                                WIRE_NONE, WIRE_NONE, slot_for(param));
+        }
+        for (unsigned op = block->first_op; op < block->end_op; op++) lower_operation(&graph.ops[op], wires);
+        /* Operands are the incoming SSA wires, so each read precedes all
+         * writes of the edge, including when two parameters trade places. */
+        for (unsigned a = 0; a < block->arguments.count; a++) {
+            TfArgument arg = graph.args[block->arguments.first + a];
+            node(OP_FFLOP_WR, value_flags(arg.parameter), 0, wire_for(wires, arg.value), WIRE_NONE,
+                 slot_for(arg.parameter));
+        }
+        if (block->terminator != OP_JMP || block->target != next)
+            node(block->terminator, 0, 0, wire_for(wires, block->value), WIRE_NONE,
+                 block->terminator == OP_RET ? 0 : label_base + block->target);
+        if ((block->terminator == OP_BRZ || block->terminator == OP_BRNZ) && block->otherwise != next)
+            node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, label_base + block->otherwise);
+    }
+    graph.core->end_node = g_cf.node_count;
+}

@@ -17,6 +17,22 @@ uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, ui
     return count;
 }
 
+uint16_t cf_ir_i64_overflow(uint8_t op, uint16_t left, uint16_t right, uint16_t result) {
+    if (g_cf.node_count > MAX_NODES - 5u) cf_die(0, "netlist node limit exceeded");
+    if (op == OP_MUL) {
+        /* The signed high half of the product must extend the low half's sign. */
+        uint16_t high = cf_ir_append(OP_SMULH, FLAG_PURE, 0, left, right, WIRE_NONE, 0);
+        uint16_t sign = cf_ir_append(OP_ASR_IMM, FLAG_PURE, 63, result, WIRE_NONE, WIRE_NONE, 0);
+        return cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, high, sign, WIRE_NONE, 0);
+    }
+    uint16_t x = cf_ir_append(OP_XOR, FLAG_PURE, 0, left, op == OP_ADD ? result : right, WIRE_NONE, 0);
+    uint16_t y = cf_ir_append(OP_XOR, FLAG_PURE, 0, op == OP_ADD ? right : left, result, WIRE_NONE, 0);
+    uint16_t signs = cf_ir_append(OP_AND, FLAG_PURE, 0, x, y, WIRE_NONE, 0);
+    uint16_t zero = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(0));
+    return cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, signs, zero, WIRE_NONE, 0);
+}
+
 bool cf_ir_uses_arm_va_record(void) {
     return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
 }

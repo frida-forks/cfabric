@@ -910,6 +910,98 @@ def test_wasm_arithmetic():
             run("-e", script, module, program=node)
 
 
+def test_direct_scalar():
+    loop = """
+        : rotate_values ( i64 i64 i64 -- i64 )
+            begin dup 0 > while 1 wrap- >r swap r> repeat drop drop
+        ;
+    """
+    words = loop + """
+        : branch_value ( i64 bool -- i64 ) if 1 wrap+ else 1 wrap- then 2 wrap* ;
+        : rotate_saved ( i64 i64 i64 -- i64 )
+            -rot 2>r begin dup 0 > while 1 wrap- 2r> swap 2>r repeat drop 2r> drop
+        ;
+        : escape ( bool -- i64 ) if 42 exit else 19 exit then ;
+        : call_forward ( i32 -- i64 ) i32>i64 count_three ;
+        : count_three ( i64 -- i64 ) dup 0 > if 1- recurse 3 wrap+ else drop 0 then ;
+        : wide ( i64 -- i64 ) i64>i32 i32>i64 ;
+        : checked_product ( i64 i64 -- i64 ) * ;
+    """
+    caller_source = """
+        extern long long branch_value(long long, _Bool);
+        extern long long rotate_values(long long, long long, long long);
+        extern long long rotate_saved(long long, long long, long long);
+        extern long long escape(_Bool);
+        extern long long call_forward(int);
+        extern long long wide(long long);
+        int main(void) {
+            for (int i = -1; i < 12; i++) {
+                long long expected = i > 0 && (i & 1) ? 42 : -17;
+                if (rotate_values(-17, 42, i) != expected || rotate_saved(-17, 42, i) != expected) return 1;
+            }
+            return branch_value(22, 0) != 42 || branch_value(20, 1) != 42 ||
+                escape(1) != 42 || escape(0) != 19 || call_forward(14) != 42 ||
+                call_forward(-1) != 0 || wide(-2147483648LL) != -2147483648LL;
+        }
+    """
+    direct = "--tforth-direct"
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "scalar.tforth"
+        source.write_text(words)
+        caller = root / "caller.c"
+        caller.write_text(caller_source)
+        binary = root / "scalar"
+        obj = root / "scalar.o"
+        for no_opt in (False, True):
+            for flags in ((), (direct,)):
+                run(*flags, "-c", "--netlist", "-o", obj, source, no_opt=no_opt)
+                if flags:
+                    result = run(*flags, "--lang=tforth", "-e", ": main ( -- i64 )\n"
+                                 "9223372036854775807 1 + ;", no_opt=no_opt,
+                                 expected=-signal.SIGTRAP, error="signed integer overflow in main at line 2")
+                    assert "integer conversion out of range" not in result.stderr
+                run("-o", binary, caller, obj)
+                run(program=binary)
+                run(*flags, "--link", caller, source, no_opt=no_opt)
+            result = run(direct, "--lang=tforth", "-c", "--netlist", "-o", obj,
+                         "-e", loop, no_opt=no_opt)
+            assert "spills=0 stack=0B" in result.stderr, result.stderr
+            run(direct, "--exe", "--lang=tforth", "-o", binary, "-e",
+                words + ": main ( -- i64 ) 17 42 3 rotate_values ;", no_opt=no_opt)
+            run(program=binary, expected=42)
+
+        for source_text, error in (
+            (": f ( bool -- i64 ) if 1 then ;", "stack depth differs at 'then'"),
+            (": f ( i64 -- i64 ) begin dup 0 > while drop repeat ;", "stack depth differs at 'repeat'"),
+            (": f ( -- ) 1 >r ;", "return stack must be empty"),
+            (": f ( -- ) 1 slice-new drop ;", "outside the direct scalar subset"),
+        ):
+            run(direct, "--lang=tforth", "-e", source_text, expected=1, error=error)
+
+        node = shutil.which("node")
+        if node:
+            script = """
+                const bytes = require('fs').readFileSync(process.argv[1]);
+                const f = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+                if (f.rotate_values(17n, 42n, 9n) !== 42n || f.rotate_saved(17n, 42n, 8n) !== 17n ||
+                    f.branch_value(20n, 1n) !== 42n || f.branch_value(22n, 0n) !== 42n ||
+                    f.call_forward(14n) !== 42n || f.wide(-2147483648n) !== -2147483648n)
+                    throw new Error('wrong scalar result');
+                for (const fail of [() => f.checked_product(3037000500n, 3037000500n), () => f.wide(2147483648n)]) {
+                    try { fail(); } catch (error) {
+                        if (error instanceof WebAssembly.RuntimeError) continue;
+                        throw error;
+                    }
+                    throw new Error('scalar operation did not trap');
+                }
+            """
+            module = root / "scalar.wasm"
+            for no_opt in (False, True):
+                run(direct, "--wasm", "-o", module, source, no_opt=no_opt)
+                run("-e", script, module, program=node)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -922,4 +1014,5 @@ if __name__ == "__main__":
     test_native_output()
     test_abi_guards()
     test_wasm_arithmetic()
+    test_direct_scalar()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

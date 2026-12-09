@@ -17,7 +17,7 @@ Typed Forth uses `.tforth` files and the `tforth` frontend name.
 `make FRONTENDS='c tforth' LEGACY_MICRO=0`.
 
 The batch examples print their results and exit with status zero when their
-checks pass.
+checks pass. The examples that use `extern` require `--tforth-unsafe`.
 
 | Example | Demonstrates |
 | --- | --- |
@@ -514,5 +514,37 @@ to native objects or executables.
 ./cfabric -o /tmp/forth-sum examples/tforth/sum.tforth
 /tmp/forth-sum
 ```
+
+## Direct scalar compilation
+
+Use `--tforth-direct` to compile the scalar subset through a typed control-flow
+graph and the CFabric netlist. It uses the same stack checker as the default
+generated-C path. Data and return stack values become function parameters,
+instruction results, and block parameters. A loop transfers all its new
+arguments together, so two values can trade places on the back-edge.
+
+```forth
+: rotate_values ( i64 i64 i64 -- i64 )
+    begin dup 0 > while
+        1 wrap- >r swap r>
+    repeat
+    drop drop
+;
+
+: main ( -- i64 ) 17 42 3 rotate_values ;
+```
+
+Save the example as `rotate.tforth`. It returns exit status 42.
+
+```sh
+./cfabric --tforth-direct --exe -o /tmp/rotate rotate.tforth
+./cfabric --tforth-direct --netlist -c -o /tmp/rotate.o rotate.tforth
+```
+
+Direct mode supports explicit scalar definitions, scalar constants, stack
+operators, direct calls, `IF` and `BEGIN` loops, comparisons, checked `+`, `-`
+and `*`, wrapping arithmetic, and `i32` conversions. An operation outside
+this subset produces a diagnostic. The default compiler path supports the
+rest of TForth, including top-level scripts, I/O, storage, and borrowing.
 
 tyForth's tagged stack values served as a design reference. [tyForth](https://github.com/rthelen/tyForth)

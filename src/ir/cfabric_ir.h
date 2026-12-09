@@ -181,6 +181,7 @@ enum CfTargetOs {
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 #define CLI_GC_FUNCTIONS  (1u << 25) /* discard functions unreachable from output roots */
 #define CLI_TFORTH_UNSAFE (1u << 26) /* allow raw TForth extern declarations */
+#define CLI_TFORTH_DIRECT (1u << 27) /* lower the TForth scalar subset directly */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -1196,6 +1197,8 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
 /* Update a live, thread-confined 64-bit count and return the new value.
  * A retain can branch before overflow if given a label other than UINT32_MAX. */
 uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow);
+/* Test the signed 64-bit overflow of an already emitted ADD, SUB, or MUL. */
+uint16_t cf_ir_i64_overflow(uint8_t op, uint16_t left, uint16_t right, uint16_t result);
 bool cf_ir_uses_arm_va_record(void);
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line);
 uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line);

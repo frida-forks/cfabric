@@ -372,11 +372,11 @@ maintains a runtime stack. [RAFTS](https://bernsteinbear.com/assets/img/ertl92.p
 | Lower verified operations to CFabric's netlist | Preferred production path. Reuse register allocation, object output, and existing optimizations. Keep the typed CFG compact and preserve operation semantics until guards and cleanup are lowered. |
 | Compare with Clang/LLVM or Cranelift | Use matched kernels to measure code quality and compilation cost. Consider an alternate backend only if it fills a measured gap worth its integration and target costs. |
 
-- [ ] Prototype direct scalar lowering first. Cover wrapping arithmetic,
-  checked arithmetic, comparisons, branches, loop back-edges, and direct
-  calls. Carry TForth source spans into traps. Lower wrapping add, subtract,
-  and multiply as fixed-width bit operations. Keep checked overflow,
-  division faults, narrowing, and shifts explicit in the typed graph.
+- [x] Add an opt-in direct scalar path with wrapping and checked add,
+  subtract, and multiply, comparisons, branches, loop back-edges, narrowing,
+  and direct calls. Report the TForth source line on native arithmetic traps.
+  [Direct scalar compilation](../../../docs/tforth.md#direct-scalar-compilation)
+- [ ] Add direct division, remainder, and shifts with explicit fault checks.
 - [ ] Keep internal calls typed. Use the existing scalar ABI initially and
   represent multiple results in the graph before choosing their machine ABI.
   Use the platform ABI for foreign adapters. Validate descriptors at foreign

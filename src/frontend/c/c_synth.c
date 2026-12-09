@@ -761,25 +761,11 @@ static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w,
          * is exact; it overflows iff it does not fit back into int32. */
         uint16_t r32 = emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
         ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, r32, w, WIRE_NONE, 0);
-    } else if (nop == OP_ADD) {
-        uint16_t x = emit_node(OP_XOR, FLAG_PURE, 0, a, w, WIRE_NONE, 0);
-        uint16_t y = emit_node(OP_XOR, FLAG_PURE, 0, b, w, WIRE_NONE, 0);
-        uint16_t t = emit_node(OP_AND, FLAG_PURE, 0, x, y, WIRE_NONE, 0);
-        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, t, emit_const_int(0), WIRE_NONE, 0);
-    } else if (nop == OP_SUB) {
-        uint16_t x = emit_node(OP_XOR, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
-        uint16_t y = emit_node(OP_XOR, FLAG_PURE, 0, a, w, WIRE_NONE, 0);
-        uint16_t t = emit_node(OP_AND, FLAG_PURE, 0, x, y, WIRE_NONE, 0);
-        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, t, emit_const_int(0), WIRE_NONE, 0);
-    } else if (nop == OP_MUL) {
-        /* The high half of a signed product must be the sign extension of
-         * the low half.  SMULH exists on every target that has BREAKPOINT. */
-        uint16_t hi = emit_node(OP_SMULH, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
-        uint16_t sg = emit_node(OP_ASR_IMM, FLAG_PURE, 63, w, WIRE_NONE, WIRE_NONE, 0);
-        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, hi, sg, WIRE_NONE, 0);
-    } else { /* OP_NEG: INT64_MIN is the only value without a positive twin */
+    } else if (nop == OP_NEG) { /* INT64_MIN is the only value without a positive twin. */
         uint16_t minv = emit_const_int((int64_t)((uint64_t)1 << 63));
         ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a, minv, WIRE_NONE, 0);
+    } else {
+        ovf = cf_ir_i64_overflow(nop, a, b, w);
     }
     emit_trap_guard(ovf, "signed integer overflow");
 }
