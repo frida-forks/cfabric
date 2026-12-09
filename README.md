@@ -136,39 +136,43 @@ collections use the frontend's `any` type. Invalid JSON and input nested beyond
 
 ## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang
 
-Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) using **100% identical C99 source** and in-process `clock_gettime(CLOCK_MONOTONIC)` across all 4 engines: each process runs an in-process warmup (~25–50 ms for hot P-core promotion) followed by a ~130–200 ms timed batch (median of 5 batched runs, `volatile` anti-hoisting guards, verified identical checksums, separate compile-latency timing; see [`docs/performance.md`](docs/performance.md) for full breakdown):
+Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) on **100% identical C99 source**. **Runtime** is in-process `clock_gettime(CLOCK_MONOTONIC)` (median of 5 batched runs, `volatile` anti-hoisting guards, verified identical checksums). **Compile latency is wall-to-wall**: one whole process per engine producing a `-c` object, so exec, dynamic loading, system-header parsing and codegen are counted for CFabric, TinyCC and Clang alike. See [`docs/performance.md`](docs/performance.md) for the full breakdown:
 
 ![Compile latency and runtime normalized to clang -O3](docs/images/benchmark.svg)
 
 ### ARM64 Native (Apple Silicon)
 
-| Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** |
+| Benchmark | **CFabric Compile** (wall) | **CFabric Run** | **TCC Compile** (wall) | **TCC Run** | **Clang `-O0` Compile** (wall) | **Clang `-O0` Run** | **Clang `-O3` Compile** (wall) | **Clang `-O3` Run** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **0.25 ms** | **1.16 ms** | 10.6 ms | 1.68 ms | 93.5 ms | 1.69 ms | 101.9 ms | 1.16 ms |
-| **Collatz 1..100k** *(MUX)* | **0.21 ms** | 10.86 ms | 9.8 ms | 23.22 ms | 96.2 ms | 24.25 ms | 96.7 ms | **10.82 ms** |
-| **Prime Sieve N=1M** *(SIMD)* | **0.29 ms** | 1.05 ms | 9.9 ms | 5.25 ms | 92.2 ms | 6.72 ms | 105.2 ms | **1.00 ms** |
-| **`fib(35)`** *(TRE loop)* | **0.21 ms** | 32.73 ms | 9.9 ms | 44.98 ms | 95.0 ms | 49.90 ms | 96.0 ms | **27.13 ms** |
-| **Raytracer 320×200 (`f64`)** | **0.76 ms** | **2.25 ms** | 9.9 ms | 7.21 ms | 98.9 ms | 7.17 ms | 109.6 ms | 2.56 ms |
-| **Sudoku MRV (3 hard)** | **1.11 ms** | **2.06 ms** | 10.0 ms | 5.82 ms | 93.3 ms | 5.06 ms | 138.1 ms | 2.47 ms |
-| **Sudoku DLX+FC (4 hard)** | **1.82 ms** | 5.43 ms | 10.0 ms | 15.14 ms | 99.1 ms | 10.95 ms | 266.8 ms | **3.60 ms** |
-| **Merge Sort N=100k** *(SIMD)* | **0.39 ms** | 4.46 ms | 14.8 ms | 11.72 ms | 93.6 ms | 10.95 ms | 111.6 ms | **3.84 ms** |
-| **Quick Sort N=100k** | **0.37 ms** | **4.92 ms** | 10.0 ms | 9.17 ms | 94.8 ms | 8.40 ms | 108.1 ms | 5.03 ms |
-| **Geometric Mean** | **0.46 ms** | **2.42× vs TCC · 96.0% of `-O3`** *(1.042×)* | 10.5 ms | — | 95.2 ms | — | 119.3 ms | — |
+| **Mandelbrot 240x160** | 4.46 ms | 1.11 ms | 8.7 ms | 1.64 ms | 30.6 ms | 1.69 ms | 38.9 ms | 1.16 ms |
+| **Collatz 1..100k** | 4.32 ms | 10.83 ms | 8.8 ms | 23.18 ms | 31.1 ms | 24.15 ms | 37.1 ms | 10.77 ms |
+| **Prime Sieve N=1M** | 4.20 ms | 0.88 ms | 8.5 ms | 5.30 ms | 30.7 ms | 6.75 ms | 45.2 ms | 1.01 ms |
+| **Byte Sum N=1M** | 4.43 ms | 0.76 ms | 8.6 ms | 1.35 ms | 33.2 ms | 1.01 ms | 47.2 ms | 0.06 ms |
+| **fib(35)** | 4.81 ms | 27.99 ms | 8.9 ms | 45.84 ms | 32.7 ms | 50.46 ms | 35.2 ms | 27.73 ms |
+| **Raytracer 320x200 (f64)** | 5.49 ms | 2.16 ms | 9.3 ms | 7.30 ms | 34.8 ms | 7.25 ms | 47.1 ms | 2.53 ms |
+| **Sudoku MRV (3 hard)** | 5.97 ms | 1.99 ms | 9.4 ms | 5.97 ms | 34.3 ms | 5.16 ms | 77.0 ms | 2.54 ms |
+| **Sudoku DLX+FC (4 hard)** | 7.31 ms | 4.18 ms | 9.2 ms | 15.50 ms | 38.8 ms | 11.16 ms | 214.5 ms | 3.69 ms |
+| **Merge Sort N=100k** | 4.60 ms | 4.03 ms | 9.2 ms | 11.89 ms | 33.2 ms | 11.14 ms | 53.0 ms | 3.94 ms |
+| **Quick Sort N=100k** | 4.43 ms | 5.01 ms | 8.9 ms | 9.36 ms | 34.4 ms | 8.57 ms | 49.4 ms | 5.21 ms |
+| **Floyd-Warshall N=160** | 6.55 ms | 0.46 ms | 9.8 ms | 9.82 ms | 32.4 ms | 7.28 ms | 51.0 ms | 1.89 ms |
+| **Bytecode VM (switch)** | 4.62 ms | 2.60 ms | 8.7 ms | 11.51 ms | 33.0 ms | 11.41 ms | 43.5 ms | 4.35 ms |
+| **Navier-Stokes 64x64** | 5.75 ms | 5.63 ms | 9.5 ms | 15.10 ms | 35.2 ms | 13.51 ms | 84.3 ms | 5.44 ms |
+| **Navier-Stokes 3D 24^3** | 5.33 ms | 10.82 ms | 9.1 ms | 35.61 ms | 35.3 ms | 32.64 ms | 221.1 ms | 9.83 ms |
+| **World3 Econ Sim (64x200y)** | 5.34 ms | 4.81 ms | 9.5 ms | 9.41 ms | 34.6 ms | 9.48 ms | 54.1 ms | 4.05 ms |
+| **FFT DFT N=256** | 5.05 ms | 0.47 ms | 9.0 ms | 0.79 ms | 33.2 ms | 0.76 ms | 45.7 ms | 0.42 ms |
+| **3-Body Orbit (200k steps)** | 5.68 ms | 6.48 ms | 8.6 ms | 16.33 ms | 33.5 ms | 14.67 ms | 49.4 ms | 4.85 ms |
+| **Fortran Self-Host (BC1->BC2)** | 6.38 ms | 0.66 ms | 9.7 ms | 3.02 ms | 38.8 ms | 2.69 ms | 88.6 ms | 0.88 ms |
+| **Punity 2D+DSP (31M px)** | 14.36 ms | 10.85 ms | 12.0 ms | 86.21 ms | 67.1 ms | 74.93 ms | 316.3 ms | 14.15 ms |
+| **Core War (80k cycles)** | 5.00 ms | 1.01 ms | 9.3 ms | 3.89 ms | 34.0 ms | 2.80 ms | 45.9 ms | 1.11 ms |
+| **Geometric mean (20)** | **5.46 ms** | **3.18× vs TCC · 99.5% of `-O3`** | **9.2 ms** | — | **35.0 ms** | — | **64.2 ms** | — |
 
-### x86-64 (SysV AMD64 via Rosetta 2)
+### x86-64 (SysV AMD64 via Rosetta 2) — pending re-run
 
-| Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **2.59 ms** | 1.21 ms | 23.0 ms | 1.50 ms | 87.0 ms | 1.62 ms | 98.0 ms | **1.13 ms** |
-| **Collatz 1..100k** *(MUX)* | **1.91 ms** | 14.50 ms | 22.8 ms | 18.15 ms | 89.6 ms | 17.54 ms | 94.0 ms | **13.99 ms** |
-| **Prime Sieve N=1M** *(SIMD)* | **2.11 ms** | **1.07 ms** | 22.8 ms | 4.22 ms | 86.6 ms | 3.36 ms | 101.2 ms | 1.13 ms |
-| **`fib(35)`** *(TRE loop)* | **2.39 ms** | 33.65 ms | 22.7 ms | 69.34 ms | 86.4 ms | 60.76 ms | 90.9 ms | **30.78 ms** |
-| **Raytracer 320×200 (`f64`)** | **3.77 ms** | 4.78 ms | 22.9 ms | 8.43 ms | 89.7 ms | 8.21 ms | 102.5 ms | **2.52 ms** |
-| **Sudoku MRV (3 hard)** | **3.64 ms** | **2.45 ms** | 22.5 ms | 5.38 ms | 90.1 ms | 4.96 ms | 121.0 ms | 2.76 ms |
-| **Sudoku DLX+FC (4 hard)** | **4.76 ms** | 5.39 ms | 23.3 ms | 13.64 ms | 91.6 ms | 10.36 ms | 215.9 ms | **4.11 ms** |
-| **Merge Sort N=100k** *(SIMD)* | **3.38 ms** | **5.53 ms** | 22.8 ms | 10.46 ms | 88.6 ms | 10.70 ms | 108.8 ms | 6.16 ms |
-| **Quick Sort N=100k** | **2.86 ms** | **5.07 ms** | 22.0 ms | 8.45 ms | 92.4 ms | 8.62 ms | 111.1 ms | 5.25 ms |
-| **Geometric Mean** | **2.94 ms** | **1.94× vs TCC · 91.7% of `-O3`** | 22.8 ms | — | 89.1 ms | — | 112.1 ms | — |
+The earlier Rosetta 2 table mixed CFabric's in-process `--stats` compile counter
+with TinyCC/Clang wall times and has been removed. A native x86-64 TinyCC is now
+built and CFabric's x64 `-c` path is fixed, but the full suite has not been
+re-run. See [`docs/performance.md`](docs/performance.md) §2a for the native
+Linux x86-64 **wall-to-wall** matrix.
 
 ### RISC-V 64 (RV64IMAFD, bare-metal QEMU)
 
