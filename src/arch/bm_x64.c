@@ -49,7 +49,8 @@ static void put_u32(uint8_t *b, uint32_t *p, uint32_t v) { memcpy(b + *p, &v, 4)
 static void put_u64(uint8_t *b, uint32_t *p, uint64_t v) { memcpy(b + *p, &v, 8); *p += 8; }
 
 void cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
-                         uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len) {
+                         uint32_t entry_off, uint32_t init_off, bool has_init,
+                         const uint8_t *str_pool, uint32_t str_len) {
     /* Build 512-byte boot stub placed at physical 0x00100000 */
     uint8_t stub[512];
     memset(stub, 0x90, sizeof(stub));
@@ -141,6 +142,12 @@ void cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t cod
 
     /* Set 64-bit stack pointer RSP = 0x00800000 (16-byte aligned) */
     stub[p++] = 0x48; stub[p++] = 0xBC; put_u64(stub, &p, 0x0000000000800000ULL);
+
+    if (has_init) {
+        uint32_t call_next = p + 5u;
+        stub[p++] = 0xE8;
+        put_u32(stub, &p, (uint32_t)sizeof(stub) + init_off - call_next);
+    }
 
     /* Call compiled kmain()/main() at 0x00100200 + entry_off */
     uint32_t target_addr = 0x00100200u + entry_off;

@@ -3204,9 +3204,12 @@ void cf_arm64_emit_start(void) {
     s_reloc_count = 0;
 
     if (g_cf.cli_flags & CLI_BARE_METAL) {
-        uint32_t bm_main_bl;
-        s_off = cf_bm_arm64_emit_stub(g_cf.jit_buf, &bm_main_bl, &s_bm_str_patch);
+        uint32_t bm_main_bl, bm_init_bl;
+        bool has_init = g_cf.init_core_id >= 0;
+        s_off = cf_bm_arm64_emit_stub(g_cf.jit_buf, &bm_main_bl,
+                                    has_init ? &bm_init_bl : NULL, &s_bm_str_patch);
         if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
+        if (has_init) record_fixup(bm_init_bl, AFIX_CORE_BL26, (uint32_t)g_cf.init_core_id);
         record_fixup(bm_main_bl, AFIX_CORE_BL26, (uint32_t)g_cf.main_core_id);
     }
 }

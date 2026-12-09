@@ -20,7 +20,8 @@ static inline void put64(uint8_t *buf, uint32_t *off, uint64_t v) {
     *off += 8;
 }
 
-uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch) {
+uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off,
+                              uint32_t *init_bl_off, uint32_t *str_off_patch) {
     uint32_t off = 0;
 
     /* 64-byte standard ARM64 Linux/QEMU kernel image header */
@@ -55,6 +56,11 @@ uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *st
     put32(buf, &off, 0xD2820102u);          /* movz x2, #0x1008 */
     put32(buf, &off, 0xF2A82002u);          /* movk x2, #0x4100, lsl #16 */
     put32(buf, &off, 0xF9000041u);          /* str x1, [x2] */
+
+    if (init_bl_off) {
+        *init_bl_off = off;
+        put32(buf, &off, 0x94000000u);      /* bl __cf_init_globals */
+    }
 
     /* Call main()/kmain() (patched by bitstream_arm64.c) */
     *main_bl_off = off;

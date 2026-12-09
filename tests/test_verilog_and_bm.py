@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for C-to-Verilog-2001 HLS (Verilator lint) & Bare-Metal ARM64 + x86-64 QEMU boot."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -210,11 +211,63 @@ def test_bare_metal_rv64():
             print("  [SKIP] qemu-system-riscv64 not installed")
 
 
+def test_firmware_function_collection():
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "gc.c")
+        with open(src, "w") as f:
+            f.write("""
+                static int inc(int x) { return x + 1; }
+                int unused(int x) { return x + 99; }
+                int main(void) { return inc(2); }
+            """)
+        for arch in ("arm64", "x64", "rv64", "xtensa", "z80", "gb", "6502", "m68k"):
+            out = os.path.join(td, "gc.gb" if arch == "gb" else "gc.bin")
+            args = [CF, "--bare-metal", f"--arch={arch}", "--stats", "-o", out]
+            sizes = []
+            for flags in ([], ["--gc-functions"]):
+                result = run([*args, *flags, src])
+                assert result.returncode == 0, (arch, result.stderr)
+                sizes.append(int(re.search(r"code=(\d+) B", result.stderr)[1]))
+            assert sizes[1] < sizes[0], (arch, sizes)
+        print("  [PASS] function collection shrinks firmware on all eight targets")
+
+
+def test_firmware_callback_initialization():
+    cases = (
+        ("arm64", "aarch64", ["-M", "virt", "-cpu", "cortex-a72", "-m", "128M"]),
+        ("x64", "x86_64", ["-no-reboot"]),
+        ("riscv64", "riscv64", ["-M", "virt", "-bios", "none", "-m", "128M"]),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        for arch, machine, qemu_flags in cases:
+            qemu = shutil.which(f"qemu-system-{machine}")
+            if not qemu:
+                continue
+            src = os.path.join(td, f"{arch}.c")
+            out = os.path.join(td, f"{arch}.bin")
+            example = os.path.join(ROOT, "examples", "c", f"cos_kernel_{arch}.c")
+            with open(example) as f:
+                source = f.read().replace("int kmain(void)", """
+                    static uint64_t identity(uint64_t x) { return x; }
+                    static uint64_t (*callback)(uint64_t) = identity;
+                    int kmain(void)
+                """).replace("sum += i;", "sum += callback(i);")
+            with open(src, "w") as f:
+                f.write(source)
+            result = run([CF, "--bare-metal", f"--arch={arch}", "--gc-functions", "-o", out, src])
+            assert result.returncode == 0, (arch, result.stderr)
+            result = run([qemu, *qemu_flags, "-nographic", "-kernel", out])
+            assert "sum=5050" in result.stdout, (arch, result.stdout, result.stderr)
+            print(f"  [PASS] retained callback initialized at boot on {arch}")
+
+
 def main():
     test_verilog()
     test_bare_metal_arm64()
     test_bare_metal_x64()
     test_bare_metal_rv64()
+    test_firmware_function_collection()
+    test_firmware_callback_initialization()
     print("\nAll Verilog & Bare-Metal tests passed!")
 
 

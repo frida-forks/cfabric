@@ -2329,7 +2329,7 @@ void cf_bitstream_emit_x64(void) {
                         s_fixups[i].kind == XFIX_ABS_EXTERN))
             continue;   /* resolved against the PE image after its layout is known */
         if (s_fixups[i].kind == XFIX_CORE_ABS64) {
-            uint64_t addr = ((g_cf.cli_flags & CLI_BARE_METAL) ? 0x00100000ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) +
+            uint64_t addr = ((g_cf.cli_flags & CLI_BARE_METAL) ? 0x00100200ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) +
                             (uint64_t)g_cf.cores[s_fixups[i].target_id].jit_offset;
             memcpy(g_cf.jit_buf + poff, &addr, 8);
             continue;

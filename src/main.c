@@ -1905,8 +1905,9 @@ int main(int argc, char **argv) {
                             (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
             cf_bm_x64_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
-                                g_cf.cores[g_cf.main_core_id].jit_offset,
+                                g_cf.cores[g_cf.main_core_id].jit_offset, init_off, g_cf.init_core_id >= 0,
                                 (const uint8_t *)g_cf.str_pool, g_cf.str_used);
         }
         if (g_cf.cli_flags & CLI_DUMP_STATS) {

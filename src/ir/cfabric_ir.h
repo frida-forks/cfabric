@@ -1361,9 +1361,11 @@ int      cf_metal_persistent_submit(int job, const uint64_t *args,
 int      cf_metal_persistent_wait(int job, uint64_t *args,
                                   unsigned char *globals, size_t globals_bytes);
 void     cf_metal_persistent_stop(void);
-uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
+uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off,
+                              uint32_t *init_bl_off, uint32_t *str_off_patch);
 void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
-                             uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);
+                         uint32_t entry_off, uint32_t init_off, bool has_init,
+                         const uint8_t *str_pool, uint32_t str_len);
 void     cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                               uint32_t entry_off, uint32_t init_off, bool has_init,
                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
