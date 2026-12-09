@@ -447,6 +447,68 @@ def test_console_and_files():
             run(program=binary, stdout=expected)
 
 
+def test_source_loading():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        nested = root / "nested"
+        nested.mkdir()
+        script = root / "main.tforth"
+        part = nested / "part.tforth"
+        words = nested / "some words.tforth"
+        piece = nested / "piece.tforth"
+        words.write_text(": twice ( i64 -- i64 ) 2 * ;\n")
+        part.write_text('require "some words.tforth"\n21\n')
+        piece.write_text("1 +\n")
+        script.write_text('include nested/part.tforth\n'
+                          'S" nested/../nested/some words.tforth" required\n'
+                          'twice . 40\ninclude nested/piece.tforth\n'
+                          'S" nested/piece.tforth" included\n.\n')
+        for no_opt in (False, True):
+            run(script, stdout="42\n42\n", no_opt=no_opt)
+        if platform.machine() in ("arm64", "aarch64"):
+            binary = root / "app"
+            run("-o", binary, script)
+            run(program=binary, stdout="42\n42\n")
+
+        script.write_text('include nested/sibling.tforth\n')
+        sibling = nested / "sibling.tforth"
+        sibling.write_text('require ../main.tforth\n7 .\n')
+        run(script, stdout="7\n")
+        sibling.write_text('include ../main.tforth\n')
+        run(script, expected=1, error=f"{sibling}:1: tforth: recursive include")
+        sibling.write_text("\nmissing .\n")
+        run(script, expected=1, error=f"{sibling}:2: tforth: unknown word 'missing'")
+        sibling.write_text(": broken ( -- )\nmissing ;\n")
+        run(script, expected=1, error=f"{sibling}:2: tforth: unknown word 'missing'")
+        sibling.write_text("include missing.tforth\n")
+        run(script, expected=1, error=f"{sibling}:1: tforth: cannot resolve source")
+        run("--lang=tforth", "-e", ': bad ( -- ) include no.tforth ;',
+            expected=1, error="source loading is only allowed at file scope")
+
+
+def test_file_management():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        first = root / "first"
+        second = root / "renamed"
+        script = root / "manage.tforth"
+        script.write_text(f'S" {first}" file-status . drop\n'
+                          f'S" {first}" r/w create-file . S" abcdef" rot write-file . '
+                          '2 swap resize-file . file-size . . close-file .\n'
+                          f'S" {first}" S" {second}" rename-file .\n'
+                          f'S" {first}" file-status . drop S" {second}" file-status . .\n'
+                          f'S" {second}" r/o open-file . 1 swap resize-file . close-file .\n'
+                          f'S" {second}" delete-file . S" {second}" file-status . drop\n')
+        expected = "-1\n0\n0\n0\n0\n2\n0\n0\n-1\n0\n0\n0\n-1\n0\n0\n-1\n"
+        for no_opt in (False, True):
+            run(script, stdout=expected, no_opt=no_opt)
+            assert not first.exists() and not second.exists()
+        if platform.machine() in ("arm64", "aarch64"):
+            binary = root / "manage"
+            run("-o", binary, script)
+            run(program=binary, stdout=expected)
+
+
 def test_library():
     lib = ctypes.CDLL(str(LIBRARY))
     lib.cf_compile.argtypes = [ctypes.c_char_p]
@@ -775,6 +837,8 @@ if __name__ == "__main__":
     test_cli()
     test_repl()
     test_console_and_files()
+    test_source_loading()
+    test_file_management()
     test_library()
     test_native_output()
     test_abi_guards()

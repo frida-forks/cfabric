@@ -313,6 +313,10 @@ Filenames use bounded `c-addr i64` ranges and reject embedded NUL.
 | `FLUSH-FILE` | `( file -- file ior )` |
 | `FILE-POSITION`, `FILE-SIZE` | `( file -- file i64 ior )` |
 | `REPOSITION-FILE` | `( i64 file -- file ior )` |
+| `RESIZE-FILE` | `( i64 file -- file ior )` |
+| `FILE-STATUS` | `( c-addr i64 -- info ior )` |
+| `DELETE-FILE` | `( c-addr i64 -- ior )` |
+| `RENAME-FILE` | `( old-addr old-len new-addr new-len -- ior )` |
 
 A file is a noncopyable handle local to the word. Operations return the
 handle for the next operation, and `CLOSE-FILE` or `DROP` consumes it.
@@ -320,6 +324,32 @@ An `ior` of zero means success. On open failure, consume the unopened
 handle with `DROP` or `CLOSE-FILE`. `CREATE-FILE` truncates an existing
 file. `READ-LINE` stops at LF, which it consumes without storing, and
 returns `false` when it reaches EOF before reading any bytes.
+
+`RESIZE-FILE` takes a nonnegative byte count, keeps the handle, and
+restores its position on success. `FILE-STATUS` currently reports existence,
+with zero in both result cells for an existing path and `-1` for both on
+failure. `DELETE-FILE` unlinks a file. `RENAME-FILE` uses the host rules
+for replacing an existing destination.
+
+## Loading source files
+
+Use `INCLUDE path.tforth` or `INCLUDE "path with spaces.tforth"` at file
+scope. `REQUIRE` accepts the same syntax and skips files already loaded
+in the current compilation. Relative paths start from the resolved
+directory of the including file. Inline source starts from the process
+working directory.
+
+```forth
+REQUIRE lib/math.tforth
+S" lib/messages.tforth" INCLUDED
+```
+
+`INCLUDED` and `REQUIRED` accept a preceding `S"` path literal at file
+scope. Loading happens during compilation. Included definitions share
+the current dictionary, and included executable words use the current
+script's checked stack. Each file must finish its definitions and control
+structures before returning to the including file. Recursive `INCLUDE`
+reports the offending source location. [Forth file-access words](https://forth-standard.org/standard/file)
 
 ## JSON
 

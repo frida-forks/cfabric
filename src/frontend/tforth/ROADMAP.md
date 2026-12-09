@@ -76,6 +76,10 @@ conformance or adding whole optional word sets.
 - [x] Add `KEY`, bounded `ACCEPT`, `SPACES`, `CHAR`, and `[CHAR]`.
 - [x] Add owned file handles with basic open, create, read, write, line,
   position, size, flush, and close operations.
+- [x] Add `FILE-STATUS`, `DELETE-FILE`, `RENAME-FILE`, and `RESIZE-FILE`.
+- [x] Load source at file scope through `INCLUDE`, `REQUIRE`, and the
+  literal forms of `INCLUDED` and `REQUIRED`. Resolve nested paths relative
+  to the including file and retain file-specific diagnostics.
 - [ ] Add interpretation semantics for `S"` after the interpreter can
   track how long transient input buffers live. Core defines compiled `S"`
   and `."`. The optional File-Access word set defines interpreted `S"`.

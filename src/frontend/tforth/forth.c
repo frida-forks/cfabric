@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <strings.h>
+#include <unistd.h>
 
 #define FORTH_MAX_INPUTS 16
 #define FORTH_MAX_STACK 128
@@ -19,11 +20,22 @@ typedef struct {
     CfStr quoted;
 } ForthToken;
 
+typedef struct ForthSource ForthSource;
+
 typedef struct {
     const char *cursor;
     int line;
     unsigned radix;
+    ForthSource *source;
 } ForthLexer;
+
+struct ForthSource {
+    char *text;
+    char *path;
+    const char *diagnostic;
+    ForthLexer resume;
+    ForthSource *next;
+};
 
 typedef enum {
     FORTH_VOID,
@@ -57,7 +69,8 @@ typedef enum {
     FORTH_CONSTANT,
     FORTH_VARIABLE,
     FORTH_PAIR_VARIABLE,
-    FORTH_RADIX_DIRECTIVE
+    FORTH_RADIX_DIRECTIVE,
+    FORTH_SOURCE_DIRECTIVE
 } ForthWordKind;
 
 typedef struct {
@@ -142,7 +155,7 @@ typedef enum {
     FORTH_READ_ONLY, FORTH_WRITE_ONLY, FORTH_READ_WRITE, FORTH_BIN,
     FORTH_OPEN_FILE, FORTH_CREATE_FILE, FORTH_CLOSE_FILE, FORTH_READ_FILE, FORTH_WRITE_FILE,
     FORTH_READ_LINE, FORTH_WRITE_LINE, FORTH_FLUSH_FILE, FORTH_FILE_POSITION, FORTH_FILE_SIZE,
-    FORTH_REPOSITION_FILE,
+    FORTH_REPOSITION_FILE, FORTH_RESIZE_FILE, FORTH_FILE_STATUS, FORTH_DELETE_FILE, FORTH_RENAME_FILE,
     FORTH_DECIMAL, FORTH_HEX, FORTH_PICTURE_START, FORTH_PICTURE_DIGIT, FORTH_PICTURE_DIGITS,
     FORTH_PICTURE_END, FORTH_HOLD, FORTH_SIGN,
     FORTH_INVERT, FORTH_RECURSE, FORTH_TO,
@@ -188,6 +201,8 @@ static const char *const primitive_names[] = {
     [FORTH_READ_LINE] = "read-line", [FORTH_WRITE_LINE] = "write-line", [FORTH_FLUSH_FILE] = "flush-file",
     [FORTH_FILE_POSITION] = "file-position", [FORTH_REPOSITION_FILE] = "reposition-file",
     [FORTH_FILE_SIZE] = "file-size",
+    [FORTH_RESIZE_FILE] = "resize-file", [FORTH_FILE_STATUS] = "file-status",
+    [FORTH_DELETE_FILE] = "delete-file", [FORTH_RENAME_FILE] = "rename-file",
     [FORTH_DECIMAL] = "decimal", [FORTH_HEX] = "hex", [FORTH_PICTURE_START] = "<#",
     [FORTH_PICTURE_DIGIT] = "#", [FORTH_PICTURE_DIGITS] = "#s", [FORTH_PICTURE_END] = "#>",
     [FORTH_HOLD] = "hold", [FORTH_SIGN] = "sign",
@@ -214,8 +229,9 @@ static char *forth_output;
 static size_t forth_length, forth_capacity;
 static ForthWord forth_words[MAX_CORES];
 static unsigned forth_word_count;
+static ForthSource *forth_sources;
 static bool forth_utf8_used, forth_byte_compare_used, forth_byte_copy_used;
-static bool forth_input_used, forth_file_used;
+static bool forth_input_used, forth_file_used, forth_file_management_used;
 static bool forth_base_used, forth_picture_used;
 static bool forth_print_used;
 
@@ -272,6 +288,7 @@ static size_t quote_prefix(const char *text) {
 }
 
 static ForthToken next_token(ForthLexer *lexer) {
+    g_cf.diagnostic_file = lexer->source->diagnostic;
     for (;;) {
         while (isspace((unsigned char)*lexer->cursor)) {
             if (*lexer->cursor++ == '\n') lexer->line++;
@@ -360,6 +377,7 @@ static bool name_is_reserved(ForthToken token) {
         "if", "else", "then", "begin", "while", "repeat", "until", "again", "exit",
         "do", "?do", "loop", "+loop", "leave", "unloop", "case", "of", "endof", "endcase",
         "constant", "variable", "2variable", "owned-bytes", "mut-c-addr", "mut-slice", "str", "string",
+        "include", "included", "require", "required",
         "i32", "i64", "bool", "cstr", "slice", "abort", "calloc", "free", "printf",
         "size_t", "ptrdiff_t", "wchar_t", "max_align_t", "intptr_t", "uintptr_t",
         "int8_t", "int16_t", "int32_t", "int64_t", "intmax_t",
@@ -451,6 +469,112 @@ static bool is_char_word(ForthToken token) {
     return is_token(token, "char") || is_token(token, "[char]");
 }
 
+static void release_sources(void) {
+    while (forth_sources) {
+        ForthSource *source = forth_sources;
+        forth_sources = source->next;
+        free(source->text);
+        free(source->path);
+        free(source);
+    }
+}
+
+static ForthSource *save_source(const char *text, const char *path, ForthLexer resume, int line) {
+    ForthSource *source = calloc(1, sizeof(*source));
+    if (!source) cf_die(line, "tforth: cannot allocate source file");
+    /* Keep input reachable across cf_die's longjmp. The next compile can
+     * release a failed unit even when the error came from C lowering. */
+    source->next = forth_sources;
+    forth_sources = source;
+    source->resume = resume;
+    source->path = path ? strdup(path) : NULL;
+    source->text = strdup(text);
+    if (!source->text || (path && !source->path)) cf_die(line, "tforth: cannot allocate source file");
+    source->diagnostic = source->path;
+    return source;
+}
+
+static bool resume_source(ForthLexer *lexer) {
+    if (!lexer->source->resume.source) return false;
+    unsigned radix = lexer->radix;
+    *lexer = lexer->source->resume;
+    lexer->radix = radix;
+    return true;
+}
+
+static bool is_source_word(ForthToken token) {
+    return is_token(token, "include") || is_token(token, "included") ||
+           is_token(token, "require") || is_token(token, "required");
+}
+
+static bool source_directive(ForthLexer *lexer, ForthToken token, CfStr *name, bool *once) {
+    if (is_token(token, "include") || is_token(token, "require")) {
+        *once = is_token(token, "require");
+        while (isspace((unsigned char)*lexer->cursor)) {
+            if (*lexer->cursor++ == '\n') lexer->line++;
+        }
+        if (*lexer->cursor == '"') {
+            ForthToken path = next_token(lexer);
+            *name = cf_str_between(path.text.ptr + 1, path.text.ptr + path.text.len - 1);
+        } else {
+            const char *start = lexer->cursor;
+            while (*lexer->cursor && !isspace((unsigned char)*lexer->cursor)) lexer->cursor++;
+            *name = cf_str_between(start, lexer->cursor);
+        }
+    } else if (is_token(token, "s\"")) {
+        ForthLexer next = *lexer;
+        ForthToken word = next_code_token(&next);
+        if (!is_token(word, "included") && !is_token(word, "required")) return false;
+        g_cf.diagnostic_file = lexer->source->diagnostic;
+        *once = is_token(word, "required");
+        *name = token.quoted;
+        *lexer = next;
+    } else if (is_token(token, "included") || is_token(token, "required")) {
+        cf_die(token.line, "tforth: '%.*s' requires a preceding S\" path literal", CF_STR_FMT(token.text));
+    } else {
+        return false;
+    }
+    if (!name->len) cf_die(token.line, "tforth: expected a source path");
+    return true;
+}
+
+static ForthLexer load_included(ForthLexer resume, ForthToken token, CfStr name, bool once) {
+    const char *parent = resume.source->path;
+    const char *slash = parent ? strrchr(parent, '/') : NULL;
+    size_t prefix = name.ptr[0] != '/' && slash ? (size_t)(slash + 1 - parent) : 0;
+    char joined[PATH_MAX], canonical[PATH_MAX];
+    if (prefix >= sizeof(joined) || name.len >= sizeof(joined) - prefix)
+        cf_die(token.line, "tforth: source path is too long");
+    if (prefix) memcpy(joined, parent, prefix);
+    memcpy(joined + prefix, name.ptr, name.len);
+    joined[prefix + name.len] = '\0';
+    if (!realpath(joined, canonical))
+        cf_die(token.line, "tforth: cannot resolve source '%s'", joined);
+    if (once) {
+        for (const ForthSource *source = forth_sources; source; source = source->next)
+            if (source->path && !strcmp(source->path, canonical)) return resume;
+    }
+    unsigned depth = 0;
+    for (const ForthSource *source = resume.source; source; source = source->resume.source) {
+        if (source->path && !strcmp(source->path, canonical))
+            cf_die(token.line, "tforth: recursive include of '%s'", canonical);
+        if (++depth == FORTH_MAX_NESTING) cf_die(token.line, "tforth: source include depth exceeded");
+    }
+    char base_dir[sizeof(g_cf.base_dir)];
+    memcpy(base_dir, g_cf.base_dir, sizeof(base_dir));
+    /* Copy each input before the shared loader buffer is reused. Keep
+     * the entry point's include directory for generated C preprocessing. */
+    const char *text = cf_load_source(canonical);
+    memcpy(g_cf.base_dir, base_dir, sizeof(base_dir));
+    if (!text) {
+        char message[sizeof(g_cf.last_err)];
+        memcpy(message, g_cf.last_err, sizeof(message));
+        cf_die(token.line, "tforth: source load failed (%s)", message);
+    }
+    ForthSource *source = save_source(text, canonical, resume, token.line);
+    return (ForthLexer){.cursor = source->text, .line = 1, .radix = resume.radix, .source = source};
+}
+
 static void read_storage(ForthWord *word, ForthToken token, ForthLexer *lexer) {
     if (is_token(word->name, "main"))
         cf_die(word->name.line, "tforth: main requires a word definition");
@@ -477,11 +601,27 @@ static void read_storage(ForthWord *word, ForthToken token, ForthLexer *lexer) {
     }
 }
 
-static bool read_words(const char *source) {
-    ForthLexer lexer = {.cursor = source, .line = 1, .radix = 10};
+static bool read_words(ForthLexer lexer) {
     bool has_definition = false;
     int script_line = 0;
-    for (ForthToken token = next_code_token(&lexer); token.text.len; token = next_code_token(&lexer)) {
+    const char *script_file = NULL;
+    for (;;) {
+        ForthToken token = next_code_token(&lexer);
+        if (!token.text.len) {
+            if (resume_source(&lexer)) continue;
+            break;
+        }
+        CfStr source_path;
+        bool once;
+        if (source_directive(&lexer, token, &source_path, &once)) {
+            if (forth_word_count == MAX_CORES) cf_die(token.line, "tforth: too many words");
+            lexer = load_included(lexer, token, source_path, once);
+            forth_words[forth_word_count++] = (ForthWord){
+                .kind = FORTH_SOURCE_DIRECTIVE, .declaration_start = token.text.ptr,
+                .after_declaration = lexer,
+            };
+            continue;
+        }
         if (is_radix_directive(token)) {
             if (forth_word_count == MAX_CORES) cf_die(token.line, "tforth: too many words");
             lexer.radix = is_token(token, "hex") ? 16 : 10;
@@ -493,7 +633,10 @@ static bool read_words(const char *source) {
         }
         ForthWordKind kind = declaration_kind(token, &lexer);
         if (kind == FORTH_NO_DECLARATION) {
-            if (!script_line) script_line = token.line;
+            if (!script_line) {
+                script_line = token.line;
+                script_file = g_cf.diagnostic_file;
+            }
             if (is_char_word(token)) (void)next_token(&lexer);
             continue;
         }
@@ -542,6 +685,8 @@ static bool read_words(const char *source) {
             do {
                 token = next_code_token(&lexer);
                 if (is_char_word(token)) (void)next_token(&lexer);
+                if (is_source_word(token))
+                    cf_die(token.line, "tforth: source loading is only allowed at file scope");
                 if (!token.text.len || is_token(token, ":") || is_token(token, "extern"))
                     cf_die(token.line, "tforth: expected ';' after '%.*s'", CF_STR_FMT(name.text));
             } while (!is_token(token, ";"));
@@ -549,8 +694,10 @@ static bool read_words(const char *source) {
         word->after_declaration = lexer;
     }
     if (script_line) {
-        if (find_word((ForthToken){.text = CF_STR_LIT("main")}))
+        if (find_word((ForthToken){.text = CF_STR_LIT("main")})) {
+            g_cf.diagnostic_file = script_file;
             cf_die(script_line, "tforth: top-level code cannot be combined with an explicit main");
+        }
     } else if (!has_definition && !forth_word_count) {
         cf_die(1, "tforth: expected a word definition or top-level code");
     }
@@ -1198,7 +1345,8 @@ static void emit_file_op(ForthBody *body, ForthToken token, ForthPrimitive primi
         return;
     }
     ForthValue status = new_value(body, FORTH_I64, token);
-    if (primitive != FORTH_CLOSE_FILE && primitive != FORTH_REPOSITION_FILE) push(stack, file, token);
+    if (primitive != FORTH_CLOSE_FILE && primitive != FORTH_REPOSITION_FILE && primitive != FORTH_RESIZE_FILE)
+        push(stack, file, token);
     switch (primitive) {
     case FORTH_CLOSE_FILE:
     case FORTH_FLUSH_FILE:
@@ -1221,10 +1369,40 @@ static void emit_file_op(ForthBody *body, ForthToken token, ForthPrimitive primi
         push(stack, file, token);
         break;
     }
+    case FORTH_RESIZE_FILE: {
+        ForthValue size = pop_type(stack, FORTH_I64, token);
+        forth_file_management_used = true;
+        emit("long long __tf_v%u = (__tf_v%u && __tf_v%u >= 0LL) ? __tf_resize(__tf_v%u, __tf_v%u) : -1LL;\n",
+             status.id, file.id, size.id, file.id, size.id);
+        push(stack, file, token);
+        break;
+    }
     default:
         cf_die(token.line, "tforth: invalid file operation");
     }
     push(stack, status, token);
+}
+
+static void emit_file_management(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    require_hosted(token);
+    forth_file_management_used = true;
+    ForthByteRange path = pop_byte_range(body, token);
+    ForthValue status = new_value(body, FORTH_I64, token);
+    if (primitive == FORTH_RENAME_FILE) {
+        ForthByteRange from = pop_byte_range(body, token);
+        emit("long long __tf_v%u = __tf_rename(__tf_p%u, __tf_v%u, __tf_p%u, __tf_v%u);\n",
+             status.id, from.address.id, from.count.id, path.address.id, path.count.id);
+    } else if (primitive == FORTH_FILE_STATUS) {
+        ForthValue kind = new_value(body, FORTH_I64, token);
+        emit("long long __tf_v%u = __tf_path_status(__tf_p%u, __tf_v%u);\n"
+             "long long __tf_v%u = __tf_v%u < 0LL ? -1LL : 0LL;\n",
+             kind.id, path.address.id, path.count.id, status.id, kind.id);
+        push(&body->stack, kind, token);
+    } else {
+        emit("long long __tf_v%u = __tf_delete(__tf_p%u, __tf_v%u);\n",
+             status.id, path.address.id, path.count.id);
+    }
+    push(&body->stack, status, token);
 }
 
 static const char format_digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -1829,7 +2007,13 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_FILE_POSITION:
     case FORTH_FILE_SIZE:
     case FORTH_REPOSITION_FILE:
+    case FORTH_RESIZE_FILE:
         emit_file_op(body, token, primitive);
+        break;
+    case FORTH_FILE_STATUS:
+    case FORTH_DELETE_FILE:
+    case FORTH_RENAME_FILE:
+        emit_file_management(body, token, primitive);
         break;
     case FORTH_STRING_SKIP:
     case FORTH_COMPARE:
@@ -2346,6 +2530,7 @@ static void emit_parameter_guards(const ForthWord *word) {
 }
 
 static void emit_word(const ForthWord *word) {
+    g_cf.diagnostic_file = word->body.source->diagnostic;
     ForthBody body = {
         .lexer = word->body, .word = word, .next_value = word->input_count, .reachable = true,
     };
@@ -2366,18 +2551,22 @@ static void emit_word(const ForthWord *word) {
     emit("}\n");
 }
 
-static void emit_script(const char *source) {
-    ForthBody body = {.lexer = {.cursor = source, .line = 1, .radix = 10}, .reachable = true};
+static void emit_script(ForthLexer lexer) {
+    ForthBody body = {.lexer = lexer, .reachable = true};
     emit("int main(void) {\n");
-    ForthToken end = emit_sequence(&body, 0);
-    while (at_script_declaration(&body, end)) {
-        const ForthWord *word = &forth_words[body.next_declaration++];
-        body.lexer = word->after_declaration;
-        if (body.reachable && word->kind == FORTH_RADIX_DIRECTIVE) {
-            forth_base_used = true;
-            emit("__tf_base = %uLL;\n", body.lexer.radix);
-        }
+    ForthToken end;
+    for (;;) {
         end = emit_sequence(&body, 0);
+        if (at_script_declaration(&body, end)) {
+            const ForthWord *word = &forth_words[body.next_declaration++];
+            body.lexer = word->after_declaration;
+            if (body.reachable && word->kind == FORTH_RADIX_DIRECTIVE) {
+                forth_base_used = true;
+                emit("__tf_base = %uLL;\n", body.lexer.radix);
+            }
+        } else if (end.text.len || !resume_source(&body.lexer)) {
+            break;
+        }
     }
     if (end.text.len)
         cf_die(end.line, "tforth: unexpected '%.*s' in top-level code", CF_STR_FMT(end.text));
@@ -2425,6 +2614,27 @@ static void emit_io_helpers(void) {
         emit("extern int getchar(void);\n"
              "static int __tf_getchar(void) { return getchar(); }\n");
     }
+    if (!forth_file_used && !forth_file_management_used) return;
+    emit("static char *__tf_file_path(const char *p, long long n) {\n"
+         "if (!n || n == 9223372036854775807LL) return 0;\n"
+         "char *path = calloc((size_t)n + 1U, 1);\nif (!path) return 0;\n"
+         "for (long long i = 0; i < n; ++i) {\n"
+         "if (!p[i]) { free(path); return 0; }\npath[i] = p[i];\n}\n"
+         "return path;\n}\n");
+    if (forth_file_management_used) {
+        emit("extern int access(const char *, int);\n"
+             "extern int unlink(const char *);\nextern int rename(const char *, const char *);\n"
+             "static long long __tf_path_status(const char *p, long long n) {\n"
+             "char *path = __tf_file_path(p, n);\nif (!path) return -1LL;\n"
+             "int status = access(path, %d);\nfree(path);\nreturn status ? -1LL : 0LL;\n}\n"
+             "static long long __tf_delete(const char *p, long long n) {\n"
+             "char *path = __tf_file_path(p, n);\nif (!path) return -1LL;\n"
+             "int status = unlink(path);\nfree(path);\nreturn status ? -1LL : 0LL;\n}\n"
+             "static long long __tf_rename(const char *p, long long n, const char *q, long long m) {\n"
+             "char *from = __tf_file_path(p, n);\nif (!from) return -1LL;\n"
+             "char *to = __tf_file_path(q, m);\nint status = to ? rename(from, to) : -1;\n"
+             "free(to);\nfree(from);\nreturn status ? -1LL : 0LL;\n}\n", F_OK);
+    }
     if (!forth_file_used) return;
     emit("extern void *fopen(const char *, const char *);\n"
          "extern int fclose(void *);\nextern int fflush(void *);\n"
@@ -2446,10 +2656,8 @@ static void emit_io_helpers(void) {
          "long size = ftell(f);\nif (fseek(f, current, 0)) return -1LL;\nreturn (long long)size;\n}\n"
          "static size_t __tf_fread(void *p, size_t s, size_t n, void *f) { return fread(p, s, n, f); }\n");
     emit("static void *__tf_open(const char *p, long long n, int mode, int create) {\n"
-         "if (!n || n == 9223372036854775807LL || (create && !mode)) return 0;\n"
-         "char *path = calloc((size_t)n + 1U, 1);\nif (!path) return 0;\n"
-         "for (long long i = 0; i < n; ++i) {\n"
-         "if (!p[i]) { free(path); return 0; }\npath[i] = p[i];\n}\n"
+         "if (create && !mode) return 0;\n"
+         "char *path = __tf_file_path(p, n);\nif (!path) return 0;\n"
          "const char *access = mode == 0 ? \"rb\" : mode == 1 ? \"wb\" : \"w+b\";\n"
          "void *file;\n"
          "if (!create && mode == 1) {\n"
@@ -2467,6 +2675,13 @@ static void emit_io_helpers(void) {
          "p[i++] = (unsigned char)ch;\nch = fgetc(file);\n}\n*n = i;\n"
          "if (ch >= 0 && ch != 10 && ungetc(ch, file) < 0) return -1LL;\n"
          "return ferror(file) ? -1LL : 0LL;\n}\n");
+    if (forth_file_management_used) {
+        emit("extern int fileno(void *);\nextern int ftruncate(int, long long);\n"
+             "static long long __tf_resize(void *file, long long size) {\n"
+             "long pos = ftell(file);\nif (pos < 0 || fflush(file)) return -1LL;\n"
+             "int fd = fileno(file);\nif (fd < 0 || ftruncate(fd, size)) return -1LL;\n"
+             "return fseek(file, pos, 0) ? -1LL : 0LL;\n}\n");
+    }
 }
 
 static void emit_format_helpers(void) {
@@ -2493,13 +2708,19 @@ static void emit_format_helpers(void) {
 
 void typed_forth_compile_pipeline(const char *source, const char *path) {
     const char *previous_file = g_cf.diagnostic_file;
+    release_sources();
     if (path) g_cf.diagnostic_file = path;
     forth_length = 0;
     forth_word_count = 0;
     forth_utf8_used = forth_byte_compare_used = forth_byte_copy_used = false;
-    forth_input_used = forth_file_used = false;
+    forth_input_used = forth_file_used = forth_file_management_used = false;
     forth_base_used = forth_picture_used = forth_print_used = false;
-    bool has_script = read_words(source);
+    char canonical[PATH_MAX];
+    ForthSource *root = save_source(source, path && realpath(path, canonical) ? canonical : path,
+                                    (ForthLexer){0}, 0);
+    root->diagnostic = path ? path : previous_file;
+    ForthLexer lexer = {.cursor = root->text, .line = 1, .radix = 10, .source = root};
+    bool has_script = read_words(lexer);
     emit("#include <stddef.h>\n"
          "extern void abort(void);\nextern void *calloc(size_t, size_t);\nextern void free(void *);\n"
          "extern int printf(const char *, ...);\n"
@@ -2511,6 +2732,10 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
          "static int __tf_fclose(void *);\nstatic int __tf_fflush(void *);\nstatic int __tf_ferror(void *);\n"
          "static long long __tf_ftell(void *);\n"
          "static long long __tf_fsize(void *);\n"
+         "static long long __tf_resize(void *, long long);\n"
+         "static long long __tf_path_status(const char *, long long);\n"
+         "static long long __tf_delete(const char *, long long);\n"
+         "static long long __tf_rename(const char *, long long, const char *, long long);\n"
          "static int __tf_fseek(void *, long long, int);\n"
          "static size_t __tf_fread(void *, size_t, size_t, void *);\n"
          "static long long __tf_write(void *, const char *, long long, int);\n"
@@ -2531,10 +2756,11 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
     for (unsigned i = 0; i < forth_word_count; i++) {
         if (forth_words[i].kind == FORTH_DEFINITION) emit_word(&forth_words[i]);
     }
-    if (has_script) emit_script(source);
+    if (has_script) emit_script(lexer);
     emit_string_helpers();
     emit_io_helpers();
     emit_format_helpers();
     g_cf.diagnostic_file = previous_file;
+    release_sources();
     cf_compile_generated_c(forth_output, cf_target_checks_overflow());
 }
