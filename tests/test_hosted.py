@@ -291,6 +291,55 @@ def check_atomic_diagnostics(directory):
         assert result.returncode == -signal.SIGTRAP and "misaligned atomic address" in result.stderr, result
 
 
+def check_gc_functions(directory):
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return
+    src = os.path.join(directory, "gc.c")
+    binary = os.path.join(directory, "gc")
+    with open(src, "w") as f:
+        f.write("""
+            #include <string.h>
+
+            static __attribute__((noinline)) int add_one(int n) { return n + 1; }
+            static __attribute__((noinline)) int tail(int n) { return add_one(n); }
+            static int double_value(int n) { return 2 * n; }
+            int (*callback)(int) = double_value;
+
+            int unused_leaf(void) { return 99; }
+            int unused_path(void) { return unused_leaf(); }
+
+            int keep_me(void) {
+                char buffer[64];
+                memset(buffer, 0, sizeof buffer);
+                return 42;
+            }
+
+            int main(void) {
+                char buffer[64];
+                memset(buffer, 1, sizeof buffer);
+                return callback(tail(20)) != 42;
+            }
+        """)
+
+    def build_and_inspect(*args):
+        result = run([CF, *args, "-o", binary, src], directory)
+        assert result.returncode == 0, result
+        result = run([binary], directory)
+        assert result.returncode == 0, result
+        result = run(["nm", binary], directory)
+        assert result.returncode == 0, result
+        return {line.split()[-1] for line in result.stdout.splitlines() if line}
+
+    baseline = build_and_inspect()
+    assert {"_unused_leaf", "_unused_path", "_keep_me"} <= baseline, baseline
+    for opt in ("-O0", "-O2"):
+        symbols = build_and_inspect(opt, "--gc-functions")
+        assert not {"_unused_leaf", "_unused_path", "_keep_me"} & symbols, symbols
+        assert "_memset" in symbols, symbols
+        symbols = build_and_inspect(opt, "--gc-functions", "-Wl,-u,_keep_me")
+        assert "_keep_me" in symbols and "_unused_path" not in symbols, symbols
+
+
 def main():
     print("\n=== Hosted surface (POSIX declarations against the real ABI) ===")
     if not os.path.exists(CF):
@@ -298,6 +347,7 @@ def main():
         return 0
     with tempfile.TemporaryDirectory() as td:
         check_atomic_diagnostics(td)
+        check_gc_functions(td)
         src = os.path.join(td, "hosted.c")
         open(src, "w").write(SOURCE)
 

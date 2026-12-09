@@ -132,6 +132,7 @@ static void print_usage(void) {
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.s ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
+        "  --gc-functions        Discard unreachable functions in native macOS ARM64 links\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -677,18 +678,20 @@ static int write_hosted(const char *input, const char *output, bool object) {
             rc = write_par_runtime_c(par_rt_path, g_cf.par_threads);
         }
         if (rc == 0) {
+            bool gc = (g_cf.cli_flags & CLI_GC_FUNCTIONS) != 0;
             if (par_rt_path[0]) {
 #ifdef __APPLE__
                 char *args[] = {"cc", "-O2", object_path, par_rt_path,
-                                "-o", binary, "-lm", "-lpthread", NULL};
+                                "-o", binary, "-lm", "-lpthread", gc ? "-Wl,-dead_strip" : NULL, NULL};
 #else
+                (void)gc;
                 char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
                                 "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
 #endif
                 rc = link_hosted(args, temp_dir);
             } else {
 #ifdef __APPLE__
-                char *args[] = {"cc", object_path, "-o", binary, "-lm", NULL};
+                char *args[] = {"cc", object_path, "-o", binary, "-lm", gc ? "-Wl,-dead_strip" : NULL, NULL};
 #else
                 char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
 #endif
@@ -794,6 +797,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #endif
     int first = 0;
     args[first++] = "cc";
+#ifdef __APPLE__
+    if (g_cf.cli_flags & CLI_GC_FUNCTIONS) args[first++] = "-Wl,-dead_strip";
+#endif
     if (shared) {
 #ifdef __APPLE__
         args[first++] = "-dynamiclib";
@@ -1107,6 +1113,7 @@ int main(int argc, char **argv) {
         }
         /* In ordinary mode these remain compiler-driver compatibility flags. */
         if (strcmp(a, "-O0") == 0) { checked_no_opt = true; continue; }
+        if (strcmp(a, "--gc-functions") == 0) { g_cf.cli_flags |= CLI_GC_FUNCTIONS; continue; }
         if (strcmp(a, "-O1") == 0 || strcmp(a, "-O2") == 0 || strcmp(a, "-O3") == 0 ||
             strcmp(a, "-Os") == 0 || strcmp(a, "-Og") == 0) {
             checked_no_opt = false;
@@ -1526,6 +1533,17 @@ int main(int argc, char **argv) {
     }
 #endif
     configure_packages();
+    if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
+#ifdef CF_HOSTED_ARM64
+        if (g_cf.target_arch != ARCH_ARM64 || !uses_macho_objects())
+            cf_die(0, "--gc-functions requires macOS ARM64 object or executable output");
+        if (link_mode || special_output || dependency_scan ||
+            (!native_inputs && !out_path && !(g_cf.cli_flags & CLI_HOSTED)))
+            cf_die(0, "--gc-functions requires -c, --exe, or a native link");
+#else
+        cf_die(0, "--gc-functions requires macOS ARM64 object or executable output");
+#endif
+    }
     if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))
         cf_die(0, "--pkg currently requires the native hosted target");
     if (dependency_target && !dependency_scan) cf_die(0, "-MT requires -M");

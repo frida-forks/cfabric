@@ -56,7 +56,7 @@ static uint32_t s_fp_pool_cnt;
 
 enum ArmRelocKind {
     RELOC_DATA, RELOC_STRING, RELOC_CORE, RELOC_EXTERN,
-    RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL, RELOC_CALL_EXTERN,
+    RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL, RELOC_CALL_EXTERN, RELOC_TAIL,
     RELOC_GLOBAL_LDST, RELOC_LABEL, RELOC_TLS, RELOC_EXTERN_TLS
 };
 
@@ -267,6 +267,10 @@ static void a_reloc(uint32_t rd, enum ArmRelocKind kind, uint32_t target) {
      * Internal branch and literal-pool displacements stay valid as written. */
     if (kind == RELOC_CALL || kind == RELOC_CALL_EXTERN) {
         emit32(0x94000000u); /* bl */
+        return;
+    }
+    if (kind == RELOC_TAIL) {
+        emit32(0x14000000u); /* b */
         return;
     }
     if (kind == RELOC_GLOBAL_LDST) {
@@ -2806,6 +2810,8 @@ static void emit_one_core_arm64(IPCore *core) {
                  * by the assembler before the linker chooses its definition. */
                 a_reloc(16, RELOC_PUBLIC_CORE, (uint32_t)n->imm);
                 emit32(0xD63F0200u); /* blr x16 */
+            } else if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
+                a_reloc(0, RELOC_CALL, (uint32_t)n->imm);
 #ifndef __APPLE__
             } else if (cf_preemptible_function(callee)) {
                 a_reloc(0, RELOC_CALL, (uint32_t)n->imm);
@@ -2826,8 +2832,12 @@ static void emit_one_core_arm64(IPCore *core) {
                 emit32(0x14000000u); /* b body_offset */
             } else {
                 if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
-                add_fixup(AFIX_CORE_B26, (uint32_t)n->imm);
-                emit32(0x14000000u); /* b callee->jit_offset */
+                if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
+                    a_reloc(0, RELOC_TAIL, (uint32_t)n->imm);
+                } else {
+                    add_fixup(AFIX_CORE_B26, (uint32_t)n->imm);
+                    emit32(0x14000000u); /* b callee->jit_offset */
+                }
             }
             break;
         }
@@ -3312,6 +3322,17 @@ void cf_bitstream_emit_arm64(void) {
 #define ARM_ASM_DATA ARM_ASM_LOCAL "cf_data"
 #define ARM_ASM_STRINGS ARM_ASM_LOCAL "cf_strings"
 
+static const char *object_core_name(uint32_t id, char local[32], const char **prefix) {
+    const IPCore *core = &g_cf.cores[id];
+    if (!core->is_static) {
+        *prefix = core->is_asm ? "" : ARM_ASM_PREFIX;
+        return core->name;
+    }
+    *prefix = "";
+    snprintf(local, 32, "cf.static.fn.%u", id);
+    return local;
+}
+
 static const char *object_global_name(uint32_t id, char local[32], const char **prefix) {
     if (!g_cf.globals[id].is_static) {
         *prefix = ARM_ASM_PREFIX;
@@ -3351,9 +3372,18 @@ static ArmSymbolRef arm_reloc_symbol(const ArmReloc *addr, char local[32], bool 
     *got = true;
     switch (addr->kind) {
     case RELOC_CALL:
+    case RELOC_TAIL:
     case RELOC_PUBLIC_CORE:
-        target.name = g_cf.cores[id].name;
-        target.prefix = ARM_ASM_PREFIX;
+        target.name = object_core_name(id, local, &target.prefix);
+        break;
+    case RELOC_CORE:
+        if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
+            target.name = object_core_name(id, local, &target.prefix);
+        } else {
+            target.name = ARM_ASM_CODE;
+            target.addend = g_cf.cores[id].jit_offset;
+        }
+        *got = false;
         break;
     case RELOC_EXTERN:
     case RELOC_EXTERN_TLS:
@@ -3399,7 +3429,7 @@ static ArmSymbolRef arm_reloc_symbol(const ArmReloc *addr, char local[32], bool 
         break;
     default:
         target.name = addr->kind == RELOC_DATA ? ARM_ASM_DATA : ARM_ASM_CODE;
-        target.addend = addr->kind == RELOC_CORE ? g_cf.cores[id].jit_offset : id;
+        target.addend = id;
         *got = false;
         break;
     }
@@ -3411,11 +3441,13 @@ static ArmSymbolRef pointer_init_symbol(const GlobalInit *init, char local[32]) 
     ArmSymbolRef target = { .prefix = "", .addend = init->val };
     switch (init->sym_kind) {
     case INIT_CORE:
-        target.name = g_cf.cores[id].name;
-        if (g_cf.cores[id].is_static && g_cf.cores[id].is_defined) {
+        if (g_cf.cores[id].is_static && g_cf.cores[id].is_defined &&
+            !(g_cf.cli_flags & CLI_GC_FUNCTIONS)) {
             target.name = ARM_ASM_CODE;
             target.addend = g_cf.cores[id].jit_offset;
-        } else target.prefix = ARM_ASM_PREFIX;
+        } else {
+            target.name = object_core_name(id, local, &target.prefix);
+        }
         break;
     case INIT_GLOBAL: {
         uint32_t def_id = cf_global_definition(id);

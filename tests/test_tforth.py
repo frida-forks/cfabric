@@ -219,6 +219,9 @@ def test_native_output():
             run(program=binary, stdout=stdout)
         run("-o", binary, *STDLIB_INPUTS)
         run(program=binary, stdout=STDLIB_OUTPUT)
+        if sys.platform == "darwin":
+            run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
+            run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
             run("--lang=tforth", "-o", binary, "-e",
                 ": main ( -- i64 ) 9223372036854775807 1 + drop 0 ;", no_opt=no_opt)

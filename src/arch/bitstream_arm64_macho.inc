@@ -98,6 +98,8 @@ static void macho_resolve_point(MachObject *obj, ArmSymbolRef *target, char *nam
     else return;
     snprintf(name, cap, "%s_%u", target->name, (unsigned)target->addend);
     macho_define(obj, "", name, section, (uint32_t)target->addend, false, false, VIS_DEFAULT);
+    if (section == M_TEXT && (g_cf.cli_flags & CLI_GC_FUNCTIONS) && target->addend)
+        obj->symbols[macho_symbol(obj, "", name)].n_desc |= N_ALT_ENTRY;
     target->name = name;
     target->addend = 0;
 }
@@ -129,7 +131,7 @@ static void macho_code_relocs(MachObject *obj) {
         char point[48];
         macho_resolve_point(obj, &target, point, sizeof(point));
         uint32_t symbol = macho_reference(obj, target), off = reloc->offset;
-        if (reloc->kind == RELOC_CALL || reloc->kind == RELOC_CALL_EXTERN) {
+        if (reloc->kind == RELOC_CALL || reloc->kind == RELOC_CALL_EXTERN || reloc->kind == RELOC_TAIL) {
             macho_reloc(text, off, symbol, ARM64_RELOC_BRANCH26, 2, true);
             continue;
         }
@@ -412,9 +414,12 @@ bool cf_arm64_write_macho(FILE *out) {
     }
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         const IPCore *core = &g_cf.cores[i];
-        if (core->is_defined && !core->is_static)
-            macho_define(&obj, core->is_asm ? "" : ARM_ASM_PREFIX, core->name, M_TEXT, core->jit_offset,
-                         true, core->weak, core->visibility);
+        if (!core->is_defined || (core->is_static && !(g_cf.cli_flags & CLI_GC_FUNCTIONS))) continue;
+        char local[32];
+        const char *prefix;
+        const char *name = object_core_name(i, local, &prefix);
+        macho_define(&obj, prefix, name, M_TEXT, core->jit_offset,
+                     !core->is_static, core->weak, core->visibility);
     }
     bool ok = write_object_globals(&obj, &macho_global_writer);
     if (ok) {
