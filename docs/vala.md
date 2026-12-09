@@ -510,10 +510,11 @@ nonvirtual method can declare `...` after its fixed parameters. Use
 arguments, and `va_list.copy (args)` to read independently from the same
 position. A cursor can be passed to a native function with a `va_list`
 parameter. Keep the cursor within the variadic call's lifetime. Vala
-callers append a null sentinel by default. `[PrintfFormat]`,
-`[ScanfFormat]`, and explicit `[CCode (sentinel = ...)]` control that
-behavior. Use an explicit C name to call a source variadic function from
-a linked C object. On macOS ARM64, named scalar stack arguments follow
+callers append a null sentinel by default. `[PrintfFormat]` and
+`[ScanfFormat]` suppress the sentinel. Ordinary variadic methods can
+choose a sentinel with `[CCode (sentinel = ...)]`. Use an explicit C name
+to call a source variadic function from a linked C object. On macOS ARM64,
+named scalar stack arguments follow
 the platform's packed layout and the variadic arguments start at the next
 eight-byte boundary.
 
@@ -591,6 +592,12 @@ It covers public functions with supported scalar,
 string, pointer, input array, and ref/out types, and public GObject classes
 with supported constructors, methods, and property accessors. The header
 declares opaque GObject class types and their GType registration functions.
+Public variadic functions and nonvirtual methods with native-compatible
+parameters and results emit `...` in their C header and VAPI. The VAPI
+preserves their sentinel and format attributes. Pass a borrowed `va_list`
+to expose a companion entry point for callers that already have a cursor.
+GIR describes both signatures with `introspectable="0"` because the
+introspection runtime cannot marshal these arguments.
 
 ## Runtime profiles
 

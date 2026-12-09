@@ -841,8 +841,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     (g_cf.target_arch == ARCH_ARM64 && (g_cf.target_os == CF_OS_DARWIN) != CF_ABI_DARWIN)))
                     cf_die(vala_line(p), "Vala: variadic method definitions are unsupported for this target ABI");
                 fn->variadic = true;
-                fn->variadic_sentinel = attr.sentinel_set ? attr.sentinel :
-                    (p->binding_source || !external) && !attr.format_function ? V_SENTINEL_NULL : V_SENTINEL_NONE;
+                fn->variadic_sentinel = attr.format ? V_SENTINEL_NONE : attr.sentinel_set ? attr.sentinel :
+                    p->binding_source || !external ? V_SENTINEL_NULL : V_SENTINEL_NONE;
+                fn->format = attr.format;
                 fn->sentinel_value = attr.sentinel_value;
                 break;
             }

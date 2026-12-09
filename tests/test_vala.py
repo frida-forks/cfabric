@@ -6221,6 +6221,47 @@ def test_exported_delegates(directory, hosted):
         expect(run(executable), output)
 
 
+def test_exported_variadic(directory):
+    if sys.platform not in ("darwin", "linux") or platform.machine().lower() not in (
+            "arm64", "aarch64", "x86_64", "amd64"):
+        return
+    directory = directory / "exported-variadic"
+    directory.mkdir()
+    examples = ROOT / "examples"
+    source = examples / "vala/exported_variadic.vala"
+    vala_client = examples / "vala/exported_variadic_client.vala"
+    c_client = examples / "c/vala/exported_variadic_client.c"
+    library = directory / ("libvariadic-demo.dylib" if sys.platform == "darwin" else "libvariadic-demo.so")
+    gir = directory / "VariadicDemo-1.0.gir"
+    output = "exported variadic: 42\n"
+    expect(run(CFABRIC, "--profile=posix", "--library=variadic-demo", "-H", "variadic_demo.h", "--gir", gir,
+               "-shared", "-o", library, source, cwd=directory))
+
+    metadata = gir.read_text()
+    assert metadata.count("<varargs/>") == 3
+    assert metadata.count('introspectable="0"') == 4
+    assert '<type name="va_list" c:type="va_list"/>' in metadata
+    compiler = shutil.which("g-ir-compiler")
+    if compiler:
+        expect(run(compiler, gir, "-o", directory / "VariadicDemo-1.0.typelib"))
+
+    rpath = f"-Wl,-rpath,{directory}"
+    executable = directory / "c_client"
+    expect(run("cc", "-I", directory, "-o", executable, c_client, library, rpath))
+    expect(run(executable), output)
+    executable = directory / "cfabric_client"
+    expect(run(CFABRIC, "--profile=posix", "--vapidir", directory, "--pkg", "variadic-demo",
+               "-o", executable, vala_client, library, rpath))
+    expect(run(executable), output)
+
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "valac_client"
+        expect(run(valac, "--profile=posix", "--vapidir", directory, "--pkg", "variadic-demo",
+                   "-o", executable, "-X", f"-I{directory}", "-X", library, "-X", rpath, vala_client, cwd=directory))
+        expect(run(executable), output)
+
+
 def test_public_array_returns(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -8857,6 +8898,7 @@ def main():
         test_public_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
         test_exported_delegates(directory, hosted)
+        test_exported_variadic(directory)
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)
         test_native_terminated_arrays(directory, hosted)

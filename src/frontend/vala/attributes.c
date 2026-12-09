@@ -145,15 +145,16 @@ static void read_attribute(VParser *p, VAttributes *attr) {
     bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
     bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
     bool signal = cf_str_eq(name, CF_STR_LIT("Signal"));
-    bool format_function = cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
-                           cf_str_eq(name, CF_STR_LIT("ScanfFormat"));
-    if (format_function) attr->format_function = true;
+    enum VFormatAttribute format = V_FORMAT_NONE;
+    if (cf_str_eq(name, CF_STR_LIT("PrintfFormat"))) format = V_FORMAT_PRINTF;
+    if (cf_str_eq(name, CF_STR_LIT("ScanfFormat"))) format = V_FORMAT_SCANF;
+    if (format) attr->format = format;
     if (cf_str_eq(name, CF_STR_LIT("SimpleType"))) {
         attr->simple_type = true;
         if (vala_take(p, '(')) vala_expect(p, ')', "')' after SimpleType");
         return;
     }
-    if (format_function || (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
+    if (format || (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
                               cf_str_eq(name, CF_STR_LIT("GIR")) ||
                               cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
                               cf_str_eq(name, CF_STR_LIT("NoReturn")) ||

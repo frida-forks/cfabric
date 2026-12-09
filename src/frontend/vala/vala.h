@@ -136,6 +136,7 @@ typedef struct {
 } VRecord;
 
 enum VSentinel { V_SENTINEL_NONE, V_SENTINEL_NULL, V_SENTINEL_INT };
+enum VFormatAttribute { V_FORMAT_NONE, V_FORMAT_PRINTF, V_FORMAT_SCANF };
 
 enum VParamMode { V_IN, V_REF, V_OUT };
 enum VCallbackScope { V_CALLBACK_CALL, V_CALLBACK_NOTIFIED, V_CALLBACK_ONCE };
@@ -181,6 +182,7 @@ typedef struct {
     bool binding_override;
     bool async, public_api, main_block, native_owned_string, destroys_receiver;
     enum VSentinel variadic_sentinel;
+    enum VFormatAttribute format;
     int32_t sentinel_value;
 } VFunction;
 
@@ -250,8 +252,9 @@ typedef struct {
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
     bool modifies_receiver, floating_result, destroys_receiver;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
-    bool sentinel_set, format_function, native_closure;
+    bool sentinel_set, native_closure;
     enum VSentinel sentinel;
+    enum VFormatAttribute format;
     int32_t sentinel_value;
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
