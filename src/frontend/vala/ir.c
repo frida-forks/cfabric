@@ -92,7 +92,7 @@ bool vala_has_gtype(VParser *p, VType type) {
 
 bool vala_is_subtype(VParser *p, VType type, VType parent) {
     if (!vala_is_class(p, type) || !vala_is_class(p, parent)) return false;
-    if (parent.generic) return type.base == parent.base && type.generic == parent.generic;
+    if (parent.generic) return vala_types_equal(vala_class_view(p, type, parent.base - TY_STRUCT_BASE), parent);
     return vala_record_is_a(p, type.base - TY_STRUCT_BASE, parent.base - TY_STRUCT_BASE);
 }
 
@@ -462,7 +462,10 @@ VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
     }
     VExpr value = vala_field_place(field, receiver);
     value.persistent_field = persistent;
-    if (field->type.base == V_TYPE_PARAMETER) value.generic_receiver = instance + 1;
+    if (field->type.base == V_TYPE_PARAMETER) {
+        value.generic_receiver = instance + 1;
+        value.generic_parameter = field->type.generic;
+    }
     return value;
 }
 
@@ -495,7 +498,7 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
 VExpr vala_project_member(VParser *p, const VField *field, VExpr receiver) {
     VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
     value.type = vala_generic_view(p, field->type, receiver.type);
-    value.member_arguments = receiver.type.base == TY_STRUCT_BASE + field->record ? receiver.type.generic : 0;
+    value.member_arguments = vala_class_view(p, receiver.type, field->record).generic;
     value.erased_storage = value.place == V_MEMORY && field->type.base == V_TYPE_PARAMETER;
     if (value.erased_storage) value.managed_string = vala_owns_string(value.type);
     return value;
@@ -2027,27 +2030,36 @@ static void emit_closure_release(VParser *p, int id) {
 
 uint32_t vala_class_header(void) { return 8 + cf_ptr_size(); }
 
-VExpr vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfStr name,
+VExpr vala_base_construct(VParser *p, VType type, uint16_t address, CfStr name,
                           VExpr *args, uint8_t count, VType instance, const uint16_t *metadata) {
-    VType type = VT(TY_STRUCT_BASE + record_id);
-    if (p->unit->records[record_id].foreign) {
+    uint16_t record_id = type.base - TY_STRUCT_BASE;
+    const VRecord *record = &p->unit->records[record_id];
+    if (record->foreign) {
         if (name.len || count) cf_die(vala_line(p), "Vala: imported base constructors cannot take arguments");
         return vala_new_gobject_metadata(p, instance, address, NULL, 0, metadata);
     }
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (ctor) {
-        if (p->unit->records[record_id].type_param_count) {
-            VExpr metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
-            vala_generic_arguments(p, type, metadata);
-            return call_function(p, ctor, vala_value(type, address), args, count, false, metadata);
+        if (record->type_param_count) {
+            VExpr parent_metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+            vala_generic_arguments(p, type, parent_metadata);
+            return call_function(p, ctor, vala_value(type, address), args, count, false, parent_metadata);
         }
         VType receiver = ctor->class_constructor ? VP(TY_VOID) : type;
         return vala_call_function(p, ctor, vala_value(receiver, address), args, count);
-    } else {
-        if (name.len || count) cf_die(vala_line(p), "Vala: no matching base constructor");
-        uint16_t parent = p->unit->records[record_id].parent;
-        if (parent != V_NO_RECORD)
+    }
+    if (name.len || count) cf_die(vala_line(p), "Vala: no matching base constructor");
+    if (record->parent != V_NO_RECORD) {
+        VType parent = vala_parent_type(p, type);
+        if (!record->type_param_count)
             return vala_base_construct(p, parent, address, name, args, count, instance, metadata);
+        VExpr parent_metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+        uint16_t wires[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+        vala_generic_arguments(p, type, parent_metadata);
+        for (unsigned i = 0; i < record->type_param_count * V_GENERIC_WORDS; i++) wires[i] = parent_metadata[i].wire;
+        VExpr value = vala_base_construct(p, parent, address, name, args, count, type, wires);
+        vala_store_generic_metadata(p, record_id, value.wire, wires);
+        return value;
     }
     return vala_allocate_class(p, type, address);
 }
@@ -2098,12 +2110,15 @@ VExpr vala_construct_typed(VParser *p, VType type, const VFunction *constructor,
             if (count) cf_die(vala_line(p), "Vala: default constructor takes no arguments");
             uint16_t wires[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
             for (unsigned i = 0; i < record->type_param_count * V_GENERIC_WORDS; i++) wires[i] = metadata[i].wire;
-            value = vala_base_construct(p, record->parent, actual, (CfStr){0}, NULL, 0, type, wires);
+            const uint16_t *previous = p->constructor_generics;
+            if (!type.generic) p->constructor_generics = wires;
+            value = vala_base_construct(p, vala_parent_type(p, type), actual, (CfStr){0}, NULL, 0, type, wires);
+            p->constructor_generics = previous;
             vala_store_generic_metadata(p, record_id, value.wire, wires);
             value.type = type;
             return value;
         }
-        value = vala_base_construct(p, record_id, actual, constructor ? constructor->name : (CfStr){0},
+        value = vala_base_construct(p, type, actual, constructor ? constructor->name : (CfStr){0},
                                     args, count, type, NULL);
         value.type = type;
         return value;
@@ -2116,7 +2131,7 @@ VExpr vala_construct_typed(VParser *p, VType type, const VFunction *constructor,
             return value;
         }
         uint16_t allocator = vala_core_pointer(p, record->allocator - 1);
-        value = vala_base_construct(p, record_id, allocator,
+        value = vala_base_construct(p, type, allocator,
                                     constructor ? constructor->name : (CfStr){0}, args, count, type, NULL);
         value.type = type;
         return value;

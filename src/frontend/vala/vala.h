@@ -123,7 +123,7 @@ typedef struct {
     uint16_t struct_copy[2], struct_clear, collection_destroy, collection_compare[2], collection_sort;
     uint16_t collection_visit[2];
     uint32_t static_once;
-    VType key_type, element_type;
+    VType key_type, element_type, parent_type;
     enum VCollection collection;
     CfStr type_params[V_MAX_GENERIC_PARAMS];
     uint32_t type_param_offset;
@@ -425,6 +425,7 @@ typedef struct {
     int32_t box_frame_offset; /* Nonzero when wire addresses the async frame holding the box. */
     uint16_t getter, setter;
     uint16_t generic_receiver; /* Instance wire + 1 for an erased field. */
+    uint16_t generic_parameter;
     uint16_t member_arguments;
     uint16_t assignment_local;
     uint32_t error_code;
@@ -560,6 +561,8 @@ VExpr vala_number(VParser *p, VToken token);
 uint16_t vala_builtin_type(CfStr name, CfStr space);
 VType vala_type(VParser *p, bool required);
 VType vala_instantiate(VParser *p, uint16_t record, const VType *arguments);
+VType vala_parent_type(VParser *p, VType type);
+VType vala_class_view(VParser *p, VType type, uint16_t owner);
 VType vala_generic_view(VParser *p, VType type, VType receiver);
 VType vala_generic_argument(VParser *p, VType type, unsigned index);
 VType vala_type_parameter(uint16_t record, unsigned index);
@@ -802,7 +805,7 @@ VExpr vala_dispatch_body(VParser *p, const VFunction *function, VExpr receiver,
 VExpr vala_allocate_class(VParser *p, VType type, uint16_t allocator);
 void vala_emit_class_allocators(VParser *p);
 void vala_failed_precondition(VParser *p);
-VExpr vala_base_construct(VParser *p, uint16_t record, uint16_t receiver, CfStr name,
+VExpr vala_base_construct(VParser *p, VType type, uint16_t receiver, CfStr name,
                           VExpr *args, uint8_t count, VType instance, const uint16_t *metadata);
 void vala_chain_constructor(VParser *p);
 uint32_t vala_class_header(void);

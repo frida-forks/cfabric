@@ -1823,8 +1823,10 @@ static void define_record_base(VParser *p, uint16_t id) {
         if (!vala_is_class(p, base)) cf_die(vala_line(p), "Vala: a base class must be a class");
         uint16_t parent_id = base.base - TY_STRUCT_BASE;
         const VRecord *parent = &p->unit->records[parent_id];
-        if (parent->type_param_count)
-            cf_die(vala_line(p), "Vala: inheriting a generic class is unsupported");
+        if (parent->type_param_count && !base.generic)
+            cf_die(vala_line(p), "Vala: a generic base class requires type arguments");
+        if (parent->type_param_count && parent->foreign && !p->binding_source)
+            cf_die(vala_line(p), "Vala: inheriting an imported generic class is unsupported");
         check_type_access(p, base, 0, record->access, vala_enclosing_record(p, id), "base");
         if (parent->sealed && !p->binding_source) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
         if (parent->foreign && !parent->gobject && !p->binding_source)
@@ -1854,6 +1856,7 @@ static void define_record_base(VParser *p, uint16_t id) {
             if (record->parent != V_NO_RECORD)
                 cf_die(vala_line(p), "Vala: a type can only have one base class");
             record->parent = parent_id;
+            record->parent_type = base;
         }
     } while (vala_take(p, ','));
     record->members = p->pos;

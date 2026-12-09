@@ -437,10 +437,12 @@ static VExpr construct(VParser *p, VType type, CfStr name) {
 }
 
 void vala_chain_constructor(VParser *p) {
+    VType self_type = vala_self_type(p);
+    VType target_type = vala_parent_type(p, self_type);
     uint16_t target = p->unit->records[p->record].parent;
     int next = p->unit->tokens[p->pos + 1].kind;
     bool gobject = p->unit->records[p->record].gobject;
-    VType type = VT(TY_STRUCT_BASE + p->record);
+    VType type = vala_record_type(p, p->record);
     uint16_t receiver = p->self;
     p->self = V_NONE;
     if (gobject && next == '(' && vala_take_word(p, CF_STR_LIT("Object"))) {
@@ -476,7 +478,10 @@ void vala_chain_constructor(VParser *p) {
         explicit = next == '(';
         if (next == '.' && owner != V_NO_RECORD && p->unit->tokens[p->pos + 2].kind == V_ID)
             explicit = vala_function(p, owner, (CfStr){0}, p->unit->tokens[p->pos + 2].text, true) != NULL;
-        if (explicit && this_call) target = p->record;
+        if (explicit && this_call) {
+            target = p->record;
+            target_type = self_type;
+        }
     }
     if (target == V_NO_RECORD && !explicit) {
         p->self = vala_allocate_class(p, type, receiver).wire;
@@ -491,8 +496,7 @@ void vala_chain_constructor(VParser *p) {
         p->pos++;
         if (vala_take(p, '.')) name = vala_name(p);
         VFunction *ctor = vala_function(p, target, (CfStr){0}, name, true);
-        VType receiver_type = this_call ? vala_self_type(p) : vala_record_type(p, target);
-        count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count, receiver_type) : arguments(p, args, 0);
+        count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count, target_type) : arguments(p, args, 0);
         vala_expect(p, ';', "';' after constructor chain");
     }
     for (uint16_t owner = target; owner != V_NO_RECORD; owner = p->unit->records[owner].parent) {
@@ -507,7 +511,7 @@ void vala_chain_constructor(VParser *p) {
         }
         if (name.len || count) break;
     }
-    p->self = vala_base_construct(p, target, receiver, name, args, count, type,
+    p->self = vala_base_construct(p, target_type, receiver, name, args, count, type,
                                   p->constructor_generics).wire;
     uint32_t initialized = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRNZ, p->self, initialized);
@@ -2305,7 +2309,7 @@ static VExpr primary(VParser *p) {
         vala_require_runtime(p);
         if (p->self == V_NONE || p->unit->records[p->record].parent == V_NO_RECORD)
             cf_die(token.line, "Vala: 'base' requires an instance with a base class");
-        VExpr base = vala_value(VT(TY_STRUCT_BASE + p->unit->records[p->record].parent), p->self);
+        VExpr base = vala_value(vala_parent_type(p, vala_self_type(p)), p->self);
         base.base_receiver = true;
         return base;
     }
@@ -2326,7 +2330,7 @@ static VExpr primary(VParser *p) {
             if (class_access)
                 return field->property ? vala_class_property(field, p->class_self) :
                                          vala_class_storage(p, field, p->class_self);
-            return vala_member(p, field, p->self);
+            return vala_project_member(p, field, vala_value(vala_self_type(p), p->self));
         }
     }
     const VField *global = unqualified_global(p, name);

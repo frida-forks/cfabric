@@ -5432,6 +5432,75 @@ def test_generic_classes(directory, hosted):
         assert run(valac, "-C", "-d", directory, bad).returncode != 0
 
 
+def test_generic_inheritance(directory, hosted):
+    source = fixture(directory, "generic_inheritance.vala", """
+        class TrackedItem : Object {
+            public static int destroyed;
+            ~TrackedItem () { destroyed++; }
+        }
+        class ValueBox<T> : Object {
+            protected T entry;
+            public ValueBox (T value) { entry = value; }
+            public T read () { return entry; }
+            public T value { owned get { return entry; } }
+            public Type item_type () { return typeof (T); }
+        }
+        class StringBox : ValueBox<string> {
+            public StringBox (string value) { base (value); }
+            public string read_twice () { return base.read () + entry; }
+        }
+        class ForwardBox<U> : ValueBox<U> {
+            public ForwardBox (U value) { base (value); }
+            public U read_again () { return base.read (); }
+        }
+        class ForwardedStringBox : ForwardBox<string> {
+            public ForwardedStringBox (string value) { base (value); }
+        }
+        class DefaultBox<T> : Object {
+            public Type item_type () { return typeof (T); }
+        }
+        class DefaultForwardBox<U> : DefaultBox<U> {}
+        class DefaultStringBox : DefaultForwardBox<string> {}
+        ValueBox<TrackedItem> make () {
+            return new ForwardBox<TrackedItem> (new TrackedItem ());
+        }
+        void main () {
+            var direct = new StringBox ("plain");
+            ValueBox<string> typed = direct;
+            assert (typed.read () == "plain" && direct.read_twice () == "plainplain");
+            assert (direct.value == "plain");
+            var forwarded = new ForwardedStringBox ("forwarded");
+            assert (forwarded.read () == "forwarded" && forwarded.read_again () == "forwarded");
+            assert (forwarded.item_type () == typeof (string));
+            assert (new DefaultStringBox ().item_type () == typeof (string));
+            assert (new DefaultForwardBox<int> ().item_type () == typeof (int));
+            {
+                var box = make ();
+                assert (box.read () != null && TrackedItem.destroyed == 0);
+            }
+            assert (TrackedItem.destroyed == 1);
+        }
+    """)
+    expect(run(CFABRIC, source))
+    if hosted:
+        executable = directory / "generic_inheritance"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable))
+    valac = shutil.which("valac")
+    if valac:
+        reference = directory / "generic_inheritance_reference"
+        expect(run(valac, "-o", reference, source))
+        expect(run(reference))
+    bad = fixture(directory, "generic_base_mismatch.vala", """
+        class ValueBox<T> : Object {}
+        class StringBox : ValueBox<string> {}
+        void main () { ValueBox<int> box = new StringBox (); }
+    """)
+    assert "incompatible types" in run(CFABRIC, bad).stderr
+    if valac:
+        assert run(valac, "-C", "-d", directory, bad).returncode != 0
+
+
 def test_public_generic_classes(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -8098,6 +8167,7 @@ def main():
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)
         test_generic_classes(directory, hosted)
+        test_generic_inheritance(directory, hosted)
         test_public_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)
