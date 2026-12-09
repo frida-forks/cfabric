@@ -1100,6 +1100,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         cf_die(vala_line(p), "Vala: native pointer update requires an owning variable");
     const VFunction *dispatch = receiver.base_receiver ? function : vala_dispatch_origin(p, function);
     bool native_dispatch = !receiver.base_receiver && dispatch->native_virtual;
+    const VFunction *signature = function->virtual_slot && !receiver.base_receiver ?
+                                 vala_virtual_signature(p, function) : function;
     bool throws = function->error_count || dispatch->error_count;
     for (uint32_t i = 0; i < dispatch->error_count; i++)
         vala_check_error_effect(p, p->unit->error_specs[dispatch->errors + i]);
@@ -1151,6 +1153,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
+        const VParam *abi = &p->unit->params[signature->params + i];
         VType type = vala_generic_view(p, param->type, receiver.type);
         if (param->mode == V_OUT && !type.array && args[i].type.base == V_NULL) {
             omitted_out[i] = true;
@@ -1207,7 +1210,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                 lowered[used++] = vala_value(VP(TY_VOID), arg.wire);
                 lowered[used++] = vala_value(VP(TY_VOID), arg.length == V_NONE ? vala_int(p, 0) : arg.length);
             }
-        } else if (param->type.base == V_TYPE_PARAMETER) {
+        } else if (abi->type.base == V_TYPE_PARAMETER) {
             lowered[used++] = vala_value(VP(TY_VOID), arg.wire);
         } else {
             lowered[used++] = arg;
@@ -1271,7 +1274,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         lowered[used++] = vala_value(VP(TY_VOID), vala_int(p, 0));
     else if (function->variadic_sentinel == V_SENTINEL_INT)
         lowered[used++] = vala_value(VT(TY_I32), vala_int(p, function->sentinel_value));
-    VType abi_result = function->modifies_receiver ? VP(TY_VOID) : indirect ? VT(TY_VOID) : function->result;
+    VType abi_result = function->modifies_receiver ? VP(TY_VOID) : indirect ? VT(TY_VOID) :
+                       signature->result.base == V_TYPE_PARAMETER ? signature->result : function->result;
     uint8_t op = function->external ? OP_EXTERN_CALL : OP_CORE_CALL;
     uint16_t target = function->core;
     const VFunction *contracts = function;
@@ -1387,8 +1391,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
     }
     VType projected = vala_generic_view(p, result.type, receiver.type);
-    if (result.type.base == V_TYPE_PARAMETER && projected.base != V_TYPE_PARAMETER &&
-        !vala_is_pointer(projected))
+    if (abi_result.base == V_TYPE_PARAMETER && !vala_is_pointer(projected))
         result = vala_convert(p, vala_value(VT(TY_I64), result.wire), projected, true);
     result.type = projected;
     result.owned_reference = (indirect && vala_owns_storage(p, result.type)) ||
@@ -1398,7 +1401,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                              ((!dispatch->external || dispatch->error_count || function->native_owned_string ||
                                function->result.base == V_TYPE_PARAMETER) &&
                               vala_owns_string(result.type));
-    if (receiver.temporary_receiver && function->result.base == V_TYPE_PARAMETER && result.type.unowned) {
+    if (receiver.temporary_receiver && abi_result.base == V_TYPE_PARAMETER && result.type.unowned) {
         /* Secure the borrowed result while the temporary instance is alive. */
         result.type.unowned = false;
         if (vala_owns_storage(p, result.type)) result = vala_own(p, result);

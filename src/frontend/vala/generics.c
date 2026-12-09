@@ -79,13 +79,17 @@ VType vala_generic_view(VParser *p, VType type, VType receiver) {
     return substitute(p, type, receiver, true);
 }
 
-VType vala_self_type(VParser *p) {
-    VType type = vala_record_type(p, p->record);
-    if (p->record == V_NO_RECORD || !p->unit->records[p->record].type_param_count) return type;
+VType vala_formal_type(VParser *p, uint16_t record) {
+    VType type = vala_record_type(p, record);
+    if (record == V_NO_RECORD || !p->unit->records[record].type_param_count) return type;
     VType arguments[V_MAX_GENERIC_PARAMS];
-    unsigned count = p->unit->records[p->record].type_param_count;
-    for (unsigned i = 0; i < count; i++) arguments[i] = vala_type_parameter(p->record, i);
-    return vala_instantiate(p, p->record, arguments);
+    unsigned count = p->unit->records[record].type_param_count;
+    for (unsigned i = 0; i < count; i++) arguments[i] = vala_type_parameter(record, i);
+    return vala_instantiate(p, record, arguments);
+}
+
+VType vala_self_type(VParser *p) {
+    return vala_formal_type(p, p->record);
 }
 
 static int32_t metadata_offset(const VRecord *record, unsigned word) {
@@ -127,6 +131,12 @@ void vala_store_generic_metadata(VParser *p, uint16_t id, uint16_t instance, con
     vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
+bool vala_generic_argument_supported(VParser *p, VType type) {
+    return !type.array && !type.boxed_value &&
+           (type.base == V_TYPE_PARAMETER || type.base == V_STRING || vala_is_gobject(p, type) ||
+            type.stars || vala_is_enum(type) || (type.base >= TY_BOOL && type.base <= TY_U32));
+}
+
 void vala_generic_arguments(VParser *p, VType type, VExpr *arguments) {
     static const VBinding string_copy = {
         .path = "g_strdup", .symbol = "g_strdup", .result = VP(TY_VOID),
@@ -150,9 +160,7 @@ void vala_generic_arguments(VParser *p, VType type, VExpr *arguments) {
         }
         bool string = argument.base == V_STRING && !argument.stars;
         bool object = vala_is_gobject(p, argument);
-        if (argument.array || argument.boxed_value ||
-            !(string || object || argument.stars || vala_is_enum(argument) ||
-              (argument.base >= TY_BOOL && argument.base <= TY_U32)))
+        if (!vala_generic_argument_supported(p, argument))
             cf_die(vala_line(p), "Vala: unsupported generic argument representation");
         arguments[V_GENERIC_TYPE] = vala_typeof(p, argument);
         VExpr zero = vala_value(VP(TY_VOID), vala_int(p, 0));

@@ -636,7 +636,7 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
         const VFunction *origin = vala_dispatch_origin(p, fn);
         bool imported = origin->native_virtual && !p->unit->records[origin->record].interface;
         if (!fn->virtual_slot && !imported) continue;
-        uint16_t implementation = vala_core_pointer(p, fn->core);
+        uint16_t implementation = vala_core_pointer(p, fn->override_thunk ? fn->override_thunk - 1 : fn->core);
         if (imported) {
             vala_store_pointer(p, klass, (int32_t)vala_native_slot(p, origin), implementation);
         } else if (record->interface) {
@@ -690,13 +690,38 @@ static void emit_interface_init(VParser *p, uint16_t record, const VInterface *e
     end_helper(p, core, V_NONE);
 }
 
+static VType lowered_type(CType type) {
+    return (VType){.base = type.base, .stars = type.ptr_depth};
+}
+
+static uint16_t adapt_slot_value(VParser *p, uint16_t value, VType from, VType to) {
+    if (vala_is_pointer(from) && !vala_is_pointer(to))
+        return vala_convert(p, vala_value(VT(TY_I64), value), to, true).wire;
+    return value;
+}
+
+static void emit_override_thunk(VParser *p, const VFunction *method) {
+    IPCore *core = begin_helper(p, method->override_thunk - 1);
+    const IPCore *body = &g_cf.cores[method->core];
+    VExpr args[MAX_CALL_ARGS];
+    for (unsigned i = 0; i < body->num_params; i++) {
+        VType from = lowered_type(g_cf.param_types[core->param_offset + i]);
+        VType to = lowered_type(g_cf.param_types[body->param_offset + i]);
+        uint16_t value = vala_read_parameter(p, from);
+        args[i] = vala_value(to, adapt_slot_value(p, value, from, to));
+    }
+    VType body_result = lowered_type(body->ret_type);
+    uint16_t result = vala_call_abi(p, OP_CORE_CALL, method->core, body_result,
+                                   args, body->num_params, body->num_params);
+    end_helper(p, core, vala_types_equal(body_result, VT(TY_VOID)) ? V_NONE : result);
+}
+
 static void emit_interface_thunk(VParser *p, const VFunction *method, bool finish) {
     uint16_t id = finish ? method->async_finish_thunk : method->interface_thunk;
     IPCore *core = begin_helper(p, id - 1);
     VExpr args[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < core->num_params; i++) {
-        CType abi = g_cf.param_types[core->param_offset + i];
-        VType type = {.base = abi.base, .stars = abi.ptr_depth};
+        VType type = lowered_type(g_cf.param_types[core->param_offset + i]);
         args[i] = vala_value(type, vala_read_parameter(p, type));
     }
     bool hidden_result = vala_is_struct(p, method->result) || vala_delegate_has_target(p, method->result);
@@ -704,7 +729,21 @@ static void emit_interface_thunk(VParser *p, const VFunction *method, bool finis
     dispatch.virtual_slot += finish;
     uint16_t target = vala_virtual_target(p, &dispatch, args[hidden_result].wire);
     VType result = vala_is_struct(p, method->result) || (method->async && !finish) ? VT(TY_VOID) : method->result;
-    uint16_t value = vala_call_abi(p, OP_CALL_IND, target, result, args, core->num_params, core->num_params);
+    const VFunction *signature = finish ? method : vala_virtual_signature(p, method);
+    VType slot_result = result;
+    uint8_t count = core->num_params;
+    if (signature != method) {
+        const IPCore *slot = &g_cf.cores[signature->core];
+        for (unsigned i = 0; i < slot->num_params; i++) {
+            VType type = lowered_type(g_cf.param_types[slot->param_offset + i]);
+            uint16_t wire = i < count ? adapt_slot_value(p, args[i].wire, args[i].type, type) : vala_int(p, 0);
+            args[i] = vala_value(type, wire);
+        }
+        count = slot->num_params;
+        slot_result = lowered_type(slot->ret_type);
+    }
+    uint16_t value = vala_call_abi(p, OP_CALL_IND, target, slot_result, args, count, count);
+    value = adapt_slot_value(p, value, slot_result, result);
     end_helper(p, core, vala_types_equal(result, VT(TY_VOID)) ? V_NONE : value);
 }
 
@@ -932,6 +971,7 @@ void vala_emit_gtypes(VParser *p) {
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *method = &p->unit->functions[i];
+        if (method->override_thunk) emit_override_thunk(p, method);
         if (method->interface_thunk) emit_interface_thunk(p, method, false);
         if (method->async_finish_thunk) emit_interface_thunk(p, method, true);
     }

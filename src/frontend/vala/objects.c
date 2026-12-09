@@ -1,14 +1,22 @@
 #include "vala.h"
 
-static bool same_signature(VParser *p, const VFunction *method, const VFunction *base) {
-    if (!vala_types_equal(method->result, base->result) ||
-        method->result.unowned != base->result.unowned || method->count != base->count ||
+static bool same_signature_type(VParser *p, VType actual, VType base, VType receiver) {
+    VType expected = vala_generic_view(p, base, receiver);
+    if (base.base == V_TYPE_PARAMETER) {
+        if (!vala_generic_argument_supported(p, expected)) return false;
+        if (!vala_is_pointer(expected)) expected.unowned = false;
+    }
+    return vala_types_equal(actual, expected) && actual.unowned == expected.unowned;
+}
+
+static bool same_signature(VParser *p, const VFunction *method, const VFunction *base, VType receiver) {
+    if (!same_signature_type(p, method->result, base->result, receiver) || method->count != base->count ||
         method->async != base->async)
         return false;
     for (uint8_t i = 0; i < method->count; i++) {
         const VParam *a = &p->unit->params[method->params + i];
         const VParam *b = &p->unit->params[base->params + i];
-        if (!vala_types_equal(a->type, b->type) || a->type.unowned != b->type.unowned ||
+        if (!same_signature_type(p, a->type, b->type, receiver) ||
             a->mode != b->mode || a->owned_array != b->owned_array || a->owned_value != b->owned_value)
             return false;
     }
@@ -31,6 +39,34 @@ static void check_native_override(VParser *p, const VFunction *base) {
 
 const VFunction *vala_dispatch_origin(VParser *p, const VFunction *function) {
     return function->dispatch_origin ? &p->unit->functions[function->dispatch_origin - 1] : function;
+}
+
+const VFunction *vala_virtual_signature(VParser *p, const VFunction *function) {
+    const VFunction *origin = vala_dispatch_origin(p, function);
+    if (origin == function || !origin->virtual_slot || origin->async) return function;
+    const VRecord *record = &p->unit->records[origin->record];
+    if (!record->type_param_count || record->interface) return function;
+    if (origin->result.base == V_TYPE_PARAMETER) return origin;
+    for (unsigned i = 0; i < origin->count; i++)
+        if (p->unit->params[origin->params + i].type.base == V_TYPE_PARAMETER) return origin;
+    return function;
+}
+
+static void prepare_override_thunk(VParser *p, VFunction *method) {
+    const VFunction *origin = vala_virtual_signature(p, method);
+    if (method->abstract || origin == method) return;
+    const IPCore *slot = &g_cf.cores[origin->core], *body = &g_cf.cores[method->core];
+    bool bridge = slot->ret_type.ptr_depth && !body->ret_type.ptr_depth;
+    for (unsigned i = 0; i < body->num_params; i++)
+        bridge |= g_cf.param_types[slot->param_offset + i].ptr_depth &&
+                  !g_cf.param_types[body->param_offset + i].ptr_depth;
+    if (!bridge) return;
+    uint16_t id = vala_native_core(p, "generic_override", slot->num_params);
+    IPCore *thunk = &g_cf.cores[id];
+    thunk->ret_type = slot->ret_type;
+    memcpy(g_cf.param_types + thunk->param_offset, g_cf.param_types + slot->param_offset,
+           slot->num_params * sizeof(*g_cf.param_types));
+    method->override_thunk = id + 1;
 }
 
 static const VFunction *virtual_implementation(VParser *p, uint16_t record, uint16_t slot) {
@@ -102,7 +138,7 @@ const VFunction *vala_interface_implementation(VParser *p, uint16_t id, const VF
     } else if (impl->private || impl->protected) {
         return method;
     }
-    if (!same_signature(p, impl, method))
+    if (!same_signature(p, impl, method, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: incompatible implementation of '%.*s'", CF_STR_FMT(method->name));
     check_native_override(p, method);
     return impl->virtual_slot ? virtual_implementation(p, id, impl->virtual_slot) : impl;
@@ -197,7 +233,7 @@ static void resolve_class(VParser *p, uint16_t id) {
             const VFunction *origin = base ? vala_dispatch_origin(p, base) : NULL;
             if (!base || (!base->virtual_slot && !origin->native_virtual))
                 cf_die(vala_line(p), "Vala: no virtual method to override for '%.*s'", CF_STR_FMT(method->name));
-            if (!same_signature(p, method, base))
+            if (!same_signature(p, method, base, vala_formal_type(p, id)))
                 cf_die(vala_line(p), "Vala: incompatible override of '%.*s'", CF_STR_FMT(method->name));
             check_native_override(p, origin);
             if (method->property_accessor)
@@ -215,6 +251,7 @@ static void resolve_class(VParser *p, uint16_t id) {
                     method->virtual_slot = base->virtual_slot;
                 }
             }
+            prepare_override_thunk(p, method);
         } else if (method->virtual_decl) {
             method->virtual_slot = record->virtual_count + 1;
             record->virtual_count += 1 + method->async;

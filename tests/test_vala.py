@@ -5501,6 +5501,94 @@ def test_generic_inheritance(directory, hosted):
         assert run(valac, "-C", "-d", directory, bad).returncode != 0
 
 
+def test_generic_overrides(directory, hosted):
+    source = fixture(directory, "generic_overrides.vala", """
+        abstract class ValueBox<T> : Object {
+            public abstract T map (T input);
+            public virtual T choose (int a, int b, int c, int d, int e, int f, int g, T value, int addend) {
+                return value;
+            }
+        }
+        interface NumberMap : Object {
+            public abstract int map (int input);
+        }
+        class NumberBox : ValueBox<int>, NumberMap {
+            public override int map (int input) { return input + 1; }
+            public override int choose (int a, int b, int c, int d, int e, int f, int g, int value, int addend) {
+                return value + addend + a + g;
+            }
+        }
+        class MoreNumbers : NumberBox {
+            public override int map (int input) { return base.map (input) - 2; }
+        }
+        class TextBox : ValueBox<string> {
+            public override string map (string input) { return input + "!"; }
+        }
+        class ForwardBox<U> : ValueBox<U> {
+            public override U map (U input) { return input; }
+        }
+        class TrackedItem : Object {
+            public static int destroyed;
+            ~TrackedItem () { destroyed++; }
+        }
+        class ObjectBox : ValueBox<TrackedItem> {
+            public override TrackedItem map (TrackedItem item) { return item; }
+        }
+        void main () {
+            var concrete = new MoreNumbers ();
+            ValueBox<int> number = concrete;
+            NumberMap iface = new NumberBox ();
+            assert (number.map (-41) == -42);
+            assert (concrete.map (43) == 42);
+            assert (iface.map (-41) == -40);
+            #if !REFERENCE_STACK_ABI
+            assert (number.choose (1, 2, 3, 4, 5, 6, 7, -50, 9) == -33);
+            assert (concrete.choose (1, 2, 3, 4, 5, 6, 7, -50, 9) == -33);
+            #endif
+
+            var concrete_text = new TextBox ();
+            ValueBox<string> text = concrete_text;
+            assert (text.map ("hello") == "hello!" && concrete_text.map ("bye") == "bye!");
+            ValueBox<string> forwarded = new ForwardBox<string> ();
+            assert (forwarded.map ("forwarded") == "forwarded");
+
+            var objects = new ObjectBox ();
+            ValueBox<TrackedItem> polymorphic = objects;
+            {
+                var item = new TrackedItem ();
+                var same = polymorphic.map (item);
+                assert (same == objects.map (item) && TrackedItem.destroyed == 0);
+            }
+            assert (TrackedItem.destroyed == 1);
+        }
+    """)
+    expect(run(CFABRIC, source))
+    if hosted:
+        executable = directory / "generic_overrides"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable))
+    valac = shutil.which("valac")
+    if valac:
+        reference = directory / "generic_overrides_reference"
+        # valac 0.56.19 casts the slot to an incompatible C signature. On
+        # Darwin ARM64 the next stack argument then lands at a different offset.
+        flags = ("-D", "REFERENCE_STACK_ABI") if sys.platform == "darwin" and platform.machine() == "arm64" else ()
+        expect(run(valac, "--disable-warnings", *flags, "-o", reference, source, cwd=directory))
+        expect(run(reference))
+    bad = fixture(directory, "generic_override_mismatch.vala", """
+        abstract class ValueBox<T> : Object {
+            public abstract T map (T input);
+        }
+        class NumberBox : ValueBox<int> {
+            public override int map (string input) { return 0; }
+        }
+        void main () {}
+    """)
+    assert "incompatible override" in run(CFABRIC, bad).stderr
+    if valac:
+        assert run(valac, "-C", "-d", directory, bad).returncode != 0
+
+
 def test_public_generic_classes(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -8186,6 +8274,7 @@ def main():
         test_class_properties(directory, hosted)
         test_generic_classes(directory, hosted)
         test_generic_inheritance(directory, hosted)
+        test_generic_overrides(directory, hosted)
         test_public_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)
