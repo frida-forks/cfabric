@@ -94,6 +94,56 @@ passes an integer where the override expects a writable pointer. Repeating
 the `CCode` positions on the override works around the mismatch. The
 unmodified program segfaults on macOS ARM64.
 
+## Overrides lose inherited array result length positions
+
+Reproduced with `valac 0.56.19` on macOS ARM64. Save as `array-override.vala`.
+
+```vala
+class BaseArray : Object {
+    [CCode (array_length_pos = 0.1, array_length_type = "gsize")]
+    public virtual int[] numbers (int number) { return {number, 2}; }
+}
+
+class ChildArray : BaseArray {
+    public override int[] numbers (int number) { return {number, 2}; }
+}
+
+int main () {
+    BaseArray values = new ChildArray ();
+    int[] numbers = values.numbers (40);
+    return numbers.length == 2 && numbers[0] + numbers[1] == 42 ? 0 : 1;
+}
+```
+
+```sh
+valac -C array-override.vala
+valac -o array-override array-override.vala
+./array-override
+```
+
+The base slot takes `self, result_length, number`, while the generated
+override takes `self, number, result_length`. The C initializer casts
+the incompatible override to the slot type. Dispatch through the slot
+passes an integer where the override expects a writable pointer. Repeating
+the `CCode` position on the override fixes the call.
+
+## Counted native arrays can be returned with a missing terminator
+
+Reproduced with `valac 0.56.19` on macOS ARM64 using
+[`native_virtual_arrays.vala`](../../../examples/vala/native_virtual_arrays.vala).
+In a temporary copy, replace `NativeArrays.counted_labels (true)` in
+the `VALAC_WORKAROUND` branch with `NativeArrays.counted_labels (false)`.
+Compile the copy and
+[`native_virtual_arrays.c`](../../../examples/c/vala/native_virtual_arrays.c)
+together with `valac -D VALAC_WORKAROUND --pkg native-virtual-array-demo
+--vapidir examples/vala -X -Iexamples/c/vala`.
+
+The C function returns a counted array of two strings followed by a
+non-null marker. The Vala method declares a null-terminated return but
+passes the counted buffer through unchanged. The C check sees the
+marker at the terminator position and the program exits with status
+`3`. CFabric writes the terminator after the second string.
+
 ## Generic virtual overrides can read the wrong stack argument
 
 Recovered from the parity test added in `44cd7a8` and reproduced with
