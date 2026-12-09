@@ -1059,11 +1059,7 @@ static void emit_integer_unary(ForthBody *body, ForthToken token, ForthPrimitive
 
 static void emit_signed_bits(ForthBody *body, ForthToken token, ForthValue bits) {
     ForthValue result = new_value(body, FORTH_I64, token);
-    /* Convert the low 63 bits in range, then apply the sign bit with signed
-     * operations whose intermediate results fit. */
-    emit("long long __tf_v%u = (long long)(__tf_v%u & 9223372036854775807ULL);\n", result.id, bits.id);
-    emit("if (__tf_v%u > 9223372036854775807ULL) __tf_v%u = __tf_v%u - 9223372036854775807LL - 1LL;\n",
-         bits.id, result.id, result.id);
+    emit("long long __tf_v%u = __cf_i64_from_bits(__tf_v%u);\n", result.id, bits.id);
     push(&body->stack, result, token);
 }
 

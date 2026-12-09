@@ -640,6 +640,12 @@ def test_native_output():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         binary = root / "sum"
+        shuffle = ": shuffle ( i64 i64 -- i64 ) swap >r 5 wrap+ r> wrap- ;"
+        for no_opt in (False, True):
+            result = run("-c", "--netlist", "--lang=tforth", "-o", root / "shuffle.o",
+                         "-e", shuffle, no_opt=no_opt)
+            assert "spills=0 stack=0B" in result.stderr, result.stderr
+            assert "BREAKPOINT" not in result.stderr and "EXTERN_CALL" not in result.stderr, result.stderr
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run("-o", binary, EXAMPLES / name)
             run(program=binary, stdout=stdout)
@@ -811,18 +817,30 @@ def test_wasm_arithmetic():
         : narrow ( i64 -- i32 ) i64>i32 ;
         : increment ( i64 -- i64 ) 1+ ;
         : decrement ( i64 -- i64 ) 1- ;
+        : wrapadd ( i64 i64 -- i64 ) wrap+ ;
+        : wrapsub ( i64 i64 -- i64 ) wrap- ;
+        : wrapmul ( i64 i64 -- i64 ) wrap* ;
         : sum_indices ( i64 -- i64 ) 0 swap 0 ?do i + loop ;
         : choose ( i64 -- i64 ) case 1 of 42 endof 0 swap endcase ;
     """
     script = """
         const bytes = require('fs').readFileSync(process.argv[1]);
-        const { add, product, quotient, narrow, increment, decrement, sum_indices, choose } =
+        const { add, product, quotient, narrow, increment, decrement, wrapadd, wrapsub, wrapmul,
+                sum_indices, choose } =
             new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
         if (add(20n, 22n) !== 42n || product(6n, 7n) !== 42n ||
             quotient(84n, 2n) !== 42n || narrow(42n) !== 42n ||
             increment(41n) !== 42n || decrement(43n) !== 42n) throw new Error('wrong arithmetic result');
         if (sum_indices(0n) !== 0n || sum_indices(5n) !== 10n ||
             choose(1n) !== 42n || choose(2n) !== 0n) throw new Error('wrong control flow result');
+        const min = -(1n << 63n), max = (1n << 63n) - 1n;
+        for (const a of [min, min + 1n, -5n, -1n, 0n, 1n, 5n, max - 1n, max]) {
+            for (const b of [min, min + 1n, -5n, -1n, 0n, 1n, 5n, max - 1n, max]) {
+                if (wrapadd(a, b) !== BigInt.asIntN(64, a + b) ||
+                    wrapsub(a, b) !== BigInt.asIntN(64, a - b) ||
+                    wrapmul(a, b) !== BigInt.asIntN(64, a * b)) throw new Error('wrong wrapping result');
+            }
+        }
         for (const fail of [() => add(9223372036854775807n, 1n), () => product(3037000500n, 3037000500n),
                             () => quotient(1n, 0n), () => narrow(2147483648n),
                             () => increment(9223372036854775807n), () => decrement(-9223372036854775808n)]) {

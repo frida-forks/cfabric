@@ -7,14 +7,14 @@ static bool load_object_batch(void *context) {
     return cf_load_object_batch();
 }
 
-static int compile_c(const char *src, bool use_cli_defines, bool check_overflow) {
+static int compile_c(const char *src, bool generated_source, bool check_overflow) {
     int64_t t0 = cf_now_ns();
     int trace_phase = getenv("CF_LINK_TRACE") != NULL;
     int trace_step  = getenv("CF_JIT_TRACE") != NULL;
     (void)trace_phase; /* only used by the aarch64 object pipeline */
 
     if (trace_step) fprintf(stderr, "[step] lex\n");
-    cf_lex_and_preprocess(src, use_cli_defines);
+    cf_lex_and_preprocess(src, !generated_source);
     int64_t t_lex = cf_now_ns();
 #if CF_FRONTEND_CHECKED_C
     if (g_cf.cli_flags & CLI_CHECKED) {
@@ -27,7 +27,7 @@ static int compile_c(const char *src, bool use_cli_defines, bool check_overflow)
     if (cf_batches_object_ir()) cf_arm64_object_pipeline_begin(trace_phase, true);
 #endif
     if (trace_step) fprintf(stderr, "[step] synth\n");
-    cf_synth_program(check_overflow);
+    cf_synth_program(check_overflow, generated_source);
     int64_t t_synth = cf_now_ns();
     if (cf_batches_object_ir()) {
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
@@ -36,7 +36,7 @@ static int compile_c(const char *src, bool use_cli_defines, bool check_overflow)
         if (!emitted && from_source) {
             g_cf.str_used = lex_strings;
             cf_arm64_object_pipeline_begin(trace_phase, false);
-            cf_synth_program(check_overflow);
+            cf_synth_program(check_overflow, generated_source);
             t_synth = cf_now_ns();
             emitted = cf_arm64_object_pipeline_finish();
         }
@@ -55,9 +55,9 @@ static int compile_c(const char *src, bool use_cli_defines, bool check_overflow)
 }
 
 int cf_compile_pipeline(const char *src) {
-    return compile_c(src, true, (g_cf.cli_flags & CLI_OVERFLOW) != 0);
+    return compile_c(src, false, (g_cf.cli_flags & CLI_OVERFLOW) != 0);
 }
 
 int cf_compile_generated_c(const char *src, bool check_overflow) {
-    return compile_c(src, false, check_overflow);
+    return compile_c(src, true, check_overflow);
 }

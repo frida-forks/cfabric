@@ -75,6 +75,7 @@ static uint32_t     s_object_ir_next, s_object_ir_limit;
 static uint32_t     s_object_batches_loaded;
 static bool         s_check_span_declarations, s_object_span_mutates_decls;
 static bool         s_check_overflow;
+static bool         s_generated_source;
 
 /* Per-function synthesis state */
 uint32_t cf_token_pos;
@@ -2381,6 +2382,14 @@ static bool fold_string_builtin(CfStr name, const ExprVal *args, uint8_t nargs,
 static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     expect_tok(TOK_LPAREN, "'('");
 
+    if (s_generated_source && cf_str_eq(name, CF_STR_LIT("__cf_i64_from_bits"))) {
+        ExprVal bits = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        if (bits.type.base != TY_U64 || bits.type.ptr_depth || bits.type.is_array)
+            cf_die((int)line, "__cf_i64_from_bits requires an unsigned 64-bit integer");
+        /* Signedness is carried by uses of the wire. All 64 bits survive. */
+        return (ExprVal){bits.wire, make_type(TY_I64)};
+    }
     if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof")))
         return (ExprVal){emit_const_int(parse_offsetof_args()), make_type(TY_U64)};
     if (cf_str_eq(name, CF_STR_LIT("__builtin_isinf"))) return synth_float_classification(FLOAT_INFINITY);
@@ -9537,8 +9546,9 @@ static bool synth_object_source_spans(void) {
 }
 #endif
 
-void cf_synth_program(bool check_overflow) {
+void cf_synth_program(bool check_overflow, bool generated_source) {
     s_check_overflow = check_overflow;
+    s_generated_source = generated_source;
     cf_reset_ir();
     g_cf.object_ir_batched = cf_batches_object_ir();
     reset_synthesis();

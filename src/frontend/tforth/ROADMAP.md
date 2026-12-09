@@ -314,6 +314,9 @@ including cold trap paths. They measure code size on one target.
 | `shuffle`, equivalent unsigned C, CFabric `--overflow-checks` | 4 | A register move, add, subtract, and return. The existing backend already emits compact modulo arithmetic. |
 | `shuffle`, equivalent unsigned C, Apple Clang 21 `-O2` | 3 | Add, subtract, and return. |
 
+After the wrapping-arithmetic fix, the TForth `shuffle` probe emits four
+instructions with and without optimization, with no frame or trap path.
+
 The TForth objects matched their C reference expressions on 81 pairs of
 boundary inputs in each optimization mode. In `sum_slice`, the emitted loop
 still checks the slice pointer and both index bounds before each load. A proof

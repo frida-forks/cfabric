@@ -1261,7 +1261,7 @@ int      cf_hw_threads(void);
 
 void     cf_lex_and_preprocess(const char *src, bool use_cli_defines);
 bool     cf_write_dependencies(FILE *out, const char *src, const char *path, const char *target);
-void     cf_synth_program(bool check_overflow);
+void     cf_synth_program(bool check_overflow, bool generated_source);
 uint32_t cf_array_dimension(uint32_t length, uint32_t next, int line);
 CType    cf_array_element(CType t);
 uint32_t cf_type_size(CType t);
