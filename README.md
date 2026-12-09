@@ -264,7 +264,7 @@ Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
 | **Stripped Binary Size** | **391 KB macOS / 302 KB Linux (`-Os`); 488 KB macOS / 514 KB Linux (`-O2`)** *(every target in 1 bin; reproduce with `make size`)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
-| **Compile Latency (31 sources, wall-to-wall)** | **3.6 ms** *(0.29 ms in-process core; excludes process start/dylib load)* | 28.3 ms | 70.4 ms |
+| **Compile Latency (20 benchmarks, wall-to-wall `-c`)** | **5.46 ms** | 9.2 ms | 64.2 ms |
 | **Execution Model** | One-shot whole-program JIT into a W^X slab — no interpreter, no tiers | Compile-and-go to a file | AOT, static binary |
 | **Generated Code (`__text`) vs Clang** | 1,176 B (2.8×) | 1,284 B (3.1×) | **418 B** |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
