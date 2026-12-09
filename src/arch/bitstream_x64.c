@@ -44,6 +44,14 @@ typedef struct {
 } X64Fixup;
 
 #define X64_FP_POOL_MAX 2048
+
+/* Per-node use summary for the integer-constant immediate-store decision. */
+enum {
+    X64_USE_OTHER  = 1u, /* used as in0/in1: must be materialized */
+    X64_USE_IMM_ST = 2u, /* used as in2 of a byte/dword MEM_ST */
+    X64_USE_BAD    = 4u  /* used as in2 of anything else */
+};
+
 static uint32_t s_off;
 /* Bytes available from g_cf.jit_buf; see the note in bitstream_arm64.c. */
 static uint32_t s_end = JIT_BUF_SIZE;
@@ -1074,6 +1082,30 @@ static void emit_one_core_x64(IPCore *core) {
     uint32_t pending_args[MAX_CALL_ARGS];
     uint32_t n_pending_args = 0;
 
+    /* One use-summary pass over the core, so the integer-constant case below
+     * does not rescan the remaining nodes per constant (quadratic on cores
+     * made of long CONST + MEM_ST runs, e.g. string-literal writes). */
+    uint32_t core_nodes = core->end_node - core->start_node;
+    uint8_t use_flags[core_nodes ? core_nodes : 1];
+    memset(use_flags, 0, core_nodes);
+    for (uint32_t u = core->start_node; u < core->end_node; u++) {
+        const Node *un = &g_cf.nodes[u];
+        if (un->flags & FLAG_DEAD) continue;
+        if (un->in0 >= core->start_node && un->in0 < core->end_node)
+            use_flags[un->in0 - core->start_node] |= X64_USE_OTHER;
+        if (un->in1 >= core->start_node && un->in1 < core->end_node)
+            use_flags[un->in1 - core->start_node] |= X64_USE_OTHER;
+        if (un->in2 >= core->start_node && un->in2 < core->end_node) {
+            uint8_t *uf = &use_flags[un->in2 - core->start_node];
+            uint8_t mk = MEM_AUX_KIND(un->aux);
+            if (un->op == OP_MEM_ST &&
+                (mk == MEM_I8 || mk == MEM_U8 || mk == MEM_I32 || mk == MEM_U32))
+                *uf |= X64_USE_IMM_ST;
+            else
+                *uf |= X64_USE_BAD;
+        }
+    }
+
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
@@ -1117,23 +1149,9 @@ static void emit_one_core_x64(IPCore *core) {
             } else {
                 /* Skip materializing small int const if exclusively stored via byte/dword OP_MEM_ST */
                 int64_t sval = (int64_t)val;
-                if (sval >= -2147483648LL && sval <= 2147483647LL && i + 1 < core->end_node) {
-                    bool only_imm_st = true;
-                    bool any_use = false;
-                    for (uint32_t u = i + 1; u < core->end_node; u++) {
-                        const Node *un = &g_cf.nodes[u];
-                        if (un->flags & FLAG_DEAD) continue;
-                        if (un->in0 == i || un->in1 == i) { only_imm_st = false; break; }
-                        if (un->in2 == i) {
-                            any_use = true;
-                            if (un->op != OP_MEM_ST) { only_imm_st = false; break; }
-                            uint8_t mk = MEM_AUX_KIND(un->aux);
-                            if (mk != MEM_I8 && mk != MEM_U8 && mk != MEM_I32 && mk != MEM_U32) {
-                                only_imm_st = false; break;
-                            }
-                        }
-                    }
-                    if (any_use && only_imm_st) break;
+                if (sval >= -2147483648LL && sval <= 2147483647LL) {
+                    uint8_t uf = use_flags[i - core->start_node];
+                    if ((uf & (X64_USE_OTHER | X64_USE_BAD)) == 0 && (uf & X64_USE_IMM_ST)) break;
                 }
                 int rd = dst_xint(n, X_RAX);
                 x_mov_ri64(rd, val);
