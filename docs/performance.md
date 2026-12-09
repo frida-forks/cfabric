@@ -5,7 +5,7 @@ The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm6
   - **100% identical C99 source** across all 4 engines (`CFabric`, `TinyCC`, `Clang -O0`, `Clang -O3`), using the exact same in-process `clock_gettime(CLOCK_MONOTONIC)` timer (via CFabric's virtual `<time.h>` + `libc` FFI).
   - Each process executes an **in-process warmup loop (~25–50 ms)** so macOS XNU promotes every process onto a full-clock Apple Silicon Performance Core (P-core) with warm caches and branch predictors, eliminating short-process E-core / cold-start bias.
   - Followed by a **multi-iteration timed batch (~130–200 ms)** reporting per-iteration time (`batch_ms / TIMED_ITERS`), taking the **median of 5 independent batched runs** with `volatile` anti-hoisting/anti-DCE guards and verified bit-for-bit identical checksums across all engines.
-- **Compile latency**: Measured cleanly and separately for every engine — CFabric via `--stats` in-process compile time, TinyCC via `tcc -run -DBENCH_WARMUP=0 -DBENCH_TIMED=0` (full compile of the identical source file in-memory, zero disk/`codesign` overhead), and Clang `-O0`/`-O3` via median of 3 measured compiles after 1 warmup.
+- **Compile latency**: cross-engine numbers are **wall-to-wall** — one process invocation per engine, including exec, dynamic loading, system headers, codegen and link. CFabric's `--stats` in-process figure (the `CFabric Compile` columns in the tables below) starts after the compiler is resident; it is reported only as an informational *core pipeline* number and must not be compared with TinyCC/Clang wall times. [`bench/compile_matrix.py`](../bench/compile_matrix.py) reports the wall-to-wall matrix plus a one-time empty-program baseline so the marginal per-line rate can be compared like for like.
 - **Toolchains**: CFabric (`cfabric` / `cfabric-x64`), TinyCC `mob` (`0.9.28rc`, built natively for ARM64 and x86-64), and Apple Clang 21 (`-O0` and `-O3`).
 
 > **RV64 note:** the RV64IMAFD backend is verified functionally (bare-metal QEMU kernel boot plus a 24-kernel differential suite against `clang -O2` in [`test_rv64_qemu.py`](../tests/test_rv64_qemu.py)), but it is **not** in the benchmark matrix below: no RISC-V hardware and no `qemu-riscv64` user-mode emulator are available here, so any RV64 timing would measure QEMU's TCG interpreter rather than the generated code. Representative RV64 code sizes from `--arch=rv64 --stats` are 392 B (`01_arith_and_unsigned`), 1040 B (`05_functions_recursion_tco`) and 4824 B (`15_simd_autovec`), between the ARM64 and x86-64 figures.
@@ -69,11 +69,15 @@ numbers are conservative and ratios are the meaningful result.
 
 | Engine | Compile geomean | vs. CFabric (wall) |
 | :--- | ---: | ---: |
-| **CFabric (in-process pipeline, `--stats`)** | **0.554 ms** | 1.94× |
-| **CFabric (wall, `--emit-only`, incl. process start)** | **1.076 ms** | — |
+| CFabric in-process core pipeline (`--stats`; informational) | 0.554 ms | — (not comparable) |
+| **CFabric wall-to-wall (`--emit-only`, incl. process start)** | **1.076 ms** | **basis** |
 | TinyCC 0.9.27 | 2.5 ms | **CFabric 2.3× faster** |
 | GCC 14.2 `-O2` | 33.1 ms | **CFabric 31× faster** |
 | Clang 19.1 `-O2` | 65.1 ms | **CFabric 60× faster** |
+
+The ratios in the right-hand column are computed against **CFabric
+wall-to-wall**; the in-process row is shown only to isolate the compiler's own
+passes.
 
 Generated-code size (geomean over the same 46 programs): **CFabric 1423 B**
 vs TinyCC 2021 B, GCC 2100 B, Clang 2310 B — CFabric emits **0.70×** the bytes

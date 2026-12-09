@@ -6,10 +6,15 @@ Makefile.linuxvt, minus the platform backends) plus the headless port and the
 driver, 82 translation units in total.
 
 CFabric is a JIT: `--link ... --emit-only` compiles and links all TUs into the
-slab without running the program, and reports the in-process pipeline time and
-the emitted machine-code size.  GCC/TinyCC/Clang build a normal executable, so
-their wall time includes assembling, writing objects and linking, and their
-size is the Mach-O.
+slab without running the program.  GCC/TinyCC/Clang build a normal executable.
+
+Measurement basis: every cross-engine comparison here is *wall-to-wall* -- one
+process invocation per engine, including exec, dynamic loading, system-header
+parsing, codegen and (for the native engines) linking.  CFabric's self-reported
+"core pipeline" counter starts only once the compiler is resident, so it is
+printed separately as informational and must not be compared with the wall
+figures.  A one-time empty-program cost is also reported so the marginal
+per-line rate (wall minus one-time cost) can be compared like for like.
 
 Usage:
     DOOM_SRC=/path/to/doomgeneric python3 bench/doom_matrix.py
@@ -122,7 +127,14 @@ def main():
         sys.exit("cfabric not built")
 
     files = units(args.doom)
-    print("Doom matrix: %d translation units, %s" % (len(files), args.doom))
+    total_lines = 0
+    for f in files:
+        try:
+            total_lines += sum(1 for _ in open(f, errors="ignore"))
+        except OSError:
+            pass
+    print("Doom matrix: %d translation units, %d physical lines, %s" %
+          (len(files), total_lines, args.doom))
     print("  timings: fastest of 5 runs; host load %.2f %.2f %.2f" % os.getloadavg())
     print("  engines: CFabric, %s, %s, %s\n" % (
         ("GCC " + GCC) if GCC else "GCC MISSING",
@@ -166,14 +178,37 @@ def main():
             text = text_bytes(out) if os.path.exists(out) else float("nan")
             rows[name] = dict(ms=ms, code=text, exe=exe, text=text)
 
+    # One-time cost: build an empty program the exact way each engine is invoked.
+    fixed = {}
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "empty.c")
+        with open(src, "w") as f:
+            f.write("int main(void){return 0;}\n")
+        fixed["cfabric"] = timed([CF, "--link", "--emit-only", src], runs=5)
+        fixed["gcc"] = timed([GCC, "-std=c99", "-O2", src, "-o", os.path.join(td, "g")], runs=5) if GCC else float("nan")
+        fixed["tcc"] = timed([TCC, "-std=c99", src, "-o", os.path.join(td, "t")], runs=5) if TCC else float("nan")
+        fixed["clang"] = timed([CLANG, "-std=c99", "-O2", src, "-o", os.path.join(td, "c")], runs=5)
+
+    def rate(ms, subtract=0.0):
+        denom = ms - subtract
+        return total_lines / denom if denom == denom and denom > 0 else float("nan")
+
     order = [("cfabric", "CFabric"), ("gcc", "GCC"), ("tcc", "TinyCC"),
              ("clang", "Clang")]
-    print("## Doom (82 TUs) build\n")
+    print("## Doom (82 TUs, %d physical lines)\n" % total_lines)
+    print("All **Wall clock** figures are wall-to-wall: one process per engine, "
+          "including exec, dynamic loading, system headers, codegen and link.\n")
     print("| Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |")
     print("| :--- | ---: | ---: | ---: | ---: |")
-    print("| Wall clock (ms) | **%s** | %s | %s | %s |" % tuple(
+    print("| **Wall clock (ms)** | **%s** | %s | %s | %s |" % tuple(
         [fnum(rows[k]["ms"]) for k, _ in order]))
-    print("| In-process pipeline (ms) | **%s** | n/a | n/a | n/a |" %
+    print("| **Throughput, Klps (wall)** | **%s** | %s | %s | %s |" % tuple(
+        [fnum(rate(rows[k]["ms"]), 0) for k, _ in order]))
+    print("| One-time cost, empty program (ms) | %s | %s | %s | %s |" % tuple(
+        [fnum(fixed[k]) for k, _ in order]))
+    print("| Throughput, Klps (wall − one-time) | %s | %s | %s | %s |" % tuple(
+        [fnum(rate(rows[k]["ms"], fixed[k]), 0) for k, _ in order]))
+    print("| CFabric core pipeline (ms) † | %s | n/a | n/a | n/a |" %
           fnum(rows["cfabric"]["pipe"]))
     print("| Generated code (B) | **%d** | %s | %s | %s |" % (
         rows["cfabric"]["code"], fnum(rows["gcc"]["code"], 0),
@@ -181,6 +216,9 @@ def main():
     print("| Executable (B) | n/a (JIT) | %s | %s | %s |" % (
         fnum(rows["gcc"]["exe"], 0), fnum(rows["tcc"]["exe"], 0),
         fnum(rows["clang"]["exe"], 0)))
+    print("\n† Starts once the compiler is resident: excludes process start, "
+          "dylib load and system-header work.  Informational only; do not "
+          "compare it with the wall figures.")
     return 0
 
 

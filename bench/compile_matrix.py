@@ -5,10 +5,16 @@ All four compile the *same* source for the host ISA (arm64 here). Different
 artefact models, so two kinds of number are reported:
 
   compile time
-    - CFabric: in-process pipeline time (its --stats `compile=` figure, which
-      excludes the ~2.4 ms process start) AND the wall time of a compile-only
-      build (`--emit-only`, which emits but never executes) so it can be
-      compared with the others end to end.
+    - Wall-to-wall is the only cross-engine basis: each figure times a whole
+      process invocation (exec, dynamic loading, system headers, codegen and,
+      for GCC/TinyCC/Clang, linking).  CFabric is timed with `--emit-only`
+      (compile+emit, never executes), matching the native engines' build.
+    - CFabric's in-process pipeline (`--stats compile=`) is reported
+      separately as informational: its counter starts once the compiler is
+      resident, so it excludes process start/dylib load and must not be
+      compared with the wall figures.  A one-time empty-program cost is also
+      measured for each engine so a marginal (wall - one-time) rate can be
+      derived.
     - GCC / TinyCC / Clang: wall time of a full `-std=c99 -O2 -o <exe>` build, i.e.
       parse + codegen + write Mach-O, including process start.
 
@@ -155,6 +161,7 @@ def main():
 
     for src in files:
         name = os.path.relpath(src, ROOT)
+        nlines = sum(1 for _ in open(src, errors="ignore"))
         cf_us, cf_code = cfabric_stats(src)
         # like-for-like wall clock: compile-only, never executes the program
         cf_wall, _ = best_clock([CF, "--emit-only", src], runs=5, cwd=ROOT)
@@ -185,7 +192,7 @@ def main():
                 cl_text = text_bytes(out)
                 cl_file = os.path.getsize(out)
 
-        rows.append(dict(name=name, cf_us=cf_us, cf_code=cf_code, cf_wall=cf_wall,
+        rows.append(dict(name=name, nlines=nlines, cf_us=cf_us, cf_code=cf_code, cf_wall=cf_wall,
                          gcc_ms=gcc_ms, gcc_text=gcc_text, gcc_file=gcc_file,
                          tcc_ms=tcc_ms, tcc_text=tcc_text, tcc_file=tcc_file,
                          cl_ms=cl_ms, cl_text=cl_text, cl_file=cl_file))
@@ -196,17 +203,70 @@ def main():
         vals = [v for v in vals if v == v and v > 0]
         return statistics.geometric_mean(vals) if vals else float("nan")
 
-    print("\n## Compile time, milliseconds (lower is better)\n")
-    print("| Program | **CFabric (pipeline)** | **CFabric (wall)** | GCC `-O2` | TinyCC | Clang `-O2` |")
-    print("| :--- | ---: | ---: | ---: | ---: | ---: |")
+    # One-time cost: an empty program, built the same way each engine is used.
+    fixed = {"cf": float("nan"), "gcc": float("nan"),
+             "tcc": float("nan"), "cl": float("nan")}
+    with tempfile.TemporaryDirectory() as td:
+        esrc = os.path.join(td, "empty.c")
+        with open(esrc, "w") as f:
+            f.write("int main(void){return 0;}\n")
+        eout = os.path.join(td, "a.out")
+        fixed["cf"] = best_clock([CF, "--emit-only", esrc], runs=7, cwd=ROOT)[0]
+        if GCC:
+            fixed["gcc"] = best_clock([GCC, "-std=c99", "-O2", "-o", eout, esrc], runs=7)[0]
+        if TCC:
+            fixed["tcc"] = best_clock([TCC, "-std=c99", "-o", eout, esrc], runs=7)[0]
+        fixed["cl"] = best_clock([CLANG, "-std=c99", "-O2", "-o", eout, esrc], runs=7)[0]
+
+    def klps(r, key, subtract=0.0):
+        denom = r[key] - subtract
+        return r["nlines"] / denom if denom == denom and denom > 0 else float("nan")
+
+    def kfmt(v):
+        if v != v:
+            return "-"
+        return ("%.0f" % v) if v >= 10 else ("%.1f" % v)
+
+    print("\n## Compile time, wall-to-wall, ms (lower is better)\n")
+    print("Each figure times a whole process invocation: exec, dynamic loading, "
+          "system headers, codegen and (for the native engines) linking.\n")
+    print("| Program | **CFabric** | **GCC `-O2`** | **TinyCC** | **Clang `-O2`** |")
+    print("| :--- | ---: | ---: | ---: | ---: |")
     for r in rows:
-        print("| %s | **%.3f** | **%.3f** | %s | %s | %s |" %
-              (r["name"], r["cf_us"] / 1000.0, r["cf_wall"],
+        print("| %s | **%.3f** | %s | %s | %s |" %
+              (r["name"], r["cf_wall"],
                fnum(r["gcc_ms"]), fnum(r["tcc_ms"]), fnum(r["cl_ms"])))
-    print("| **Geometric mean** | **%.3f** | **%.3f** | **%s** | **%s** | **%s** |" %
-          (geo([r["cf_us"] / 1000.0 for r in rows]), geo([r["cf_wall"] for r in rows]),
+    print("| **Geometric mean** | **%.3f** | **%s** | **%s** | **%s** |" %
+          (geo([r["cf_wall"] for r in rows]),
            fnum(geo([r["gcc_ms"] for r in rows])), fnum(geo([r["tcc_ms"] for r in rows])),
            fnum(geo([r["cl_ms"] for r in rows]))))
+    print("| **Empty program (one-time)** | **%s** | **%s** | **%s** | **%s** |" %
+          (fnum(fixed["cf"], 2), fnum(fixed["gcc"]), fnum(fixed["tcc"]), fnum(fixed["cl"])))
+
+    print("\n## Throughput, geometric-mean Klps (wall; higher is better)\n")
+    print("Tiny programs are dominated by the one-time cost, which is the point: "
+          "the marginal row subtracts the empty-program baseline.\n")
+    print("| | **CFabric** | **GCC `-O2`** | **TinyCC** | **Clang `-O2`** |")
+    print("| :--- | ---: | ---: | ---: | ---: |")
+    print("| Wall | **%s** | %s | %s | %s |" % (
+        kfmt(geo([klps(r, "cf_wall") for r in rows])),
+        kfmt(geo([klps(r, "gcc_ms") for r in rows])),
+        kfmt(geo([klps(r, "tcc_ms") for r in rows])),
+        kfmt(geo([klps(r, "cl_ms") for r in rows]))))
+    print("| Wall − one-time | %s | %s | %s | %s |" % (
+        kfmt(geo([klps(r, "cf_wall", fixed["cf"]) for r in rows])),
+        kfmt(geo([klps(r, "gcc_ms", fixed["gcc"]) for r in rows])),
+        kfmt(geo([klps(r, "tcc_ms", fixed["tcc"]) for r in rows])),
+        kfmt(geo([klps(r, "cl_ms", fixed["cl"]) for r in rows]))))
+
+    print("\n## CFabric core pipeline, ms — informational (excludes process start/dylib load)\n")
+    print("Not comparable with the wall figures above; useful for tracking the "
+          "compiler's own passes.\n")
+    print("| Program | pipeline |")
+    print("| :--- | ---: |")
+    for r in rows:
+        print("| %s | %.3f |" % (r["name"], r["cf_us"] / 1000.0))
+    print("| **Geometric mean** | **%.3f** |" % geo([r["cf_us"] / 1000.0 for r in rows]))
 
     print("\n## Generated machine code, bytes (lower is better)\n")
     print("| Program | **CFabric `code=`** | GCC `-O2` `__text` | TinyCC `__text` | Clang `-O2` `__text` | CFabric vs best |")
