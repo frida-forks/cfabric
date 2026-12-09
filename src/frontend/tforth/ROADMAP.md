@@ -53,10 +53,10 @@ conformance or adding whole optional word sets.
   for converting character counts to address units.
   [Core character access](https://forth-standard.org/standard/core/CFetch) ·
   [CHAR+](https://forth-standard.org/standard/core/CHARPlus)
-- [ ] Add `C!` for writable storage once exclusive access is tracked.
+- [x] Add `C!` for bounded writable byte storage through an exclusive view.
 - [x] Add `CONSTANT`, `VARIABLE`, `@`, and `!` with typed, initialized cells.
-- [ ] Add `2@` and `2!` for two-cell storage. Storing a borrowed string
-  pair requires backing bytes that outlive the stored address.
+- [x] Add `2VARIABLE`, `2@`, and `2!` for typed scalar pairs.
+- [ ] Track backing lifetimes before allowing borrowed string pairs in cells.
   [VARIABLE](https://forth-standard.org/standard/core/VARIABLE) ·
   [2@](https://forth-standard.org/standard/core/TwoFetch) ·
   [2!](https://forth-standard.org/standard/core/TwoStore)
@@ -132,10 +132,10 @@ loop-carried owner. Both patterns can preserve unique ownership.
 
 ## 6. Add exclusive views and reborrowing
 
-Shared borrows cover whole slices and live while any view copy remains on the
-stack. A helper that wants to write through a slice currently takes ownership.
+Shared borrows live while any view copy remains on the stack. Exclusive
+views are currently local to the borrowing word.
 
-- [ ] Add a noncopyable exclusive view for mutation through a borrow. Block
+- [x] Add noncopyable exclusive byte and slice views. Block
   conflicting owner and alias access while the view is live.
 - [ ] Support reborrowing and checked splitting into disjoint mutable views.
   Track the parent loan and suspend conflicting parent access while its child

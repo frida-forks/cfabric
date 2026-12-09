@@ -103,6 +103,14 @@ def test_cli():
         ("variable a variable b 42 true if a else b then ! a @ . b @ .", "42\n0\n"),
         ("42 : helper ( -- ) ; 7 constant n n + . true constant enabled "
          "enabled if 'Y' emit then", "49\nY"),
+        ("2variable pair 10 42 pair 2! pair 2@ . . pair @ . "
+         "2variable flags bool true false flags 2! flags 2@ not and if 7 . then",
+         "42\n10\n42\n7\n"),
+        ("3 bytes-new borrow-mut 'A' swap C! borrow-mut char+ 'B' swap C! "
+         "borrow-mut 2 + 'C' swap C! borrow bytes-len type cr drop", "ABC\n"),
+        ("1 slice-new borrow-mut 0 42 slice! drop 0 slice@ . drop", "42\n"),
+        (": consume_bytes ( owned-bytes -- i64 ) bytes-len swap drop ; "
+         "3 bytes-new consume_bytes .", "3\n"),
         ("41 1+ . -1 1- . 0 0= -1 0< and 1 0< not and 1 0= not and if 42 . then",
          "42\n-2\n42\n"),
         ("65 emit space 195 emit 169 emit 0 emit cr", "A é\0\n"),
@@ -157,6 +165,10 @@ def test_cli():
                 expected=-signal.SIGABRT, no_opt=no_opt)
         for byte in ("-1", "256"):
             run("--lang=tforth", "-e", f"{byte} emit", expected=-signal.SIGABRT, no_opt=no_opt)
+        for source in ("-1 bytes-new drop", "0 bytes-new borrow-mut 65 swap c! drop",
+                       "1 bytes-new borrow-mut 1 + 65 swap c! drop",
+                       "1 bytes-new borrow-mut 256 swap c! drop"):
+            run("--lang=tforth", "-e", source, expected=-signal.SIGABRT, no_opt=no_opt)
         run("--lang=tforth", "-e", ': main ( -- i64 ) S" xé" drop CHAR+ C@ 1 CHARS - ;',
             expected=194, no_opt=no_opt)
         for body in ('S" " drop C@', 'S" x" drop CHAR+ C@', 'S" " drop CHAR+ drop 0'):
@@ -206,6 +218,19 @@ def test_cli():
         ("variable x 42 constant x", "duplicate word 'x'"),
         ("42 constant main", "main requires a word definition"),
         ("1 2 + constant total", "CONSTANT requires a preceding scalar literal"),
+        ("variable n n 2@ 2drop", "'2@' requires a two-cell variable"),
+        ("2variable pair bool true 1 pair 2!", "'2!' expects bool, got i64"),
+        ("65 S\" abc\" drop C!", "'C!' expects mut-c-addr, got c-addr"),
+        ("1 bytes-new dup", "cannot copy an owned-bytes"),
+        ("1 bytes-new borrow-mut dup", "cannot copy a mut-c-addr"),
+        ("1 bytes-new borrow swap borrow-mut", "with a live borrow"),
+        ("1 bytes-new borrow-mut swap borrow", "with a live borrow"),
+        ("2 bytes-new borrow char+ swap drop drop", "with a live borrow"),
+        ("2 bytes-new borrow 1 + swap drop drop", "with a live borrow"),
+        ("2 bytes-new borrow-mut 1 + swap drop drop", "with a live borrow"),
+        ("1 slice-new borrow-mut swap 0 slice@ drop drop drop", "with a live borrow"),
+        ("1 bytes-new borrow dispose : dispose ( owned-bytes c-addr -- ) drop drop ;",
+         "with a live borrow"),
         ("true emit", "expects i64, got bool"),
         ("i", "'i' requires an enclosing DO or ?DO"),
         ("leave", "'leave' requires an enclosing DO or ?DO"),
@@ -430,6 +455,10 @@ def test_native_output():
             run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
+            run("--lang=tforth", "-o", binary, "-e", "2variable pair 3 4 pair 2! pair 2@ + . "
+                "1 bytes-new borrow-mut 'Y' swap c! borrow bytes-len type drop",
+                no_opt=no_opt)
+            run(program=binary, stdout="7\nY")
             run("--lang=tforth", "-o", binary, "-e", "variable n 42 n ! n @ .", no_opt=no_opt)
             run(program=binary, stdout="42\n")
             run("--lang=tforth", "-o", binary, "-e", "2 0 do 65 i + emit loop space 41 1+ .",

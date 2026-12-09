@@ -166,6 +166,11 @@ A cell reference can be copied and rearranged on the stack. The compiler
 limits access to the declared cell. Storage belongs to the source unit
 and persists across calls in the program instance.
 Hosts must synchronize concurrent calls that access the same mutable cell.
+`2VARIABLE` reserves two adjacent cells of the same type. `2!` stores two
+values and `2@` returns them in the same stack order. `@` and `!` access
+the first addressed cell, which holds the value that was on top when
+`2!` took the pair. [Forth 2@](https://forth-standard.org/standard/core/TwoFetch) ·
+[Forth 2!](https://forth-standard.org/standard/core/TwoStore)
 
 ## Strings
 
@@ -232,26 +237,33 @@ JSON input stream served as a reference for the address-and-length API.
 | --- | --- |
 | `slice-new` | `( i64 -- owned-slice )` |
 | `borrow` | `( owned-slice -- owned-slice slice )` |
+| `borrow-mut` | `( owned-slice -- owned-slice mut-slice )` |
 | `slice-len` | `( S -- S i64 )` |
 | `slice@` | `( S i64 -- S i64 )` |
-| `slice!` | `( owned-slice i64 i64 -- owned-slice )` |
-| `drop` | `( owned-slice -- )` releases the allocation. It discards other values. |
+| `slice!` | `( W i64 i64 -- W )` |
+| `bytes-new` | `( i64 -- owned-bytes )` |
+| `borrow` | `( owned-bytes -- owned-bytes c-addr )` |
+| `borrow-mut` | `( owned-bytes -- owned-bytes mut-c-addr )` |
+| `bytes-len` | `( B -- B i64 )` |
+| `C!` | `( i64 mut-c-addr -- )` |
+| `drop` | Releases an owned buffer or discards other values. |
 
-`S` is either slice type. Indices start at zero. `slice!` takes the index
-below the value. `slice-new` returns a zero-filled slice and aborts on an
-invalid length or allocation failure. Indexing aborts for out-of-range
-indices. Slice words require a hosted native target. Slice lengths must fit
-in the target's signed pointer difference type after scaling to bytes.
+`S` is any slice type, `W` is `owned-slice` or `mut-slice`, and `B` is a byte
+buffer or byte view. Indices start at zero. `slice!` takes the index below
+the value. The allocation words return zero-filled buffers and abort on an
+invalid length or allocation failure. `C!` consumes an exclusive byte view
+and writes the first byte. It checks for a nonempty view and a value in
+0 through 255. `C@`, `CHAR+`, and byte offsets also work with exclusive
+byte views. Buffer words require a hosted native target.
 
-An owned slice can be moved around the stack or transferred to a word
-that takes `owned-slice`. Every normal path must consume each owner by
-releasing it or transferring it. A borrow lives while any copy of its
-`slice` remains on the stack. During that time, the compiler rejects writes
-to the owner, releases, and transfers. Passing a `slice` to a word consumes
-that view argument. Word results are scalars, so a borrow cannot escape
-through a return. TForth checks these rules in its typed stack before
-lowering. Branches and loop back-edges must agree on the types, owners, and
-borrow origins they carry.
+Owned buffers can move around the stack or transfer to a word that takes
+ownership. Each normal path must consume or transfer its owners.
+A shared borrow permits reads until every copy of the view is consumed.
+An exclusive borrow grants access through one noncopyable view and blocks
+owner reads as well as writes and other borrows. Both kinds block releasing
+or transferring the owner. Offsetting a view preserves its borrow origin.
+Exclusive views are local to the word. Branches and loop back-edges check
+the types, owners, and borrow origins they carry.
 
 ## Calling C
 
@@ -282,7 +294,8 @@ writes an executable. Extern calls and printing require a hosted native target.
 
 A `slice` parameter in a TForth word expands to `const long long *` followed
 by a `long long` element count.
-An `owned-slice` parameter uses `long long *` and the same count. C callers
+An `owned-slice` parameter uses `long long *` and the same count.
+An `owned-bytes` parameter uses `unsigned char *` and a byte count. C callers
 must supply a valid, initialized array for the duration of the call. A null
 pointer can represent an empty slice. Entry guards reject negative or
 oversized lengths, null pointers for nonempty slices, misaligned addresses,
