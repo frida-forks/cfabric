@@ -177,6 +177,7 @@ typedef struct {
     bool property_accessor, setter, automatic_accessor, class_constructor, native_generic_property;
     bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed, native_array_terminated;
+    bool binding_override;
     bool async, public_api, main_block, native_owned_string, destroys_receiver;
     enum VSentinel variadic_sentinel;
     int32_t sentinel_value;

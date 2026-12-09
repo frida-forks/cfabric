@@ -1100,7 +1100,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         cf_die(vala_line(p), "Vala: native pointer update requires an owning variable");
     const VFunction *dispatch = receiver.base_receiver ? function : vala_dispatch_origin(p, function);
     bool native_dispatch = !receiver.base_receiver && dispatch->native_virtual;
-    const VFunction *signature = function->virtual_slot && !receiver.base_receiver ?
+    const VFunction *signature = (function->virtual_slot || native_dispatch) && !receiver.base_receiver ?
                                  vala_virtual_signature(p, function) : function;
     bool throws = function->error_count || dispatch->error_count;
     for (uint32_t i = 0; i < dispatch->error_count; i++)
@@ -1241,10 +1241,10 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         lowered[used++] = error;
     }
     uint8_t fixed = used;
-    if (function->external && function->abi_count == fixed) {
+    if (signature->external && signature->abi_count == fixed) {
         VExpr original[MAX_CALL_ARGS];
         memcpy(original, lowered, fixed * sizeof(*lowered));
-        for (uint8_t i = 0; i < fixed; i++) lowered[i] = original[function->abi_order[i]];
+        for (uint8_t i = 0; i < fixed; i++) lowered[i] = original[signature->abi_order[i]];
     }
     bool property_values = function->external && function->core != V_NONE &&
                            !strcmp(g_cf.externs[function->core].name, "g_object_set");

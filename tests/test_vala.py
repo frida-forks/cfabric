@@ -5605,12 +5605,18 @@ def test_public_generic_classes(directory, hosted):
                 public ValueBox (T value) { this.value = value; }
                 public T read () { return value; }
                 public void write (T value) { this.value = value; }
+                public virtual T transform (T input) { return input; }
             }
             public class TextBox : ValueBox<string> {
                 public TextBox (string value) { base (value); }
+                public override string transform (string input) { return input + "!"; }
             }
             public class ForwardBox<U> : ValueBox<U> {
                 public ForwardBox (U value) { base (value); }
+            }
+            public class NumberBox : ValueBox<int> {
+                public NumberBox (int value) { base (value); }
+                public override int transform (int input) { return input + 1; }
             }
         }
     """)
@@ -5665,7 +5671,12 @@ def test_public_generic_classes(directory, hosted):
             g_object_unref(derived);
             int ok = !strcmp(saved, "inherited");
             g_free(saved);
-            return ok ? 0 : 7;
+            if (!ok) return 7;
+            CfBoxNumberBox *number = cf_box_number_box_new(0);
+            gpointer result = cf_box_value_box_transform((CfBoxValueBox *)number, GINT_TO_POINTER(-43));
+            int direct = cf_box_number_box_transform(number, -43);
+            g_object_unref(number);
+            return GPOINTER_TO_INT(result) == -42 && direct == -42 ? 0 : 8;
         }
     """)
     executable = directory / "consumer"
@@ -5687,6 +5698,11 @@ def test_public_generic_classes(directory, hosted):
             assert (text.read () == "hello");
             var derived = new CfBox.TextBox ("inherited");
             assert (derived.read () == "inherited");
+            CfBox.ValueBox<string> text_base = derived;
+            assert (text_base.transform ("one") == "one!" && derived.transform ("two") == "two!");
+            var number = new CfBox.NumberBox (0);
+            CfBox.ValueBox<int> number_base = number;
+            assert (number_base.transform (-43) == -42 && number.transform (41) == 42);
             {
                 var box = make ();
                 assert (box.get_type ().is_a (text.get_type ()));

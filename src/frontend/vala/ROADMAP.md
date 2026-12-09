@@ -48,6 +48,7 @@ appears in [Remaining work](#remaining-work).
   their GType across instantiations. Fields, constructors, and instance
   methods use the type, copy, and destroy metadata supplied for each
   instance. Source subclasses can fix or forward generic base arguments.
+  Virtual and abstract methods can be overridden using substituted signatures.
   C and `valac` clients exercise exported hierarchies, and CFabric also
   consumes their `valac`-generated VAPIs.
 - [x] **Class storage and construction.** Static fields, properties, and
@@ -144,7 +145,7 @@ appears in [Remaining work](#remaining-work).
 | Area | Work needed for parity |
 | --- | --- |
 | Source syntax and declarations | Add local functions and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
-| Generic types | Add generic interfaces and methods, inferred type arguments, subclassing of imported generic classes, overrides with substituted signatures, and support for boxed arguments and compound signatures involving type parameters. Expand use of instantiated generic types in imported declarations. |
+| Generic types | Add generic interfaces and methods, inferred type arguments, subclassing of imported generic classes, and support for boxed arguments and compound signatures involving type parameters. Compare generic property overrides and expand use of instantiated generic types in imported declarations. |
 | Arrays and ownership | Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |

@@ -127,6 +127,13 @@ metadata for its resolved type arguments, and inherited fields, properties,
 and methods use those types. The generic base definition and its subclass
 are compiled together.
 
+A subclass can override a virtual or abstract method with the signature
+obtained by substituting the base's type arguments. For example, a subclass
+of `ValueBox<int>` can implement `T map (T input)` as
+`override int map (int input)`. Calls through either type use the same
+virtual method slot. The compiler adapts the slot's pointer-sized generic
+arguments and results when the implementation uses concrete scalars.
+
 Hosted shared libraries can export these constructors and methods in C
 headers and VAPIs. A C caller passes a `GType`, `GBoxedCopyFunc`, and
 `GDestroyNotify` for each type parameter before the constructor's explicit

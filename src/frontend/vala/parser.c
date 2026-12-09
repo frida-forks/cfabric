@@ -703,6 +703,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     bool native_virtual = p->binding_source && record && record->gobject && !ctor &&
         !(mods & (MOD_STATIC | MOD_ASYNC)) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
     bool native_required = native_virtual && (mods & MOD_ABSTRACT);
+    bool binding_override = p->binding_source && (mods & MOD_OVERRIDE) && !attr.cname.len;
     if (attr.no_wrapper && !native_virtual)
         cf_die(vala_line(p), "Vala: NoWrapper requires a native virtual method");
     if (p->binding_source) mods &= ~(MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
@@ -780,6 +781,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,
                       .interface_implementation = implemented_interface,
                       .native_virtual = native_virtual, .native_required = native_required,
+                      .binding_override = binding_override,
                       .native_array_length = native_array_length, .native_array_size = native_array_size,
                       .native_array_terminated = native_array_terminated,
                       .async = (mods & MOD_ASYNC) != 0,

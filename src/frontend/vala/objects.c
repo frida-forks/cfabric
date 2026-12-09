@@ -41,15 +41,19 @@ const VFunction *vala_dispatch_origin(VParser *p, const VFunction *function) {
     return function->dispatch_origin ? &p->unit->functions[function->dispatch_origin - 1] : function;
 }
 
+static bool uses_erased_slot(VParser *p, const VFunction *origin) {
+    if ((!origin->virtual_slot && !origin->native_virtual) || origin->async) return false;
+    const VRecord *record = &p->unit->records[origin->record];
+    if (!record->type_param_count || record->interface) return false;
+    if (origin->result.base == V_TYPE_PARAMETER) return true;
+    for (unsigned i = 0; i < origin->count; i++)
+        if (p->unit->params[origin->params + i].type.base == V_TYPE_PARAMETER) return true;
+    return false;
+}
+
 const VFunction *vala_virtual_signature(VParser *p, const VFunction *function) {
     const VFunction *origin = vala_dispatch_origin(p, function);
-    if (origin == function || !origin->virtual_slot || origin->async) return function;
-    const VRecord *record = &p->unit->records[origin->record];
-    if (!record->type_param_count || record->interface) return function;
-    if (origin->result.base == V_TYPE_PARAMETER) return origin;
-    for (unsigned i = 0; i < origin->count; i++)
-        if (p->unit->params[origin->params + i].type.base == V_TYPE_PARAMETER) return origin;
-    return function;
+    return origin != function && uses_erased_slot(p, origin) ? origin : function;
 }
 
 static void prepare_override_thunk(VParser *p, VFunction *method) {
@@ -227,6 +231,13 @@ static void resolve_class(VParser *p, uint16_t id) {
         if (method->record != id) continue;
         if (method->async && method->receiver && !method->external && !record->gobject)
             cf_die(vala_line(p), "Vala: async instance methods require a GObject receiver");
+        if (method->binding_override) {
+            const VFunction *base = matching_member(p, parent, method, false);
+            const VFunction *origin = base ? vala_dispatch_origin(p, base) : NULL;
+            if (origin && origin->native_virtual && uses_erased_slot(p, origin) &&
+                same_signature(p, method, base, vala_formal_type(p, id)))
+                method->dispatch_origin = (uint16_t)(origin - p->unit->functions) + 1;
+        }
         if (method->override) {
             VFunction *base = matching_member(p, parent, method, false);
             if (!base) base = overridden_interface_method(p, id, method);
