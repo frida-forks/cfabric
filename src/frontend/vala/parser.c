@@ -957,7 +957,6 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     fn->ensures = skip_contracts(p, CF_STR_LIT("ensures"));
     if (fn->requires || fn->ensures) {
         int line = p->unit->tokens[fn->requires ? fn->requires : fn->ensures].line;
-        if (external) cf_die(line, "Vala: contracts on extern declarations are unsupported");
         if (fn->ensures && !ctor && !vala_types_equal(result, VT(TY_VOID))) {
             for (uint8_t i = 0; i < fn->count; i++)
                 if (cf_str_eq(p->unit->params[fn->params + i].name, CF_STR_LIT("result")))
@@ -1010,6 +1009,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                                               abi_count, fn->variadic);
             else fn->core = vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
         }
+        fn->body = fn->body_end = p->pos;
         vala_expect(p, ';', "';' after extern declaration");
         return;
     }
@@ -2487,7 +2487,7 @@ static void find_address_taken(VParser *p) {
     memset(p->captured_names, 0, sizeof(p->captured_names));
     memset(p->array_assignments, 0, sizeof(p->array_assignments));
     unsigned depth = 1;
-    bool bounded = p->function->main_block || p->function->expression_body;
+    bool bounded = p->function->main_block || p->function->expression_body || p->function->external;
     const VToken *body = p->unit->tokens + p->pos + !bounded;
     const VToken *end = p->unit->tokens + p->function->body_end;
     uint32_t contract = p->function->requires ? p->function->requires : p->function->ensures;
@@ -2934,6 +2934,7 @@ static void emit_contracts(VParser *p, uint32_t start, const VExpr *result, bool
         uint32_t clause = p->pos - 1;
         uint32_t first = g_cf.node_count;
         uint16_t wire = condition(p);
+        if (p->function->external) continue;
         const VToken *token = &p->unit->tokens[clause];
         // Only reuse guards whose parameter reads still observe the incoming values.
         if (pure_prefix) {
@@ -3639,7 +3640,10 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     } else {
         find_address_taken(p);
     }
-    IPCore *core = p->core = &g_cf.cores[wrapper ? fn->contract_core - 1 : fn->async ? fn->async_resume : fn->core];
+    IPCore scratch = {0};
+    IPCore *core = p->core = fn->external ? &scratch :
+        &g_cf.cores[wrapper ? fn->contract_core - 1 : fn->async ? fn->async_resume : fn->core];
+    size_t contract_calls = p->unit->contract_call_count;
     if (g_cf.cli_flags & CLI_CHECKED_VIEWS) {
         core->has_checked_memory = true;
         core->checked_scalar_inline = true;
@@ -3648,7 +3652,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     core->start_node = g_cf.node_count;
     VAsyncState async = {0};
     VExpr result = {0}, self = {0};
-    if (fn->async) {
+    if (fn->async && !fn->external) {
         vala_async_enter(p, &async);
         for (uint8_t i = 0; i < fn->count; i++) {
             const VParam *param = &p->unit->params[fn->params + i];
@@ -3717,6 +3721,14 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     VType error_pointer = {.base = TY_VOID, .stars = 2};
     uint16_t context = fn->closure_context ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
     p->error_out = fn->error_count ? vala_read_parameter(p, error_pointer) : V_NONE;
+    VExpr contract_result;
+    bool has_contract_result = fn->external && fn->ensures && !fn->ctor &&
+                               !vala_types_equal(fn->result, VT(TY_VOID));
+    if (has_contract_result) {
+        contract_result = parameter(p, fn->result);
+        for (unsigned i = 0; i < fn->result.array; i++)
+            contract_result.lengths[i] = vala_read_parameter(p, VT(TY_I32));
+    }
     p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
     for (unsigned i = 0; i < generic_count * V_GENERIC_WORDS; i++) {
         VType type = i % V_GENERIC_WORDS == V_GENERIC_TYPE ? vala_gtype() : VP(TY_VOID);
@@ -3828,6 +3840,14 @@ body:;
     if (fn->class_constructor && fn->requires) p->self = vala_int(p, 0);
     emit_contracts(p, fn->requires, NULL, true);
     p->self = receiver;
+    if (fn->external) {
+        /* There is no Vala body on which to enforce an extern contract. */
+        emit_contracts(p, fn->ensures, has_contract_result ? &contract_result : NULL, false);
+        g_cf.node_count = core->start_node;
+        p->unit->contract_call_count = contract_calls;
+        p->core = NULL;
+        return;
+    }
     bool flows = !fn->expression_body && !fn->automatic_accessor;
     if (wrapper) {
         VExpr args[MAX_CALL_ARGS];
@@ -4698,7 +4718,8 @@ static void compile_sources(const char *source, const char *path, const char *co
     while (function < unit.function_count || signal < unit.closure_count) {
         while (function < unit.function_count) {
             VFunction *fn = &unit.functions[function++];
-            if (!fn->external && !fn->abstract) lower_function(&p, fn, false);
+            if (!fn->abstract && (!fn->external || fn->requires || fn->ensures))
+                lower_function(&p, fn, false);
             if (fn->contract_core) lower_function(&p, fn, true);
             vala_save_object_batch(&p, false);
         }

@@ -8345,6 +8345,34 @@ def test_hex_escapes(directory):
     assert result.returncode == 1 and "hex escape sequence out of range" in result.stderr, result
 
 
+def test_extern_contracts(directory, hosted):
+    source = fixture(directory, "extern_contracts.vala", """
+        [CCode (cname = "abs", cheader_filename = "stdlib.h")]
+        extern int absolute (int value) requires (value > 0) ensures (result < 2);
+        int main () { return absolute (-42); }
+    """)
+    for profile in ("gobject", "posix"):
+        command = (CFABRIC, "--profile=" + profile)
+        result = run(*command, source)
+        expect(result, code=42)
+        assert not result.stderr, result.stderr
+        if hosted:
+            executable = directory / ("extern_contracts_" + profile)
+            expect(run(*command, "-o", executable, source))
+            result = run(executable)
+            expect(result, code=42)
+            assert not result.stderr, result.stderr
+
+    for clause, diagnostic in (
+        ("requires (missing > number)", "unknown name 'missing'"),
+        ("ensures (result + number)", "condition must be bool"),
+    ):
+        result = run(CFABRIC, "--lang=vala", "--emit-only", "-e",
+                     "extern int unused (int number) " + clause + "; void main () {}")
+        expect(result, code=1)
+        assert diagnostic in result.stderr, result.stderr
+
+
 def test_diagnostic_locations(directory):
     source = fixture(directory, "diagnostic.vala",
                      "void empty (out int value) {\n    value++;\n}\nvoid main () {}\n")
@@ -8393,6 +8421,7 @@ def main():
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
         test_custom_indexing(directory, hosted)
+        test_extern_contracts(directory, hosted)
         test_posix_realpath(directory, hosted)
         test_posix_stat(directory, hosted)
         test_flags_membership(directory, hosted)

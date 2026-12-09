@@ -251,7 +251,8 @@ Constructors can declare both clauses. A failed class constructor
 precondition returns null before instance allocation. Postconditions can read
 the constructed instance through `this`. Virtual and abstract declarations
 check their contracts around dispatch, and concrete implementations check
-any contracts declared on their own bodies. Extern contracts remain unsupported.
+any contracts declared on their own bodies. Contracts on `extern` declarations
+are type-checked and have no runtime effect.
 
 ## Errors
 
