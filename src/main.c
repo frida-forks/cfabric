@@ -130,6 +130,7 @@ static void print_usage(void) {
         "  --stats                Print compile/run telemetry\n"
         "  --checked              Verify the restricted C subset before emitting code\n"
         "  --overflow-checks      Check C integer arithmetic and conversions\n"
+        "  --tforth-unsafe        Allow raw extern declarations in Typed Forth\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.s ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
@@ -1365,6 +1366,7 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
         if (strcmp(a, "--checked") == 0)    { g_cf.cli_flags |= CLI_CHECKED;      continue; }
         if (strcmp(a, "--overflow-checks") == 0) { g_cf.cli_flags |= CLI_OVERFLOW; continue; }
+        if (strcmp(a, "--tforth-unsafe") == 0) { g_cf.cli_flags |= CLI_TFORTH_UNSAFE; continue; }
         if (strcmp(a, "--opt-bin") == 0 && i + 1 < argc) {
             const char *in_bin = argv[++i];
             const char *out_bin = in_bin;

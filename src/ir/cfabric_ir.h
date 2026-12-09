@@ -180,6 +180,7 @@ enum CfTargetOs {
 #define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 #define CLI_GC_FUNCTIONS  (1u << 25) /* discard functions unreachable from output roots */
+#define CLI_TFORTH_UNSAFE (1u << 26) /* allow raw TForth extern declarations */
 
 /* ============================================================================
  * Token Struct (16 bytes)

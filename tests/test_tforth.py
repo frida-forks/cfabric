@@ -45,6 +45,8 @@ EXAMPLE_OUTPUTS = {
     "wrapping_counter.tforth": "Counter after INT64_MAX = -9223372036854775808\n",
 }
 I64 = ctypes.c_longlong
+UNSAFE = "--tforth-unsafe"
+UNSAFE_EXAMPLES = {"c_interop.tforth", "string_compare.tforth"}
 
 
 def run(*args, expected=0, error="", stdout=None, no_opt=False, program=COMPILER, input_text=None):
@@ -187,8 +189,8 @@ def test_cli():
             stdout="Hello, Forth!\n", no_opt=no_opt)
         run("--lang=tforth", "-e", "21 twice\n: twice ( i64 -- i64 ) 2 * ;\n.",
             stdout="42\n", no_opt=no_opt)
-        run("--lang=tforth", "-e", "-42 i64>i32\nextern abs ( i32 -- i32 ) ;\nabs i32>i64 .",
-            stdout="42\n", no_opt=no_opt)
+        run(UNSAFE, "--lang=tforth", "-e", "unsafe : main ( -- i64 ) -42 i64>i32 abs i32>i64 . 0 ;\n"
+            "extern abs ( i32 -- i32 ) ;", stdout="42\n", no_opt=no_opt)
         run("--lang=tforth", "-e", "1 slice-new 0 42 slice! borrow\n"
             ": show_first ( slice -- ) 0 slice@ . drop ;\nshow_first drop",
             stdout="42\n", no_opt=no_opt)
@@ -196,9 +198,10 @@ def test_cli():
             'true if exit then ." continued"',
             stdout="3\n2\n1\n", no_opt=no_opt)
         for name, stdout in EXAMPLE_OUTPUTS.items():
-            run(EXAMPLES / name, stdout=stdout, no_opt=no_opt)
-        run("--link", *STDLIB_INPUTS, stdout=STDLIB_OUTPUT, no_opt=no_opt)
-        run("--link", JSON_DEMO, JSON, stdout="-12.5e+4\n", no_opt=no_opt)
+            flags = (UNSAFE,) if name in UNSAFE_EXAMPLES else ()
+            run(*flags, EXAMPLES / name, stdout=stdout, no_opt=no_opt)
+        run(UNSAFE, "--link", *STDLIB_INPUTS, stdout=STDLIB_OUTPUT, no_opt=no_opt)
+        run(UNSAFE, "--link", JSON_DEMO, JSON, stdout="-12.5e+4\n", no_opt=no_opt)
         run("-Dmain=renamed", "-Dabort=exit", SUM_EXAMPLE, no_opt=no_opt)
         run("--lang=tforth", "-e", r': main ( -- i64 ) "(100%); \"quote\" \\ slash\t" type '
             '-2147483648 i64>i32 i32>i64 . 0 ;',
@@ -396,14 +399,42 @@ def test_cli():
         (r': main ( -- i64 ) "NUL\0" type 0 ;', "unsupported string escape"),
         (': main ( -- i64 ) s" abc" drop drop 0 type 0 ;', "stack underflow at 'type'"),
         (': main ( -- i64 ) "abc" 3 type 0 ;', "expects c-addr, got cstr"),
-        ('extern puts ( cstr -- i32 ) ; : main ( -- i64 ) 1 puts drop 0 ;', "expects cstr, got i64"),
-        ("extern consume ( owned-slice -- ) ; : main ( -- i64 ) 0 ;", "cannot take slice arguments"),
-        ("extern strdup ( cstr -- cstr ) ; : main ( -- i64 ) 0 ;", "results must be i32, i64 or bool"),
+        ("extern abs ( i32 -- i32 ) ;", "raw extern declarations require --tforth-unsafe"),
+        ("unsafe : worker ( -- ) ;", "unsafe definitions require --tforth-unsafe"),
+        (": fgetc ( -- i64 ) 42 ;", "reserved word name 'fgetc'"),
     )
     for source, error in rejected:
         run("--lang=tforth", "-e", source, expected=1, error=error)
     run("--verilog", "--lang=tforth", "-e", ": main ( -- i64 ) 1 0 / ;",
         expected=1, error="requires a target with integer traps")
+
+
+def test_unsafe_words():
+    cases = (
+        ("extern puts ( cstr -- i32 ) ; unsafe : main ( -- i64 ) 1 puts drop 0 ;", "expects cstr, got i64"),
+        ("extern consume ( owned-slice -- ) ;", "cannot take slice arguments"),
+        ("extern strdup ( cstr -- cstr ) ;", "results must be i32, i64 or bool"),
+        ('extern puts ( cstr -- i32 ) ; : safe ( -- ) "hi" puts drop ;', "calling unsafe word 'puts'"),
+        (": safe ( -- ) worker ; unsafe : worker ( -- ) ;", "calling unsafe word 'worker'"),
+        ("unsafe : worker ( -- ) ; worker", "calling unsafe word 'worker'"),
+        ("unsafe variable value", "expected ':'"),
+    )
+    for source, error in cases:
+        run(UNSAFE, "--lang=tforth", "-e", source, expected=1, error=error)
+    run(UNSAFE, "--lang=tforth", "-e", "unsafe : main ( -- i64 ) safe worker ; "
+        ": safe ( -- i64 ) 40 ; unsafe : worker ( i64 -- i64 ) 2 + ;", expected=42)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        helper = root / "helper.tforth"
+        helper.write_text("unsafe : worker ( -- i64 ) 42 ;\n")
+        main = root / "main.tforth"
+        main.write_text("include helper.tforth\nunsafe : main ( -- i64 ) worker ;\n")
+        run(main, expected=1, error=f"{helper}:1: tforth: unsafe definitions require")
+        run("-c", "-o", root / "main.o", main, expected=1, error="unsafe definitions require")
+        run(UNSAFE, main, expected=42)
+        main.write_text("include helper.tforth\n: main ( -- i64 ) worker ;\n")
+        run(UNSAFE, main, expected=1, error="calling unsafe word 'worker'")
+        run("--link", EXAMPLES / "c_interop.tforth", expected=1, error="raw extern declarations require")
 
 
 def test_repl():
@@ -538,6 +569,8 @@ def test_library():
     lib.cf_compile.restype = ctypes.c_int
     lib.cf_compile_typed_forth.argtypes = [ctypes.c_char_p]
     lib.cf_compile_typed_forth.restype = ctypes.c_int
+    lib.cf_compile_typed_forth_unsafe.argtypes = [ctypes.c_char_p]
+    lib.cf_compile_typed_forth_unsafe.restype = ctypes.c_int
     lib.cf_last_error.restype = ctypes.c_char_p
     lib.cf_add_symbol.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
     lib.cf_add_symbol.restype = ctypes.c_int
@@ -566,15 +599,18 @@ def test_library():
     assert lib.cf_add_symbol(b"tforth_host_adjust", host_adjust) == 0
     source = b"""
         extern tforth_host_adjust ( cstr i32 bool -- i64 ) ;
-        : invoke_host ( i64 -- i64 )
+        unsafe : invoke_host ( i64 -- i64 )
             i64>i32 true if "tforth" else "unknown" then swap true tforth_host_adjust
         ;
     """
-    assert lib.cf_compile_typed_forth(source) == 0, lib.cf_last_error()
+    assert lib.cf_compile_typed_forth(source) == -1
+    assert b"raw extern declarations require" in lib.cf_last_error()
+    assert lib.cf_compile_typed_forth_unsafe(source) == 0, lib.cf_last_error()
     address = lib.cf_get_fn(b"invoke_host")
     assert address
     invoke_host = ctypes.CFUNCTYPE(I64, I64)(address)
     assert invoke_host(-12) == 42
+    assert lib.cf_compile_typed_forth(source) == -1
 
     assert lib.cf_compile(b"long long ordinary_add(long long n) { return n + 1; }") == 0, lib.cf_last_error()
     address = lib.cf_get_fn(b"ordinary_add")
@@ -662,16 +698,17 @@ def test_native_output():
             assert "spills=0 stack=0B" in result.stderr, result.stderr
             assert "BREAKPOINT" not in result.stderr and "EXTERN_CALL" not in result.stderr, result.stderr
         for name, stdout in EXAMPLE_OUTPUTS.items():
-            run("-o", binary, EXAMPLES / name)
+            flags = (UNSAFE,) if name in UNSAFE_EXAMPLES else ()
+            run(*flags, "-o", binary, EXAMPLES / name)
             run(program=binary, stdout=stdout)
         run("--exe", "-o", binary, REPL)
         run(program=binary, input_text=REPL_INPUT, stdout=REPL_OUTPUT)
-        run("-o", binary, *STDLIB_INPUTS)
+        run(UNSAFE, "-o", binary, *STDLIB_INPUTS)
         run(program=binary, stdout=STDLIB_OUTPUT)
-        run("--gc-functions", "-o", binary, JSON_DEMO, JSON)
+        run(UNSAFE, "--gc-functions", "-o", binary, JSON_DEMO, JSON)
         run(program=binary, stdout="-12.5e+4\n")
         if sys.platform in ("darwin", "linux"):
-            run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
+            run(UNSAFE, "--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
             run("--lang=tforth", "-o", binary, "-e", 'C" hello café" count S" café" search '
@@ -714,7 +751,7 @@ def test_native_output():
         caller = root / "caller.tforth"
         caller.write_text('''
             extern c_adjust ( cstr i32 -- i64 ) ;
-            "tforth" -12 i64>i32 c_adjust .
+            unsafe : main ( -- i64 ) "tforth" -12 i64>i32 c_adjust . 0 ;
         ''')
         helper = root / "helper.c"
         helper.write_text("""
@@ -722,8 +759,8 @@ def test_native_output():
                 return text[0] == 't' ? 54LL + delta : 0;
             }
         """)
-        run("--link", caller, helper, stdout="42\n")
-        run("-o", binary, caller, helper)
+        run(UNSAFE, "--link", caller, helper, stdout="42\n")
+        run(UNSAFE, "-o", binary, caller, helper)
         run(program=binary, stdout="42\n")
 
 
@@ -734,28 +771,28 @@ def test_abi_guards():
         words.write_text("""
             extern mark_entered ( -- ) ;
 
-            : inspect ( slice -- i64 )
+            unsafe : inspect ( slice -- i64 )
                 mark_entered slice-len swap drop
             ;
-            : consume ( owned-slice slice -- i64 )
+            unsafe : consume ( owned-slice slice -- i64 )
                 mark_entered drop drop 0
             ;
-            : consume_two ( owned-slice owned-slice -- i64 )
+            unsafe : consume_two ( owned-slice owned-slice -- i64 )
                 mark_entered drop drop 0
             ;
-            : share ( slice slice -- i64 )
+            unsafe : share ( slice slice -- i64 )
                 mark_entered drop drop 0
             ;
-            : inspect_text ( cstr -- i64 )
+            unsafe : inspect_text ( cstr -- i64 )
                 mark_entered drop 0
             ;
-            : print_bytes ( c-addr i64 -- i64 )
+            unsafe : print_bytes ( c-addr i64 -- i64 )
                 mark_entered type 0
             ;
-            : print_utf8 ( str -- i64 )
+            unsafe : print_utf8 ( str -- i64 )
                 mark_entered type 0
             ;
-            : consume_with_bytes ( owned-slice c-addr -- i64 )
+            unsafe : consume_with_bytes ( owned-slice c-addr -- i64 )
                 mark_entered drop drop 0
             ;
         """)
@@ -803,7 +840,7 @@ def test_abi_guards():
             }
         """)
         for no_opt in (False, True):
-            args = ("--link", caller, words, "--")
+            args = (UNSAFE, "--link", caller, words, "--")
             run(*args, "valid", error="entered", no_opt=no_opt)
             run(*args, "bytes", stdout="a\0b", no_opt=no_opt)
             run(*args, "text", stdout="a\0b", no_opt=no_opt)
@@ -812,7 +849,7 @@ def test_abi_guards():
                 assert "entered" not in result.stderr, result
             if platform.machine() in ("arm64", "aarch64"):
                 binary = root / "guards"
-                run("-o", binary, caller, words, no_opt=no_opt)
+                run(UNSAFE, "-o", binary, caller, words, no_opt=no_opt)
                 run("valid", program=binary, error="entered")
                 run("bytes", program=binary, stdout="a\0b")
                 run("text", program=binary, stdout="a\0b")
@@ -876,6 +913,7 @@ def test_wasm_arithmetic():
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
+    test_unsafe_words()
     test_repl()
     test_console_and_files()
     test_source_loading()

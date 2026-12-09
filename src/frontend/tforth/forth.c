@@ -81,6 +81,7 @@ typedef struct {
     unsigned input_count;
     ForthType result;
     ForthWordKind kind;
+    bool unsafe;
     int64_t literal;
 } ForthWord;
 
@@ -377,7 +378,11 @@ static bool name_is_reserved(ForthToken token) {
         "if", "else", "then", "begin", "while", "repeat", "until", "again", "exit",
         "do", "?do", "loop", "+loop", "leave", "unloop", "case", "of", "endof", "endcase",
         "constant", "variable", "2variable", "owned-bytes", "mut-c-addr", "mut-slice", "str", "string",
-        "include", "included", "require", "required",
+        "include", "included", "require", "required", "unsafe",
+        /* Names bound to the host by generated runtime code. */
+        "getchar", "access", "unlink", "rename", "fopen", "fclose", "fflush", "ferror",
+        "fgetc", "ungetc", "fputc", "open", "close", "fdopen", "fseek", "ftell", "fread",
+        "fwrite", "fileno", "ftruncate", "write",
         "i32", "i64", "bool", "cstr", "slice", "abort", "calloc", "free", "printf",
         "size_t", "ptrdiff_t", "wchar_t", "max_align_t", "intptr_t", "uintptr_t",
         "int8_t", "int16_t", "int32_t", "int64_t", "intmax_t",
@@ -631,7 +636,13 @@ static bool read_words(ForthLexer lexer) {
             };
             continue;
         }
-        ForthWordKind kind = declaration_kind(token, &lexer);
+        bool unsafe = is_token(token, "unsafe");
+        if (unsafe) expect_token(&lexer, ":");
+        ForthWordKind kind = unsafe ? FORTH_DEFINITION : declaration_kind(token, &lexer);
+        if (kind == FORTH_EXTERNAL && !(g_cf.cli_flags & CLI_TFORTH_UNSAFE))
+            cf_die(token.line, "tforth: raw extern declarations require --tforth-unsafe");
+        if (unsafe && !(g_cf.cli_flags & CLI_TFORTH_UNSAFE))
+            cf_die(token.line, "tforth: unsafe definitions require --tforth-unsafe");
         if (kind == FORTH_NO_DECLARATION) {
             if (!script_line) {
                 script_line = token.line;
@@ -644,7 +655,8 @@ static bool read_words(ForthLexer lexer) {
         ForthToken name = next_token(&lexer);
         check_name(name);
         ForthWord *word = &forth_words[forth_word_count++];
-        *word = (ForthWord){.name = name, .kind = kind, .declaration_start = token.text.ptr};
+        *word = (ForthWord){.name = name, .kind = kind, .declaration_start = token.text.ptr,
+                            .unsafe = unsafe || kind == FORTH_EXTERNAL};
         if (kind == FORTH_CONSTANT || kind == FORTH_VARIABLE || kind == FORTH_PAIR_VARIABLE) {
             read_storage(word, token, &lexer);
             word->after_declaration = lexer;
@@ -876,6 +888,9 @@ static void require_checked_arithmetic(ForthToken token) {
 static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) {
     if (is_token(word->name, "main"))
         cf_die(token.line, "tforth: main is an entry word and cannot be called");
+    if (word->unsafe && (!body->word || !body->word->unsafe))
+        cf_die(token.line, "tforth: calling unsafe word '%.*s' requires an unsafe definition",
+               CF_STR_FMT(word->name.text));
     if (word->kind == FORTH_EXTERNAL) require_hosted(token);
     ForthValue args[FORTH_MAX_INPUTS];
     for (unsigned i = 0; i < word->input_count; i++) {

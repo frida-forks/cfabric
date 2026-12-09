@@ -103,8 +103,9 @@ compatibility, and aliasing outside the argument list. A TForth `extern`
 declaration also trusts the resolved symbol to match its stated ABI and
 preserve the lifetime of passed values. [C interop contract](../../../docs/tforth.md#calling-c)
 
-- [ ] Add a safe compilation mode with host-approved, typed imports. Keep
-  raw C calls and exports behind explicit unsafe interfaces.
+- [x] Require host opt-in and an `unsafe :` caller for raw imports. Propagate
+  the unsafe requirement through word calls, including forward references.
+- [ ] Add host-approved, typed imports and checked foreign export interfaces.
 - [ ] Use runtime-issued buffer handles or trusted adapters for checked
   foreign buffers. Define who owns the allocation, which allocator releases
   it, and how long each view stays valid.

@@ -1,7 +1,7 @@
 extern strcmp ( cstr cstr -- i32 ) ;
 
 ( Normalize the C comparison result to -1, 0, or 1. )
-: compare_text ( cstr cstr -- i64 )
+unsafe : compare_text ( cstr cstr -- i64 )
     strcmp i32>i64
     dup 0 < if
         drop -1
@@ -10,7 +10,7 @@ extern strcmp ( cstr cstr -- i32 ) ;
     then
 ;
 
-: main ( -- i64 )
+unsafe : main ( -- i64 )
     "compare(alpha, beta) = " type
     "alpha" "beta" compare_text dup . -1 =
     "beta" "alpha" compare_text 1 = and

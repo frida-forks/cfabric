@@ -378,7 +378,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
     /* The pipeline must not inherit CLI modes (--bare-metal/--verilog); the
      * caller's flags are restored on the way out so `--stats` etc. still work. */
     uint32_t saved_cli_flags = g_cf.cli_flags;
-    g_cf.cli_flags &= CLI_GC_FUNCTIONS;
+    g_cf.cli_flags &= CLI_GC_FUNCTIONS | CLI_TFORTH_UNSAFE;
     if (g_cf.target_os != CF_OS_WINDOWS) {
         g_cf.target_arch = HOST_ARCH;
         g_cf.target_os   = HOST_OS;

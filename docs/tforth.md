@@ -35,11 +35,12 @@ checks pass.
 | [repl.tforth](../examples/tforth/repl.tforth) | Reading and evaluating integer stack words interactively. |
 | [wrapping_counter.tforth](../examples/tforth/wrapping_counter.tforth) | Using explicit wrapping arithmetic at the signed integer boundary. |
 
-The `stdlib` examples use `extern` declarations to share typed words between
-files. Run the demo with:
+The `stdlib` examples use `extern` declarations to share words through the
+native linker. These declarations require the foreign-call opt-in. Files
+loaded with `INCLUDE` share definitions and are checked together.
 
 ```sh
-./cfabric --link examples/tforth/stdlib/demo.tforth \
+./cfabric --tforth-unsafe --link examples/tforth/stdlib/demo.tforth \
     examples/tforth/stdlib/math.tforth examples/tforth/stdlib/text.tforth
 ```
 
@@ -377,7 +378,7 @@ reports the offending source location. [Forth file-access words](https://forth-s
 heap allocation. Numbers and strings retain their original spelling.
 
 ```sh
-./cfabric --link examples/tforth/json_demo.tforth examples/tforth/stdlib/json.tforth
+./cfabric --tforth-unsafe --link examples/tforth/json_demo.tforth examples/tforth/stdlib/json.tforth
 ```
 
 | Word | Stack effect | Result |
@@ -438,6 +439,19 @@ the types, owners, and borrow origins they carry.
 
 ## Calling C
 
+TForth rejects raw imports and unsafe definitions by default. Compile trusted
+source with `--tforth-unsafe` to enable both. Mark a word with
+`unsafe : name ( inputs -- result ) ... ;` when it calls an `extern` or another
+unsafe word. Ordinary definitions and top-level scripts can call safe words
+only, even with `--tforth-unsafe`. Use `unsafe : main` as the entry point when
+a program needs to call an unsafe word.
+
+Unsafe definitions still undergo the same stack, ownership, and lifetime
+checks and retain bounds and arithmetic traps. The marker permits calls whose
+foreign behavior the compiler cannot verify. Built-in console, file, and
+allocation words use the compiler's runtime adapters and are available in
+ordinary definitions. Names used by those adapters are reserved.
+
 Declare a fixed-arity C function with `extern name ( inputs -- result ) ;`
 and call it by name. Match the C prototype using `i32` for `int`, `i64` for
 `long long`, `bool` for `_Bool`, and `cstr` for `const char *` arguments.
@@ -450,16 +464,19 @@ return normally, and preserve the lifetime of TForth values.
 ```forth
 extern puts ( cstr -- i32 ) ;
 
-: main ( -- i64 )
+unsafe : main ( -- i64 )
     "Hello from TForth" puts drop
     0
 ;
 ```
 
-The JIT resolves libc functions and symbols registered through `cf_add_symbol()`.
-Use `./cfabric --link caller.tforth helper.c` to JIT-link a C source file.
-On hosts with native linking, `./cfabric -o caller caller.tforth helper.c`
-writes an executable. Extern calls and printing require a hosted native target.
+Run the C interop example with `./cfabric --tforth-unsafe examples/tforth/c_interop.tforth`.
+Use `./cfabric --tforth-unsafe --link caller.tforth helper.c` to JIT-link a C
+source file, or `./cfabric --tforth-unsafe -o caller caller.tforth helper.c`
+to make a hosted executable. The JIT resolves libc functions and symbols
+registered through `cf_add_symbol()`. Embedders opt in per compilation with
+`cf_compile_typed_forth_unsafe()`. Extern calls and printing require a hosted
+native target.
 
 ## Calling TForth and building programs
 

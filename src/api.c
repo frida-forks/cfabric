@@ -8,14 +8,14 @@
 
 #include <string.h>
 
-static int compile_jit(const char *source, CfLanguage language) {
+static int compile_jit(const char *source, CfLanguage language, uint32_t flags) {
     if (!source) {
         strcpy(g_cf.last_err, "cfabric: NULL source string");
         return -1;
     }
     g_cf.last_err[0] = '\0';
     g_cf.lib_mode    = 1;
-    g_cf.cli_flags   = 0;
+    g_cf.cli_flags   = flags;
     g_cf.target_arch = HOST_ARCH;
     g_cf.target_os   = HOST_OS;
     g_cf.jit_unit_data = NULL;
@@ -55,19 +55,25 @@ static int compile_jit(const char *source, CfLanguage language) {
 }
 
 int cf_compile(const char *c_src) {
-    return compile_jit(c_src, CF_LANG_C);
+    return compile_jit(c_src, CF_LANG_C, 0);
 }
 
 int cf_compile_fab(const char *fab_src) {
-    return compile_jit(fab_src, CF_LANG_FAB);
+    return compile_jit(fab_src, CF_LANG_FAB, 0);
 }
 
 int cf_compile_typed_forth(const char *source) {
-    return compile_jit(source, CF_LANG_TYPED_FORTH);
+    return compile_jit(source, CF_LANG_TYPED_FORTH, 0);
+}
+
+int cf_compile_typed_forth_unsafe(const char *source) {
+    int result = compile_jit(source, CF_LANG_TYPED_FORTH, CLI_TFORTH_UNSAFE);
+    g_cf.cli_flags &= ~CLI_TFORTH_UNSAFE;
+    return result;
 }
 
 int cf_compile_ts(const char *ts_src) {
-    return compile_jit(ts_src, CF_LANG_TS);
+    return compile_jit(ts_src, CF_LANG_TS, 0);
 }
 
 int cf_compile_vala(const char *vala_src) {
@@ -82,11 +88,11 @@ int cf_compile_vala_with_profile(const char *vala_src, CfValaProfile profile) {
 #if CF_FRONTEND_VALA
     CfValaProfile old = g_cf.vala_profile;
     g_cf.vala_profile = profile;
-    int result = compile_jit(vala_src, CF_LANG_VALA);
+    int result = compile_jit(vala_src, CF_LANG_VALA, 0);
     g_cf.vala_profile = old;
     return result;
 #else
-    return compile_jit(vala_src, CF_LANG_VALA);
+    return compile_jit(vala_src, CF_LANG_VALA, 0);
 #endif
 }
 
