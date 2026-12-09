@@ -194,6 +194,8 @@ static ForthToken next_token(ForthLexer *lexer) {
     }
     if (*start == '"') {
         scan_string(lexer);
+    } else if (*start == '\'' && start[1] >= ' ' && start[1] <= '~' && start[2] == '\'') {
+        lexer->cursor += 3;
     } else if (*start && strchr("():;", *start)) {
         lexer->cursor++;
     } else {
@@ -538,22 +540,38 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
     emit(");\n");
 }
 
+static unsigned literal_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 16;
+}
+
 static bool integer_literal(ForthToken token, int64_t *result) {
     const char *p = token.text.ptr;
     const char *end = p + token.text.len;
+    if (token.text.len == 3 && p[0] == '\'' && p[2] == '\'' && p[1] >= ' ' && p[1] <= '~') {
+        *result = (unsigned char)p[1];
+        return true;
+    }
+    unsigned radix = 10;
+    if (*p == '#' || *p == '$' || *p == '%') {
+        radix = *p == '$' ? 16 : *p == '%' ? 2 : 10;
+        p++;
+    }
     bool negative = *p == '-';
     if (negative || *p == '+') p++;
     if (p == end) return false;
     uint64_t value = 0;
     uint64_t max = (uint64_t)INT64_MAX + negative;
     for (const char *digit = p; digit < end; digit++) {
-        if (*digit < '0' || *digit > '9') return false;
+        if (literal_digit((unsigned char)*digit) >= radix) return false;
     }
     for (; p < end; p++) {
-        unsigned digit = (unsigned)(*p - '0');
-        if (value > (max - digit) / 10)
+        unsigned digit = literal_digit((unsigned char)*p);
+        if (value > (max - digit) / radix)
             cf_die(token.line, "tforth: i64 literal out of range");
-        value = value * 10 + digit;
+        value = value * radix + digit;
     }
     *result = value > INT64_MAX ? INT64_MIN : negative ? -(int64_t)value : (int64_t)value;
     return true;

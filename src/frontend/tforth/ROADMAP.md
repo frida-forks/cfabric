@@ -24,11 +24,12 @@ conformance or adding whole optional word sets.
 | --- | --- | --- |
 | Definitions | Required typed stack effect, lowercase C identifier names, forward calls, and recursion by name | Stack-effect comments are optional. The dictionary resolves Forth names, and `RECURSE` calls the current definition. [Colon definitions](https://forth-standard.org/standard/core/Colon) · [RECURSE](https://forth-standard.org/standard/core/RECURSE) |
 | Flags and logic | Distinct `bool` with logical `and`, `or`, and `not`. `if` and `while` require `bool`. | A standard true flag has all bits set, `IF` branches on zero, and `AND` and `OR` operate bitwise on cells. [Flags and cells](https://forth-standard.org/standard/usage) · [IF](https://forth-standard.org/standard/core/IF) · [AND](https://forth-standard.org/standard/core/AND) |
-| Numbers and output | Signed decimal literals and one decimal line per `.` | Input supports `BASE`, radix prefixes, and character literals. Free-field `.` uses `BASE` and a trailing space. [Numeric input and output](https://forth-standard.org/standard/usage) |
+| Numbers and output | Checked decimal, hexadecimal, binary, and ASCII character literals. `.` prints one decimal line. | Input supports `BASE`, radix prefixes, and character literals. Free-field `.` uses `BASE` and a trailing space. [Numeric input and output](https://forth-standard.org/standard/usage) |
 | Program entry | Top-level code compiles into an implicit entry point, or an explicit `main ( -- i64 )` can supply an exit status. | The text interpreter executes words in interpretation state as it reads them. [Text interpreter](https://forth-standard.org/standard/usage) |
 
 - [x] Add `2DUP` and `2DROP` with the existing ownership checks.
 - [x] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
+- [x] Add `#`, `$`, `%`, and printable ASCII character literals.
 - [x] Add `EXIT` with result and ownership checks, and `RECURSE`.
 - [x] Add `BEGIN ... UNTIL`, `BEGIN ... AGAIN`, `DO ... LOOP`, `?DO`, `I`,
   `LEAVE`, and `CASE ... OF ... ENDOF ... ENDCASE`. Check data stack

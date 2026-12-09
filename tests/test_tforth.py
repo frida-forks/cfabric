@@ -88,6 +88,9 @@ def test_cli():
          "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
     )
     output_cases = (
+        ("$2a %101010 + #-42 + . $-8000000000000000 . #+7 .",
+         "42\n-9223372036854775808\n7\n"),
+        ("'A' emit '(' emit '\"' emit ';' emit ' ' emit ''' emit cr", "A(\"; '\n"),
         ("41 1+ . -1 1- . 0 0= -1 0< and 1 0< not and 1 0= not and if 42 . then",
          "42\n-2\n42\n"),
         ("65 emit space 195 emit 169 emit 0 emit cr", "A é\0\n"),
@@ -231,6 +234,11 @@ def test_cli():
          "true to value value ;", "expects i64, got bool"),
         (": escape ( slice -- slice ) ;", "borrowed slice cannot be returned"),
         (": main ( -- i64 ) 9223372036854775808 ;", "literal out of range"),
+        ("$8000000000000000 .", "i64 literal out of range"),
+        ("$-8000000000000001 .", "i64 literal out of range"),
+        ("%102 .", "unknown word '%102'"),
+        ("$G .", "unknown word '$G'"),
+        ("# .", "unknown word '#'"),
         (": main ( -- i64 ) missing ;", "unknown word"),
         (": main ( -- i64 ) 0 ; : main ( -- i64 ) 0 ;", "duplicate word"),
         (": main ( -- i64 ) 0 ( unclosed", "unterminated comment"),

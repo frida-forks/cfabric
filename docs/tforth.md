@@ -113,8 +113,14 @@ drops the selector on the default path. [Forth CASE](https://forth-standard.org/
 Loop back-edges, `LEAVE` exits, and `CASE` arms check that stack types,
 owners, and borrow origins agree where control flow joins.
 
-Use `( ... )` for comments and a backslash for a line comment. Literals are
-signed decimal `i64` values and `true` or `false`. Integer words include
+Use `( ... )` for comments and a backslash for a line comment. Integer
+literals are checked signed `i64` values. The `#`, `$`, and `%` prefixes select
+decimal, hexadecimal, and binary respectively. A sign follows the
+prefix, as in `$-2a`. A printable ASCII character literal such as `'A'`
+pushes its byte value. Boolean literals are `true` and `false`.
+[Forth numeric input](https://forth-standard.org/standard/usage)
+
+Integer words include
 `+`, `-`, `*`, `/`, `mod`, `=`, `<>`, `<`, `<=`, `>`, and `>=`.
 `1+` and `1-` increment and decrement an `i64`. Addition, subtraction,
 and multiplication trap on signed `i64` overflow.
