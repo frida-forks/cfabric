@@ -24,21 +24,24 @@ static bool same_signature(VParser *p, const VFunction *method, const VFunction 
     return vala_errors_compatible(p, method->errors, method->error_count, base->errors, base->error_count);
 }
 
+bool vala_native_virtual_result_bridge(VParser *p, const VFunction *method) {
+    return method->native_virtual && (method->result.array || vala_delegate_has_target(p, method->result));
+}
+
 static void check_native_override(VParser *p, const VFunction *base) {
     if (!base->native_virtual) return;
-    bool delegate_result = vala_delegate_has_target(p, base->result);
+    if (base->variadic) cf_die(vala_line(p), "Vala: native variadic virtual implementations are unsupported");
+    bool bridge = vala_native_virtual_result_bridge(p, base);
     for (uint8_t i = 0; i < base->count; i++) {
         const VParam *param = &p->unit->params[base->params + i];
         if (vala_delegate_has_target(p, param->type) || param->native_delegate_ref)
             cf_die(vala_line(p), "Vala: native virtual implementations with callback parameters are unsupported");
         if (vala_native_bool_reference(param))
             cf_die(vala_line(p), "Vala: native virtual implementations with ref or out bool are unsupported");
-        if (delegate_result && (param->type.base == V_TYPE_PARAMETER || param->no_length ||
-                                param->native_terminated_array ||
-                                (param->native_length_base && param->native_length_base != TY_I32)))
-            cf_die(vala_line(p), "Vala: unsupported parameter ABI for a native virtual delegate result");
+        if (bridge && (param->type.base == V_TYPE_PARAMETER || (param->no_length && !param->native_terminated_array)))
+            cf_die(vala_line(p), "Vala: unsupported parameter ABI for a native virtual result");
     }
-    if (delegate_result) return;
+    if (bridge) return;
     for (uint8_t i = 0; i < base->abi_count; i++)
         if (base->abi_order[i] != i)
             cf_die(vala_line(p), "Vala: native virtual implementations with reordered parameters are unsupported");

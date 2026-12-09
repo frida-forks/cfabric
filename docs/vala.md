@@ -506,7 +506,12 @@ passes the binding's GType to `g_boxed_copy` and `g_boxed_free`.
 Source classes can implement imported interfaces such as `GLib.Initable` and
 override supported virtual methods declared by imported classes. CFabric
 uses the installed C headers and package flags to determine native vtable
-offsets. A supported ordinary struct parameter passes a pointer to a copy
+offsets. Native virtual array calls use the binding's length positions
+and types. Overrides support counted and zero-terminated results, including
+methods on wrapperless interfaces. A borrowed zero-terminated result keeps
+its original buffer, which must already have the terminator. For
+`InetAddress.to_bytes()`, the receiver supplies the length.
+A supported ordinary struct parameter passes a pointer to a copy
 of its fields. A native function returning such a struct takes a pointer
 to zero-initialized result storage after the regular parameters. Compatible
 managed fields such as strings keep their Vala ownership in the result.

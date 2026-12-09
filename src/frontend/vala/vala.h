@@ -164,7 +164,7 @@ typedef struct {
     uint32_t errors, error_count;
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
-    uint32_t native_offset, native_delegate_params;
+    uint32_t native_offset, native_result_params;
     CfStr native_member, native_header, export_name, async_owner, dbus_name;
     const char *native_array_size;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
@@ -312,7 +312,7 @@ typedef struct {
 
 typedef struct {
     uint16_t method, implementation, core;
-} VNativeDelegateBridge;
+} VNativeResultBridge;
 
 typedef struct {
     VNativeSignal signal;
@@ -429,8 +429,8 @@ typedef struct {
     size_t closure_cleanup_count, closure_cleanup_capacity;
     VBoundDelegate *bound_delegates;
     size_t bound_delegate_count, bound_delegate_capacity;
-    VNativeDelegateBridge *native_delegate_bridges;
-    size_t native_delegate_bridge_count, native_delegate_bridge_capacity;
+    VNativeResultBridge *native_result_bridges;
+    size_t native_result_bridge_count, native_result_bridge_capacity;
     VSignalMethod *signal_methods;
     size_t signal_method_count, signal_method_capacity;
     uint16_t native_callback_cleanup, native_import_cleanup, native_closure_cleanup;
@@ -816,6 +816,10 @@ VExpr vala_array_item(VParser *p, VExpr array, uint16_t index);
 uint16_t vala_array_count(VParser *p, VExpr array);
 uint16_t vala_array_length_address(VParser *p, VExpr storage, unsigned dimension);
 void vala_write_array_lengths(VParser *p, VExpr value, const uint16_t *addresses);
+void vala_write_native_array_lengths(VParser *p, VExpr value, const uint16_t *addresses, VType length_type);
+void vala_validate_native_array(VParser *p, VExpr value);
+uint16_t vala_terminate_owned_array(VParser *p, VExpr array);
+bool vala_native_virtual_result_bridge(VParser *p, const VFunction *method);
 void vala_write_array_output(VParser *p, VExpr value, uint16_t address, const uint16_t *length_addresses);
 uint16_t vala_terminated_array_length(VParser *p, VExpr array);
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element);

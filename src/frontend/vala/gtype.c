@@ -620,22 +620,22 @@ static void initialize_class_fields(VParser *p, uint16_t id, uint16_t klass) {
     }
 }
 
-static uint16_t native_delegate_bridge(VParser *p, const VFunction *method, uint16_t implementation) {
+static uint16_t native_result_bridge(VParser *p, const VFunction *method, uint16_t implementation) {
     VUnit *u = p->unit;
     uint16_t id = (uint16_t)(method - u->functions);
-    for (size_t i = 0; i < u->native_delegate_bridge_count; i++) {
-        const VNativeDelegateBridge *bridge = &u->native_delegate_bridges[i];
+    for (size_t i = 0; i < u->native_result_bridge_count; i++) {
+        const VNativeResultBridge *bridge = &u->native_result_bridges[i];
         if (bridge->method == id && bridge->implementation == implementation) return bridge->core;
     }
-    uint16_t core = vala_native_core(p, "native_delegate_bridge", method->abi_count);
+    uint16_t core = vala_native_core(p, "native_result_bridge", method->abi_count);
     IPCore *bridge = &g_cf.cores[core];
     bridge->ret_type = vala_abi_type(method->result);
-    memcpy(g_cf.param_types + bridge->param_offset, g_cf.param_types + method->native_delegate_params,
+    memcpy(g_cf.param_types + bridge->param_offset, g_cf.param_types + method->native_result_params,
            method->abi_count * sizeof(*g_cf.param_types));
-    u->native_delegate_bridges = vala_grow(u->native_delegate_bridges, &u->native_delegate_bridge_capacity,
-                                           sizeof(*u->native_delegate_bridges), u->native_delegate_bridge_count + 1);
-    u->native_delegate_bridges[u->native_delegate_bridge_count++] =
-        (VNativeDelegateBridge){.method = id, .implementation = implementation, .core = core};
+    u->native_result_bridges = vala_grow(u->native_result_bridges, &u->native_result_bridge_capacity,
+                                       sizeof(*u->native_result_bridges), u->native_result_bridge_count + 1);
+    u->native_result_bridges[u->native_result_bridge_count++] =
+        (VNativeResultBridge){.method = id, .implementation = implementation, .core = core};
     return core;
 }
 
@@ -669,8 +669,8 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
         bool imported = origin->native_virtual && !p->unit->records[origin->record].interface;
         if (!fn->virtual_slot && !imported) continue;
         uint16_t target = fn->override_thunk ? fn->override_thunk - 1 : fn->core;
-        if (imported && vala_delegate_has_target(p, origin->result))
-            target = native_delegate_bridge(p, origin, target);
+        if (imported && vala_native_virtual_result_bridge(p, origin))
+            target = native_result_bridge(p, origin, target);
         uint16_t implementation = vala_core_pointer(p, target);
         if (imported) {
             vala_store_pointer(p, klass, (int32_t)vala_native_slot(p, origin), implementation);
@@ -753,8 +753,8 @@ static void emit_interface_init(VParser *p, uint16_t record, const VInterface *e
         uint16_t target = impl->virtual_slot ? interface_thunk(p, impl, false) : impl->core;
         if (iface->type_param_count && fn->virtual_slot && bridges[fn->core])
             target = bridges[fn->core] - 1;
-        if (fn->native_virtual && vala_delegate_has_target(p, fn->result))
-            target = native_delegate_bridge(p, fn, target);
+        if (vala_native_virtual_result_bridge(p, fn))
+            target = native_result_bridge(p, fn, target);
         int32_t offset = fn->native_virtual ? (int32_t)vala_native_slot(p, fn) : interface_slot(fn->virtual_slot);
         vala_store_pointer(p, table, offset, vala_core_pointer(p, target));
         if (fn->async) {
@@ -775,7 +775,7 @@ static uint16_t adapt_slot_value(VParser *p, uint16_t value, VType from, VType t
     return value;
 }
 
-static void emit_native_delegate_bridge(VParser *p, VNativeDelegateBridge bridge) {
+static void emit_native_result_bridge(VParser *p, VNativeResultBridge bridge) {
     const VFunction *method = &p->unit->functions[bridge.method];
     IPCore *core = begin_helper(p, bridge.core);
     const IPCore *body = &g_cf.cores[bridge.implementation];
@@ -785,33 +785,73 @@ static void emit_native_delegate_bridge(VParser *p, VNativeDelegateBridge bridge
         native_args[method->abi_order[i]] = vala_value(type, vala_read_parameter(p, type));
     }
 
-    uint32_t word = cf_ptr_size();
-    uint16_t storage = vala_stack(p, word, word);
-    vala_store_pointer(p, storage, 0, vala_int(p, 0));
-    VExpr body_args[MAX_CALL_ARGS] = {pointer(storage)};
-    uint8_t count = 2;
+    VType result = method->result;
+    bool counted_array = result.array && !method->native_array_terminated && !method->native_array_size;
+    VExpr body_args[MAX_CALL_ARGS];
+    uint8_t count = 0;
+    uint16_t storage = V_NONE;
+    if (!result.array) {
+        uint32_t word = cf_ptr_size();
+        storage = vala_stack(p, word, word);
+        vala_store_pointer(p, storage, 0, vala_int(p, 0));
+        body_args[count++] = pointer(storage);
+    }
+    uint8_t receiver = count++;
     unsigned at = !method->receiver_last;
-    if (!method->receiver_last) body_args[1] = native_args[0];
+    if (!method->receiver_last) body_args[receiver] = native_args[0];
+    VType integer = VT(TY_I32);
     for (uint8_t i = 0; i < method->count; i++) {
         const VParam *param = &p->unit->params[method->params + i];
-        unsigned rank = param->type.array;
-        body_args[count++] = native_args[at + (param->length_first ? rank : 0)];
+        unsigned rank = param->no_length ? 0 : param->type.array;
+        VExpr argument = native_args[at + (param->length_first ? rank : 0)];
+        body_args[count++] = argument;
+        VExpr array = vala_value(param->type, argument.wire);
+        if (param->no_length && param->native_terminated_array) {
+            body_args[count++] = vala_value(integer, vala_terminated_array_length(p, array));
+        }
         for (unsigned dim = 0; dim < rank; dim++)
-            body_args[count++] = native_args[at + !param->length_first + dim];
+            array.lengths[dim] = native_args[at + !param->length_first + dim].wire;
+        if (rank && param->mode == V_IN) vala_validate_native_array(p, array);
+        for (unsigned dim = 0; dim < rank; dim++)
+            body_args[count++] = vala_value(param->mode == V_IN ? integer : VP(TY_I32), array.lengths[dim]);
         at += 1 + rank;
     }
-    if (method->receiver_last) body_args[1] = native_args[at++];
-    uint16_t target = native_args[at++].wire;
-    uint16_t destroy = method->result.unowned ? V_NONE : native_args[at++].wire;
+    if (method->receiver_last) body_args[receiver] = native_args[at++];
+    uint16_t lengths[V_MAX_ARRAY_RANK], outputs[V_MAX_ARRAY_RANK];
+    uint16_t target = V_NONE, destroy = V_NONE;
+    if (result.array) {
+        for (unsigned dim = 0; dim < result.array; dim++) {
+            lengths[dim] = vala_stack(p, 4, 4);
+            vala_assign(p, (VExpr){.type = integer, .place = V_MEMORY, .wire = lengths[dim]},
+                        vala_value(integer, vala_int(p, 0)), true);
+            body_args[count++] = vala_value(VP(TY_I32), lengths[dim]);
+            if (counted_array) outputs[dim] = native_args[at++].wire;
+        }
+    } else {
+        target = native_args[at++].wire;
+        if (!result.unowned) destroy = native_args[at++].wire;
+    }
     if (body->num_params > count && method->error_count) body_args[count++] = native_args[at];
     if (body->num_params != count)
-        cf_die(vala_line(p), "Vala: inconsistent native virtual delegate implementation");
-    uint16_t callback = vala_call_abi(p, OP_CORE_CALL, bridge.implementation, method->result, body_args, count, count);
-    VExpr value = vala_value(method->result, callback);
-    value.length = vala_load_pointer(p, storage, 0);
-    value.owned_reference = true;
-    value.borrowed_delegate_ref = method->result.unowned;
-    end_helper(p, core, vala_export_native_delegate(p, value, target, destroy));
+        cf_die(vala_line(p), "Vala: inconsistent native virtual result implementation");
+    uint16_t wire = vala_call_abi(p, OP_CORE_CALL, bridge.implementation, result, body_args, count, count);
+    VExpr value = vala_value(result, wire);
+    if (result.array) {
+        for (unsigned dim = 0; dim < result.array; dim++)
+            value.lengths[dim] = vala_rvalue(p, (VExpr){.type = integer, .place = V_MEMORY, .wire = lengths[dim]}).wire;
+        if (counted_array) {
+            VType length_type = VT(method->native_array_length ? method->native_array_length : TY_I32);
+            vala_write_native_array_lengths(p, value, outputs, length_type);
+        } else if (method->native_array_terminated && !result.unowned) {
+            wire = vala_terminate_owned_array(p, value);
+        }
+    } else {
+        value.length = vala_load_pointer(p, storage, 0);
+        value.owned_reference = true;
+        value.borrowed_delegate_ref = result.unowned;
+        wire = vala_export_native_delegate(p, value, target, destroy);
+    }
+    end_helper(p, core, wire);
 }
 
 static void emit_erased_bridge(VParser *p, uint16_t bridge, uint16_t implementation) {
@@ -1089,8 +1129,8 @@ void vala_emit_gtypes(VParser *p) {
         if (method->interface_thunk) emit_interface_thunk(p, method, false);
         if (method->async_finish_thunk) emit_interface_thunk(p, method, true);
     }
-    for (size_t i = 0; i < p->unit->native_delegate_bridge_count; i++)
-        emit_native_delegate_bridge(p, p->unit->native_delegate_bridges[i]);
+    for (size_t i = 0; i < p->unit->native_result_bridge_count; i++)
+        emit_native_result_bridge(p, p->unit->native_result_bridges[i]);
     if (p->unit->fundamental_ref != V_NONE) {
         emit_fundamental_reference(p, true);
         emit_fundamental_reference(p, false);

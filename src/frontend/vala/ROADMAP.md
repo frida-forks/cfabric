@@ -128,7 +128,9 @@ appears in [Remaining work](#remaining-work).
   registered enums and flags, GObject classes and interfaces, signals, and
   native calls. Supported native array results use either explicit lengths
   or zero terminators. Counted results support `array_length_pos` and
-  common signed, unsigned, and pointer-sized length types. Ordinary native
+  common signed, unsigned, and pointer-sized length types. Virtual slots
+  marshal counted and zero-terminated results across both
+  C and Vala implementations. Ordinary native
   record parameters use a copy of the value, and record results use
   caller-allocated storage. `[SimpleType]` records passed by value use a
   hosted C header bridge, with fixtures for packed, floating-point, and
@@ -164,7 +166,7 @@ appears in [Remaining work](#remaining-work).
 | Arrays and ownership | Extend array ownership to elements without a retain operation where supported. Compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
-| Native delegates and aggregate ABI | Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Extend public variadic signatures to types that require ABI adaptation. |
+| Native delegates and aggregate ABI | Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership. Extend public variadic signatures to types that require ABI adaptation. |
 | Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
 | VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, external fields, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |
 | Library exports | Extend C headers, VAPIs, and GIR to structs, interfaces, signals, async methods, and class-bound methods and properties. Cover more delegate signatures and export returned arrays whose elements need native ABI conversion or managed ownership. Cover more parent types, native subclassing, and virtual override declarations in generated headers. |

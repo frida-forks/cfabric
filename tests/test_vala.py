@@ -4289,7 +4289,7 @@ def test_valac_borrowed_delegate_library(directory):
     expect(run(executable), "borrowed delegate library: 42\n")
 
 
-def test_native_virtual_delegates(directory):
+def test_native_virtual_results(directory):
     pkg_config = shutil.which("pkg-config")
     if sys.platform not in ("darwin", "linux") or platform.machine().lower() not in (
             "arm64", "aarch64", "x86_64", "amd64"):
@@ -4299,25 +4299,27 @@ def test_native_virtual_delegates(directory):
     examples = ROOT / "examples"
     headers = examples / "c/vala"
     bindings = examples / "vala"
-    source = bindings / "native_virtual_delegates.vala"
-    bridge = headers / "native_virtual_delegates.c"
-    output = "native virtual delegates: 42\n"
-    object_file = directory / "native_virtual_delegates.o"
     flags = shlex.split(run(pkg_config, "--cflags", "gobject-2.0").stdout)
-    expect(run("cc", "-c", "-o", object_file, bridge, *flags))
-    for options in ({}, {"CF_NO_OPT": "1"}):
-        executable = directory / "native_virtual_delegates"
-        expect(run(CFABRIC, "--pkg", "gobject-2.0", "--pkg", "native-virtual-delegate-demo",
-                   "--vapidir", bindings, "-I", headers, "-o", executable,
-                   source, object_file, env={**os.environ, **options}))
-        expect(run(executable), output)
     valac = shutil.which("valac")
-    if valac:
-        reference = directory / "native_virtual_delegates_reference"
-        expect(run(valac, "--disable-warnings", "-X", "-w", "-D", "VALAC_WORKAROUND",
-                   "--pkg", "native-virtual-delegate-demo", "--vapidir", bindings,
-                   "-X", "-I" + str(headers), "-d", directory, "-o", reference, source, bridge))
-        expect(run(reference), output)
+    for kind in ("delegate", "array"):
+        stem = f"native_virtual_{kind}s"
+        package = f"native-virtual-{kind}-demo"
+        source = bindings / f"{stem}.vala"
+        bridge = headers / f"{stem}.c"
+        output = f"native virtual {kind}s: 42\n"
+        object_file = directory / f"{stem}.o"
+        executable = directory / stem
+        expect(run("cc", "-c", "-o", object_file, bridge, *flags))
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            expect(run(CFABRIC, "--pkg", "gobject-2.0", "--pkg", package, "--vapidir", bindings,
+                       "-I", headers, "-o", executable, source, object_file, env={**os.environ, **options}))
+            expect(run(executable), output)
+        if valac:
+            reference = directory / f"{stem}_reference"
+            expect(run(valac, "--disable-warnings", "-X", "-w", "-D", "VALAC_WORKAROUND", "--pkg", package,
+                       "--vapidir", bindings, "-X", "-I" + str(headers), "-d", directory,
+                       "-o", reference, source, bridge))
+            expect(run(reference), output)
 
 
 def test_native_record_values(directory, hosted):
@@ -6573,20 +6575,54 @@ def test_native_array_lengths(directory, hosted):
 
 def test_inet_address_bytes(directory, hosted):
     source = fixture(directory, "inet_address_bytes.vala", """
+        class CustomAddress : InetAddress {
+            private uint8[] custom_bytes = {192, 0, 2, 42};
+
+            public CustomAddress () {
+                uint8[] original = {127, 0, 0, 1};
+                Object (family: SocketFamily.IPV4, bytes: (void*) original);
+            }
+            public override unowned uint8[] to_bytes () { return custom_bytes; }
+        }
+
+        #if NATIVE_SLOT
+        extern int slot_last_byte (InetAddress address);
+        #endif
+
         int main () {
             var ipv4 = new InetAddress.from_string ("192.0.2.1");
             var ipv6 = new InetAddress.from_string ("2001:db8::1");
             unowned uint8[] address = ipv4.to_bytes ();
             if (address.length != 4 || address[0] != 192 || address[3] != 1) return 1;
             address = ipv6.to_bytes ();
-            return address.length == 16 && address[0] == 0x20 && address[15] == 1 ? 42 : 2;
+            if (address.length != 16 || address[0] != 0x20 || address[15] != 1) return 2;
+            var custom = new CustomAddress ();
+            address = custom.to_bytes ();
+            if (address.length != 4) return 3;
+            #if NATIVE_SLOT
+            return slot_last_byte (custom);
+            #else
+            return 42;
+            #endif
         }
     """)
     args = (CFABRIC, "--pkg", "gio-2.0")
     expect(run(*args, source), code=42)
     if hosted:
+        bridge = fixture(directory, "inet_address_slot.c", """
+            #include <gio/gio.h>
+
+            int slot_last_byte(GInetAddress *address) {
+                GInetAddressClass *klass = G_INET_ADDRESS_GET_CLASS(address);
+                const guint8 *bytes = klass->to_bytes(address);
+                return bytes && g_inet_address_get_native_size(address) == 4 && bytes[0] == 192 ? bytes[3] : -1;
+            }
+        """)
+        object_file = directory / "inet_address_slot.o"
+        flags = shlex.split(run("pkg-config", "--cflags", "gio-2.0").stdout)
+        expect(run("cc", "-c", "-o", object_file, bridge, *flags))
         executable = directory / "inet_address_bytes"
-        expect(run(*args, "-o", executable, source))
+        expect(run(*args, "-D", "NATIVE_SLOT", "-o", executable, source, object_file))
         expect(run(executable), code=42)
 
 
@@ -8949,7 +8985,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_native_delegate_results(directory)
         test_valac_borrowed_delegate_library(directory)
-        test_native_virtual_delegates(directory)
+        test_native_virtual_results(directory)
         test_native_record_values(directory, hosted)
         test_native_struct_values(directory)
         test_native_variadic_methods(directory)

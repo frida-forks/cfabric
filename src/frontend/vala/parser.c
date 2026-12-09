@@ -764,8 +764,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             cf_str_eq(record->space, CF_STR_LIT("GLib")) &&
             cf_str_eq(record->name, CF_STR_LIT("InetAddress")) && cf_str_eq(name, CF_STR_LIT("to_bytes")))
             native_array_size = "g_inet_address_get_native_size";
-        if ((mods & MOD_ASYNC) || (native_virtual && !native_array_size))
-            cf_die(vala_line(p), "Vala: native array returns require a synchronous nonvirtual function");
+        if (mods & MOD_ASYNC)
+            cf_die(vala_line(p), "Vala: native array returns require a synchronous function");
         if (attr.no_length && !attr.null_terminated && !native_array_size)
             cf_die(vala_line(p), "Vala: native array returns require a length output or a terminator");
         if (attr.no_length && result.array > 1)
@@ -1066,9 +1066,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         if (fn->async) vala_define_async(p, fn, types, positions, abi_count, symbol, attr.finish_name);
         else {
             vala_native_parameter_order(fn, types, positions, abi_count);
-            if (native_virtual && delegate_result) {
-                fn->native_delegate_params = cf_reserve_param_types(abi_count);
-                memcpy(g_cf.param_types + fn->native_delegate_params, types, abi_count * sizeof(*types));
+            if (vala_native_virtual_result_bridge(p, fn)) {
+                fn->native_result_params = cf_reserve_param_types(abi_count);
+                memcpy(g_cf.param_types + fn->native_result_params, types, abi_count * sizeof(*types));
             }
             CfStr header = attr.c_header.len ? attr.c_header : p->native_header;
             bool record_bridge = value_result != UINT8_MAX;
@@ -4869,7 +4869,7 @@ static void compile_sources(const char *source, const char *path, const char *co
     unit.closure_count = unit.capture_count = 0;
     unit.bound_delegate_count = unit.signal_method_count = unit.box_cleanup_count = unit.closure_cleanup_count = 0;
     unit.native_callback_cleanup = unit.native_import_cleanup = V_NONE;
-    unit.native_delegate_bridge_count = 0;
+    unit.native_result_bridge_count = 0;
     unit.native_signal_count = 0;
     unit.async_callback = unit.async_delegate = unit.async_source_destroy = V_NONE;
     unit.thread_pool_worker = V_NONE;
