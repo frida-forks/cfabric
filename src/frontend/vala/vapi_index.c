@@ -8,10 +8,10 @@ enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_ERROR,
 typedef struct {
     uint32_t first, signature, end, parameters;
     int parent;
-    CfStr name;
+    CfStr name, generic_parent;
     enum BindingKind kind;
     bool usable, selected, required, iterator_bases, posix, compact;
-    bool native_layout, inherited_members;
+    bool native_layout, inherited_members, generic_root;
 } BindingDeclaration;
 
 typedef struct {
@@ -97,13 +97,29 @@ static bool native_list_result(const VToken *tokens, uint32_t start, uint32_t an
            vala_word(tokens[angle - 1], CF_STR_LIT("SList"));
 }
 
-static bool generic_object_binding(const VToken *tokens, uint32_t parameters) {
+static void index_generic_parent(BindingDeclaration *decl, const VToken *tokens, uint32_t parameters) {
     uint32_t pos = parameters + 1;
     while (tokens[pos].kind == V_ID || tokens[pos].kind == ',') pos++;
-    if (tokens[pos].kind != '>' || tokens[pos + 1].kind != ':') return false;
+    if (tokens[pos].kind != '>' || tokens[pos + 1].kind != ':') return;
     pos += 2;
-    if (vala_word(tokens[pos], CF_STR_LIT("GLib")) && tokens[pos + 1].kind == '.') pos += 2;
-    return vala_word(tokens[pos], CF_STR_LIT("Object")) && tokens[pos + 1].kind == '{';
+    uint32_t first = pos;
+    while (tokens[pos].kind == V_ID && tokens[pos + 1].kind == '.') pos += 2;
+    if (tokens[pos].kind != V_ID) return;
+    if (tokens[pos + 1].kind == '{' && vala_word(tokens[pos], CF_STR_LIT("Object")) &&
+        (pos == first || (pos == first + 2 && vala_word(tokens[first], CF_STR_LIT("GLib"))))) {
+        decl->generic_root = decl->usable = true;
+    } else if (tokens[pos + 1].kind == '<') {
+        int depth = 1;
+        uint32_t end = pos + 2;
+        while (depth > 0) {
+            int kind = tokens[end++].kind;
+            if (kind == '<') depth++;
+            else if (kind == '>') depth--;
+            else if (kind == V_SHR) depth -= 2;
+            else if (kind == '{' || kind == ';' || kind == V_EOF) return;
+        }
+        if (!depth && tokens[end].kind == '{') decl->generic_parent = tokens[pos].text;
+    }
 }
 
 static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int parent) {
@@ -146,9 +162,11 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             decl.kind = B_CONSTANT;
         if (decl.kind >= B_NAMESPACE && decl.kind <= B_ERROR) {
             decl.name = tokens[++pos].text;
-            if (tokens[pos + 1].kind == '<')
-                decl.usable = !index->posix && decl.kind == B_CLASS && !decl.compact &&
-                              generic_object_binding(tokens, pos + 1);
+            if (tokens[pos + 1].kind == '<') {
+                decl.usable = false;
+                if (!index->posix && decl.kind == B_CLASS && !decl.compact)
+                    index_generic_parent(&decl, tokens, pos + 1);
+            }
             if (decl.kind == B_CLASS && parent >= 0 &&
                 cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
                 cf_str_eq(decl.name, CF_STR_LIT("Error")))
@@ -415,6 +433,25 @@ static void demand_bases(Demand *demand, const VToken *tokens, const BindingDecl
         if (tokens[pos].kind == V_ID) demand_add(demand, tokens[pos].text, flags);
 }
 
+static void resolve_generic_bindings(BindingIndex *index) {
+    Demand supported = {0};
+    for (size_t i = 0; i < index->count; i++) {
+        const BindingDeclaration *decl = &index->items[i];
+        if (decl->generic_root) demand_add(&supported, decl->name, DEMAND_TYPE);
+    }
+    bool changed;
+    do {
+        changed = false;
+        for (size_t i = 0; i < index->count; i++) {
+            BindingDeclaration *decl = &index->items[i];
+            if (decl->usable || !demanded(&supported, decl->generic_parent, DEMAND_TYPE)) continue;
+            decl->usable = changed = true;
+            demand_add(&supported, decl->name, DEMAND_TYPE);
+        }
+    } while (changed);
+    free(supported.entries);
+}
+
 void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     unit->binding_skip = vala_grow(unit->binding_skip, &unit->binding_skip_capacity,
                                    sizeof(*unit->binding_skip), unit->token_count);
@@ -429,6 +466,7 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         index_scope(&index, source->first, end, -1);
     }
     if (!index.count) return;
+    resolve_generic_bindings(&index);
     Demand demand = {0};
     Demand references = {0}, posix_handles = {0}, structures = {0}, native_layouts = {0};
     for (size_t i = 0; i < index.count; i++) {

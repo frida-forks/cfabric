@@ -1857,6 +1857,8 @@ static void define_record_base(VParser *p, uint16_t id) {
                 cf_die(vala_line(p), "Vala: a type can only have one base class");
             record->parent = parent_id;
             record->parent_type = base;
+            if (p->binding_source && parent->gobject && base.generic && !record->gobject)
+                vala_binding_record(p, record, (VAttributes){0});
         }
     } while (vala_take(p, ','));
     record->members = p->pos;

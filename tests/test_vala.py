@@ -5518,11 +5518,20 @@ def test_public_generic_classes(directory, hosted):
                 public T read () { return value; }
                 public void write (T value) { this.value = value; }
             }
+            public class TextBox : ValueBox<string> {
+                public TextBox (string value) { base (value); }
+            }
+            public class ForwardBox<U> : ValueBox<U> {
+                public ForwardBox (U value) { base (value); }
+            }
         }
     """)
     expect(run(CFABRIC, "--library=cfbox", "-H", header, "--gir", gir,
                "-shared", "-o", library, source, cwd=directory))
-    assert "class ValueBox<T>" in (directory / "cfbox.vapi").read_text()
+    vapi = (directory / "cfbox.vapi").read_text()
+    assert "class ValueBox<T>" in vapi
+    assert "class TextBox : CfBox.ValueBox<string>" in vapi
+    assert "class ForwardBox<U> : CfBox.ValueBox<U>" in vapi
     assert "introspectable=\"0\"" in gir.read_text()
     gir_compiler = shutil.which("g-ir-compiler")
     if gir_compiler:
@@ -5561,7 +5570,14 @@ def test_public_generic_classes(directory, hosted):
                                "t-dup-func", copy_value, "t-destroy-func", release_value, NULL);
             cf_box_value_box_write(box, "native");
             g_object_unref(box);
-            return copies == 4 && releases == 3 ? 0 : 5;
+            if (copies != 4 || releases != 3) return 5;
+            CfBoxTextBox *derived = cf_box_text_box_new("inherited");
+            if (!g_type_is_a(G_TYPE_FROM_INSTANCE(derived), cf_box_value_box_get_type())) return 6;
+            saved = cf_box_value_box_read((CfBoxValueBox *)derived);
+            g_object_unref(derived);
+            int ok = !strcmp(saved, "inherited");
+            g_free(saved);
+            return ok ? 0 : 7;
         }
     """)
     executable = directory / "consumer"
@@ -5576,14 +5592,16 @@ def test_public_generic_classes(directory, hosted):
         }
         CfBox.ValueBox<TrackedItem> make () {
             var item = new TrackedItem ();
-            return new CfBox.ValueBox<TrackedItem> (item);
+            return new CfBox.ForwardBox<TrackedItem> (item);
         }
         void main () {
             var text = new CfBox.ValueBox<string> ("hello");
             assert (text.read () == "hello");
+            var derived = new CfBox.TextBox ("inherited");
+            assert (derived.read () == "inherited");
             {
                 var box = make ();
-                assert (text.get_type () == box.get_type ());
+                assert (box.get_type ().is_a (text.get_type ()));
                 assert (box.read () != null && !TrackedItem.destroyed);
             }
             assert (TrackedItem.destroyed);

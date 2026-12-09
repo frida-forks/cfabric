@@ -31,8 +31,9 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
             cf_die(vala_line(p), "Vala: native method prefix is too long");
         record->cprefix = cf_str(prefix, (size_t)n);
     }
+    bool generic = record->type_param_count || record->parent_type.generic;
     bool object = record->is_class && !record->compact &&
-        (record->type_param_count || attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
+        (generic || attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
     bool compact = record->is_class && record->compact && !record->error_type;
     record->gobject = object;
     if (!object && !compact &&
@@ -52,7 +53,7 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
     }
     if (!object && (!compact || record->cprefix.len)) return;
     char *symbol = record->native_type_function;
-    if (record->type_param_count && !record->cprefix.len && !record->native_prefix.len) {
+    if (generic && !record->cprefix.len && !record->native_prefix.len) {
         vala_api_symbol(p, NULL, record, CF_STR_LIT("get_type"), symbol);
         record->type_function = symbol;
         record->cprefix = cf_str(symbol, strlen(symbol) - strlen("get_type"));

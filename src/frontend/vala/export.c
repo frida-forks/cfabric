@@ -666,7 +666,8 @@ void vala_emit_public_api(VParser *p) {
         VRecord *record = &p->unit->records[i];
         if (!public_record(record)) continue;
         const VRecord *parent = &p->unit->records[record->parent];
-        if (!public_record(parent) && !root_object(parent))
+        VType base = vala_parent_type(p, vala_record_type(p, i));
+        if (!supported_type(p, base))
             cf_die(vala_line(p), "Vala: public metadata requires a supported public GObject parent");
         char symbol[CF_IDENT_SIZE];
         vala_api_symbol(p, NULL, record, CF_STR_LIT("get_type"), symbol);
@@ -689,7 +690,7 @@ void vala_emit_public_api(VParser *p) {
                 fputc('>', files.vapi);
             }
             fputs(" : ", files.vapi);
-            record_name(files.vapi, parent, true);
+            v_type(files.vapi, p, base);
             fputs(" {\n", files.vapi);
         }
         if (files.gir) {
