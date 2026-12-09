@@ -88,6 +88,10 @@ def test_cli():
          "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
     )
     output_cases = (
+        ("5 negate . -7 abs . 3 8 min . 3 8 max . -17 5 /mod . . "
+         "1 63 lshift . -1 63 rshift . 0 -1 u< if 42 . then -1 u.",
+         "-5\n7\n3\n8\n-3\n-2\n-9223372036854775808\n1\n42\n18446744073709551615\n"),
+        (": shift ( i64 i64 -- i64 ) lshift ; 21 1 shift .", "42\n"),
         ("1 2 nip . 7 9 tuck . . . depth . 42 ?dup + . 0 ?dup .",
          "2\n9\n7\n9\n0\n84\n0\n"),
         ("1 2 3 1 pick . 1 roll . . . 1 slice-new 7 1 roll drop . 1 slice-new 7 nip .",
@@ -213,6 +217,10 @@ def test_cli():
             run("--lang=tforth", "-e", f": main ( -- i64 ) {body} ;",
                 expected=-signal.SIGABRT, no_opt=no_opt)
         for body, error in (
+            ("-9223372036854775808 negate", "signed integer overflow"),
+            ("-9223372036854775808 abs", "signed integer overflow"),
+            ("1 0 /mod drop", "division by zero"),
+            ("-9223372036854775808 -1 /mod drop", "signed integer overflow"),
             ("9223372036854775807 1 + drop 0", "signed integer overflow"),
             ("-9223372036854775808 1 - drop 0", "signed integer overflow"),
             ("9223372036854775807 1+ drop 0", "signed integer overflow"),
@@ -230,6 +238,8 @@ def test_cli():
     run("--overflow-checks", "--lang=tforth", "-e", ": main ( -- i64 ) 1 1 - ;")
 
     rejected = (
+        ("1 64 lshift", "shift count out of range"),
+        ("1 -1 rshift", "shift count out of range"),
         ("1 slice-new tuck", "stack underflow"),
         ("0 1 slice-new tuck", "cannot copy an owned-slice"),
         ("1 slice-new 0 pick", "cannot copy an owned-slice"),

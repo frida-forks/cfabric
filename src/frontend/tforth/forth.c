@@ -114,6 +114,8 @@ typedef enum {
     FORTH_EQ, FORTH_NE, FORTH_LT, FORTH_LE, FORTH_GT, FORTH_GE,
     FORTH_AND, FORTH_OR, FORTH_XOR, FORTH_NOT, FORTH_TO_FLAG, FORTH_FROM_FLAG,
     FORTH_INC, FORTH_DEC, FORTH_ZERO_EQ, FORTH_ZERO_LT,
+    FORTH_NEGATE, FORTH_ABS, FORTH_MIN, FORTH_MAX, FORTH_DIVMOD, FORTH_LSHIFT, FORTH_RSHIFT,
+    FORTH_UNSIGNED_LT, FORTH_PRINT_UNSIGNED,
     FORTH_TRUE, FORTH_FALSE,
     FORTH_PRINT_INT, FORTH_TYPE, FORTH_CR, FORTH_EMIT, FORTH_SPACE, FORTH_NARROW, FORTH_WIDEN,
     FORTH_CHAR_GET, FORTH_CHAR_STORE, FORTH_CHAR_NEXT, FORTH_CHARS,
@@ -140,6 +142,9 @@ static const char *const primitive_names[] = {
     [FORTH_AND] = "and", [FORTH_OR] = "or", [FORTH_XOR] = "xor", [FORTH_NOT] = "not",
     [FORTH_TO_FLAG] = "bool>flag", [FORTH_FROM_FLAG] = "flag>bool",
     [FORTH_INC] = "1+", [FORTH_DEC] = "1-", [FORTH_ZERO_EQ] = "0=", [FORTH_ZERO_LT] = "0<",
+    [FORTH_NEGATE] = "negate", [FORTH_ABS] = "abs", [FORTH_MIN] = "min", [FORTH_MAX] = "max",
+    [FORTH_DIVMOD] = "/mod", [FORTH_LSHIFT] = "lshift", [FORTH_RSHIFT] = "rshift",
+    [FORTH_UNSIGNED_LT] = "u<", [FORTH_PRINT_UNSIGNED] = "u.",
     [FORTH_TRUE] = "true", [FORTH_FALSE] = "false",
     [FORTH_PRINT_INT] = ".", [FORTH_TYPE] = "type", [FORTH_CR] = "cr",
     [FORTH_EMIT] = "emit", [FORTH_SPACE] = "space",
@@ -328,7 +333,8 @@ static bool name_is_reserved(ForthToken token) {
         "signed", "sizeof", "static", "static_assert", "struct", "switch", "thread_local",
         "typedef", "typeof", "typeof_unqual", "union", "unsigned", "void", "volatile",
     };
-    if (find_primitive(token) != FORTH_USER_WORD) return true;
+    ForthPrimitive primitive = find_primitive(token);
+    if (primitive != FORTH_USER_WORD && primitive != FORTH_ABS) return true;
     for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++) {
         if (is_token(token, reserved[i])) return true;
     }
@@ -819,20 +825,74 @@ static void emit_integer_unary(ForthBody *body, ForthToken token, ForthPrimitive
     push(&body->stack, result, token);
 }
 
-static void emit_wrapping_operator(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
-    ForthValue right = pop_type(&body->stack, FORTH_I64, token);
-    ForthValue left = pop_type(&body->stack, FORTH_I64, token);
-    ForthValue bits = new_value(body, FORTH_I64, token);
+static void emit_signed_bits(ForthBody *body, ForthToken token, ForthValue bits) {
     ForthValue result = new_value(body, FORTH_I64, token);
-    char op = "+-*"[primitive - FORTH_WRAP_ADD];
-    emit("unsigned long long __tf_v%u = (unsigned long long)__tf_v%u %c (unsigned long long)__tf_v%u;\n",
-         bits.id, left.id, op, right.id);
     /* Convert the low 63 bits in range, then apply the sign bit with signed
      * operations whose intermediate results fit. */
     emit("long long __tf_v%u = (long long)(__tf_v%u & 9223372036854775807ULL);\n", result.id, bits.id);
     emit("if (__tf_v%u > 9223372036854775807ULL) __tf_v%u = __tf_v%u - 9223372036854775807LL - 1LL;\n",
          bits.id, result.id, result.id);
     push(&body->stack, result, token);
+}
+
+static void emit_wrapping_operator(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    ForthValue right = pop_type(&body->stack, FORTH_I64, token);
+    ForthValue left = pop_type(&body->stack, FORTH_I64, token);
+    ForthValue bits = new_value(body, FORTH_I64, token);
+    char op = "+-*"[primitive - FORTH_WRAP_ADD];
+    emit("unsigned long long __tf_v%u = (unsigned long long)__tf_v%u %c (unsigned long long)__tf_v%u;\n",
+         bits.id, left.id, op, right.id);
+    emit_signed_bits(body, token, bits);
+}
+
+static void emit_extra_arithmetic(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    ForthStack *stack = &body->stack;
+    ForthValue right = pop_type(stack, FORTH_I64, token);
+    if (primitive == FORTH_NEGATE || primitive == FORTH_ABS) {
+        require_checked_arithmetic(token);
+        ForthValue result = new_value(body, FORTH_I64, token);
+        if (primitive == FORTH_NEGATE) {
+            emit("long long __tf_v%u = 0LL - __tf_v%u;\n", result.id, right.id);
+        } else {
+            emit("long long __tf_v%u = __tf_v%u < 0LL ? 0LL - __tf_v%u : __tf_v%u;\n",
+                 result.id, right.id, right.id, right.id);
+        }
+        push(stack, result, token);
+        return;
+    }
+
+    ForthValue left = pop_type(stack, FORTH_I64, token);
+    if (primitive == FORTH_LSHIFT || primitive == FORTH_RSHIFT) {
+        ForthValue bits = new_value(body, FORTH_I64, token);
+        if (right.literal) {
+            if (right.integer < 0 || right.integer >= 64)
+                cf_die(token.line, "tforth: shift count out of range");
+        } else {
+            require_hosted(token);
+            emit("if ((unsigned long long)__tf_v%u >= 64ULL) abort();\n", right.id);
+        }
+        emit("unsigned long long __tf_v%u = (unsigned long long)__tf_v%u %s __tf_v%u;\n",
+             bits.id, left.id, primitive == FORTH_LSHIFT ? "<<" : ">>", right.id);
+        emit_signed_bits(body, token, bits);
+    } else if (primitive == FORTH_DIVMOD) {
+        require_checked_arithmetic(token);
+        ForthValue remainder = new_value(body, FORTH_I64, token);
+        ForthValue quotient = new_value(body, FORTH_I64, token);
+        emit("long long __tf_v%u = __tf_v%u %% __tf_v%u;\n", remainder.id, left.id, right.id);
+        emit("long long __tf_v%u = __tf_v%u / __tf_v%u;\n", quotient.id, left.id, right.id);
+        push(stack, remainder, token);
+        push(stack, quotient, token);
+    } else if (primitive == FORTH_UNSIGNED_LT) {
+        ForthValue result = new_value(body, FORTH_BOOL, token);
+        emit("_Bool __tf_v%u = (unsigned long long)__tf_v%u < (unsigned long long)__tf_v%u;\n",
+             result.id, left.id, right.id);
+        push(stack, result, token);
+    } else {
+        ForthValue result = new_value(body, FORTH_I64, token);
+        emit("long long __tf_v%u = __tf_v%u %c __tf_v%u ? __tf_v%u : __tf_v%u;\n",
+             result.id, left.id, primitive == FORTH_MIN ? '<' : '>', right.id, left.id, right.id);
+        push(stack, result, token);
+    }
 }
 
 static ForthValue pop_slice(ForthBody *body, ForthToken token) {
@@ -1368,6 +1428,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
         return;
     }
     ForthPrimitive primitive = find_primitive(token);
+    if (primitive == FORTH_ABS && find_word(token)) primitive = FORTH_USER_WORD;
     switch (primitive) {
     case FORTH_DUP:
     case FORTH_OVER:
@@ -1424,10 +1485,13 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_FALSE:
         emit_literal(body, token, FORTH_BOOL, primitive == FORTH_TRUE);
         break;
-    case FORTH_PRINT_INT: {
+    case FORTH_PRINT_INT:
+    case FORTH_PRINT_UNSIGNED: {
         require_hosted(token);
         ForthValue value = pop_type(stack, FORTH_I64, token);
-        emit("printf(\"%%lld\\n\", __tf_v%u);\n", value.id);
+        if (primitive == FORTH_PRINT_UNSIGNED)
+            emit("printf(\"%%llu\\n\", (unsigned long long)__tf_v%u);\n", value.id);
+        else emit("printf(\"%%lld\\n\", __tf_v%u);\n", value.id);
         break;
     }
     case FORTH_TYPE:
@@ -1530,6 +1594,16 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_WRAP_SUB:
     case FORTH_WRAP_MUL:
         emit_wrapping_operator(body, token, primitive);
+        break;
+    case FORTH_NEGATE:
+    case FORTH_ABS:
+    case FORTH_MIN:
+    case FORTH_MAX:
+    case FORTH_DIVMOD:
+    case FORTH_LSHIFT:
+    case FORTH_RSHIFT:
+    case FORTH_UNSIGNED_LT:
+        emit_extra_arithmetic(body, token, primitive);
         break;
     case FORTH_NEW:
     case FORTH_BYTES_NEW:

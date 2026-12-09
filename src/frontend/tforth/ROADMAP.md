@@ -31,6 +31,7 @@ conformance or adding whole optional word sets.
 - [x] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
 - [x] Add `#`, `$`, `%`, and printable ASCII character literals.
 - [x] Add bitwise cell operators and explicit conversions between `bool` and cell flags.
+- [x] Add `NEGATE`, `ABS`, `MIN`, `MAX`, `/MOD`, `LSHIFT`, `RSHIFT`, `U<`, and `U.`.
 - [x] Add `EXIT` with result and ownership checks, and `RECURSE`.
 - [x] Add `BEGIN ... UNTIL`, `BEGIN ... AGAIN`, `DO ... LOOP`, `?DO`, `I`,
   `LEAVE`, and `CASE ... OF ... ENDOF ... ENDCASE`. Check data stack

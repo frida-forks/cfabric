@@ -127,6 +127,11 @@ and multiplication trap on signed `i64` overflow.
 Division rounds toward zero. Division and remainder trap on a zero divisor
 or on `INT64_MIN` with a divisor of `-1`. Use `wrap+`, `wrap-`, or `wrap*` for
 explicit arithmetic modulo 2⁶⁴.
+`NEGATE` and `ABS` also trap on signed overflow. `MIN` and `MAX` compare
+signed integers. `/MOD` leaves the remainder under the quotient.
+`LSHIFT` and `RSHIFT` shift bits with zero fill and require a count from
+0 through 63. Runtime shift counts require a hosted target. `U<` and `U.`
+compare and print the unsigned interpretation of an `i64` cell.
 `0=` and `0<` test an `i64` for zero or a negative value and return `bool`.
 `AND`, `OR`, and `XOR` act as logical operations on two `bool` values and
 as bitwise operations on two `i64` values. `NOT` negates a boolean and
