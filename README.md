@@ -193,17 +193,17 @@ No RISC-V hardware is available here, so every engine is booted as a freestandin
 
 CFabric lands within **1.18× of Clang `-O2`** and **1.38× of GCC `-O2`** on instructions retired, **wins Prime Sieve outright**, compiles **20×–57× faster** (4.3 ms vs 89 ms / 251 ms), and all five engines produce **bit-identical checksums on 9/9 benchmarks**. Because RV64IMAFD has no `csel`, if-conversion is disabled for this target and `?:` lowers to a real branch (Collatz −30%, Merge Sort −22% versus eager MUX synthesis). The optional `--zbb` profile replaces the 24-instruction SWAR `popcount`/`ctz` with single `cpop`/`ctz` instructions (**−70%** on bit-manipulation code, beating the ARM64 build of the same source). Full methodology, image-size table and caveats: [`docs/performance.md`](docs/performance.md#4-risc-v-64-bit-rv64imafd--bare-metal-qemu-matrix); reproduce with `make bench-rv64`.
 
-### Example Programs (end-to-end, ARM64)
+### Example Programs (compile + execution, ARM64)
 
-The five flagship programs in `examples/c/` (real `main()`, `printf`, `malloc`) rather than isolated kernels. Execution time is the minimum of 25 process runs with the ~2.4 ms macOS process-startup constant subtracted. Reproduce with `make bench-examples`; full ARM64/x86-64/RV64 tables are in [`docs/performance.md` §5](docs/performance.md#5-example-programs--end-to-end-compile--execution).
+The five flagship programs in `examples/c/` (real `main()`, `printf`, `malloc`) rather than isolated kernels. **Compile is wall-to-wall** (`-c`, one whole process per engine, including exec/dyld/system headers/codegen; no linking). Execution time is the minimum of 25 process runs with the ~2.4 ms macOS process-startup constant subtracted. Reproduce with `make bench-examples`; full ARM64/x86-64/RV64 tables are in [`docs/performance.md` §5](docs/performance.md#5-example-programs--end-to-end-compile--execution).
 
-| Example | **CFabric compile** | **CFabric run** | Clang `-O3` compile | Clang `-O3` run | CFabric run vs `-O3` |
+| Example | **CFabric compile** (`-c`, wall) | **CFabric run** | Clang `-O3` compile (`-c`, wall) | Clang `-O3` run | CFabric run vs `-O3` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **raytracer** (320×200, `f64`) | **0.77 ms** | **2.40 ms** | 94 ms | 2.88 ms | **0.83×** |
-| **sort_merge** (N=100k) | **0.47 ms** | 4.90 ms | 97 ms | **4.51 ms** | 1.08× |
-| **sort_quick** (N=100k ×3) | **0.40 ms** | **8.30 ms** | 90 ms | 9.48 ms | **0.88×** |
-| **sudoku** (3 puzzles) | **1.27 ms** | **2.18 ms** | 153 ms | 3.51 ms | **0.62×** |
-| **sudoku_dlx** (4 hard) | **1.90 ms** | 5.68 ms | 245 ms | **4.29 ms** | 1.32× |
+| **raytracer** (320×200, `f64`) | **6.00 ms** | **2.19 ms** | 45.9 ms | 2.62 ms | **0.84×** |
+| **sort_merge** (N=100k) | **5.05 ms** | 4.49 ms | 64.9 ms | **4.30 ms** | 1.04× |
+| **sort_quick** (N=100k ×3) | **4.64 ms** | **7.84 ms** | 46.1 ms | 8.26 ms | **0.95×** |
+| **sudoku** (3 puzzles) | **6.09 ms** | **1.97 ms** | 68.8 ms | 2.69 ms | **0.73×** |
+| **sudoku_dlx** (4 hard) | **8.32 ms** | 4.19 ms | 204.4 ms | **3.71 ms** | 1.13× |
 
 All five also produce byte-identical output when compiled for RV64 and booted under QEMU, and land at 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired (3.6–5.4 ms compile time).
 

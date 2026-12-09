@@ -78,7 +78,7 @@ def median(vals):
 # --------------------------------------------------------------------------
 # Native (ARM64 / x86-64) measurements
 # --------------------------------------------------------------------------
-CF_STATS_RE = re.compile(r"compile=([0-9.]+) us \| exec=([0-9.]+) ms")
+CF_STATS_RE = re.compile(r"compile=([0-9.]+) us(?: \([^)]*\))? \| exec=([0-9.]+) ms")
 
 
 def cf_native(cf_cmd, src, runs=7):
@@ -92,6 +92,24 @@ def cf_native(cf_cmd, src, runs=7):
         comp.append(float(m.group(1)) / 1000.0)
         exe.append(float(m.group(2)))
     return median(comp), min(exe)
+
+
+def cf_native_wall(cf_cmd, src, runs=7):
+    """CFabric compile wall-to-wall: one whole process producing a -c object.
+
+    Comparable to clang -c (exec + dyld + headers + codegen + object write);
+    the in-process --stats counter is NOT used for the compile column.
+    """
+    comp = []
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "prog.o")
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            r = run(cf_cmd + ["-c", "-o", obj, src])
+            comp.append((time.perf_counter() - t0) * 1000.0)
+            if r.returncode != 0:
+                raise RuntimeError(f"cfabric -c failed for {src}: {r.stderr[:400]}")
+    return median(comp)
 
 
 def measure_startup(extra, runs=25):
@@ -120,11 +138,15 @@ def measure_startup(extra, runs=25):
 def clang_native(src, extra, startup_ms=0.0, runs=25):
     with tempfile.TemporaryDirectory() as td:
         binp = os.path.join(td, "prog")
+        obj = os.path.join(td, "prog.o")
         ctimes = []
         for _ in range(3):
             t0 = time.perf_counter()
-            r = run([NATIVE_CLANG] + extra + ["-o", binp, src, "-lm"])
+            r = run([NATIVE_CLANG] + extra + ["-c", "-o", obj, src])
             ctimes.append((time.perf_counter() - t0) * 1000.0)
+        if r.returncode != 0:
+            raise RuntimeError(f"clang -c failed for {src}: {r.stderr[:400]}")
+        r = run([NATIVE_CLANG] + extra + ["-o", binp, src, "-lm"])
         if r.returncode != 0:
             raise RuntimeError(f"clang build failed for {src}: {r.stderr[:400]}")
         etimes = []
@@ -408,7 +430,8 @@ def main():
         print(f"  {name}")
 
         # ---- ARM64 native
-        cf_c, cf_e = cf_native([CF], src)
+        cf_c = cf_native_wall([CF], src)
+        _, cf_e = cf_native([CF], src)
         c0_c, c0_e, _ = clang_native(src, ["-O0"], startup_arm_o0)
         c3_c, c3_e, ref_out = clang_native(src, ["-O3"], startup_arm_o3)
         arm.append((name, cf_c, cf_e, c0_c, c0_e, c3_c, c3_e))
@@ -416,7 +439,8 @@ def main():
         # ---- x86-64 native (Rosetta)
         x_cf_c = x_cf_e = x_cl_c = x_cl_e = float("nan")
         if os.path.exists(CF_X64):
-            x_cf_c, x_cf_e = cf_native(["arch", "-x86_64", CF_X64], src)
+            x_cf_c = cf_native_wall(["arch", "-x86_64", CF_X64], src)
+            _, x_cf_e = cf_native(["arch", "-x86_64", CF_X64], src)
             x_cl_c, x_cl_e, _ = clang_native(src, ["-arch", "x86_64", "-O3"], startup_x64_o3)
         x64.append((name, x_cf_c, x_cf_e, x_cl_c, x_cl_e))
 
@@ -438,9 +462,9 @@ def main():
             print("    [SKIP] RV64 engines (need riscv64-elf-gcc, riscv64 clang, qemu)")
 
     # ------------------------------------------------------------------ tables
-    print("\n## ARM64 native (Apple M1): real compile & execution time\n")
-    print("| Example | CFabric compile | CFabric exec | Clang -O0 compile | Clang -O0 exec* "
-          "| Clang -O3 compile | Clang -O3 exec* | CFabric exec vs -O3 |")
+    print("\n## ARM64 native (Apple M1): wall-to-wall compile + execution time\n")
+    print("| Example | CFabric compile (`-c`, wall) | CFabric exec | Clang -O0 compile (`-c`, wall) | Clang -O0 exec* "
+          "| Clang -O3 compile (`-c`, wall) | Clang -O3 exec* | CFabric exec vs -O3 |")
     print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for n, cc, ce, zc, ze, tc, te in arm:
         print(f"| {n} | **{cc:.2f} ms** | **{ce:.3f} ms** | {zc:.0f} ms | {ze:.3f} ms "
