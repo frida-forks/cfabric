@@ -1382,9 +1382,7 @@ _pun_src = _load_punity_kernel()
 if _pun_src:
     BENCHMARKS["Punity 2D+DSP (31M px)"] = (1, 1, _pun_src)
 
-# The x86-64 backend has no variadic function definitions yet, which the
-# Punity kernel uses.  Skipped explicitly so the rest of the matrix still runs.
-X64_SKIP = ("Punity 2D+DSP (31M px)",)
+X64_SKIP = ()
 
 BENCHMARKS["Core War (80k cycles)"] = (5, 25, """
 #define CORE_SIZE 8000
