@@ -1,0 +1,45 @@
+# Linux x86-64 status
+
+The x86-64 backend (SysV AMD64) is the host backend on Linux x86-64: the
+in-process JIT executes its output natively. This page records what works,
+what does not, and where the remaining gaps live. Hosted AOT output is now
+available natively on this host (see below).
+
+## Working
+
+- **JIT execution** of every program in the differential suite
+  (`tests/run_tests.py`, 39/39 + 2 pre-existing skips).
+- **Hosted ELF output**: `-c` objects, `--exe` executables, multi-TU
+  `--jobs` linking, `-shared`/`-fPIC` shared libraries and `-pie`.
+  Objects are textrel-free: RIP-relative `R_X86_64_PC32` for local data and
+  strings, `R_X86_64_GOTPCREL` for globals/core addresses/externs, and
+  `R_X86_64_PLT32` for preemptible calls. `-no-pie` remains the default for
+  `--exe`; pass `-pie` explicitly to get a PIE (`-fPIC` makes calls
+  interposable).
+- **Windows x64 cross-target** (PE32+/COFF), unchanged.
+- **Compile speed**: 0.55 ms pipeline geomean over 46 programs, 2.3x faster
+  than TinyCC and 31x faster than GCC `-O2` on this host (see
+  `docs/performance.md`).
+
+## Gaps
+
+Each of these is a substantial cross-cutting feature, not a local fix.
+
+| Gap | Where | Why it is large |
+| :--- | :--- | :--- |
+| Variadic function *definitions* (`va_start`/`va_arg`) | `src/frontend/c/c_synth.c`, `src/arch/bitstream_x64.c` (`OP_VA_BASE`) | The frontend has no SysV `va_list` lowering at all (it is ARM64-only), and the prologue must spill the argument registers to a register-save area. |
+| Atomics (`__atomic_*`, C11) | `src/frontend/c/c_synth.c`, `src/arch/bitstream_x64.c` | Needs operand staging to fixed registers without clobbering live inputs, plus `lock xadd/cmpxchg/xchg`, per-width prefixes and a cmpxchg retry loop. |
+| `alloca` | `src/arch/bitstream_x64.c`, frame layout | Dynamic `rsp` invalidates the fixed frame teardown and any `rsp`-relative call staging. |
+| Thread-local storage | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | Needs `fs:` addressing and ELF TLS relocations (`R_X86_64_TLSGD`/`TPOFF`). |
+| 128-bit `long double` | `src/ir/cfabric_ir.h`, `src/frontend/c/c_decl.c` | x86-64 currently maps it to F64; the quad ABI is ARM64-only. |
+| Object-IR batching / parallel object pipeline | `src/ir/codegen.c`, `src/arch/bitstream_arm64_parallel.inc` | The batch pipeline is hard-wired to ARM64, which is why the large generated object test (`tests/test_tooling.py`) stays ARM64-only. |
+
+## Runtime performance
+
+Native x86-64 results (AMD Ryzen 9 7950X3D) are in `docs/performance.md`: 2.23x
+faster than TinyCC and 88.8% of Clang `-O3` on the benchmark set. The largest
+remaining runtime gaps are 3-Body Orbit (2.86x slower than `-O3`), Bytecode VM
+(1.89x), World3 (1.54x) and Merge Sort (1.45x). The 3-Body kernel emits 5x
+Clang's code with 18 spills / 159 hot spills at FP pressure 7/8; integer-constant
+rematerialisation is enabled but the remaining loss is FP spill traffic and
+duplicated inlined math.
