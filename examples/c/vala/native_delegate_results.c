@@ -2,6 +2,7 @@
 #include <stdlib.h>
 
 static int released;
+static int *borrowed;
 
 static int apply(int number, void *target, double scale) {
     return (int)(number * scale) + *(int *)target;
@@ -42,4 +43,22 @@ NativeTransform return_transform(NativeTransform transform, void *target, Native
 
 int released_transforms(void) {
     return released;
+}
+
+void install_borrowed_transform(int offset) {
+    if (borrowed) abort();
+    borrowed = malloc(sizeof(*borrowed));
+    if (!borrowed) abort();
+    *borrowed = offset;
+}
+
+NativeTransform borrow_transform(void **target, int first, int second) {
+    *target = borrowed;
+    return borrowed && first == 1 && second == 2 ? apply : NULL;
+}
+
+void release_borrowed_transform(void) {
+    if (!borrowed) return;
+    release(borrowed);
+    borrowed = NULL;
 }

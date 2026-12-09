@@ -4193,8 +4193,9 @@ def test_native_callbacks(directory, hosted):
     expect(run(executable), "40\n41\n42\n")
 
 
-def test_native_delegate_results(directory, hosted):
-    if not hosted:
+def test_native_delegate_results(directory):
+    if sys.platform not in ("darwin", "linux") or platform.machine().lower() not in (
+            "arm64", "aarch64", "x86_64", "amd64"):
         return
     examples = ROOT / "examples"
     headers = examples / "c/vala"
@@ -8866,7 +8867,7 @@ def main():
         test_native_async_progress(directory, hosted)
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)
-        test_native_delegate_results(directory, hosted)
+        test_native_delegate_results(directory)
         test_native_record_values(directory, hosted)
         test_native_struct_values(directory)
         test_native_variadic_methods(directory)

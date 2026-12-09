@@ -10,5 +10,8 @@ NativeTransform make_positioned_transform(void **target, int first,
 NativeTransform return_transform(NativeTransform transform, void *target, NativeTransformDestroy destroy,
                                  void **result_target, NativeTransformDestroy *result_destroy);
 int released_transforms(void);
+void install_borrowed_transform(int offset);
+NativeTransform borrow_transform(void **target, int first, int second);
+void release_borrowed_transform(void);
 
 #endif

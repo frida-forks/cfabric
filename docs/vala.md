@@ -468,6 +468,9 @@ An owned delegate returned from a synchronous native function uses the
 function's return value for the callback and two output pointers for the
 user data and destroy notification. Use `delegate_target_pos` and
 `destroy_notify_pos` on the function if the C signature reorders the outputs.
+An `unowned` delegate result uses the callback return and a single
+user-data output. The native owner decides how long the callback and its
+data remain valid, including when Vala stores or forwards the delegate.
 Generated library headers, VAPIs, and GIR describe supported public delegates.
 A native caller passes the callback and its data to a borrowed parameter,
 and also passes a destroy notification to an `owned` parameter. An owned

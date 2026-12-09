@@ -13,7 +13,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `glib.vala` | `using GLib`, the monotonic clock, process environment, and `g_print` | `hello from GLib` |
 | `glib_callbacks.vala` | Bound methods and capturing lambdas passed to GLib idle sources | `42` |
 | `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
-| `native_delegate_results.vala` and `native_delegate_results.c` | C callback factories, returned user data and destroy notifications, and a Vala callback returned through C | `native delegate results: 42` |
+| `native_delegate_results.vala` and `native_delegate_results.c` | Owned and borrowed C callback results, target lifetime, and a Vala callback returned through C | `native delegate results: 42` |
 | `native_record_values.vala` and `native_record_values.c` | A record input across a C ABI, caller-allocated record results, and managed string fields | `native record values: 42 after` |
 | `native_struct_values.vala` and `native_values.c` | C structs passed and returned by value, including packed records and floating-point aggregates | `native struct values: 42` |
 | `native_variadic.vala` and `native_variadic.c` | Variadic calls in both directions, a copied `va_list`, a native `va_list` parameter, and mixed-width fixed stack arguments | `native variadic: 42` |

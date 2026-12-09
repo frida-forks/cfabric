@@ -745,8 +745,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                      (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
     bool delegate_result = vala_delegate_has_target(p, result);
-    if (external && delegate_result && (result.unowned || native_virtual || (mods & MOD_ASYNC)))
-        cf_die(vala_line(p), "Vala: a native delegate result with a target requires an owned nonvirtual synchronous result");
+    if (external && delegate_result && (native_virtual || (mods & MOD_ASYNC)))
+        cf_die(vala_line(p), "Vala: a native delegate result with a target requires a nonvirtual synchronous result");
     if (attr.instance_pos_set && attr.instance_pos != 0 && attr.instance_pos != -1)
         cf_die(vala_line(p), "Vala: method instance_pos must be 0 or -1");
     if (ctor && record->is_class) result = VT(TY_STRUCT_BASE + p->record);
@@ -1027,12 +1027,14 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         }
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
     } else if (external && delegate_result) {
-        if (abi_count + 2 > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
+        if (abi_count + 1 + !result.unowned > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         CType output = {.base = TY_VOID, .ptr_depth = 2};
         positions[abi_count] = attr.delegate_target_pos_set ? attr.delegate_target_pos : -3;
         types[abi_count++] = output;
-        positions[abi_count] = attr.destroy_notify_pos_set ? attr.destroy_notify_pos : -2.9;
-        types[abi_count++] = output;
+        if (!result.unowned) {
+            positions[abi_count] = attr.destroy_notify_pos_set ? attr.destroy_notify_pos : -2.9;
+            types[abi_count++] = output;
+        }
     }
     if (fn->error_count) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
@@ -3424,9 +3426,10 @@ static void emit_return(VParser *p, VExpr value) {
     } else {
         value = vala_convert(p, value, type, false);
         bool delegate = vala_delegate_has_target(p, type);
+        if (delegate && type.unowned && value.owned_reference && !value.borrowed_delegate_ref)
+            cf_die(vala_line(p), "Vala: cannot return an owned value as unowned");
         if (vala_owns_class(p, type) || vala_owns_string(type) || vala_owns_value_box(type) ||
-            vala_owns_parameter(type) ||
-            ((delegate || type.array) && !type.unowned))
+            vala_owns_parameter(type) || delegate || (type.array && !type.unowned))
             value = vala_own(p, value);
         else if (type.unowned && (value.owned_reference || (value.managed_string && !value.persistent_field)))
             cf_die(vala_line(p), "Vala: cannot return an owned value as unowned");
@@ -3855,7 +3858,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         value.managed_array = param->owned_array;
         local(p, param->name, value, value.managed_string || value.managed_array || vala_owns_class(p, value.type) ||
               vala_owns_value_box(value.type) || vala_owns_parameter(value.type) ||
-              (vala_delegate_has_target(p, value.type) && !value.type.unowned));
+              vala_delegate_has_target(p, value.type));
     }
     uint16_t result_slots[V_MAX_ARRAY_RANK];
     for (unsigned i = 0; i < fn->result.array; i++) result_slots[i] = parameter(p, VP(TY_I32)).wire;
@@ -3957,7 +3960,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         } else if (!param->owned_value && (vala_owns_value_box(value.type) || value.managed_string)) {
             vala_assign(p, value, value, true);
         } else if (!param->owned_value &&
-                   (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned))) {
+                   (vala_owns_class(p, value.type) || vala_delegate_has_target(p, value.type))) {
             (void)vala_own(p, value);
         } else if ((vala_is_numeric(value.type) || vala_is_enum(value.type)) && !vala_flags(value.type) &&
                    vala_size(p, value.type) < 8) {

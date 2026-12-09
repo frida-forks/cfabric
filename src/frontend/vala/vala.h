@@ -444,6 +444,7 @@ typedef struct {
     enum VPlace place;
     enum VParamMode argument_mode;
     bool owned_reference; /* temporary whose ownership can be transferred */
+    bool borrowed_delegate_ref; /* owns only an adapter for a borrowed native delegate */
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
@@ -634,11 +635,14 @@ VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count)
 uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count, VExpr error);
 bool vala_delegate_has_target(VParser *p, VType type);
 bool vala_owns_storage(VParser *p, VType type);
-enum { V_CONTEXT_PAYLOAD = 16 };
+/* The tag identifies a heap adapter without dereferencing an unowned target
+ * whose original Vala closure may already have been freed. */
+enum { V_CONTEXT_PAYLOAD = 16, V_CONTEXT_BORROWED = 1 };
 VExpr vala_box_place(VType type, uint16_t address);
 VExpr vala_box(VParser *p, VType type);
 void vala_box_retain(VParser *p, uint16_t pointer);
 void vala_box_release(VParser *p, uint16_t pointer);
+uint16_t vala_untag_context(VParser *p, uint16_t context);
 uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy);
 uint16_t vala_context_destroy(VParser *p);
 void vala_emit_delegates(VParser *p);

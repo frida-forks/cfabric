@@ -2509,7 +2509,7 @@ static VExpr null_member(VParser *p, VExpr receiver) {
     bool delegate = vala_delegate_has_target(p, type);
     bool class = vala_is_class(p, type);
     bool retainable = class && vala_can_retain_class(p, type);
-    if (value.owned_reference || type.boxed_value) type.unowned = false;
+    if ((value.owned_reference && !value.borrowed_delegate_ref) || type.boxed_value) type.unowned = false;
     else if (p->expected.unowned && !receiver.owned_reference) type.unowned = true;
     else if (retainable || (receiver.owned_reference && (string || type.array || delegate))) type.unowned = false;
     else if (class && type.unowned && receiver.owned_reference)
@@ -2528,7 +2528,7 @@ static VExpr null_member(VParser *p, VExpr receiver) {
     vala_discard(p, receiver);
     result = vala_rvalue(p, result);
     result.owned_reference = result.managed_string || result.managed_array || vala_owns_class(p, type) ||
-                             vala_owns_value_box(type) || (delegate && !type.unowned);
+                             vala_owns_value_box(type) || delegate;
     result.persistent_field = value.persistent_field && !result.owned_reference;
     return result;
 }
@@ -3030,7 +3030,7 @@ static VExpr conditional(VParser *p, VExpr condition) {
     value.type = type;
     value.temporary_record = aggregate;
     value.owned_reference = aggregate || owns_string || slot.managed_array || vala_owns_class(p, type) ||
-                            vala_owns_value_box(type) || (delegate && !type.unowned);
+                            vala_owns_value_box(type) || delegate;
     merge_string_lifetime(&value, yes, no);
     return value;
 }
@@ -3056,8 +3056,7 @@ static VExpr coalesce(VParser *p, VExpr left) {
     vala_assign(p, result, left, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     result = vala_rvalue(p, result);
-    result.owned_reference = string || vala_owns_class(p, type) || vala_owns_value_box(type) ||
-                             (delegate && !type.unowned);
+    result.owned_reference = string || vala_owns_class(p, type) || vala_owns_value_box(type) || delegate;
     merge_string_lifetime(&result, left, right);
     return result;
 }

@@ -57,10 +57,11 @@ bool vala_delegate_has_target(VParser *p, VType type) {
 }
 
 bool vala_owns_storage(VParser *p, VType type) {
+    /* Unowned delegates can own the adapter that carries their borrowed native target. */
+    if (vala_delegate_has_target(p, type)) return true;
     if (type.unowned) return false;
     return vala_owns_string(type) || vala_owns_class(p, type) || vala_owns_value_box(type) ||
            vala_owns_parameter(type) ||
-           vala_delegate_has_target(p, type) ||
            (vala_is_struct(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].managed_fields);
 }
 
@@ -244,6 +245,8 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
     if (value.place != V_VALUE) {
         vala_note_assignment(p, value, V_ASSIGN_READ);
         value.assignment_local = 0;
+        if (value.type.unowned && vala_delegate_has_target(p, value.type))
+            value.borrowed_delegate_ref = true;
     }
     if (value.property) check_accessor(p, value.getter, false);
     if (value.place == V_PROPERTY) {
@@ -637,10 +640,10 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         return;
     }
     bool delegate = vala_delegate_has_target(p, target.type);
+    if (delegate && target.type.unowned && source.owned_reference && !source.borrowed_delegate_ref)
+        cf_die(vala_line(p), "Vala: owned value requires an owning destination");
     if (target.managed_string || target.managed_array || vala_owns_class(p, target.type) ||
-        vala_owns_parameter(target.type) ||
-        vala_owns_value_box(target.type) ||
-        (delegate && !target.type.unowned)) {
+        vala_owns_parameter(target.type) || vala_owns_value_box(target.type) || delegate) {
         source = vala_own(p, source);
         if (!initialize) {
             VExpr storage = target;
@@ -1319,7 +1322,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         VExpr slots[3];
         native_result = vala_native_delegate_reference(p, result.type, V_NONE, V_OUT, slots);
         lowered[used++] = slots[1];
-        lowered[used++] = slots[2];
+        if (!result.type.unowned) lowered[used++] = slots[2];
     }
     if (used + count - function->count + throws + (function->local_function && receiver.length != V_NONE) +
         (function->variadic_sentinel != V_SENTINEL_NONE) > MAX_CALL_ARGS)
@@ -1495,10 +1498,11 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (abi_result.base == V_TYPE_PARAMETER && !vala_is_pointer(projected))
         result = vala_convert(p, vala_value(VT(TY_I64), result.wire), projected, true);
     result.type = projected;
-    result.owned_reference = (indirect && vala_owns_storage(p, result.type)) ||
+    result.borrowed_delegate_ref = delegate_result && result.type.unowned;
+    result.owned_reference = delegate_result || (indirect && vala_owns_storage(p, result.type)) ||
                              vala_owns_class(p, result.type) || vala_owns_value_box(result.type) ||
                              vala_owns_parameter(result.type) ||
-                             ((delegate_result || result.type.array) && !result.type.unowned) ||
+                             (result.type.array && !result.type.unowned) ||
                              ((!dispatch->external || dispatch->error_count || function->native_owned_string ||
                                function->result.base == V_TYPE_PARAMETER) &&
                               vala_owns_string(result.type));
@@ -1754,9 +1758,26 @@ VExpr vala_move(VParser *p, VExpr source) {
     return value;
 }
 
+static void update_delegate_context(VParser *p, uint16_t context, bool retain, bool borrowed) {
+    if (context == V_NONE) return;
+    uint32_t done = cf_new_label(vala_line(p));
+    uint16_t tag = vala_op(p, OP_AND, context, vala_int(p, V_CONTEXT_BORROWED));
+    vala_branch(p, borrowed ? OP_BRZ : OP_BRNZ, tag, done);
+    if (retain) vala_box_retain(p, context);
+    else vala_box_release(p, context);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
 VExpr vala_own(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (value.owned_reference) return value;
+    if (value.owned_reference) {
+        if (value.borrowed_delegate_ref && !value.type.unowned && vala_delegate_has_target(p, value.type)) {
+            /* A tagged adapter already carries the transferred ref. Acquire an ordinary closure if needed. */
+            update_delegate_context(p, value.length, true, false);
+            value.borrowed_delegate_ref = false;
+        }
+        return value;
+    }
     if (value.type.base == V_TYPE_PARAMETER) return vala_generic_reference(p, value, true);
     if (vala_owns_value_box(value.type)) {
         VExpr copy = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
@@ -1804,7 +1825,9 @@ VExpr vala_own(VParser *p, VExpr value) {
         vala_branch(p, OP_LABEL, V_NONE, done);
         value = vala_rvalue(p, copy);
     } else if (vala_delegate_has_target(p, value.type)) {
-        vala_box_retain(p, value.length);
+        if (value.type.unowned) update_delegate_context(p, value.length, true, true);
+        else vala_box_retain(p, value.length);
+        value.borrowed_delegate_ref = value.type.unowned;
     } else if (vala_is_fundamental(p, value.type)) {
         value = vala_fundamental_reference(p, value, true);
     } else if (vala_is_foreign(p, value.type) || vala_is_gobject(p, value.type)) {
@@ -1858,7 +1881,9 @@ void vala_discard(VParser *p, VExpr value) {
         return;
     }
     if (vala_delegate_has_target(p, value.type)) {
-        vala_box_release(p, vala_rvalue(p, value).length);
+        value = vala_rvalue(p, value);
+        if (value.borrowed_delegate_ref) update_delegate_context(p, value.length, false, true);
+        else vala_box_release(p, value.length);
         return;
     }
     if (vala_is_fundamental(p, value.type)) {
@@ -2061,7 +2086,9 @@ VExpr vala_box(VParser *p, VType type) {
     if (vala_owns_field(p, type)) {
         VUnit *u = p->unit;
         size_t i = 0;
-        while (i < u->box_cleanup_count && !vala_types_equal(u->box_cleanups[i].type, type)) i++;
+        while (i < u->box_cleanup_count &&
+               (!vala_types_equal(u->box_cleanups[i].type, type) || u->box_cleanups[i].type.unowned != type.unowned))
+            i++;
         if (i == u->box_cleanup_count) {
             u->box_cleanups = vala_grow(u->box_cleanups, &u->box_cleanup_capacity,
                                        sizeof(*u->box_cleanups), i + 1);
@@ -2093,11 +2120,15 @@ static uint16_t change_context_count(VParser *p, uint16_t pointer, int delta) {
     return count;
 }
 
+uint16_t vala_untag_context(VParser *p, uint16_t context) {
+    return vala_op(p, OP_AND, context, vala_int(p, ~(int64_t)V_CONTEXT_BORROWED));
+}
+
 void vala_box_retain(VParser *p, uint16_t pointer) {
     if (pointer == V_NONE) return;
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, pointer, done);
-    change_context_count(p, pointer, 1);
+    change_context_count(p, vala_untag_context(p, pointer), 1);
     vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
@@ -2120,6 +2151,7 @@ static void emit_closure_release(VParser *p, int id) {
     uint32_t free_context = cf_new_label(vala_line(p));
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, context, done);
+    context = vala_untag_context(p, context);
     vala_branch(p, OP_BRNZ, change_context_count(p, context, -1), done);
     uint16_t destroy = vala_load_pointer(p, context, 8);
     vala_branch(p, OP_BRZ, destroy, free_context);

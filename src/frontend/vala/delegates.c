@@ -125,7 +125,7 @@ VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage) {
     uint32_t word = cf_ptr_size();
     uint16_t fn = vala_load_pointer(p, storage, 0);
     uint16_t data = vala_load_pointer(p, storage, word);
-    uint16_t destroy = vala_load_pointer(p, storage, 2 * word);
+    uint16_t destroy = type.unowned ? V_NONE : vala_load_pointer(p, storage, 2 * word);
     VExpr callee = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
     VExpr context = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
     uint16_t nil = vala_int(p, 0);
@@ -133,7 +133,7 @@ VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage) {
     vala_assign(p, context, pointer(nil), true);
     uint32_t empty = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, fn, empty);
-    if (delegate->native_callback[0]) {
+    if (!type.unowned && delegate->native_callback[0]) {
         uint32_t foreign = cf_new_label(vala_line(p));
         uint16_t thunk = vala_core_pointer(p, delegate->native_callback[0] - 1);
         uint16_t release = vala_core_pointer(p, vala_context_destroy(p));
@@ -151,21 +151,25 @@ VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage) {
     }
     if (!delegate->native_import)
         delegate->native_import = vala_native_core(p, "imported_callback", delegate->count + 1 + throws) + 1;
-    if (u->native_import_cleanup == V_NONE)
+    if (!type.unowned && u->native_import_cleanup == V_NONE)
         u->native_import_cleanup = vala_native_core(p, "native_import_cleanup", 1);
-    uint16_t address = vala_context_new(p, 3 * word, u->native_import_cleanup);
+    uint16_t address = vala_context_new(p, (type.unowned ? 2 : 3) * word,
+                                       type.unowned ? V_NONE : u->native_import_cleanup);
     vala_store_pointer(p, address, V_CONTEXT_PAYLOAD, fn);
     vala_store_pointer(p, address, V_CONTEXT_PAYLOAD + word, data);
-    vala_store_pointer(p, address, V_CONTEXT_PAYLOAD + 2 * word, destroy);
+    if (!type.unowned) vala_store_pointer(p, address, V_CONTEXT_PAYLOAD + 2 * word, destroy);
     vala_assign(p, callee, pointer(vala_core_pointer(p, delegate->native_import - 1)), true);
+    if (type.unowned)
+        address = vala_op(p, OP_OR, address, vala_int(p, V_CONTEXT_BORROWED));
     vala_assign(p, context, pointer(address), true);
     vala_branch(p, OP_JMP, V_NONE, done);
     vala_branch(p, OP_LABEL, V_NONE, empty);
-    release_native_data(p, destroy, data);
+    if (!type.unowned) release_native_data(p, destroy, data);
     vala_branch(p, OP_LABEL, V_NONE, done);
     VExpr value = vala_value(type, vala_rvalue(p, callee).wire);
     value.length = vala_rvalue(p, context).wire;
     value.owned_reference = true;
+    value.borrowed_delegate_ref = type.unowned;
     return value;
 }
 
@@ -222,7 +226,7 @@ static void emit_native_import(VParser *p, const VDelegate *delegate) {
         uint8_t target = i + (i >= delegate->target_index);
         args[target] = vala_value(type, vala_read_parameter(p, type));
     }
-    uint16_t context = vala_read_parameter(p, VP(TY_VOID));
+    uint16_t context = vala_untag_context(p, vala_read_parameter(p, VP(TY_VOID)));
     uint8_t count = delegate->count + 1;
     uint16_t error = V_NONE;
     if (delegate->error_count) {
