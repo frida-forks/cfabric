@@ -92,6 +92,8 @@ const VBinding *vala_method_binding(VType receiver, CfStr name) {
 
 VExpr vala_typeof(VParser *p, VType type) {
     if (!vala_has_glib()) cf_die(vala_line(p), "Vala: typeof requires the GObject bindings");
+    if (type.base == V_TYPE_PARAMETER)
+        return vala_generic_metadata(p, type, V_NONE, V_GENERIC_TYPE);
     if (vala_is_error(p, type)) {
         const VBinding error_type = {.path = "typeof", .symbol = "g_error_get_type",
                                      .result = vala_gtype(), .flags = V_BIND_GOBJECT};

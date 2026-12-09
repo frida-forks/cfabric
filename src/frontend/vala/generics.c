@@ -1,0 +1,152 @@
+#include "vala.h"
+
+VType vala_type_parameter(uint16_t record, unsigned index) {
+    return (VType){.base = V_TYPE_PARAMETER, .generic = record * V_MAX_GENERIC_PARAMS + index};
+}
+
+bool vala_owns_parameter(VType type) {
+    return type.base == V_TYPE_PARAMETER && !type.stars && !type.array && !type.unowned;
+}
+
+VType vala_instantiate(VParser *p, uint16_t record, const VType *arguments) {
+    VUnit *u = p->unit;
+    unsigned count = u->records[record].type_param_count;
+    VType type = vala_record_type(p, record);
+    for (size_t i = 0; i < u->instantiation_count; i++) {
+        const VInstantiation *entry = &u->instantiations[i];
+        if (entry->record != record) continue;
+        unsigned j = 0;
+        while (j < count && vala_types_equal(arguments[j], entry->arguments[j]) &&
+               arguments[j].nullable == entry->arguments[j].nullable) j++;
+        if (j == count) {
+            type.generic = (uint16_t)(i + 1);
+            return type;
+        }
+    }
+    if (u->instantiation_count == UINT16_MAX)
+        cf_die(vala_line(p), "Vala: too many generic type instantiations");
+    u->instantiations = vala_grow(u->instantiations, &u->instantiation_capacity,
+                                 sizeof(*u->instantiations), u->instantiation_count + 1);
+    VInstantiation *entry = &u->instantiations[u->instantiation_count++];
+    entry->record = record;
+    memcpy(entry->arguments, arguments, count * sizeof(*arguments));
+    type.generic = (uint16_t)u->instantiation_count;
+    return type;
+}
+
+VType vala_generic_argument(VParser *p, VType type, unsigned index) {
+    if (type.generic) return p->unit->instantiations[type.generic - 1].arguments[index];
+    return vala_type_parameter(type.base - TY_STRUCT_BASE, index);
+}
+
+VType vala_generic_view(VParser *p, VType type, VType receiver) {
+    if (!receiver.generic || !vala_is_class(p, receiver)) return type;
+    if (type.base == V_TYPE_PARAMETER) {
+        if (type.generic / V_MAX_GENERIC_PARAMS != receiver.base - TY_STRUCT_BASE) return type;
+        VType argument = vala_generic_argument(p, receiver, type.generic % V_MAX_GENERIC_PARAMS);
+        argument.unowned = type.unowned;
+        argument.nullable |= type.nullable;
+        return argument;
+    }
+    if (!type.generic) return type;
+    VInstantiation entry = p->unit->instantiations[type.generic - 1];
+    unsigned count = p->unit->records[entry.record].type_param_count;
+    for (unsigned i = 0; i < count; i++)
+        entry.arguments[i] = vala_generic_view(p, entry.arguments[i], receiver);
+    type.generic = vala_instantiate(p, entry.record, entry.arguments).generic;
+    return type;
+}
+
+VType vala_self_type(VParser *p) {
+    VType type = vala_record_type(p, p->record);
+    if (p->record == V_NO_RECORD || !p->unit->records[p->record].type_param_count) return type;
+    VType arguments[V_MAX_GENERIC_PARAMS];
+    unsigned count = p->unit->records[p->record].type_param_count;
+    for (unsigned i = 0; i < count; i++) arguments[i] = vala_type_parameter(p->record, i);
+    return vala_instantiate(p, p->record, arguments);
+}
+
+static int32_t metadata_offset(const VRecord *record, unsigned word) {
+    return (int32_t)(record->type_param_offset + word * cf_ptr_size());
+}
+
+VExpr vala_generic_metadata(VParser *p, VType parameter, uint16_t instance, unsigned kind) {
+    uint16_t owner = parameter.generic / V_MAX_GENERIC_PARAMS;
+    unsigned word = (parameter.generic % V_MAX_GENERIC_PARAMS) * V_GENERIC_WORDS + kind;
+    VType type = kind == V_GENERIC_TYPE ? vala_gtype() : VP(TY_VOID);
+    if (instance == V_NONE && owner == p->record) {
+        if (p->constructor_generics) return vala_value(type, p->constructor_generics[word]);
+        instance = p->self;
+    }
+    if (instance == V_NONE) cf_die(vala_line(p), "Vala: a type parameter requires an instance");
+    const VRecord *record = &p->unit->records[owner];
+    uint16_t storage = vala_native_field_address(p, record, instance);
+    return vala_value(type, vala_load_pointer(p, storage, metadata_offset(record, word)));
+}
+
+void vala_store_generic_metadata(VParser *p, uint16_t id, uint16_t instance, const uint16_t *metadata) {
+    const VRecord *record = &p->unit->records[id];
+    if (!record->type_param_count) return;
+    uint16_t storage = vala_native_field_address(p, record, instance);
+    for (unsigned i = 0; i < record->type_param_count * V_GENERIC_WORDS; i++)
+        vala_store_pointer(p, storage, metadata_offset(record, i), metadata[i]);
+}
+
+void vala_generic_arguments(VParser *p, VType type, VExpr *arguments) {
+    static const VBinding string_copy = {
+        .path = "g_strdup", .symbol = "g_strdup", .result = VP(TY_VOID),
+        .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GLIB,
+    };
+    static const VBinding object_copy = {
+        .path = "g_object_ref", .symbol = "g_object_ref", .result = VP(TY_VOID),
+        .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GOBJECT,
+    };
+    static const VBinding object_destroy = {
+        .path = "g_object_unref", .symbol = "g_object_unref", .result = VT(TY_VOID),
+        .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GOBJECT,
+    };
+    unsigned count = p->unit->records[type.base - TY_STRUCT_BASE].type_param_count;
+    for (unsigned i = 0; i < count; i++, arguments += V_GENERIC_WORDS) {
+        VType argument = vala_generic_argument(p, type, i);
+        if (argument.base == V_TYPE_PARAMETER) {
+            for (unsigned j = 0; j < V_GENERIC_WORDS; j++)
+                arguments[j] = vala_generic_metadata(p, argument, V_NONE, j);
+            continue;
+        }
+        bool string = argument.base == V_STRING && !argument.stars;
+        bool object = vala_is_gobject(p, argument);
+        if (argument.array || argument.boxed_value ||
+            !(string || object || argument.stars || vala_is_enum(argument) ||
+              (argument.base >= TY_BOOL && argument.base <= TY_U32)))
+            cf_die(vala_line(p), "Vala: unsupported generic argument representation");
+        arguments[V_GENERIC_TYPE] = vala_typeof(p, argument);
+        VExpr zero = vala_value(VP(TY_VOID), vala_int(p, 0));
+        arguments[V_GENERIC_COPY] = object ? vala_binding_address(p, &object_copy) :
+                                    string ? vala_binding_address(p, &string_copy) : zero;
+        arguments[V_GENERIC_DESTROY] = object ? vala_binding_address(p, &object_destroy) :
+                                       string ? vala_destroy_notify(p, argument) : zero;
+    }
+}
+
+VExpr vala_generic_reference(VParser *p, VExpr value, bool copy) {
+    value = vala_rvalue(p, value);
+    uint16_t instance = value.generic_receiver ? value.generic_receiver - 1 : V_NONE;
+    uint16_t done = cf_new_label(vala_line(p));
+    VType pointer = VP(TY_VOID);
+    VExpr storage = {0};
+    VExpr argument = vala_value(pointer, value.wire);
+    if (copy) {
+        storage = (VExpr){.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
+        vala_assign(p, storage, argument, true);
+    }
+    vala_branch(p, OP_BRZ, value.wire, done);
+    VExpr callback = vala_generic_metadata(p, value.type, instance, copy ? V_GENERIC_COPY : V_GENERIC_DESTROY);
+    vala_branch(p, OP_BRZ, callback.wire, done);
+    VType result = copy ? pointer : VT(TY_VOID);
+    uint16_t wire = vala_call_abi(p, OP_CALL_IND, callback.wire, result, &argument, 1, 1);
+    if (copy) vala_assign(p, storage, vala_value(pointer, wire), false);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    if (copy) value.wire = vala_rvalue(p, storage).wire;
+    value.owned_reference = copy;
+    return value;
+}

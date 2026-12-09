@@ -5363,6 +5363,65 @@ def test_cli_help(enabled):
         assert vala.returncode != 0 and "CFabric Vala options" not in vala.stderr, vala.stderr
 
 
+def test_generic_classes(directory, hosted):
+    source = fixture(directory, "generic_classes.vala", """
+        class TrackedItem : Object {
+            public static int destroyed;
+            ~TrackedItem () { destroyed++; }
+        }
+        class ValueBox<T> : Object {
+            private T value;
+            public ValueBox (T value) { this.value = value; }
+            public T read () { T result = value; return result; }
+            public void write (T value) { this.value = value; }
+            public Type item_type () { return typeof (T); }
+        }
+        ValueBox<TrackedItem> make () {
+            var item = new TrackedItem ();
+            return new ValueBox<TrackedItem> (item);
+        }
+        void main () {
+            var text = new ValueBox<string> ("hello");
+            assert (text.read () == "hello");
+            text.write ("goodbye");
+            assert (text.read () == "goodbye");
+            assert (text.item_type () == typeof (string));
+            var number = new ValueBox<int> (-42);
+            assert (number.read () == -42);
+            assert (text.get_type () == number.get_type ());
+            {
+                var box = make ();
+                assert (TrackedItem.destroyed == 0);
+                var item = box.read ();
+                box.write (new TrackedItem ());
+                assert (item != box.read ());
+                assert (TrackedItem.destroyed == 0);
+            }
+            assert (TrackedItem.destroyed == 2);
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source))
+    if hosted:
+        executable = directory / "generic_classes"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable))
+    valac = shutil.which("valac")
+    if valac:
+        reference = directory / "generic_classes_reference"
+        expect(run(valac, "-o", reference, source))
+        expect(run(reference))
+    bad = fixture(directory, "generic_mismatch.vala", """
+        class ValueBox<T> : Object {}
+        void main () {
+            ValueBox<int> value = new ValueBox<string> ();
+        }
+    """)
+    assert "incompatible types" in run(*args, bad).stderr
+    if valac:
+        assert run(valac, "-C", "-d", directory, bad).returncode != 0
+
+
 def test_public_api(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -7920,6 +7979,7 @@ def main():
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)
+        test_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)

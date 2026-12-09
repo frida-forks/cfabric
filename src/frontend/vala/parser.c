@@ -369,15 +369,21 @@ VType vala_type(VParser *p, bool required) {
     CfStr space = {0};
     uint16_t base = vala_builtin_type(name, space);
     VType substitution = VT(UINT16_MAX);
+    if (!absolute && p->record != V_NO_RECORD) {
+        const VRecord *record = &p->unit->records[p->record];
+        for (unsigned i = 0; i < record->type_param_count; i++)
+            if (cf_str_eq(name, record->type_params[i])) substitution = vala_type_parameter(p->record, i);
+    }
     if (p->specialization && !absolute) {
         const VSpecialization *spec = &p->unit->specializations[p->specialization - 1];
         const VGeneric *generic = &p->unit->generics[spec->generic];
         for (uint8_t i = 0; i < generic->count; i++) {
             if (cf_str_eq(name, generic->params[i])) substitution = spec->arguments[i];
         }
-        if (substitution.base != UINT16_MAX) base = substitution.base;
     }
+    if (substitution.base != UINT16_MAX) base = substitution.base;
     uint8_t enum_kind = 0;
+    uint16_t instantiation = 0;
     char scope[CF_IDENT_SIZE];
     size_t length = 0;
     if (base == UINT16_MAX) {
@@ -413,6 +419,15 @@ VType vala_type(VParser *p, bool required) {
         }
         if (record >= 0) {
             const VRecord *decl = &p->unit->records[record];
+            if (decl->type_param_count && vala_take(p, '<')) {
+                VType arguments[V_MAX_GENERIC_PARAMS];
+                for (unsigned i = 0; i < decl->type_param_count; i++) {
+                    if (i) vala_expect(p, ',', "',' between type arguments");
+                    arguments[i] = vala_type(p, true);
+                }
+                vala_expect(p, '>', "'>' after type arguments");
+                instantiation = vala_instantiate(p, (uint16_t)record, arguments).generic;
+            }
             if (decl->binding_source && cf_str_eq(decl->space, CF_STR_LIT("GLib")) &&
                 cf_str_eq(decl->name, CF_STR_LIT("Thread"))) {
                 vala_expect(p, '<', "'<' after Thread");
@@ -434,6 +449,7 @@ VType vala_type(VParser *p, bool required) {
         return VT(UINT16_MAX);
     }
     VType type = VT(base);
+    type.generic = instantiation;
     type.byte_char = base == TY_I8 && cf_str_eq(name, CF_STR_LIT("char"));
     type.unicode_char = base == TY_U32 && cf_str_eq(name, CF_STR_LIT("unichar"));
     type.enum_kind = enum_kind;
@@ -467,8 +483,10 @@ VType vala_type(VParser *p, bool required) {
         type = vala_nullable_type(p, type);
         p->pos++;
     }
+    if (required && type.base == V_TYPE_PARAMETER && (type.array || type.stars))
+        cf_die(vala_line(p), "Vala: arrays and pointers of type parameters are unsupported");
     if (unowned && !type.array && !type.boxed_value && base != V_STRING &&
-        !vala_is_class(p, type) && !vala_is_delegate(type) && required)
+        base != V_TYPE_PARAMETER && !vala_is_class(p, type) && !vala_is_delegate(type) && required)
         cf_die(vala_line(p), "Vala: 'unowned' requires a reference type");
     type.unowned = unowned;
     return type;
@@ -679,6 +697,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign && !record->error_type);
+    bool generic_instance = record && record->type_param_count && !(mods & (MOD_STATIC | MOD_CLASS | MOD_ASYNC));
+    if (result.base == V_TYPE_PARAMETER && (!generic_instance || external))
+        cf_die(vala_line(p), "Vala: this method cannot return a type parameter");
     bool native_virtual = p->binding_source && record && record->gobject && !ctor &&
         !(mods & (MOD_STATIC | MOD_ASYNC)) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
     bool native_required = native_virtual && (mods & MOD_ABSTRACT);
@@ -775,6 +796,11 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
     VType receiver_type = record && record->enum_kind ? vala_record_type(p, p->record) : VP(TY_VOID);
     if (fn->receiver && !fn->receiver_last) types[abi_count++] = vala_abi_type(receiver_type);
+    if (fn->class_constructor) for (unsigned i = 0; i < record->type_param_count; i++) {
+        types[abi_count++] = vala_abi_type(vala_gtype());
+        types[abi_count++] = vala_abi_type(VP(TY_VOID));
+        types[abi_count++] = vala_abi_type(VP(TY_VOID));
+    }
     vala_expect(p, '(', "'('");
     if (!vala_take(p, ')')) {
         do {
@@ -791,6 +817,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             enum VParamMode mode = vala_arg_mode(p);
             bool owned = vala_take_word(p, CF_STR_LIT("owned"));
             VType type = vala_type(p, true);
+            if (type.base == V_TYPE_PARAMETER && (!generic_instance || external || mode != V_IN))
+                cf_die(vala_line(p), "Vala: this parameter requires a concrete type");
             check_type_access(p, type, mods, fallback, p->record, "parameter");
             CfStr param_name = vala_name(p);
             uint32_t initializer = 0;
@@ -799,7 +827,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 bool nullable_out = mode == V_OUT && !type.array && !vala_is_delegate(type);
                 default_null = external && (type.array || nullable_out || (fn->async && vala_is_delegate(type))) &&
                                vala_take_word(p, CF_STR_LIT("null"));
-                if (!default_null && (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization))
+                if (!default_null && (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization ||
+                                      type.base == V_TYPE_PARAMETER))
                     cf_die(vala_line(p), "Vala: unsupported parameter default");
                 if (!default_null) {
                     initializer = p->pos;
@@ -850,7 +879,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (owned && type.array && (type.unowned || (external && fn->async)))
                 cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
             bool owned_value = (!external || !fn->async) && mode == V_IN && owned &&
-                               (vala_is_class(p, type) || vala_owns_string(type)) && !type.unowned;
+                               (vala_is_class(p, type) || vala_owns_string(type) ||
+                                vala_owns_parameter(type)) && !type.unowned;
             if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !owned_value)
                 cf_die(vala_line(p), "Vala: unsupported explicit owned parameter");
             if (fn->async && !external && mode == V_IN && !owned_value &&
@@ -1400,6 +1430,8 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
     }
     if (implemented_interface || (mods & (MOD_INLINE | MOD_ASYNC))) cf_die(vala_line(p), "Vala: expected a method");
     bool is_static = (mods & MOD_STATIC) != 0;
+    if (type.base == V_TYPE_PARAMETER && (is_static || class_member))
+        cf_die(vala_line(p), "Vala: a type-parameter field requires instance storage");
     bool native_property = p->binding_source && record->foreign && vala_kind(p) == '{';
     if ((record->foreign && !native_property) || (mods & MOD_EXTERN) || vala_types_equal(type, VT(TY_VOID)) ||
         (is_static && !record->is_class))
@@ -1569,6 +1601,20 @@ static CfStr namespace_path(VParser *p, CfStr prefix) {
     return intern_namespace(p, cf_str(text, length));
 }
 
+static uint8_t type_parameter_names(VParser *p, CfStr *params) {
+    uint8_t count = 0;
+    do {
+        if (count == V_MAX_GENERIC_PARAMS)
+            cf_die(vala_line(p), "Vala: too many generic parameters");
+        CfStr param = vala_name(p);
+        for (unsigned i = 0; i < count; i++)
+            if (cf_str_eq(param, params[i])) cf_die(vala_line(p), "Vala: duplicate generic parameter");
+        params[count++] = param;
+    } while (vala_take(p, ','));
+    vala_expect(p, '>', "'>' after generic parameters");
+    return count;
+}
+
 static bool generic_declaration(VParser *p, uint16_t mods) {
     uint32_t start = p->pos;
     const VToken *tokens = p->unit->tokens;
@@ -1591,15 +1637,7 @@ static bool generic_declaration(VParser *p, uint16_t mods) {
         VGeneric *generic = &u->generics[u->generic_count++];
         *generic = (VGeneric){.name = name, .space = p->space, .declaration = start, .modifiers = mods};
         p->pos = i + 1;
-        do {
-            if (generic->count == V_MAX_GENERIC_PARAMS)
-                cf_die(vala_line(p), "Vala: too many generic parameters");
-            CfStr param = vala_name(p);
-            for (uint8_t j = 0; j < generic->count; j++)
-                if (cf_str_eq(param, generic->params[j])) cf_die(vala_line(p), "Vala: duplicate generic parameter");
-            generic->params[generic->count++] = param;
-        } while (vala_take(p, ','));
-        vala_expect(p, '>', "'>' after generic parameters");
+        generic->count = type_parameter_names(p, generic->params);
         while (vala_kind(p) != '{' && vala_kind(p) != V_EOF && vala_kind(p) != ';' && vala_kind(p) != '}')
             p->pos++;
         skip_block(p);
@@ -1734,7 +1772,7 @@ static void record_members(VParser *p, VRecord *record, bool predeclare) {
             const VToken *next = &p->unit->tokens[p->pos + 1];
             if (next->kind == V_ID &&
                 (vala_word(*next, CF_STR_LIT("construct")) ||
-                 (next[1].kind != '{' && next[1].kind != ':' && next[1].kind != ';'))) {
+                 (next[1].kind != '{' && next[1].kind != ':' && next[1].kind != ';' && next[1].kind != '<'))) {
                 p->pos++;
                 uint16_t after = modifiers(p);
                 if ((mods & after) || ((mods & MOD_ACCESS) && (after & MOD_ACCESS)))
@@ -1785,6 +1823,8 @@ static void define_record_base(VParser *p, uint16_t id) {
         if (!vala_is_class(p, base)) cf_die(vala_line(p), "Vala: a base class must be a class");
         uint16_t parent_id = base.base - TY_STRUCT_BASE;
         const VRecord *parent = &p->unit->records[parent_id];
+        if (parent->type_param_count)
+            cf_die(vala_line(p), "Vala: inheriting a generic class is unsupported");
         check_type_access(p, base, 0, record->access, vala_enclosing_record(p, id), "base");
         if (parent->sealed && !p->binding_source) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
         if (parent->foreign && !parent->gobject && !p->binding_source)
@@ -1839,6 +1879,13 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
     if (!class_type && !interface && !enum_type && !error_type && !vala_take_word(p, CF_STR_LIT("struct"))) return false;
     CfStr name = vala_name(p);
+    CfStr type_params[V_MAX_GENERIC_PARAMS];
+    uint8_t type_param_count = 0;
+    if (vala_take(p, '<')) {
+        if (!class_type || attr.compact || p->binding_source || (mods & MOD_EXTERN))
+            cf_die(vala_line(p), "Vala: generic declarations require a source GObject class");
+        type_param_count = type_parameter_names(p, type_params);
+    }
     uint16_t enclosing = p->record;
     if (!predeclare) {
         if (enclosing != V_NO_RECORD) {
@@ -1887,7 +1934,9 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .dup_function = attr.dup_function, .free_function = attr.free_function,
         .ref_function_void = attr.ref_function_void, .release_core = -1, .parent = V_NO_RECORD,
         .ref_sink_function = attr.ref_sink_function,
+        .type_param_count = type_param_count,
     };
+    memcpy(record->type_params, type_params, type_param_count * sizeof(*type_params));
     if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;
     if (error_type) vala_error_domain(p, record, attr);
     if (p->binding_source) {
@@ -2253,6 +2302,13 @@ static void layout(VParser *p, VRecord *record) {
         }
         if (private_size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: record too large");
     }
+    if (record->type_param_count) {
+        if (!record->gobject)
+            cf_die(vala_line(p), "Vala: generic classes must derive from GLib.Object");
+        private_size = (private_size + word_size - 1) & ~((uint64_t)word_size - 1);
+        record->type_param_offset = (uint32_t)private_size;
+        private_size += record->type_param_count * V_GENERIC_WORDS * word_size;
+    }
     record->align = alignment;
     record->size = (uint32_t)((size + alignment - 1) & ~((uint64_t)alignment - 1));
     record->private_size = (uint32_t)private_size;
@@ -2507,6 +2563,8 @@ static bool declaration(VParser *p) {
         if (p->async) {
             target = captured_local(p, name) ? vala_async_box(p, type) : vala_async_local(p, type);
         } else if (captured_local(p, name)) {
+            if (type.base == V_TYPE_PARAMETER)
+                cf_die(vala_line(p), "Vala: capturing a type-parameter value is unsupported");
             target = vala_box(p, type);
         } else if (vala_is_struct(p, type)) {
             target.place = V_MEMORY;
@@ -3216,6 +3274,7 @@ static void emit_return(VParser *p, VExpr value) {
         value = vala_convert(p, value, type, false);
         bool delegate = vala_delegate_has_target(p, type);
         if (vala_owns_class(p, type) || vala_owns_string(type) || vala_owns_value_box(type) ||
+            vala_owns_parameter(type) ||
             ((delegate || type.array) && !type.unowned))
             value = vala_own(p, value);
         else if (type.unowned && (value.owned_reference || (value.managed_string && !value.persistent_field)))
@@ -3560,6 +3619,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     p->record = fn->record;
     p->class_context = fn->class_block || fn->class_method;
     p->specialization = fn->specialization;
+    p->constructor_generics = NULL;
     p->pos = wrapper ? (fn->requires ? fn->requires : fn->ensures) : fn->body;
     p->local_count = 0;
     p->unit->assignment_count = 0;
@@ -3614,6 +3674,13 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         VType type = vala_record_type(p, fn->record);
         self = parameter(p, vala_is_enum(type) ? type : VP(TY_VOID));
     }
+    uint16_t generic_slots[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+    uint16_t generic_metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+    unsigned generic_count = fn->class_constructor ? p->unit->records[fn->record].type_param_count : 0;
+    for (unsigned i = 0; i < generic_count * V_GENERIC_WORDS; i++) {
+        VType type = i % V_GENERIC_WORDS == V_GENERIC_TYPE ? vala_gtype() : VP(TY_VOID);
+        generic_slots[i] = parameter(p, type).wire;
+    }
     /* All incoming slot numbers must precede locals and temporaries. */
     uint16_t argc = V_NONE;
     if (fn->entry && fn->count) argc = parameter(p, VT(TY_I32)).wire;
@@ -3631,7 +3698,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         value.managed_string = vala_owns_string(value.type);
         value.managed_array = param->owned_array;
         local(p, param->name, value, value.managed_string || value.managed_array || vala_owns_class(p, value.type) ||
-              vala_owns_value_box(value.type) ||
+              vala_owns_value_box(value.type) || vala_owns_parameter(value.type) ||
               (vala_delegate_has_target(p, value.type) && !value.type.unowned));
     }
     uint16_t result_slots[V_MAX_ARRAY_RANK];
@@ -3640,6 +3707,11 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     uint16_t context = fn->closure_context ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
     p->error_out = fn->error_count ? vala_read_parameter(p, error_pointer) : V_NONE;
     p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
+    for (unsigned i = 0; i < generic_count * V_GENERIC_WORDS; i++) {
+        VType type = i % V_GENERIC_WORDS == V_GENERIC_TYPE ? vala_gtype() : VP(TY_VOID);
+        generic_metadata[i] = vala_rvalue(p, (VExpr){.type = type, .place = V_SLOT, .wire = generic_slots[i]}).wire;
+    }
+    if (generic_count) p->constructor_generics = generic_metadata;
     if (p->class_context) {
         p->class_self = p->self;
         p->self = V_NONE;
@@ -3676,6 +3748,8 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
             memcpy(binding->value.lengths, incoming.lengths, pointee.array * sizeof(*incoming.lengths));
             vala_note_assignment(p, binding->value, V_ASSIGN_RESET);
         } else if (captured_local(p, binding->name)) {
+            if (value.type.base == V_TYPE_PARAMETER)
+                cf_die(vala_line(p), "Vala: capturing a type-parameter value is unsupported");
             if (vala_is_compact(p, value.type) && vala_can_retain_class(p, value.type))
                 value.type.unowned = p->unit->params[fn->params + i].type.unowned;
             if (value.type.array && !fn->entry && !param->owned_array)
@@ -3716,7 +3790,8 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
                              .managed_string = value.managed_string};
             vala_assign(p, storage, value, true);
             binding->value = storage;
-        } else if (!param->owned_value && (vala_owns_value_box(value.type) || value.managed_string)) {
+        } else if (!param->owned_value &&
+                   (vala_owns_value_box(value.type) || value.managed_string || vala_owns_parameter(value.type))) {
             vala_assign(p, value, value, true);
         } else if (!param->owned_value &&
                    (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned))) {
@@ -3806,6 +3881,7 @@ body:;
         }
         p->self = construction_type;
         vala_chain_constructor(p);
+        if (generic_count) vala_store_generic_metadata(p, fn->record, p->self, generic_metadata);
         p->constructor_object = true;
         bool body_flows = block_body(p);
         flows = flows && body_flows;
@@ -3830,6 +3906,7 @@ body:;
     vala_check_assignments(p);
     core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
     if (fn->async) vala_async_leave(p);
+    p->constructor_generics = NULL;
 }
 
 static bool references_name(VParser *p, uint32_t first, uint32_t end, CfStr name) {
@@ -4515,6 +4592,7 @@ static void compile_sources(const char *source, const char *path, const char *co
     unit.delegate_count = 0;
     unit.generic_count = 0;
     unit.specialization_count = 0;
+    unit.instantiation_count = 0;
     unit.namespace_count = 0;
     memset(unit.namespace_declared, 0, sizeof(unit.namespace_declared));
     unit.retain_core = -1;

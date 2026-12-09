@@ -29,7 +29,7 @@ static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
 
 static VExpr hold_reference(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (value.managed_string || vala_owns_value_box(value.type) ||
+    if (value.managed_string || vala_owns_value_box(value.type) || vala_owns_parameter(value.type) ||
         (vala_owns_class(p, value.type) && vala_can_retain_class(p, value.type)) ||
         (vala_delegate_has_target(p, value.type) && !value.type.unowned))
         value = vala_own(p, value);
@@ -41,7 +41,8 @@ static void track_temporary(VParser *p, VTemporary *temporary, const VExpr *valu
     if (value->owned_reference) p->temporaries = temporary;
 }
 
-static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t params, uint8_t expected) {
+static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t params, uint8_t expected,
+                               VType receiver) {
     vala_expect(p, '(', "'('");
     if (vala_take(p, ')')) return count;
     const VTemporary *outer = p->temporaries;
@@ -51,7 +52,7 @@ static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t 
         if (count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many call arguments");
         enum VParamMode mode = vala_arg_mode(p);
         VType type = count < expected ? p->unit->params[params + count].type : VT(TY_VOID);
-        VExpr value = vala_expected_expr(p, type);
+        VExpr value = vala_expected_expr(p, vala_generic_view(p, type, receiver));
         if (mode == V_REF) vala_note_assignment(p, value, V_ASSIGN_READ);
         args[count] = mode == V_IN ? hold_reference(p, value) : address_of(p, value, true);
         if (mode == V_OUT) args[count].assignment_local = value.assignment_local;
@@ -65,7 +66,7 @@ static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t 
 }
 
 static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
-    return typed_arguments(p, args, count, 0, 0);
+    return typed_arguments(p, args, count, 0, 0, VT(TY_VOID));
 }
 
 bool vala_lambda_start(const VParser *p) {
@@ -208,7 +209,7 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     VExpr args[MAX_CALL_ARGS];
     VTemporary temporary;
     track_temporary(p, &temporary, &receiver);
-    uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
+    uint8_t count = typed_arguments(p, args, 0, function->params, function->count, receiver.type);
     p->temporaries = temporary.parent;
     if (function->external && !function->receiver && count == 1 &&
         cf_str_eq(function->space, CF_STR_LIT("GLib")) && cf_str_eq(function->name, CF_STR_LIT("N_")))
@@ -313,7 +314,7 @@ static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
         return result;
     }
     VExpr args[MAX_CALL_ARGS];
-    uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count);
+    uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count, VT(TY_VOID));
     p->temporaries = object_temp.parent;
     return vala_emit_signal(p, receiver, signal, detail, args, count);
 }
@@ -352,8 +353,9 @@ typedef struct VMemberInitializer {
     VTemporary temporary;
 } VMemberInitializer;
 
-static VExpr construct_initialized_class(VParser *p, uint16_t record, VFunction *ctor,
+static VExpr construct_initialized_class(VParser *p, VType object_type, VFunction *ctor,
                                           VExpr *args, uint8_t count) {
+    uint16_t record = object_type.base - TY_STRUCT_BASE;
     VMemberInitializer *first = NULL, **next = &first;
     const VTemporary *outer = p->temporaries;
     VTemporary arguments[MAX_CALL_ARGS];
@@ -365,7 +367,7 @@ static VExpr construct_initialized_class(VParser *p, uint16_t record, VFunction 
             (!field->property && !vala_can_access(p, field->record, field->private, field->protected)))
             cf_die(vala_line(p), "Vala: no accessible instance member '%.*s'", CF_STR_FMT(name));
         uint32_t index = (uint32_t)(field - p->unit->fields);
-        VType type = field->type;
+        VType type = vala_generic_view(p, field->type, object_type);
         vala_expect(p, '=', "'=' in member initializer");
         VExpr source = vala_convert(p, vala_expected_expr(p, type), type, false);
         if (vala_owns_field(p, type) || vala_is_struct(p, type))
@@ -383,19 +385,20 @@ static VExpr construct_initialized_class(VParser *p, uint16_t record, VFunction 
     p->temporaries = outer;
     for (VMemberInitializer *entry = first; entry; entry = entry->next)
         track_temporary(p, &entry->temporary, &entry->value);
-    VExpr object = vala_construct(p, record, ctor, args, count);
+    VExpr object = vala_construct_typed(p, object_type, ctor, args, count, NULL);
     p->temporaries = outer;
     while (first) {
         VMemberInitializer *entry = first;
         first = entry->next;
-        VExpr target = vala_member(p, &p->unit->fields[entry->field], object.wire);
+        VExpr target = vala_project_member(p, &p->unit->fields[entry->field], object);
         vala_assign(p, target, entry->value, false);
         free(entry);
     }
     return object;
 }
 
-static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
+static VExpr construct(VParser *p, VType type, CfStr name) {
+    uint16_t record_id = type.base - TY_STRUCT_BASE;
     const VRecord *record = &p->unit->records[record_id];
     if (record->thread_pool ||
         (record->binding_source && cf_str_eq(record->name, CF_STR_LIT("Thread")) &&
@@ -414,7 +417,7 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     if (ctor && (ctor->private || ctor->protected) && !vala_can_access(p, record_id, true, false))
         cf_die(vala_line(p), "Vala: constructor is inaccessible");
     VExpr args[MAX_CALL_ARGS];
-    uint8_t count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
+    uint8_t count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count, type) : arguments(p, args, 0);
     if (record->thread_pool && ctor) {
         if (count != 3 || args[0].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: ThreadPool.with_owned_data expects a worker, size and exclusive flag");
@@ -424,8 +427,8 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
         args[0] = vala_thread_pool_worker(p, callback);
     }
     if (record->is_class && vala_take(p, '{'))
-        return construct_initialized_class(p, record_id, ctor, args, count);
-    VExpr value = vala_construct(p, record_id, ctor, args, count);
+        return construct_initialized_class(p, type, ctor, args, count);
+    VExpr value = vala_construct_typed(p, type, ctor, args, count, NULL);
     return vala_is_struct(p, value.type) ? initialize_struct(p, record_id, value) : value;
 }
 
@@ -483,7 +486,8 @@ void vala_chain_constructor(VParser *p) {
         p->pos++;
         if (vala_take(p, '.')) name = vala_name(p);
         VFunction *ctor = vala_function(p, target, (CfStr){0}, name, true);
-        count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
+        VType receiver_type = this_call ? vala_self_type(p) : vala_record_type(p, target);
+        count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count, receiver_type) : arguments(p, args, 0);
         vala_expect(p, ';', "';' after constructor chain");
     }
     for (uint16_t owner = target; owner != V_NO_RECORD; owner = p->unit->records[owner].parent) {
@@ -1337,7 +1341,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));
     if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
-    VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
+    VExpr value = vala_project_member(p, field, receiver);
     value.persistent_field |= receiver.persistent_field && !receiver.type.unowned && !receiver.owned_reference;
     value.base_receiver = receiver.base_receiver;
     if (receiver.owned_reference) {
@@ -1933,7 +1937,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     }
     if (vala_kind(p) == '<' && cf_str_eq(part, CF_STR_LIT("HashTableIter"))) {
         int record = vala_collection_type(p, scope, part);
-        if (record >= 0) return construct(p, (uint16_t)record, (CfStr){0});
+        if (record >= 0) return construct(p, vala_record_type(p, record), (CfStr){0});
     }
     VFunction *special = vala_specialize(p, scope, part);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
@@ -1988,13 +1992,13 @@ static VExpr builtin_name(VParser *p, CfStr first) {
                 }
                 function = vala_function(p, (uint16_t)record, global, part, false);
                 if (!function && !p->unit->records[record].is_class && !p->unit->records[record].enum_kind)
-                    return construct(p, (uint16_t)record, part);
+                    return construct(p, vala_record_type(p, record), part);
             }
         }
         if (!function) {
             int record = vala_find_record(p, prefix, part);
             if (record >= 0 && !p->unit->records[record].is_class && !p->unit->records[record].enum_kind)
-                return construct(p, (uint16_t)record, global);
+                return construct(p, vala_record_type(p, record), global);
         }
         if (function) {
             if (function->receiver) cf_die(vala_line(p), "Vala: instance method requires a receiver");
@@ -2263,7 +2267,7 @@ static VExpr primary(VParser *p) {
             uint8_t count = arguments(p, args, 0);
             return vala_new_error(p, (VErrorSpec){.domain = type.base - TY_STRUCT_BASE}, name, args, count);
         }
-        return construct(p, (uint16_t)(type.base - TY_STRUCT_BASE), name);
+        return construct(p, type, name);
     }
     if (vala_take_word(p, CF_STR_LIT("sizeof"))) {
         vala_expect(p, '(', "'('");
@@ -2288,7 +2292,7 @@ static VExpr primary(VParser *p) {
     if (cf_str_eq(name, CF_STR_LIT("this"))) {
         vala_require_runtime(p);
         if (p->self == V_NONE) cf_die(token.line, "Vala: 'this' used outside an instance method");
-        return vala_value(vala_record_type(p, p->record), p->self);
+        return vala_value(vala_self_type(p), p->self);
     }
     if (cf_str_eq(name, CF_STR_LIT("base"))) {
         vala_require_runtime(p);
@@ -2350,7 +2354,7 @@ static VExpr primary(VParser *p) {
             }
         }
         if (fn) {
-            VExpr receiver = vala_value(vala_record_type(p, p->record), p->self);
+            VExpr receiver = vala_value(vala_self_type(p), p->self);
             if (vala_kind(p) != '(')
                 return function_reference(p, fn, receiver);
             if (fn->class_method && p->class_context) {
@@ -2374,7 +2378,7 @@ static VExpr invoke_delegate(VParser *p, VExpr value) {
     VExpr args[MAX_CALL_ARGS];
     VTemporary temporary;
     track_temporary(p, &temporary, &value);
-    uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count);
+    uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count, VT(TY_VOID));
     p->temporaries = temporary.parent;
     return vala_call_delegate(p, value, args, count);
 }

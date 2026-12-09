@@ -24,7 +24,7 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label) {
 bool vala_types_equal(VType a, VType b) {
     /* Existing type compatibility compares representation. Checked
      * nullability rules use the qualifier separately. */
-    return a.base == b.base && a.stars == b.stars && a.array == b.array &&
+    return a.base == b.base && a.generic == b.generic && a.stars == b.stars && a.array == b.array &&
            a.boxed_value == b.boxed_value && a.element_boxed == b.element_boxed;
 }
 
@@ -59,6 +59,7 @@ bool vala_delegate_has_target(VParser *p, VType type) {
 bool vala_owns_storage(VParser *p, VType type) {
     if (type.unowned) return false;
     return vala_owns_string(type) || vala_owns_class(p, type) || vala_owns_value_box(type) ||
+           vala_owns_parameter(type) ||
            vala_delegate_has_target(p, type) ||
            (vala_is_struct(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].managed_fields);
 }
@@ -91,6 +92,7 @@ bool vala_has_gtype(VParser *p, VType type) {
 
 bool vala_is_subtype(VParser *p, VType type, VType parent) {
     if (!vala_is_class(p, type) || !vala_is_class(p, parent)) return false;
+    if (parent.generic) return type.base == parent.base && type.generic == parent.generic;
     return vala_record_is_a(p, type.base - TY_STRUCT_BASE, parent.base - TY_STRUCT_BASE);
 }
 
@@ -247,7 +249,9 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
     if (value.place == V_PROPERTY) {
         const VFunction *getter = &p->unit->functions[value.getter - 1];
         bool acquire = getter->class_method && value.wire == V_NONE;
-        VExpr receiver = acquire ? vala_class_ref(p, getter->record) : vala_value(VP(TY_VOID), value.wire);
+        VType type = vala_record_type(p, getter->record);
+        type.generic = value.member_arguments;
+        VExpr receiver = acquire ? vala_class_ref(p, getter->record) : vala_value(type, value.wire);
         receiver.base_receiver = value.base_receiver;
         receiver.class_receiver = getter->class_method;
         VExpr result = vala_call_function(p, getter, receiver, NULL, 0);
@@ -271,7 +275,8 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
             for (unsigned i = 0; i < value.type.array; i++)
                 value.lengths[i] = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32,
                                              vala_array_length_address(p, value, i), V_NONE, V_NONE, 0);
-            value.wire = vala_node(p, OP_MEM_LD, flags | FLAG_PURE, mem_kind(value.type),
+            VType abi = value.erased_storage ? VP(TY_VOID) : value.type;
+            value.wire = vala_node(p, OP_MEM_LD, flags | FLAG_PURE, mem_kind(abi),
                                    value.wire, V_NONE, V_NONE, value.offset);
         } else if (value.offset) {
             value.wire = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0,
@@ -281,6 +286,8 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
     value.place = V_VALUE;
     value.offset = 0;
     value.property = false;
+    if (value.erased_storage && !vala_is_pointer(value.type))
+        value = vala_convert(p, vala_value(VT(TY_I64), value.wire), value.type, true);
     return value;
 }
 
@@ -444,6 +451,7 @@ uint16_t vala_bool(VParser *p, VExpr value) {
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
     if (field->class_member) return vala_class_storage(p, field, vala_load_pointer(p, receiver, 0));
     bool persistent = field->static_member;
+    uint16_t instance = receiver;
     if (field->static_member) {
         receiver = vala_global_address(p, field->global_offset);
     } else if (field->record != V_NO_RECORD) {
@@ -454,6 +462,7 @@ VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
     }
     VExpr value = vala_field_place(field, receiver);
     value.persistent_field = persistent;
+    if (field->type.base == V_TYPE_PARAMETER) value.generic_receiver = instance + 1;
     return value;
 }
 
@@ -468,6 +477,7 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
     if (field->class_member)
         return vala_class_property(field, receiver == V_NONE ? V_NONE : vala_load_pointer(p, receiver, 0));
     bool dispatch = !field->storage || field->gproperty || field->type.array ||
+        field->type.base == V_TYPE_PARAMETER ||
         (field->getter && p->unit->functions[field->getter - 1].virtual_slot) ||
         (field->setter && p->unit->functions[field->setter - 1].virtual_slot);
     VExpr value = dispatch ? vala_value(field->type, receiver) : vala_field_storage(p, field, receiver);
@@ -479,6 +489,15 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
     value.property = true;
     value.getter = field->getter;
     value.setter = field->setter;
+    return value;
+}
+
+VExpr vala_project_member(VParser *p, const VField *field, VExpr receiver) {
+    VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
+    value.type = vala_generic_view(p, field->type, receiver.type);
+    value.member_arguments = receiver.type.base == TY_STRUCT_BASE + field->record ? receiver.type.generic : 0;
+    value.erased_storage = value.place == V_MEMORY && field->type.base == V_TYPE_PARAMETER;
+    if (value.erased_storage) value.managed_string = vala_owns_string(value.type);
     return value;
 }
 
@@ -581,7 +600,9 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         if (!target.setter) cf_die(vala_line(p), "Vala: property has no setter");
         const VFunction *setter = &p->unit->functions[target.setter - 1];
         bool acquire = setter->class_method && target.wire == V_NONE;
-        VExpr receiver = acquire ? vala_class_ref(p, setter->record) : vala_value(VP(TY_VOID), target.wire);
+        VType type = vala_record_type(p, setter->record);
+        type.generic = target.member_arguments;
+        VExpr receiver = acquire ? vala_class_ref(p, setter->record) : vala_value(type, target.wire);
         receiver.base_receiver = target.base_receiver;
         receiver.class_receiver = setter->class_method;
         vala_call_function(p, setter, receiver, &source, 1);
@@ -608,6 +629,7 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
     }
     bool delegate = vala_delegate_has_target(p, target.type);
     if (target.managed_string || target.managed_array || vala_owns_class(p, target.type) ||
+        vala_owns_parameter(target.type) ||
         vala_owns_value_box(target.type) ||
         (delegate && !target.type.unowned)) {
         source = vala_own(p, source);
@@ -630,7 +652,8 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
             vala_node(p, OP_FFLOP_WR, 0, 0, source.length == V_NONE ? vala_int(p, 0) : source.length,
                       V_NONE, V_NONE, target.length);
     } else {
-        vala_node(p, OP_MEM_ST, flags, mem_kind(target.type), target.wire, V_NONE, source.wire, target.offset);
+        VType abi = target.erased_storage ? VP(TY_VOID) : target.type;
+        vala_node(p, OP_MEM_ST, flags, mem_kind(abi), target.wire, V_NONE, source.wire, target.offset);
         if (delegate)
             vala_store_pointer(p, target.wire, target.offset + cf_ptr_size(),
                                source.length == V_NONE ? vala_int(p, 0) : source.length);
@@ -1014,7 +1037,7 @@ static const VFunction *native_interface_wrapper(VParser *p, const VFunction *me
 }
 
 static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver,
-                           VExpr *args, uint8_t count, bool dispatch_body) {
+                           VExpr *args, uint8_t count, bool dispatch_body, const VExpr *metadata) {
     vala_require_runtime(p);
     if (function->entry) cf_die(vala_line(p), "Vala: cannot call the program entry point");
     const VFunction *origin = vala_dispatch_origin(p, function);
@@ -1118,9 +1141,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             wire = vala_load_pointer(p, wire, 0);
         lowered[used++] = vala_value(receiver_type, wire);
     }
+    if (metadata) {
+        unsigned words = p->unit->records[function->record].type_param_count * V_GENERIC_WORDS;
+        memcpy(lowered + used, metadata, words * sizeof(*metadata));
+        used += words;
+    }
     for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
-        VType type = param->type;
+        VType type = vala_generic_view(p, param->type, receiver.type);
         if (param->mode == V_OUT && !type.array && args[i].type.base == V_NULL) {
             omitted_out[i] = true;
             lowered[used++] = vala_value(type, args[i].wire);
@@ -1134,7 +1162,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             if (!param->owned_array) terminated_arrays[terminated_count++] = terminated;
             arg.wire = terminated.wire;
         } else if (param->owned_array || param->owned_value) {
-            arg = vala_own(p, arg);
+            if (vala_owns_field(p, type)) arg = vala_own(p, arg);
             args[i].owned_reference = false;
         }
         if (param->native_delegate_ref) {
@@ -1176,6 +1204,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                 lowered[used++] = vala_value(VP(TY_VOID), arg.wire);
                 lowered[used++] = vala_value(VP(TY_VOID), arg.length == V_NONE ? vala_int(p, 0) : arg.length);
             }
+        } else if (param->type.base == V_TYPE_PARAMETER) {
+            lowered[used++] = vala_value(VP(TY_VOID), arg.wire);
         } else {
             lowered[used++] = arg;
         }
@@ -1353,8 +1383,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             result = vala_ref_sink(p, result);
         }
     }
+    VType projected = vala_generic_view(p, result.type, receiver.type);
+    if (result.type.base == V_TYPE_PARAMETER && projected.base != V_TYPE_PARAMETER &&
+        !vala_is_pointer(projected))
+        result = vala_convert(p, vala_value(VT(TY_I64), result.wire), projected, true);
+    result.type = projected;
     result.owned_reference = (indirect && vala_owns_storage(p, result.type)) ||
                              vala_owns_class(p, result.type) || vala_owns_value_box(result.type) ||
+                             vala_owns_parameter(result.type) ||
                              ((delegate_result || result.type.array) && !result.type.unowned) ||
                              ((!dispatch->external || dispatch->error_count || function->native_owned_string) &&
                               vala_owns_string(result.type));
@@ -1365,12 +1401,12 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
 
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count) {
-    return call_function(p, function, receiver, args, count, false);
+    return call_function(p, function, receiver, args, count, false, NULL);
 }
 
 VExpr vala_dispatch_body(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count) {
-    return call_function(p, function, receiver, args, count, true);
+    return call_function(p, function, receiver, args, count, true, NULL);
 }
 
 static bool same_native_abi(CType a, CType b) {
@@ -1608,6 +1644,7 @@ VExpr vala_move(VParser *p, VExpr source) {
 VExpr vala_own(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
     if (value.owned_reference) return value;
+    if (value.type.base == V_TYPE_PARAMETER) return vala_generic_reference(p, value, true);
     if (vala_owns_value_box(value.type)) {
         VExpr copy = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
         vala_assign(p, copy, vala_value(copy.type, vala_int(p, 0)), true);
@@ -1674,6 +1711,10 @@ VExpr vala_own(VParser *p, VExpr value) {
 
 void vala_discard(VParser *p, VExpr value) {
     if (!value.owned_reference) return;
+    if (value.type.base == V_TYPE_PARAMETER) {
+        vala_generic_reference(p, value, false);
+        return;
+    }
     if (value.type.boxed_value) {
         uint16_t address = vala_rvalue(p, value).wire;
         VType storage = vala_box_contents(value.type);
@@ -1989,6 +2030,11 @@ VExpr vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfSt
     }
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (ctor) {
+        if (p->unit->records[record_id].type_param_count) {
+            VExpr metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+            vala_generic_arguments(p, type, metadata);
+            return call_function(p, ctor, vala_value(type, address), args, count, false, metadata);
+        }
         VType receiver = ctor->class_constructor ? VP(TY_VOID) : type;
         return vala_call_function(p, ctor, vala_value(receiver, address), args, count);
     } else {
@@ -2001,10 +2047,15 @@ VExpr vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfSt
 
 VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructor,
                      VExpr *args, uint8_t count) {
+    return vala_construct_typed(p, vala_record_type(p, record_id), constructor, args, count, NULL);
+}
+
+VExpr vala_construct_typed(VParser *p, VType type, const VFunction *constructor,
+                           VExpr *args, uint8_t count, const VExpr *metadata) {
+    uint16_t record_id = type.base - TY_STRUCT_BASE;
     VRecord *record = &p->unit->records[record_id];
     if (record->interface) cf_die(vala_line(p), "Vala: cannot instantiate an interface");
     if (record->abstract) cf_die(vala_line(p), "Vala: cannot instantiate an abstract class");
-    VType type = VT(TY_STRUCT_BASE + record_id);
     if (record->native_gvalue) return vala_construct_gvalue(p, type, args, count);
     if (record->native_weakref) return vala_construct_weakref(p, type, args, count);
     VExpr value = vala_value(type, V_NONE);
@@ -2016,6 +2067,26 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
     }
     if (record->gobject) {
         uint16_t actual = vala_typeof(p, type).wire;
+        if (record->type_param_count) {
+            VExpr inferred[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+            if (!metadata) {
+                if (!type.generic) cf_die(vala_line(p), "Vala: a generic constructor requires type arguments");
+                vala_generic_arguments(p, type, inferred);
+                metadata = inferred;
+            }
+            if (constructor) {
+                value = call_function(p, constructor, vala_value(type, actual), args, count, false, metadata);
+                value.type = type;
+                return value;
+            }
+            if (count) cf_die(vala_line(p), "Vala: default constructor takes no arguments");
+            value = vala_base_construct(p, record->parent, actual, (CfStr){0}, NULL, 0);
+            uint16_t wires[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+            for (unsigned i = 0; i < record->type_param_count * V_GENERIC_WORDS; i++) wires[i] = metadata[i].wire;
+            vala_store_generic_metadata(p, record_id, value.wire, wires);
+            value.type = type;
+            return value;
+        }
         value = vala_base_construct(p, record_id, actual, constructor ? constructor->name : (CfStr){0}, args, count);
         value.type = type;
         return value;
