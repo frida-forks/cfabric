@@ -1,5 +1,57 @@
 # Vala upstream compiler findings
 
+## GIR marks required delegate addresses as optional
+
+Reproduced with `valac 0.56.19` on macOS ARM64. Save as `ref-gir.vala`.
+
+```vala
+namespace RefDemo {
+    public delegate int Transform (int number);
+
+    public void clear (ref Transform? callback) {
+        callback = null;
+    }
+
+    public unowned Transform? peek () {
+        return null;
+    }
+}
+```
+
+Save the C caller as `driver.c`.
+
+```c
+#include "ref-demo.h"
+
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        gpointer target = NULL;
+        GDestroyNotify destroy = NULL;
+        ref_demo_clear(NULL, &target, &destroy);
+    } else {
+        ref_demo_peek(NULL);
+    }
+    return 0;
+}
+```
+
+```sh
+valac -C --library=ref-demo --gir RefDemo-1.0.gir -H ref-demo.h ref-gir.vala
+cc driver.c ref-gir.c $(pkg-config --cflags --libs gobject-2.0) -o driver
+./driver
+./driver ref
+```
+
+`RefDemo-1.0.gir` marks the `callback` and `callback_target` parameters
+with `direction="inout"` and `optional="1"`. The annotation allows the
+caller to pass a null address. The generated `ref_demo_clear` writes
+through `callback` unconditionally. The same issue affects the
+`result_target` output for the borrowed delegate returned by
+`ref_demo_peek`. Both calls segfault. The GIR for `clear` should require
+the addresses, and `peek` should check the optional result target before
+writing to it. [GObject Introspection annotations](https://gi.readthedocs.io/en/latest/annotations/giannotations.html#type-signature)
+
 ## Overrides lose inherited delegate result positions
 
 Reproduced with `valac 0.56.19` on macOS ARM64. Save as
