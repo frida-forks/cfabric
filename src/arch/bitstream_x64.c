@@ -860,6 +860,7 @@ static void emit_one_core_x64(IPCore *core) {
      * Windows adds the 32-byte shadow space below the stack arguments. */
     uint32_t max_stack_ext = 0, stack_ext = 0;
     uint32_t arg_pos = 0;
+    bool has_large_block = false;
     for (uint32_t ni = core->start_node; ni < core->end_node; ni++) {
         const Node *an = &g_cf.nodes[ni];
         if (an->flags & FLAG_DEAD) continue;
@@ -875,8 +876,12 @@ static void emit_one_core_x64(IPCore *core) {
             if (stack_ext > max_stack_ext) max_stack_ext = stack_ext;
             stack_ext = 0;
             arg_pos = 0;
+        } else if (an->op == OP_MEM_BLOCK && (uint32_t)an->imm > 64) {
+            has_large_block = true;
         }
     }
+    int32_t block_save_off = cur;
+    if (has_large_block) cur += 16;
     bool has_any_tail = core->has_tail_call != 0;
     for (uint32_t ni = core->start_node; ni < core->end_node && !has_any_tail; ni++) {
         if (!(g_cf.nodes[ni].flags & FLAG_DEAD) && g_cf.nodes[ni].op == OP_CORE_TAIL)
@@ -890,7 +895,7 @@ static void emit_one_core_x64(IPCore *core) {
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
-    bool frameless = (!core->has_calls && !has_any_tail &&
+    bool frameless = (!core->has_calls && !has_any_tail && !has_large_block &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8 &&
                       (!s_win64 || core->num_params <= 4));
@@ -1854,16 +1859,10 @@ static void emit_one_core_x64(IPCore *core) {
         }
 
         case OP_MEM_BLOCK: {
-            /* Block zero/copy lowered once in the IR; here it becomes a rep
-             * string op. rep movs/stos clobber rdi (+rsi) and rcx/rax, which
-             * the linear-scan allocator may have handed to live wires, so
-             * save and restore them around the block. */
             bool copy = n->in1 != WIRE_NONE;
             uint32_t bytes = (uint32_t)n->imm;
             if (!bytes) break;
-            /* Small blocks: unroll instead of saving four registers and
-             * running a rep string op.  r11 is caller-saved scratch that the
-             * allocator never hands out (the call sequence uses it). */
+            /* Unroll small blocks instead of setting up a rep string op. */
             if (bytes <= 64) {
                 int dreg = load_xint(n->in0, X_RAX);
                 int sreg = copy ? load_xint(n->in1, X_RDX) : -1;
@@ -1883,9 +1882,22 @@ static void emit_one_core_x64(IPCore *core) {
                 }
                 break;
             }
-            eb(0x57); eb(0x56); eb(0x51); eb(0x50);      /* push rdi, rsi, rcx, rax */
-            x_mov_rr(7, load_xint(n->in0, X_RAX));       /* mov rdi, dst */
-            if (copy) x_mov_rr(6, load_xint(n->in1, X_RDX)); /* mov rsi, src */
+            /* Save string registers inside the caller's frame. Pushing them
+             * would overwrite data still being copied from a callee's frame
+             * when the source is an aggregate returned by value. PnR keeps
+             * rax and rcx free of values that live across OP_MEM_BLOCK. */
+            x_str_rbp(X_RDI, block_save_off + 8);
+            if (copy) x_str_rbp(X_RSI, block_save_off + 16);
+            int dreg = load_xint(n->in0, X_RAX);
+            int sreg = copy ? load_xint(n->in1, X_RDX) : -1;
+            if (sreg == X_RDI) {
+                x_mov_rr(X_RAX, dreg);
+                x_mov_rr(X_RSI, sreg);
+                x_mov_rr(X_RDI, X_RAX);
+            } else {
+                x_mov_rr(X_RDI, dreg);
+                if (copy) x_mov_rr(X_RSI, sreg);
+            }
             eb(0xFC);                                    /* cld */
             uint32_t qwords = bytes >> 3, tail = bytes & 7u;
             if (qwords) {
@@ -1898,7 +1910,8 @@ static void emit_one_core_x64(IPCore *core) {
                 eb(0xB9); e32(tail);                     /* mov ecx, tail */
                 eb(0xF3); eb(copy ? 0xA4 : 0xAA);        /* rep movsb / stosb */
             }
-            eb(0x58); eb(0x59); eb(0x5E); eb(0x5F);      /* pop rax, rcx, rsi, rdi */
+            if (copy) x_ldr_rbp(X_RSI, block_save_off + 16);
+            x_ldr_rbp(X_RDI, block_save_off + 8);
             break;
         }
 
