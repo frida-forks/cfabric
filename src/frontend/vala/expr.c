@@ -1,4 +1,5 @@
 #include "vala.h"
+#include "cf_vec.h"
 #include <dlfcn.h>
 #include <float.h>
 #include <stdlib.h>
@@ -351,8 +352,7 @@ static VExpr initialize_struct(VParser *p, uint16_t record, VExpr value) {
     return value;
 }
 
-typedef struct VMemberInitializer {
-    struct VMemberInitializer *next;
+typedef struct {
     uint32_t field;
     VExpr value;
     VTemporary temporary;
@@ -361,10 +361,11 @@ typedef struct VMemberInitializer {
 static VExpr construct_initialized_class(VParser *p, VType object_type, VFunction *ctor,
                                           VExpr *args, uint8_t count) {
     uint16_t record = object_type.base - TY_STRUCT_BASE;
-    VMemberInitializer *first = NULL, **next = &first;
+    CF_VEC(VMemberInitializer) initializers = {0};
     const VTemporary *outer = p->temporaries;
     VTemporary arguments[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < count; i++) track_temporary(p, &arguments[i], &args[i]);
+    const VTemporary *argument_temporaries = p->temporaries;
     while (vala_kind(p) != '}') {
         CfStr name = vala_name(p);
         const VField *field = vala_field(p, record, name);
@@ -377,28 +378,39 @@ static VExpr construct_initialized_class(VParser *p, VType object_type, VFunctio
         VExpr source = vala_convert(p, vala_expected_expr(p, type), type, false);
         if (vala_owns_field(p, type) || vala_is_struct(p, type))
             source = vala_own(p, source);
-        VMemberInitializer *entry = malloc(sizeof(*entry));
-        if (!entry) cf_die(vala_line(p), "Vala: cannot allocate member initializer");
+        if (initializers.count == initializers.capacity) {
+            /* The temporary chain borrows addresses inside the vector. */
+            p->temporaries = argument_temporaries;
+            VMemberInitializer *data = cf_vec_reserve(initializers.data, &initializers.capacity,
+                                                       initializers.count + 1, sizeof(*data));
+            if (!data) {
+                free(initializers.data);
+                cf_die(vala_line(p), "Vala: cannot grow member initializers");
+            }
+            initializers.data = data;
+            for (size_t i = 0; i < initializers.count; i++)
+                track_temporary(p, &data[i].temporary, &data[i].value);
+        }
+        VMemberInitializer *entry = &initializers.data[initializers.count++];
         *entry = (VMemberInitializer){.field = index, .value = source};
-        *next = entry;
-        next = &entry->next;
         track_temporary(p, &entry->temporary, &entry->value);
         if (!vala_take(p, ',')) break;
     }
     vala_expect(p, '}', "'}' after member initializer");
     /* The constructor call handles its own argument cleanup. */
     p->temporaries = outer;
-    for (VMemberInitializer *entry = first; entry; entry = entry->next)
+    for (size_t i = 0; i < initializers.count; i++) {
+        VMemberInitializer *entry = &initializers.data[i];
         track_temporary(p, &entry->temporary, &entry->value);
+    }
     VExpr object = vala_construct_typed(p, object_type, ctor, args, count, NULL);
     p->temporaries = outer;
-    while (first) {
-        VMemberInitializer *entry = first;
-        first = entry->next;
+    for (size_t i = 0; i < initializers.count; i++) {
+        VMemberInitializer *entry = &initializers.data[i];
         VExpr target = vala_project_member(p, &p->unit->fields[entry->field], object);
         vala_assign(p, target, entry->value, false);
-        free(entry);
     }
+    free(initializers.data);
     return object;
 }
 

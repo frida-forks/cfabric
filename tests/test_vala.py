@@ -7197,6 +7197,9 @@ def test_class_member_initializer(directory, hosted):
             step (2);
             return "Images";
         }
+        Tracked fail_initializer () throws BuildError {
+            throw new BuildError.FAILED ("failed");
+        }
         int main () {
             Tab[] tabs = { new Tab (step (1)) {
                 name = title (), kinds = {"Gif", "Image"}, number = step (3), name = "Ready",
@@ -7209,6 +7212,17 @@ def test_class_member_initializer(directory, hosted):
                 return 2;
             } catch (BuildError e) {
                 if (released != 2) return 3;
+            }
+            try {
+                new Failing (new Tracked ()) {
+                    value = new Tracked (), value = new Tracked (), value = new Tracked (),
+                    value = new Tracked (), value = new Tracked (), value = new Tracked (),
+                    value = new Tracked (), value = new Tracked (), value = new Tracked (),
+                    value = fail_initializer (),
+                };
+                return 4;
+            } catch (BuildError e) {
+                if (released != 12) return 5;
             }
             return tab.number + 39;
         }
