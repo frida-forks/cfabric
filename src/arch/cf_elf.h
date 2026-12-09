@@ -37,6 +37,7 @@ typedef uint64_t Elf64_Off;
 
 #define ET_REL 1
 #define EM_AARCH64 183
+#define EM_X86_64  62
 
 #define SHT_NULL 0
 #define SHT_PROGBITS 1
@@ -88,6 +89,8 @@ typedef uint64_t Elf64_Off;
 #define R_AARCH64_LD64_GOT_LO12_NC 312
 #define R_AARCH64_TLSLE_ADD_TPREL_HI12 549
 #define R_AARCH64_TLSLE_ADD_TPREL_LO12_NC 551
+
+#define R_X86_64_64 1
 
 typedef struct {
     unsigned char e_ident[EI_NIDENT];

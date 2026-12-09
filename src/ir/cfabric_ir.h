@@ -1263,6 +1263,7 @@ bool     cf_load_object_batch(void);
 static inline bool cf_object_batch_is_whole_tu(void) { return !g_cf.partial_object_ir; }
 bool     cf_arm64_write_elf(FILE *out);
 bool     cf_arm64_write_elf_osabi(FILE *out, uint8_t osabi);
+bool     cf_x64_write_elf(FILE *out);
 bool     cf_arm64_write_macho(FILE *out);
 bool     cf_arm64_write_macho_platform(FILE *out, uint32_t platform);
 const GlobalInit *cf_global_initializers(uint32_t *count);

@@ -42,6 +42,12 @@ static CfLanguage input_language(const char *path) {
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
 #define CF_HOSTED_ARM64 1
+#define CF_HOSTED_NATIVE 1
+#elif defined(__x86_64__) && defined(__linux__)
+#define CF_HOSTED_NATIVE 1
+#endif
+
+#ifdef CF_HOSTED_NATIVE
 #include <limits.h>
 #include <spawn.h>
 
@@ -304,7 +310,7 @@ static bool same_file(const char *input, const char *output) {
            src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
 }
 
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_NATIVE
 static bool uses_macho_objects(void) {
 #ifdef __APPLE__
     if (g_os_sel == OS_SEL_HOST) return true;
@@ -566,8 +572,11 @@ static int write_hosted_object(const char *path) {
         return 1;
     }
     bool ok;
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
     if (uses_macho_objects()) {
         ok = cf_arm64_write_macho_platform(out, g_os_sel == OS_SEL_IOS ? 2u : 1u) && !ferror(out);
+    } else if (g_cf.target_arch == ARCH_X64) {
+        ok = cf_x64_write_elf(out) && !ferror(out);
     } else {
         uint8_t osabi = 0;
         if (g_os_sel == OS_SEL_FREEBSD) osabi = 9;
@@ -575,6 +584,10 @@ static int write_hosted_object(const char *path) {
         else if (g_os_sel == OS_SEL_OPENBSD) osabi = 12;
         ok = cf_arm64_write_elf_osabi(out, osabi) && !ferror(out);
     }
+#else
+    /* Hosted native output on Linux x86-64 is ELF. */
+    ok = cf_x64_write_elf(out) && !ferror(out);
+#endif
     if (fclose(out) != 0) ok = false;
     if (!ok) fprintf(stderr, "cfabric: cannot write temporary object\n");
 #if CF_FRONTEND_VALA
@@ -677,12 +690,17 @@ static int write_hosted(const char *input, const char *output, bool object) {
             rc = write_par_runtime_c(par_rt_path, g_cf.par_threads);
         }
         if (rc == 0) {
+#ifndef __APPLE__
+            /* x86-64 objects carry absolute 64-bit section relocations in .text,
+             * which a PIE link rejects as text relocations. */
+            char *pie_flag = (char *)(g_cf.target_arch == ARCH_X64 ? "-no-pie" : "-pie");
+#endif
             if (par_rt_path[0]) {
 #ifdef __APPLE__
                 char *args[] = {"cc", "-O2", object_path, par_rt_path,
                                 "-o", binary, "-lm", "-lpthread", NULL};
 #else
-                char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
+                char *args[] = {"cc", "-O2", pie_flag, object_path, par_rt_path,
                                 "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
 #endif
                 rc = link_hosted(args, temp_dir);
@@ -690,7 +708,7 @@ static int write_hosted(const char *input, const char *output, bool object) {
 #ifdef __APPLE__
                 char *args[] = {"cc", object_path, "-o", binary, "-lm", NULL};
 #else
-                char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
+                char *args[] = {"cc", pie_flag, object_path, "-o", binary, "-lm", "-ldl", NULL};
 #endif
                 rc = link_hosted(args, temp_dir);
             }
@@ -794,6 +812,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #endif
     int first = 0;
     args[first++] = "cc";
+    if (!shared && g_cf.target_arch == ARCH_X64 && g_cf.target_os == CF_OS_LINUX)
+        args[first++] = "-no-pie";   /* absolute 64-bit relocations in .text */
     if (shared) {
 #ifdef __APPLE__
         args[first++] = "-dynamiclib";
@@ -1553,7 +1573,7 @@ int main(int argc, char **argv) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
             (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))
             cf_die(0, "native linking cannot be combined with another output mode");
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_NATIVE
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "native linking requires the ARM64 target");
         /* A shared library's C sources must be compiled position-independent,
          * whether the serial system-cc path or the --jobs worker compiles them. */
@@ -1610,7 +1630,7 @@ int main(int argc, char **argv) {
             }
             if (!out_path && !object) out_path = "a.exe";
         } else {
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_NATIVE
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "%s requires the native ARM64 target", hosted_mode);
         die_trailing_args(argc, argv, prog_arg_start);
         if (!out_path && input_arg && object) {
@@ -1672,7 +1692,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_NATIVE
     /* Mach-O executables link the same symbol-based object format as -c.
      * The requested output kind is still tracked by object. */
     if ((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_arch == ARCH_ARM64 && uses_macho_objects()) {
@@ -1709,7 +1729,7 @@ int main(int argc, char **argv) {
     }
 #if CF_FRONTEND_VALA
     if (vala_input_count) {
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_NATIVE
         if (out_path) {
             for (int i = 0; i < vala_input_count; i++)
                 if (same_file(vala_inputs[i], out_path)) cf_die(0, "output '%s' is an input file", out_path);
@@ -1739,7 +1759,7 @@ int main(int argc, char **argv) {
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
         return rc;
     }
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_NATIVE
     if (g_cf.cli_flags & CLI_HOSTED) {
         int rc = write_hosted(input_arg, out_path, object);
         if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))

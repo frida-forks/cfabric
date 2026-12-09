@@ -67,8 +67,9 @@ def test_make_dependencies(td):
 
 
 def test_native_executable(td):
-    if (sys.platform, os.uname().machine) not in (("linux", "aarch64"), ("darwin", "arm64")):
-        print("  [SKIP] native executable emission requires Linux or macOS ARM64")
+    if (sys.platform, os.uname().machine) not in (
+            ("linux", "aarch64"), ("darwin", "arm64"), ("linux", "x86_64")):
+        print("  [SKIP] native executable emission requires Linux x86-64, or Linux/macOS ARM64")
         return True
 
     src = os.path.join(td, "hosted.c")

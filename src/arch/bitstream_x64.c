@@ -84,6 +84,10 @@ static uint8_t  s_saved_gprs[5];
 static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
 static bool     s_win64;
+/* Hosted ELF object on Linux x86-64: absolute references are left as
+ * relocations for the object writer instead of being patched to runtime
+ * addresses.  Distinct from s_win64, which targets a fixed-address PE image. */
+static bool     s_elf_obj;
 
 /* Each spill slot is 8 bytes on SysV.  Windows x64 has far fewer allocatable
  * XMM registers, so 128-bit vector values do spill there; reserve 16 bytes per
@@ -292,8 +296,8 @@ static void x_mov_ri64(int dst, uint64_t val) {
 }
 
 static void x_mov_extern(int dst, ExternFn *ef) {
-    if (cf_target_windows() && !(g_cf.cli_flags & CLI_BARE_METAL)) {
-        if (ef->is_var && !cf_link_active() && !cf_link_lookup(ef->name))
+    if ((s_win64 || s_elf_obj) && !(g_cf.cli_flags & CLI_BARE_METAL)) {
+        if (s_win64 && ef->is_var && !cf_link_active() && !cf_link_lookup(ef->name))
             cf_die(0, "Windows image: extern data symbol '%s' is not supported yet", ef->name);
         x_mov_fixup64(dst, XFIX_ABS_EXTERN, (uint32_t)(ef - g_cf.externs));
         snprintf(s_fixups[s_fix_cnt - 1].extern_name,
@@ -1793,7 +1797,7 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            if (s_win64) {
+            if (s_win64 || s_elf_obj) {
                 uint32_t off = (uint32_t)n->imm + (cf_link_active() ? g_cf.data_base : 0u);
                 x_mov_fixup64(rd, XFIX_ABS_DATA, off);
             } else {
@@ -1805,7 +1809,7 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_STR_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            if (s_win64) {
+            if (s_win64 || s_elf_obj) {
                 uint32_t off = (uint32_t)n->imm;
                 if (cf_link_active())
                     off += g_cf.data_base + ((g_cf.data_used + 15u) & ~15u);
@@ -2295,6 +2299,12 @@ void cf_bitstream_emit_x64(void) {
     if (!link) s_fix_cnt = 0;
     s_fp_pool_cnt = 0;
     s_win64       = cf_target_windows();
+#if defined(__x86_64__) && defined(__linux__)
+    s_elf_obj     = !s_win64 && g_cf.target_os == CF_OS_LINUX &&
+                    (g_cf.cli_flags & CLI_HOSTED) != 0;
+#else
+    s_elf_obj     = false;
+#endif
     memset(s_lbl_seen, 0, sizeof(s_lbl_seen));
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
@@ -2316,7 +2326,7 @@ void cf_bitstream_emit_x64(void) {
     /* Patch uniform rel32 branches, calls, FP pool loads & abs64 core addresses */
     for (uint32_t i = fix_start; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
-        if (s_win64 && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
+        if ((s_win64 || s_elf_obj) && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
                         s_fixups[i].kind == XFIX_ABS_DATA ||
                         s_fixups[i].kind == XFIX_ABS_STRING ||
                         s_fixups[i].kind == XFIX_ABS_EXTERN))
