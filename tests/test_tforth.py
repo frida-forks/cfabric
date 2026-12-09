@@ -91,6 +91,10 @@ def test_cli():
         ("$2a %101010 + #-42 + . $-8000000000000000 . #+7 .",
          "42\n-9223372036854775808\n7\n"),
         ("'A' emit '(' emit '\"' emit ';' emit ' ' emit ''' emit cr", "A(\"; '\n"),
+        ("$f0 $aa and . $f0 $aa or . $f0 $aa xor . 0 invert . "
+         "true false xor true true xor not and if 42 . then", "160\n250\n90\n-1\n42\n"),
+        ("true bool>flag . false bool>flag . 42 flag>bool -1 flag>bool and "
+         "0 flag>bool not and if 42 . then", "-1\n0\n42\n"),
         ("41 1+ . -1 1- . 0 0= -1 0< and 1 0< not and 1 0= not and if 42 . then",
          "42\n-2\n42\n"),
         ("65 emit space 195 emit 169 emit 0 emit cr", "A é\0\n"),
@@ -182,6 +186,12 @@ def test_cli():
         ("1 1 slice-new 3 4 2over", "cannot copy an owned-slice with '2over'"),
         ("true 1+", "expects i64, got bool"),
         ("true 0=", "expects i64, got bool"),
+        ("true 1 and", "'and' expects i64, got bool"),
+        ("1 false xor", "'xor' expects bool, got i64"),
+        ("1 \"text\" or", "'or' expects bool or i64, got cstr"),
+        ("1 bool>flag", "expects bool, got i64"),
+        ("true flag>bool", "expects i64, got bool"),
+        ("1 not", "'not' expects bool, got i64"),
         ("true emit", "expects i64, got bool"),
         ("i", "'i' requires an enclosing DO or ?DO"),
         ("leave", "'leave' requires an enclosing DO or ?DO"),

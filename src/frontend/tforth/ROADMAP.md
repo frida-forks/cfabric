@@ -23,13 +23,14 @@ conformance or adding whole optional word sets.
 | Area | TForth today | Forth 2012 baseline |
 | --- | --- | --- |
 | Definitions | Required typed stack effect, lowercase C identifier names, forward calls, and recursion by name | Stack-effect comments are optional. The dictionary resolves Forth names, and `RECURSE` calls the current definition. [Colon definitions](https://forth-standard.org/standard/core/Colon) · [RECURSE](https://forth-standard.org/standard/core/RECURSE) |
-| Flags and logic | Distinct `bool` with logical `and`, `or`, and `not`. `if` and `while` require `bool`. | A standard true flag has all bits set, `IF` branches on zero, and `AND` and `OR` operate bitwise on cells. [Flags and cells](https://forth-standard.org/standard/usage) · [IF](https://forth-standard.org/standard/core/IF) · [AND](https://forth-standard.org/standard/core/AND) |
+| Flags and logic | `AND`, `OR`, `XOR`, and `INVERT` support booleans and cells. `bool>flag` and `flag>bool` convert explicitly. Control flow consumes `bool`. | A standard true flag has all bits set, `IF` branches on zero, and `AND` and `OR` operate bitwise on cells. [Flags and cells](https://forth-standard.org/standard/usage) · [IF](https://forth-standard.org/standard/core/IF) · [AND](https://forth-standard.org/standard/core/AND) |
 | Numbers and output | Checked decimal, hexadecimal, binary, and ASCII character literals. `.` prints one decimal line. | Input supports `BASE`, radix prefixes, and character literals. Free-field `.` uses `BASE` and a trailing space. [Numeric input and output](https://forth-standard.org/standard/usage) |
 | Program entry | Top-level code compiles into an implicit entry point, or an explicit `main ( -- i64 )` can supply an exit status. | The text interpreter executes words in interpretation state as it reads them. [Text interpreter](https://forth-standard.org/standard/usage) |
 
 - [x] Add `2DUP` and `2DROP` with the existing ownership checks.
 - [x] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
 - [x] Add `#`, `$`, `%`, and printable ASCII character literals.
+- [x] Add bitwise cell operators and explicit conversions between `bool` and cell flags.
 - [x] Add `EXIT` with result and ownership checks, and `RECURSE`.
 - [x] Add `BEGIN ... UNTIL`, `BEGIN ... AGAIN`, `DO ... LOOP`, `?DO`, `I`,
   `LEAVE`, and `CASE ... OF ... ENDOF ... ENDCASE`. Check data stack
@@ -39,9 +40,9 @@ conformance or adding whole optional word sets.
   and `empty?` from generated C symbols. Define how standard word lookup
   and inferred effects can coexist with explicit typed signatures and
   forward calls.
-- [ ] Specify migration for cell flags, bitwise operators, number
-  conversion, and `.`. Test standard behavior alongside the existing
-  typed boolean and output behavior before changing shared spellings.
+- [ ] Specify how `BASE` affects input and output across script compilation
+  and interactive interpretation. Preserve the decimal-line behavior of
+  existing scripts.
 - [ ] Port relevant Annex F cases for each supported word. Run them
   with optimization enabled and disabled, and run shared examples on
   a reference Forth implementation. [Forth 2012 test suite](https://forth-standard.org/standard/testsuite)

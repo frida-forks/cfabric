@@ -126,9 +126,15 @@ Integer words include
 and multiplication trap on signed `i64` overflow.
 Division rounds toward zero. Division and remainder trap on a zero divisor
 or on `INT64_MIN` with a divisor of `-1`. Use `wrap+`, `wrap-`, or `wrap*` for
-explicit arithmetic modulo 2⁶⁴. Boolean words are `and`, `or`, and `not`.
+explicit arithmetic modulo 2⁶⁴.
 `0=` and `0<` test an `i64` for zero or a negative value and return `bool`.
-`INVERT` negates a boolean or complements every bit of an `i64`. Stack words are
+`AND`, `OR`, and `XOR` act as logical operations on two `bool` values and
+as bitwise operations on two `i64` values. `NOT` negates a boolean and
+`INVERT` also complements the bits of an `i64`. `bool>flag` maps a boolean
+to the Forth cell flag `-1` or `0`. `flag>bool` maps any nonzero integer
+to `true` for use with `IF` or `WHILE`.
+
+Stack words are
 `dup`, `over`, `swap`, `rot`, `-rot`, `2dup`, `2over`, `2swap`, `drop`, and
 `2drop`. `2OVER ( a b c d -- a b c d a b )` applies the same ownership
 copy checks as `DUP`. [Forth 2OVER](https://forth-standard.org/standard/core/TwoOVER)

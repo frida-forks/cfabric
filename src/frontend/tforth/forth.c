@@ -87,7 +87,7 @@ typedef enum {
     FORTH_DROP, FORTH_PAIR_DROP,
     FORTH_ADD, FORTH_SUB, FORTH_MUL, FORTH_DIV, FORTH_MOD,
     FORTH_EQ, FORTH_NE, FORTH_LT, FORTH_LE, FORTH_GT, FORTH_GE,
-    FORTH_AND, FORTH_OR, FORTH_NOT,
+    FORTH_AND, FORTH_OR, FORTH_XOR, FORTH_NOT, FORTH_TO_FLAG, FORTH_FROM_FLAG,
     FORTH_INC, FORTH_DEC, FORTH_ZERO_EQ, FORTH_ZERO_LT,
     FORTH_TRUE, FORTH_FALSE,
     FORTH_PRINT_INT, FORTH_TYPE, FORTH_CR, FORTH_EMIT, FORTH_SPACE, FORTH_NARROW, FORTH_WIDEN,
@@ -105,7 +105,8 @@ static const char *const primitive_names[] = {
     [FORTH_ADD] = "+", [FORTH_SUB] = "-", [FORTH_MUL] = "*", [FORTH_DIV] = "/",
     [FORTH_MOD] = "mod", [FORTH_EQ] = "=", [FORTH_NE] = "<>", [FORTH_LT] = "<",
     [FORTH_LE] = "<=", [FORTH_GT] = ">", [FORTH_GE] = ">=",
-    [FORTH_AND] = "and", [FORTH_OR] = "or", [FORTH_NOT] = "not",
+    [FORTH_AND] = "and", [FORTH_OR] = "or", [FORTH_XOR] = "xor", [FORTH_NOT] = "not",
+    [FORTH_TO_FLAG] = "bool>flag", [FORTH_FROM_FLAG] = "flag>bool",
     [FORTH_INC] = "1+", [FORTH_DEC] = "1-", [FORTH_ZERO_EQ] = "0=", [FORTH_ZERO_LT] = "0<",
     [FORTH_TRUE] = "true", [FORTH_FALSE] = "false",
     [FORTH_PRINT_INT] = ".", [FORTH_TYPE] = "type", [FORTH_CR] = "cr",
@@ -599,20 +600,36 @@ static void emit_operator(ForthBody *body, ForthToken token, ForthPrimitive prim
         [FORTH_ADD] = "+", [FORTH_SUB] = "-", [FORTH_MUL] = "*", [FORTH_DIV] = "/",
         [FORTH_MOD] = "%", [FORTH_EQ] = "==", [FORTH_NE] = "!=", [FORTH_LT] = "<",
         [FORTH_LE] = "<=", [FORTH_GT] = ">", [FORTH_GE] = ">=",
-        [FORTH_AND] = "&&", [FORTH_OR] = "||",
     };
-    ForthType input = primitive >= FORTH_AND ? FORTH_BOOL : FORTH_I64;
-    ForthValue right = pop_type(&body->stack, input, token);
+    ForthValue right = pop_type(&body->stack, FORTH_I64, token);
+    ForthValue left = pop_type(&body->stack, FORTH_I64, token);
     ForthValue result = new_value(body, primitive >= FORTH_EQ ? FORTH_BOOL : FORTH_I64, token);
-    if (primitive == FORTH_NOT) {
-        emit("_Bool __tf_v%u = !__tf_v%u;\n", result.id, right.id);
-    } else {
-        ForthValue left = pop_type(&body->stack, input, token);
-        const char *op = operators[primitive];
-        if (primitive <= FORTH_MOD) require_checked_arithmetic(token);
-        emit("%s __tf_v%u = __tf_v%u %s __tf_v%u;\n",
-             value_ctype(result.type), result.id, left.id, op, right.id);
-    }
+    if (primitive <= FORTH_MOD) require_checked_arithmetic(token);
+    emit("%s __tf_v%u = __tf_v%u %s __tf_v%u;\n",
+         value_ctype(result.type), result.id, left.id, operators[primitive], right.id);
+    push(&body->stack, result, token);
+}
+
+static void emit_logic(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    ForthValue right = pop(&body->stack, token);
+    if (right.type != FORTH_BOOL && right.type != FORTH_I64)
+        cf_die(token.line, "tforth: '%.*s' expects bool or i64, got %s",
+               CF_STR_FMT(token.text), type_names[right.type]);
+    ForthValue left = pop_type(&body->stack, right.type, token);
+    ForthValue result = new_value(body, right.type, token);
+    const char *op = right.type == FORTH_BOOL
+        ? (const char *const[]){"&&", "||", "!="}[primitive - FORTH_AND]
+        : (const char *const[]){"&", "|", "^"}[primitive - FORTH_AND];
+    emit("%s __tf_v%u = __tf_v%u %s __tf_v%u;\n",
+         value_ctype(result.type), result.id, left.id, op, right.id);
+    push(&body->stack, result, token);
+}
+
+static void emit_flag_conversion(ForthBody *body, ForthToken token, bool to_flag) {
+    ForthValue input = pop_type(&body->stack, to_flag ? FORTH_BOOL : FORTH_I64, token);
+    ForthValue result = new_value(body, to_flag ? FORTH_I64 : FORTH_BOOL, token);
+    emit("%s __tf_v%u = __tf_v%u %s;\n", value_ctype(result.type), result.id, input.id,
+         to_flag ? "? -1LL : 0LL" : "!= 0LL");
     push(&body->stack, result, token);
 }
 
@@ -915,10 +932,21 @@ static void emit_atom(ForthBody *body, ForthToken token) {
         else
             emit_operator(body, token, primitive);
         break;
+    case FORTH_AND:
+    case FORTH_OR:
+    case FORTH_XOR:
+        emit_logic(body, token, primitive);
+        break;
+    case FORTH_TO_FLAG:
+    case FORTH_FROM_FLAG:
+        emit_flag_conversion(body, token, primitive == FORTH_TO_FLAG);
+        break;
+    case FORTH_NOT:
     case FORTH_INVERT: {
         ForthValue value = pop(stack, token);
         bool flag = value.type == FORTH_BOOL;
-        if (!flag) expect_type(value, FORTH_I64, token);
+        if (primitive == FORTH_NOT) expect_type(value, FORTH_BOOL, token);
+        else if (!flag) expect_type(value, FORTH_I64, token);
         ForthValue result = new_value(body, value.type, token);
         emit("%s __tf_v%u = %c__tf_v%u;\n",
              value_ctype(value.type), result.id, flag ? '!' : '~', value.id);
