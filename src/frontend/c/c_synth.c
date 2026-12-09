@@ -1458,7 +1458,12 @@ static uint16_t external_arg(ExprVal arg, CType type) {
 static uint16_t emit_typed_arg(CType type, uint16_t wire, uint8_t *gp, uint8_t *fp) {
     bool quad = ty_is_quad(type);
     uint8_t flags = type_wire_flags(type);
-    uint8_t index = quad || (flags & FLAG_FLOAT) ? (*fp)++ : (*gp)++;
+    /* SysV x86-64 passes x87 `long double` in memory: it consumes neither a
+     * GPR nor an XMM slot (and must not shift later arguments' indices). */
+    uint8_t index;
+    if (quad && cf_uses_x87_quad()) index = 0;
+    else if (quad || (flags & FLAG_FLOAT)) index = (*fp)++;
+    else index = (*gp)++;
     uint32_t size = 0;
     if (g_cf.target_arch == ARCH_CUDA && !ty_is_struct(type))
         size = ty_is_ptr_or_arr(type) ? 8u : cf_type_size(type);
@@ -1470,6 +1475,14 @@ static uint16_t quad_result_slot(CType type) {
     if (!ty_is_quad(type)) return WIRE_NONE;
     return emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                      (int32_t)reserve_local_storage(type, 0));
+}
+
+/* x86-64: x87 extended-precision operations.  `long double` values are the
+ * addresses of 16-byte objects, so arithmetic consumes two addresses and
+ * writes the result slot passed as in2. */
+static uint16_t x87_node(uint8_t sub, uint8_t flags, uint16_t in0, uint16_t in1,
+                         uint16_t in2) {
+    return emit_node(OP_X87, flags, sub, in0, in1, in2, 0);
 }
 
 static uint16_t quad_libcall(const char *symbol, CType result, const ExprVal *args, uint8_t count) {
@@ -1507,6 +1520,8 @@ static uint16_t quad_magnitude_high(uint16_t address) {
 }
 
 static uint16_t quad_truth(uint16_t address) {
+    if (cf_uses_x87_quad())
+        return x87_node(X87_TRUTH, FLAG_PURE | FLAG_BOOL, address, WIRE_NONE, WIRE_NONE);
     uint16_t bits = emit_node(OP_OR, FLAG_PURE, 0, quad_half(address, 0),
                               quad_magnitude_high(address), WIRE_NONE, 0);
     return emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_NE, bits, WIRE_NONE, WIRE_NONE, 0);
@@ -1516,6 +1531,33 @@ static uint16_t convert_quad(uint16_t wire, CType from, CType to) {
     if (ty_is_quad(from) && ty_is_quad(to)) return wire;
     if (ty_is_ptr_or_arr(from) || ty_is_ptr_or_arr(to) || ty_is_struct(from) || ty_is_struct(to))
         cf_die((int)cur_line(), "invalid long double conversion");
+    if (cf_uses_x87_quad()) {
+        if (ty_is_quad(to)) {
+            uint16_t slot = quad_result_slot(to);
+            if (ty_is_float(from)) {
+                bool f32 = ty_is_f32(from);
+                /* The node's result is the result slot's address, an integer:
+                 * FLAG_FLOAT here would make PnR hand it an XMM register. */
+                return x87_node(f32 ? X87_FROM_F32 : X87_FROM_F64,
+                                0, wire, WIRE_NONE, slot);
+            }
+            CType integer = make_type(ty_is_unsigned(from) ? TY_U64 : TY_I64);
+            wire = coerce_wire(wire, from, integer);
+            return x87_node(ty_is_unsigned(integer) ? X87_FROM_U64 : X87_FROM_I64,
+                            0, wire, WIRE_NONE, slot);
+        }
+        if (to.base == TY_BOOL) return quad_truth(wire);
+        if (ty_is_float(to)) {
+            bool f32 = ty_is_f32(to);
+            return x87_node(f32 ? X87_TO_F32 : X87_TO_F64,
+                            FLAG_PURE | (f32 ? FLAG_FLOAT | FLAG_F32 : FLAG_FLOAT),
+                            wire, WIRE_NONE, WIRE_NONE);
+        }
+        CType integer = make_type(ty_is_unsigned(to) ? TY_U64 : TY_I64);
+        uint16_t r = x87_node(ty_is_unsigned(to) ? X87_TO_U64 : X87_TO_I64,
+                              FLAG_PURE, wire, WIRE_NONE, WIRE_NONE);
+        return coerce_wire(r, integer, to);
+    }
     const char *symbol;
     CType result = to;
     if (ty_is_quad(to)) {
@@ -1542,6 +1584,34 @@ static uint16_t convert_quad(uint16_t wire, CType from, CType to) {
 
 static ExprVal quad_binary(uint16_t op, ExprVal lhs, ExprVal rhs) {
     CType type = make_type(TY_F128);
+    if (cf_uses_x87_quad()) {
+        uint16_t a = coerce_wire(lhs.wire, lhs.type, type);
+        uint16_t b = coerce_wire(rhs.wire, rhs.type, type);
+        uint8_t sub;
+        switch (op) {
+        case TOK_PLUS:  sub = X87_ADD; break;
+        case TOK_MINUS: sub = X87_SUB; break;
+        case TOK_STAR:  sub = X87_MUL; break;
+        case TOK_SLASH: sub = X87_DIV; break;
+        case TOK_EQ:    sub = X87_CMP_EQ; break;
+        case TOK_NE:    sub = X87_CMP_NE; break;
+        case TOK_LT:    sub = X87_CMP_LT; break;
+        case TOK_LE:    sub = X87_CMP_LE; break;
+        case TOK_GT:    sub = X87_CMP_GT; break;
+        case TOK_GE:    sub = X87_CMP_GE; break;
+        default:
+            cf_die((int)cur_line(), "invalid long double operator");
+            return (ExprVal){WIRE_NONE, type};
+        }
+        if (op >= TOK_PLUS && op <= TOK_SLASH) {
+            uint16_t slot = quad_result_slot(type);
+            /* The node's own result is the address of the slot, so the value's
+             * dataflow keeps the write ordered with its later reads. */
+            return (ExprVal){x87_node(sub, 0, a, b, slot), type};
+        }
+        uint16_t r = x87_node(sub, FLAG_PURE | FLAG_BOOL, a, b, WIRE_NONE);
+        return (ExprVal){r, make_type(TY_I32)};
+    }
     const char *symbol;
     uint8_t comparison = 0;
     switch (op) {
@@ -2095,16 +2165,26 @@ static void start_va_list_sysv(LVal lv, unsigned gp, unsigned fp, unsigned on_st
 
 static void start_va_list(LVal lv) {
     unsigned gp = 0, fp = 0;
+    if (g_cf.target_arch == ARCH_X64) {
+        /* Walk the named parameters exactly as the prologue lays them out.
+         * x87 `long double` is memory-class: it consumes no register bank and
+         * is 16-byte aligned in the overflow area. */
+        unsigned stack = 0;
+        for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
+            CType type = g_cf.param_types[s_cur_core->param_offset + i];
+            if (ty_is_quad(type)) { stack = (stack + 15) & ~15u; stack += 16; }
+            else if (ty_is_float(type)) { if (fp >= 8) stack += 8; fp++; }
+            else { if (gp >= 6) stack += 8; gp++; }
+        }
+        start_va_list_sysv(lv, gp, fp, stack / 8);
+        return;
+    }
     for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
         CType type = g_cf.param_types[s_cur_core->param_offset + i];
         if (ty_is_float(type) || ty_is_quad(type)) fp++;
         else gp++;
     }
     unsigned on_stack = (gp > 8 ? gp - 8 : 0) + (fp > 8 ? fp - 8 : 0);
-    if (g_cf.target_arch == ARCH_X64) {
-        start_va_list_sysv(lv, gp, fp, on_stack);
-        return;
-    }
     uint16_t stack = va_base(VA_STACK, 8 * on_stack);
     if (!uses_arm_va_record()) {
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, stack);
@@ -2147,6 +2227,18 @@ static uint16_t arm_va_arg_address(LVal lv, CType type) {
 static uint16_t sysv_va_arg_address(LVal lv, CType type) {
     bool fp = ty_is_float(type);
     uint16_t list = lval_to_rval(lv).wire;
+    if (ty_is_quad(type)) {
+        /* Memory class: always from the overflow area, 16-byte aligned. */
+        LVal ov_l = va_member(list, 8, TY_U64);
+        uint16_t ov = emit_mem_load(ov_l);
+        uint16_t aligned = emit_node(OP_AND, FLAG_PURE, 0,
+                                     emit_node(OP_ADD, FLAG_PURE, 0, ov, emit_const_int(15),
+                                               WIRE_NONE, 0),
+                                     emit_const_int(-16), WIRE_NONE, 0);
+        emit_mem_store(ov_l, emit_node(OP_ADD, FLAG_PURE, 0, aligned, emit_const_int(16),
+                                      WIRE_NONE, 0));
+        return aligned;
+    }
     LVal off_l = va_member(list, fp ? 4u : 0u, TY_U32);
     LVal ov_l  = va_member(list, 8, TY_U64);
     LVal rs_l  = va_member(list, 16, TY_U64);
@@ -2344,6 +2436,37 @@ static ExprVal synth_float_classification(enum FloatClassification kind) {
     if (!quad && !ty_is_float(value.type))
         cf_die((int)cur_line(), "floating classification requires a floating operand");
     bool f32 = ty_is_f32(value.type);
+    if (quad && cf_uses_x87_quad()) {
+        /* x87 80-bit layout: [0..7] mantissa (bit 63 is the explicit integer
+         * bit), [8..9] sign bit + 15-bit exponent. */
+        LVal hi = {LV_MEM, 0, value.wire, WIRE_NONE, 8, 0, make_type(TY_U16)};
+        uint16_t es = emit_mem_load(hi);
+        if (kind == FLOAT_SIGN) {
+            uint16_t sign = emit_node(OP_AND, FLAG_PURE, 0, es, emit_const_int(0x8000),
+                                      WIRE_NONE, 0);
+            return (ExprVal){emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_NE,
+                                       sign, WIRE_NONE, WIRE_NONE, 0),
+                             make_type(TY_I32)};
+        }
+        uint16_t exp = emit_node(OP_AND, FLAG_PURE, 0, es, emit_const_int(0x7fff),
+                                 WIRE_NONE, 0);
+        uint16_t is_max = emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_EQ,
+                                    exp, WIRE_NONE, WIRE_NONE, 0x7fff);
+        if (kind == FLOAT_FINITE)
+            return (ExprVal){emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_NE,
+                                       exp, WIRE_NONE, WIRE_NONE, 0x7fff),
+                             make_type(TY_I32)};
+        LVal lo = {LV_MEM, 0, value.wire, WIRE_NONE, 0, 0, make_type(TY_U64)};
+        uint16_t mant = emit_mem_load(lo);
+        uint16_t int_bit = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, mant,
+                                     emit_const_int(INT64_MIN), WIRE_NONE, 0);
+        uint16_t test = kind == FLOAT_INFINITY
+                      ? int_bit
+                      : emit_node(OP_XOR, FLAG_PURE, 0, int_bit, emit_const_int(1),
+                                  WIRE_NONE, 0);
+        return (ExprVal){emit_node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, is_max, test,
+                                   WIRE_NONE, 0), make_type(TY_I32)};
+    }
     LVal object = {LV_MEM, 0, value.wire, WIRE_NONE, quad ? 8 : 0, 0, value.type};
     if (!quad) {
         uint32_t offset = reserve_local_storage(value.type, 0);
@@ -2871,7 +2994,12 @@ static ExprVal synth_unary(void) {
         cf_token_pos++;
         ExprVal v = synth_unary();
         if (ty_is_quad(v.type)) {
-            v.wire = quad_libcall("__negtf2", v.type, &v, 1);
+            if (cf_uses_x87_quad()) {
+                uint16_t slot = quad_result_slot(v.type);
+                v.wire = x87_node(X87_NEG, 0, v.wire, WIRE_NONE, slot);
+            } else {
+                v.wire = quad_libcall("__negtf2", v.type, &v, 1);
+            }
             return v;
         }
         if (ty_is_float(v.type)) {
@@ -8868,6 +8996,7 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
         if (negative) value = -value;
         int64_t bits[2] = {0, 0};
         memcpy(bits, &value, sizeof(value));
+        if (cf_uses_x87_quad()) bits[1] &= 0xFFFF;   /* exponent+sign; zero padding */
         record_glob_init(off, MEM_I64, bits[0]);
         record_glob_init(off + 8, MEM_I64, bits[1]);
         return;

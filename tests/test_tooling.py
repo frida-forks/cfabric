@@ -694,12 +694,18 @@ def test_pipelined_object(td):
 
 
 def test_native_long_double(td):
-    if sys.platform != "linux" or os.uname().machine != "aarch64":
+    machine = os.uname().machine if sys.platform == "linux" else ""
+    if machine not in ("aarch64", "x86_64"):
         return True
 
+    # x86-64 long double is x87 80-bit: 64-bit mantissa, explicit integer bit
+    # and sign+exponent in the top two bytes.  ARM64 is IEEE binary128.
+    x87 = machine == "x86_64"
     signature = ("long double a, long double b, long double c, long double d, "
                  "long double e, long double f, long double g, long double h, double i, long double j")
-    exact = "1.0000000000000000000000000000000002L"
+    exact = "1.0000000000000000002L" if x87 else "1.0000000000000000000000000000000002L"
+    nan_bits = ("{ UINT64_C(0x8000000000000001), UINT64_C(0x7fff) }" if x87
+                else "{ 1, UINT64_C(0x7fff000000000000) }")
     sources = {
         "quad.c": f"""
             #include <math.h>
@@ -725,7 +731,7 @@ def test_native_long_double(td):
             }}
             int classify(void) {{
                 union {{ long double value; uint64_t bits[2]; }} nonzero_low =
-                    {{ .bits = {{1, UINT64_C(0x7fff000000000000)}} }};
+                    {{ .bits = {nan_bits} }};
                 return !isnan(nonzero_low.value) || isinf(nonzero_low.value) ||
                        !isinf((long double)INFINITY) || isnan(exact) || isinf(exact) ||
                        !isfinite(exact) || isfinite(nonzero_low.value) || isfinite((long double)INFINITY) ||

@@ -1988,6 +1988,8 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long");
         DEFINE_MACRO("__INTPTR_TYPE__", "long");
         DEFINE_MACRO("__LP64__", "1");
+        if (cf_uses_quad()) DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "16");
+        else                DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
     }
     if (cf_target_windows()) {
         DEFINE_MACRO("_WIN32", "1");
@@ -2202,9 +2204,12 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                 num_st = num_buf;
             }
             if (is_float) {
-                if ((*p == 'l' || *p == 'L') && cf_uses_arm_quad()) {
+                if ((*p == 'l' || *p == 'L') && cf_uses_quad()) {
                     long double value = strtold(num_st, NULL);
                     uint32_t offset = cf_store_literal(&value, sizeof(value));
+                    /* x87 stores leave the six padding bytes undefined. */
+                    if (cf_uses_x87_quad())
+                        memset(g_cf.str_pool + offset + 10, 0, sizeof(value) - 10);
                     emit_tok(TOK_FLOAT, TOKEN_FLOAT128, line, offset);
                     p++;
                     continue;

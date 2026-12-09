@@ -101,6 +101,7 @@ static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
 static bool     s_win64;
 static bool     s_dynamic_stack;   /* alloca: rsp is lowered during the body */
+static int32_t  s_x87_scratch;     /* 16-byte frame scratch for x87 <-> SSE/GPR */
 /* Hosted ELF object on Linux x86-64: absolute references are left as
  * relocations for the object writer instead of being patched to runtime
  * addresses.  Distinct from s_win64, which targets a fixed-address PE image. */
@@ -560,6 +561,191 @@ static void emit_x64_mem_op(bool is_store, uint8_t mk, int vreg,
     }
 }
 
+/* --- x87 extended precision ---------------------------------------------
+ * `long double` on x86-64 SysV is an 80-bit x87 value in a 16-byte object.
+ * Values travel as addresses (like TY_F128 on ARM64); the x87 register stack
+ * is pure scratch and is left empty after every operation except a function
+ * return, which leaves its result in st(0). */
+static void x87_mem(uint8_t opc, int subop, int base, int32_t disp) {
+    rex(false, 0, 0, base);
+    eb(opc);
+    modrm_mem(subop, base, -1, 0, disp);
+}
+static void x87_fldt(int base, int32_t disp)  { x87_mem(0xDB, 5, base, disp); }
+static void x87_fstpt(int base, int32_t disp) { x87_mem(0xDB, 7, base, disp); }
+static void x87_fldl(int base, int32_t disp)  { x87_mem(0xDD, 0, base, disp); }
+static void x87_flds(int base, int32_t disp)  { x87_mem(0xD9, 0, base, disp); }
+static void x87_fstpl(int base, int32_t disp) { x87_mem(0xDD, 3, base, disp); }
+static void x87_fstps(int base, int32_t disp) { x87_mem(0xD9, 3, base, disp); }
+static void x87_fildq(int base, int32_t disp) { x87_mem(0xDF, 5, base, disp); }
+static void x87_fisttq(int base, int32_t disp) { x87_mem(0xDD, 1, base, disp); }
+
+/* fstpt writes 10 bytes; zero the six padding bytes first so a 16-byte copy
+ * or union read of the value sees a canonical object (as GCC produces). */
+static void x87_store80(int base, int32_t disp) {
+    eb(0x31); eb(0xC9);                              /* xor ecx, ecx */
+    rex(true, X_RCX, 0, base); eb(0x89); modrm_mem(X_RCX, base, -1, 0, disp + 8);
+    x87_fstpt(base, disp);
+}
+/* Copy an 80-bit value, zeroing the padding in the destination. */
+static void x87_copy80(int dst_base, int32_t dst_disp, int src_base, int32_t src_disp) {
+    rex(true, X_RCX, 0, src_base); eb(0x8B); modrm_mem(X_RCX, src_base, -1, 0, src_disp);
+    rex(true, X_RCX, 0, dst_base); eb(0x89); modrm_mem(X_RCX, dst_base, -1, 0, dst_disp);
+    rex(false, X_RCX, 0, src_base); eb(0x0F); eb(0xB7);
+    modrm_mem(X_RCX, src_base, -1, 0, src_disp + 8);  /* movzx ecx, word [src+8] */
+    rex(true, X_RCX, 0, dst_base); eb(0x89); modrm_mem(X_RCX, dst_base, -1, 0, dst_disp + 8);
+}
+
+/* fucomip leaves ZF/PF/CF.  C comparisons are ordered except !=, which is
+ * true for NaN; combine the setcc result with the parity flag accordingly. */
+static void x87_compare_flags(uint8_t sub) {
+    uint8_t first, second = 0;
+    bool mask_and = true;
+    switch (sub) {
+    case X87_CMP_EQ: first = 0x94; second = 0x9B; break;              /* sete  & setnp */
+    case X87_CMP_NE: first = 0x95; second = 0x9A; mask_and = false; break; /* setne | setp */
+    case X87_CMP_LT: first = 0x92; second = 0x9B; break;              /* setb  & setnp */
+    case X87_CMP_LE: first = 0x96; second = 0x9B; break;              /* setbe & setnp */
+    case X87_CMP_GT: first = 0x97; break;                             /* seta */
+    default:         first = 0x93; break;                             /* setae */
+    }
+    eb(0x0F); eb(first); eb(0xC0);                    /* setcc al */
+    if (second) {
+        eb(0x0F); eb(second); eb(0xC1);               /* setcc cl */
+        eb(mask_and ? 0x20 : 0x08); eb(0xC8);         /* and/or al, cl */
+    }
+}
+
+static void emit_x64_x87(const Node *n) {
+    const int32_t sc = -s_x87_scratch;   /* raw rbp displacement */
+    switch (n->aux) {
+    case X87_ADD: case X87_SUB: case X87_MUL: case X87_DIV: {
+        int ra = load_xint(n->in0, X_RAX);
+        int rb = load_xint(n->in1, X_RCX);
+        int rr = load_xint(n->in2, X_RDX);
+        x87_fldt(ra, 0);
+        x87_fldt(rb, 0);                 /* st0 = b, st1 = a */
+        if (n->aux == X87_ADD)      { eb(0xDE); eb(0xC1); } /* faddp */
+        else if (n->aux == X87_SUB) { eb(0xDE); eb(0xE9); } /* fsubp  a-b */
+        else if (n->aux == X87_MUL) { eb(0xDE); eb(0xC9); } /* fmulp */
+        else                       { eb(0xDE); eb(0xF9); } /* fdivp  a/b */
+        x87_store80(rr, 0);
+        int rd = dst_xint(n, X_RAX);
+        x_mov_rr(rd, rr);               /* result value is the slot address */
+        store_xint(n, rd);
+        break;
+    }
+    case X87_NEG: {
+        int ra = load_xint(n->in0, X_RAX);
+        int rr = load_xint(n->in2, X_RDX);
+        x87_fldt(ra, 0);
+        eb(0xD9); eb(0xE0);              /* fchs */
+        x87_store80(rr, 0);
+        int rd = dst_xint(n, X_RAX);
+        x_mov_rr(rd, rr);
+        store_xint(n, rd);
+        break;
+    }
+    case X87_CMP_EQ: case X87_CMP_NE: case X87_CMP_LT:
+    case X87_CMP_LE: case X87_CMP_GT: case X87_CMP_GE: {
+        int ra = load_xint(n->in0, X_RAX);
+        int rb = load_xint(n->in1, X_RCX);
+        x87_fldt(rb, 0);
+        x87_fldt(ra, 0);                /* st0 = a, st1 = b */
+        eb(0xDF); eb(0xE9);             /* fucomip st, st(1) */
+        eb(0xDD); eb(0xD8);             /* fstp st(0) */
+        x87_compare_flags(n->aux);
+        int rd = dst_xint(n, X_RAX);
+        rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX); /* movzx rd, al */
+        store_xint(n, rd);
+        break;
+    }
+    case X87_TRUTH: {
+        int ra = load_xint(n->in0, X_RAX);
+        eb(0xD9); eb(0xEE);             /* fldz */
+        x87_fldt(ra, 0);
+        eb(0xDF); eb(0xE9);             /* fucomip st, st(1) */
+        eb(0xDD); eb(0xD8);             /* fstp st(0) */
+        eb(0x0F); eb(0x95); eb(0xC0);   /* setne al */
+        eb(0x0F); eb(0x9A); eb(0xC1);   /* setp cl */
+        eb(0x08); eb(0xC8);             /* or al, cl */
+        int rd = dst_xint(n, X_RAX);
+        rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX);
+        store_xint(n, rd);
+        break;
+    }
+    case X87_FROM_F64: case X87_FROM_F32: {
+        bool f32 = n->aux == X87_FROM_F32;
+        int xm = load_xfp(n->in0, 0);
+        int rr = load_xint(n->in2, X_RDX);
+        eb(f32 ? 0xF3 : 0xF2); rex(false, xm, 0, X_RBP); eb(0x0F); eb(0x11);
+        modrm_mem(xm, X_RBP, -1, 0, sc);
+        if (f32) x87_flds(X_RBP, sc); else x87_fldl(X_RBP, sc);
+        x87_store80(rr, 0);
+        int rd = dst_xint(n, X_RAX);
+        x_mov_rr(rd, rr);
+        store_xint(n, rd);
+        break;
+    }
+    case X87_TO_F64: case X87_TO_F32: {
+        bool f32 = n->aux == X87_TO_F32;
+        int ra = load_xint(n->in0, X_RAX);
+        x87_fldt(ra, 0);
+        if (f32) x87_fstps(X_RBP, sc); else x87_fstpl(X_RBP, sc);
+        int xd = dst_xfp(n, 0);
+        eb(f32 ? 0xF3 : 0xF2); rex(false, xd, 0, X_RBP); eb(0x0F); eb(0x10);
+        modrm_mem(xd, X_RBP, -1, 0, sc);
+        store_xfp(n, xd);
+        break;
+    }
+    case X87_FROM_I64: case X87_FROM_U64: {
+        int r  = load_xint(n->in0, X_RAX);
+        int rr = load_xint(n->in2, X_RDX);
+        if (n->aux == X87_FROM_I64) {
+            rex(true, r, 0, X_RBP); eb(0x89); modrm_mem(r, X_RBP, -1, 0, sc);
+            x87_fildq(X_RBP, sc);
+        } else {
+            /* x = 2*(x>>1) + (x&1): both halves fit a signed 64-bit fild. */
+            x_mov_rr(X_RCX, r);                                   /* mov rcx, r */
+            rex(true, 0, 0, X_RCX); eb(0xD1); eb(0xE9);            /* shr rcx, 1 */
+            rex(true, X_RCX, 0, X_RBP); eb(0x89); modrm_mem(X_RCX, X_RBP, -1, 0, sc);
+            x87_fildq(X_RBP, sc);
+            eb(0xD8); eb(0xC0);                                   /* fadd st0, st0 */
+            x_mov_rr(X_RCX, r);                                   /* mov rcx, r */
+            rex(true, 0, 0, X_RCX); eb(0x83); eb(0xE1); eb(0x01);  /* and rcx, 1 */
+            rex(true, X_RCX, 0, X_RBP); eb(0x89); modrm_mem(X_RCX, X_RBP, -1, 0, sc + 8);
+            x87_fildq(X_RBP, sc + 8);
+            eb(0xDE); eb(0xC1);                                   /* faddp */
+        }
+        x87_store80(rr, 0);
+        int rd = dst_xint(n, X_RAX);
+        x_mov_rr(rd, rr);
+        store_xint(n, rd);
+        break;
+    }
+    case X87_TO_I64: case X87_TO_U64: {
+        int ra = load_xint(n->in0, X_RAX);
+        x87_fldt(ra, 0);
+        x87_fisttq(X_RBP, sc);          /* truncate toward zero (SSE3) */
+        x_ldr_rbp(X_RCX, s_x87_scratch);
+        if (n->aux == X87_TO_U64) {
+            /* [2^63, 2^64) has exponent 0x403e and an integral significand,
+             * which is exactly the unsigned result. */
+            rex(false, X_RDX, 0, ra); eb(0x0F); eb(0xB7); modrm_mem(X_RDX, ra, -1, 0, 8);
+            eb(0x81); eb(0xE2); e32(0x7fff);                   /* and edx, 0x7fff */
+            eb(0x81); eb(0xFA); e32(0x403e);                   /* cmp edx, 0x403e */
+            rex(true, X_RCX, 0, ra); eb(0x0F); eb(0x43); modrm_mem(X_RCX, ra, -1, 0, 0);
+        }
+        int rd = dst_xint(n, X_RAX);
+        x_mov_rr(rd, X_RCX);
+        store_xint(n, rd);
+        break;
+    }
+    default:
+        cf_die(0, "x86-64 backend: unknown x87 sub-operation %u", (unsigned)n->aux);
+    }
+}
+
 static uint32_t s_cur_x64_core_idx;
 static bool     s_cur_x64_frameless;
 
@@ -778,6 +964,15 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             bool afp  = (an->flags & FLAG_FLOAT) != 0;
             bool af32 = (an->flags & FLAG_F32) != 0;
             int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
+            if (an->aux & ARG_QUAD) {
+                /* Memory class: copy the 16-byte x87 object onto the stack,
+                 * 16-byte aligned, in argument order. */
+                stack_off = (stack_off + 15) & ~15;
+                int r = load_xint(an->in0, X_RAX);
+                x87_copy80(X_RSP, (int32_t)stack_off, r, 0);
+                stack_off += 16;
+                continue;
+            }
             if (afp) {
                 int xm = load_xfp(an->in0, 0);
                 int32_t soff;
@@ -879,7 +1074,12 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
 
     bool rfp  = (cn->flags & FLAG_FLOAT) != 0;
     bool rf32 = (cn->flags & FLAG_F32) != 0;
-    if (rfp) {
+    if (cn->in2 != WIRE_NONE) {
+        /* x87 `long double` result: the frontend passed a 16-byte slot and
+         * the callee left the value in st(0). */
+        int rd = load_xint(cn->in2, X_RAX);
+        x87_store80(rd, 0);
+    } else if (rfp) {
         int xd = dst_xfp(cn, 0);
         x_movsd_rr(xd, 0, rf32);
         store_xfp(cn, xd);
@@ -1072,9 +1272,11 @@ static void emit_one_core_x64(IPCore *core) {
         cur += 176;
         s_va_off = cur;
     }
-    /* Incoming GPRs can overlap PnR destinations, so stage the integer parameters. */
+    /* Incoming GPRs can overlap PnR destinations, so stage the integer parameters.
+     * x87 `long double` parameters are memory-class and consume no register. */
     int n_int_params = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
+        if (ty_is_quad(g_cf.param_types[core->param_offset + p])) continue;
         if (!core->slots[p].is_fp) n_int_params++;
     }
     int n_param_slots = s_win64 ? (int)core->num_params : n_int_params;
@@ -1090,11 +1292,16 @@ static void emit_one_core_x64(IPCore *core) {
     uint32_t max_stack_ext = 0, stack_ext = 0;
     uint32_t arg_pos = 0;
     bool has_large_block = false;
+    bool has_x87_scratch = false;
     for (uint32_t ni = core->start_node; ni < core->end_node; ni++) {
         const Node *an = &g_cf.nodes[ni];
         if (an->flags & FLAG_DEAD) continue;
         if (an->op == OP_ARG) {
-            if (s_win64) {
+            if (an->aux & ARG_QUAD) {
+                /* x87 long double: 16 bytes, 16-byte aligned, no register. */
+                stack_ext = (stack_ext + 15u) & ~15u;
+                stack_ext += 16;
+            } else if (s_win64) {
                 if (arg_pos >= 4u) stack_ext += 8;
                 arg_pos++;
             } else if (an->aux >= ((an->flags & FLAG_FLOAT) ? 8u : 6u)) {
@@ -1107,10 +1314,19 @@ static void emit_one_core_x64(IPCore *core) {
             arg_pos = 0;
         } else if (an->op == OP_MEM_BLOCK && (uint32_t)an->imm > 64) {
             has_large_block = true;
+        } else if (an->op == OP_X87 && an->aux >= X87_FROM_F64) {
+            has_x87_scratch = true;
         }
     }
     int32_t block_save_off = cur;
     if (has_large_block) cur += 16;
+    s_x87_scratch = 0;
+    if (has_x87_scratch) {
+        /* Regions are addressed at their low end: rbp - (offset + size). */
+        cur = (cur + 15) & ~15;
+        cur += 16;
+        s_x87_scratch = cur;
+    }
     bool has_any_tail = core->has_tail_call != 0;
     for (uint32_t ni = core->start_node; ni < core->end_node && !has_any_tail; ni++) {
         if (!(g_cf.nodes[ni].flags & FLAG_DEAD) && g_cf.nodes[ni].op == OP_CORE_TAIL)
@@ -1126,6 +1342,7 @@ static void emit_one_core_x64(IPCore *core) {
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
     bool frameless = (!core->has_calls && !has_any_tail && !has_large_block &&
+                      !has_x87_scratch &&
                       !core->uses_va_start && !core->dynamic_stack &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8 &&
@@ -1217,6 +1434,15 @@ static void emit_one_core_x64(IPCore *core) {
     int32_t fp_stack_off[MAX_CALL_ARGS];
 
     for (uint8_t p = 0; p < core->num_params; p++) {
+        if (ty_is_quad(g_cf.param_types[core->param_offset + p])) {
+            /* Memory class: 16 bytes on the caller's stack, 16-byte aligned,
+             * copied into this function's `long double` slot. */
+            uint32_t qoff = g_cf.body_params[core->body_param_offset + p].quad_offset;
+            stack_arg = (stack_arg + 15) & ~15;
+            x87_copy80(X_RBP, -(int32_t)s_local_mem_off + (int32_t)qoff, X_RBP, stack_arg);
+            stack_arg += 16;
+            continue;
+        }
         if (core->slots[p].is_fp) {
             if (fp_total >= 8) {
                 fp_stack_off[fp_total] = stack_arg;
@@ -1240,6 +1466,7 @@ static void emit_one_core_x64(IPCore *core) {
     for (uint8_t p = 0; p < core->num_params; p++) {
         uint8_t phys;
         if (core->slots[p].is_fp) continue;
+        if (ty_is_quad(g_cf.param_types[core->param_offset + p])) continue;
         phys = core->slots[p].phys;
         if (phys != REG_SPILLED && phys != REG_NONE) {
             x_ldr_rbp(phys, s_param_off + int_arg * 8);
@@ -2281,7 +2508,11 @@ static void emit_one_core_x64(IPCore *core) {
 
         case OP_RET: {
             if (n->in0 != WIRE_NONE) {
-                if (is_fp) {
+                if (n->aux & ARG_QUAD) {
+                    /* x87 extended result is returned in st(0). */
+                    int rn = load_xint(n->in0, X_RAX);
+                    x87_fldt(rn, 0);
+                } else if (is_fp) {
                     int xn = load_xfp(n->in0, 0);
                     x_movsd_rr(0, xn, is_f32);
                 } else {
@@ -2538,6 +2769,9 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD:
         case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
             emit_x64_atomic(n);
+            break;
+        case OP_X87:
+            emit_x64_x87(n);
             break;
         default:
             /* See the equivalent arm in bitstream_arm64.c: an unhandled node silently

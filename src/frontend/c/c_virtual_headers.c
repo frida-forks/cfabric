@@ -75,6 +75,12 @@ static void define_host_int(CfStr name, int value) {
     cf_pp_define_macro(name, cf_str_cstr(text), NULL, -1, false, false);
 }
 
+/* DEFINE_MACRO takes sizeof(body), which is wrong when the body comes from a
+ * ternary of two literals (sizeof is then a pointer).  Use strlen instead. */
+static void define_text_macro(const char *name, const char *text) {
+    cf_pp_define_macro(cf_str_cstr(name), cf_str_cstr(text), NULL, -1, false, false);
+}
+
 #define DEFINE_HOST_INT(name) define_host_int(CF_STR_LIT(#name), name)
 #define STRINGIFY_HOST_BODY(...) #__VA_ARGS__
 #define STRINGIFY_HOST(...) STRINGIFY_HOST_BODY(__VA_ARGS__)
@@ -1225,45 +1231,51 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("float.h"))) {
         if (!s_vhdr_seen[VH_FLOAT]) {
             s_vhdr_seen[VH_FLOAT] = 1;
-            /* IEEE binary32 / binary64.  CFabric represents `long double` as
-             * binary64, so the LDBL_* constants mirror DBL_*. */
+            /* IEEE binary32 / binary64.  `long double` is binary64 unless the
+             * target gives it a native extended type: x87 80-bit on x86-64
+             * SysV (64-bit mantissa, 16384 max exponent). */
+            bool x87 = cf_uses_x87_quad();
             DEFINE_MACRO("FLT_RADIX", "2");
             DEFINE_MACRO("FLT_ROUNDS", "1");
             DEFINE_MACRO("FLT_EVAL_METHOD", "0");
             DEFINE_MACRO("FLT_MANT_DIG", "24");
             DEFINE_MACRO("DBL_MANT_DIG", "53");
-            DEFINE_MACRO("LDBL_MANT_DIG", "53");
-            DEFINE_MACRO("DECIMAL_DIG", "17");
+            define_text_macro("LDBL_MANT_DIG", x87 ? "64" : "53");
+            define_text_macro("DECIMAL_DIG", x87 ? "21" : "17");
             DEFINE_MACRO("FLT_DECIMAL_DIG", "9");
             DEFINE_MACRO("DBL_DECIMAL_DIG", "17");
-            DEFINE_MACRO("LDBL_DECIMAL_DIG", "17");
+            define_text_macro("LDBL_DECIMAL_DIG", x87 ? "21" : "17");
             DEFINE_MACRO("FLT_DIG", "6");
             DEFINE_MACRO("DBL_DIG", "15");
-            DEFINE_MACRO("LDBL_DIG", "15");
+            define_text_macro("LDBL_DIG", x87 ? "18" : "15");
             DEFINE_MACRO("FLT_MIN_EXP", "(-125)");
             DEFINE_MACRO("DBL_MIN_EXP", "(-1021)");
-            DEFINE_MACRO("LDBL_MIN_EXP", "(-1021)");
+            define_text_macro("LDBL_MIN_EXP", x87 ? "(-16381)" : "(-1021)");
             DEFINE_MACRO("FLT_MIN_10_EXP", "(-37)");
             DEFINE_MACRO("DBL_MIN_10_EXP", "(-307)");
-            DEFINE_MACRO("LDBL_MIN_10_EXP", "(-307)");
+            define_text_macro("LDBL_MIN_10_EXP", x87 ? "(-4931)" : "(-307)");
             DEFINE_MACRO("FLT_MAX_EXP", "128");
             DEFINE_MACRO("DBL_MAX_EXP", "1024");
-            DEFINE_MACRO("LDBL_MAX_EXP", "1024");
+            define_text_macro("LDBL_MAX_EXP", x87 ? "16384" : "1024");
             DEFINE_MACRO("FLT_MAX_10_EXP", "38");
             DEFINE_MACRO("DBL_MAX_10_EXP", "308");
-            DEFINE_MACRO("LDBL_MAX_10_EXP", "308");
+            define_text_macro("LDBL_MAX_10_EXP", x87 ? "4932" : "308");
             DEFINE_MACRO("FLT_MAX", "3.40282347e+38F");
             DEFINE_MACRO("DBL_MAX", "1.7976931348623157e+308");
-            DEFINE_MACRO("LDBL_MAX", "1.7976931348623157e+308");
+            define_text_macro("LDBL_MAX", x87 ? "1.18973149535723176502e+4932L"
+                                              : "1.7976931348623157e+308");
             DEFINE_MACRO("FLT_EPSILON", "1.19209290e-07F");
             DEFINE_MACRO("DBL_EPSILON", "2.2204460492503131e-16");
-            DEFINE_MACRO("LDBL_EPSILON", "2.2204460492503131e-16");
+            define_text_macro("LDBL_EPSILON", x87 ? "1.08420217248550443401e-19L"
+                                                  : "2.2204460492503131e-16");
             DEFINE_MACRO("FLT_MIN", "1.17549435e-38F");
             DEFINE_MACRO("DBL_MIN", "2.2250738585072014e-308");
-            DEFINE_MACRO("LDBL_MIN", "2.2250738585072014e-308");
+            define_text_macro("LDBL_MIN", x87 ? "3.36210314311209350626e-4932L"
+                                              : "2.2250738585072014e-308");
             DEFINE_MACRO("FLT_TRUE_MIN", "1.40129846e-45F");
             DEFINE_MACRO("DBL_TRUE_MIN", "4.9406564584124654e-324");
-            DEFINE_MACRO("LDBL_TRUE_MIN", "4.9406564584124654e-324");
+            define_text_macro("LDBL_TRUE_MIN", x87 ? "3.64519953188247460253e-4951L"
+                                                   : "4.9406564584124654e-324");
             DEFINE_MACRO("FLT_HAS_SUBNORM", "1");
             DEFINE_MACRO("DBL_HAS_SUBNORM", "1");
             DEFINE_MACRO("LDBL_HAS_SUBNORM", "1");
@@ -1330,7 +1342,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern float powf(float, float);\n"
                 "extern float fmaf(float, float, float);\n"
             );
-            if (cf_uses_arm_quad() || (CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64)) {
+            if (cf_uses_quad() || (CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64)) {
                 EMIT_DECLS(vdecl_math_2,
                     "extern long double ldexpl(long double, int);\n"
                     "extern long double frexpl(long double, int *);\n"

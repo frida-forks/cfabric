@@ -8,7 +8,7 @@ available natively on this host (see below).
 ## Working
 
 - **JIT execution** of every program in the differential suite
-  (`tests/run_tests.py`, 42/42 + 2 pre-existing skips).
+  (`tests/run_tests.py`, 43/43 + 2 pre-existing skips).
 - **Hosted ELF output** through the generic object writer
   (`src/arch/object.c`): `-c` objects, `--exe` executables, multi-TU
   `--jobs` linking, `-shared`/`-fPIC` shared libraries and `-pie`. Function
@@ -34,6 +34,14 @@ available natively on this host (see below).
   (success and failure) and thread fences, lowered to `lock xadd`,
   `lock cmpxchg`, `xchg` and `mfence/lfence/sfence`. Covered by
   `tests/programs/42_atomics.c`.
+- **128-bit `long double` (x87)**: `long double` is the native 80-bit x87
+  extended type in 16-byte objects (`LDBL_MANT_DIG == 64`), with x87
+  arithmetic, comparisons, conversions and `isnan`/`isinf`/`isfinite`/
+  `signbit`. The SysV memory-class ABI is implemented: arguments travel in
+  the stack argument area (16-byte aligned), results return in `st(0)`, and
+  variadic definitions read it from `overflow_arg_area`. Covered by
+  `tests/programs/45_long_double.c` and the native interop test in
+  `tests/test_tooling.py`.
 - **Windows x64 cross-target** (PE32+/COFF), unchanged.
 - **Compile speed**: 0.55 ms pipeline geomean over 46 programs, 2.3x faster
   than TinyCC and 31x faster than GCC `-O2` on this host (see
@@ -46,7 +54,6 @@ Each of these is a substantial cross-cutting feature, not a local fix.
 | Gap | Where | Why it is large |
 | :--- | :--- | :--- |
 | Thread-local storage (object output, multi-thread) | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | The JIT path shares one data arena; real per-thread storage needs a TLS block at runtime, and ELF objects need `.tdata/.tbss` plus `R_X86_64_TLSGD`/`TPOFF` relocations. |
-| 128-bit `long double` | `src/ir/cfabric_ir.h`, `src/frontend/c/c_decl.c` | x86-64 currently maps it to F64; the quad ABI is ARM64-only. |
 | Object-IR batching / parallel object pipeline | `src/ir/codegen.c`, `src/arch/bitstream_arm64_parallel.inc` | The batch pipeline is hard-wired to ARM64, which is why the large generated object test (`tests/test_tooling.py`) stays ARM64-only. A single huge generated function also exceeds the 16-bit wire space (`MAX_NODES`). |
 
 ## Runtime performance

@@ -65,6 +65,15 @@
 #define CF_NATIVE_ARM_QUAD 0
 #endif
 
+/* x86-64 SysV `long double` is x87 80-bit extended precision, stored in 16
+ * bytes.  The host's strtold supplies the bytes for literals, so this is only
+ * sound when the host itself is x86-64. */
+#if defined(__x86_64__) && !defined(_WIN32) && __LDBL_MANT_DIG__ == 64
+#define CF_NATIVE_X87_QUAD 1
+#else
+#define CF_NATIVE_X87_QUAD 0
+#endif
+
 #define TOKEN_FLOAT128 2
 #define ARG_QUAD 0x80u
 /* RV64 bare-metal fixed layout (see src/bm_rv64.c) */
@@ -508,7 +517,21 @@ enum NetOp {
     OP_MEM_BLOCK,     /* in0 = destination, in1 = source or WIRE_NONE for zero, imm = byte count */
     OP_ASM_FIXED,     /* imm = instruction bits, aux = encoded byte count */
     OP_ARM64_ASM_REG, /* imm = instruction bits with registers supplied by PnR */
+    OP_X87,           /* aux = enum X87Op; x86-64 extended-precision `long double`.
+                       * Arithmetic/conversions write a 16-byte result slot in
+                       * in2; comparisons/truth/conversions to scalars produce
+                       * the node's own result wire. */
     OP_COUNT
+};
+
+/* Sub-operations of OP_X87.  A `long double` value is the address of a
+ * 16-byte x87 extended-precision object, exactly like TY_F128 on ARM64. */
+enum X87Op {
+    X87_ADD, X87_SUB, X87_MUL, X87_DIV, X87_NEG,
+    X87_CMP_EQ, X87_CMP_NE, X87_CMP_LT, X87_CMP_LE, X87_CMP_GT, X87_CMP_GE,
+    X87_TRUTH,
+    X87_FROM_F64, X87_FROM_F32, X87_TO_F64, X87_TO_F32,
+    X87_FROM_I64, X87_FROM_U64, X87_TO_I64, X87_TO_U64,
 };
 
 static inline bool cf_op_is_atomic(uint8_t op) {
@@ -973,10 +996,24 @@ static inline bool cf_preemptible_function(const IPCore *core) {
 #endif
 }
 
+/* Does the target give `long double` its native extended type?  ARM64 SysV
+ * uses IEEE binary128; x86-64 SysV uses x87 80-bit.  Windows keeps 64-bit
+ * `long double` on both architectures. */
+static inline bool cf_uses_quad(void) {
+    if (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)) return false;
+    if (cf_target_windows()) return false;
+    if (g_cf.target_arch == ARCH_ARM64) return CF_NATIVE_ARM_QUAD != 0;
+    if (g_cf.target_arch == ARCH_X64) return CF_NATIVE_X87_QUAD != 0;
+    return false;
+}
+
 static inline bool cf_uses_arm_quad(void) {
-    return CF_NATIVE_ARM_QUAD && g_cf.target_arch == ARCH_ARM64 &&
-           !cf_target_windows() &&
-           !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    return cf_uses_quad() && g_cf.target_arch == ARCH_ARM64;
+}
+
+/* x86-64 x87 extended precision: 80-bit values in 16-byte slots. */
+static inline bool cf_uses_x87_quad(void) {
+    return cf_uses_quad() && g_cf.target_arch == ARCH_X64;
 }
 
 static inline bool cf_core_has_quad_abi(const IPCore *core) {

@@ -31,7 +31,8 @@ const char *cf_op_name(uint8_t op) {
         "PEEK8","PEEK32","PEEK64","POKE8","POKE32","POKE64",
         "INB","OUTB","OUTW","TIMER_TICKS","TIMER_FREQ","WFI","POWEROFF",
         "LABEL_ADDR","JMP_IND","SWITCH_TBL","ATOMIC_LD","ATOMIC_ST","ATOMIC_ADD","COMPILER_BARRIER","BREAKPOINT","CLZ","ALLOCA",
-        "ATOMIC_RMW","ATOMIC_CAS","ATOMIC_FENCE","TLS_ADDR","MEM_BLOCK","ASM_FIXED","ARM64_ASM_REG"
+        "ATOMIC_RMW","ATOMIC_CAS","ATOMIC_FENCE","TLS_ADDR","MEM_BLOCK","ASM_FIXED","ARM64_ASM_REG",
+        "X87"
     };
     /* A positional table silently misattributes every name after a missing
      * entry, which is exactly how VMIN/VMAX/SWITCH_TBL went unnoticed.

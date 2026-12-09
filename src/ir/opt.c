@@ -348,7 +348,7 @@ static bool is_barrier_op(uint8_t op) {
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
            op == OP_CALL_IND || op == OP_RET || op == OP_ALLOCA ||
-           op == OP_TLS_ADDR || op == OP_MEM_BLOCK ||
+           op == OP_TLS_ADDR || op == OP_MEM_BLOCK || op == OP_X87 ||
            cf_op_is_atomic(op) || cf_op_is_inline_asm(op);
 }
 
@@ -1897,6 +1897,7 @@ static bool is_side_effect_root(uint8_t op) {
     case OP_MEM_ST:
     case OP_MEM_BLOCK:
     case OP_VSTORE:
+    case OP_X87:
     case OP_LABEL:
     case OP_JMP:
     case OP_JMP_IND:
@@ -4728,6 +4729,7 @@ static bool pass_licm(IPCore *core) {
                 lp->has_mem_st = true;
             }
             if (kn->op == OP_MEM_ST || kn->op == OP_MEM_BLOCK || kn->op == OP_VSTORE ||
+                kn->op == OP_X87 ||
                 cf_op_is_atomic(kn->op) ||
                 cf_op_is_inline_asm(kn->op) ||
                 kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
@@ -5765,6 +5767,7 @@ static bool peel_analyze(IPCore *core, PeelLoop *L, uint32_t hdr, uint32_t back)
         }
         if (op == OP_JMP || op == OP_RET || op == OP_CORE_TAIL || op == OP_ARG) break;
         if (op == OP_FFLOP_WR || op == OP_MEM_ST || op == OP_VSTORE || op == OP_POKE8 ||
+            op == OP_X87 ||
             op == OP_POKE32 || op == OP_POKE64 || cf_op_is_atomic(op)) break;
         if (op == OP_BRZ || op == OP_BRNZ) {
             uint16_t v = kn->in0;
@@ -6923,6 +6926,7 @@ static void pass_switch_tail_dup(IPCore *core) {
             if (is_opt_branch(pn->op) || pn->op == OP_RET || pn->op == OP_SWITCH_TBL ||
                 pn->op == OP_CORE_CALL || pn->op == OP_EXTERN_CALL || pn->op == OP_CALL_IND ||
                 pn->op == OP_CORE_TAIL || pn->op == OP_MEM_ST || pn->op == OP_MEM_BLOCK ||
+                pn->op == OP_X87 ||
                 cf_op_is_atomic(pn->op) || cf_op_is_inline_asm(pn->op)) {
                 ok = false; break;
             }
@@ -7134,6 +7138,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
                     br_p = i;
                 } else if (op == OP_LABEL || op == OP_CORE_CALL || op == OP_EXTERN_CALL ||
                            op == OP_CALL_IND || op == OP_MEM_ST || op == OP_FFLOP_WR ||
+                           op == OP_X87 ||
                            op == OP_RET || op == OP_JMP || op == OP_JMP_IND || op == OP_SWITCH_TBL || op == OP_BR_FCMP) {
                     ok = false;
                 }
@@ -7142,7 +7147,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
                     ret_p = i;
                 } else if (op == OP_LABEL || op == OP_CORE_CALL || op == OP_EXTERN_CALL ||
                            op == OP_CALL_IND || op == OP_MEM_ST || op == OP_FFLOP_WR ||
-                           is_opt_branch(op)) {
+                           op == OP_X87 || is_opt_branch(op)) {
                     ok = false;
                 }
             } else {
@@ -7589,6 +7594,11 @@ static bool pass_sroa(IPCore *core) {
     const bool sroa_dbg = getenv("CF_SROA_DEBUG") != NULL;
 #define SROA_LOG(...) do { if (sroa_dbg) { fprintf(stderr, "[sroa %s] ", core->name); \
                            fprintf(stderr, __VA_ARGS__); } } while (0)
+    /* A quad parameter is initialized by the prologue, not by IR, so its
+     * stack object can look read-before-write here; promoting it would read
+     * uninitialized flip-flops. */
+    for (uint8_t p = 0; p < core->num_params; p++)
+        if (ty_is_quad(g_cf.param_types[core->param_offset + p])) return false;
     if (core->local_mem_bytes == 0 || core->dynamic_stack || core->label_addresses ||
         core->uses_va_start || core->has_tail_call || (g_cf.cli_flags & CLI_VERILOG)) {
         SROA_LOG("skip: lmem=%u dyn=%d lbladdr=%d va=%d tail=%d\n",

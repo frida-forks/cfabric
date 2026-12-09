@@ -376,7 +376,7 @@ static bool resolve_virtual_type(VirtualDeclType spec, CType *type) {
     if (spec.base < TY_STRUCT_BASE) {
         *type = make_type(spec.base);
     } else if (spec.base == VTYPE_LONG_DOUBLE) {
-        *type = make_type(cf_uses_arm_quad() ? TY_F128 : TY_F64);
+        *type = make_type(cf_uses_quad() ? TY_F128 : TY_F64);
     } else {
         if (!lookup_typedef(aliases[spec.base - VTYPE_SIZE], type)) return false;
         if (type->is_array || type->fn_sig || type->atomic_level ||
@@ -896,7 +896,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     if (is_void)        res = make_type(TY_VOID);
     else if (is_bool)   res = make_type(TY_BOOL);
     else if (is_float)  res = make_type(TY_F32);
-    else if (is_double) res = make_type(long_cnt && cf_uses_arm_quad() ? TY_F128 : TY_F64);
+    else if (is_double) res = make_type(long_cnt && cf_uses_quad() ? TY_F128 : TY_F64);
     else if (is_char)   res = make_type((is_unsigned || (!is_signed && cf_char_is_unsigned())) ? TY_U8 : TY_I8);
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
     else if (long_cnt >= 1) {
