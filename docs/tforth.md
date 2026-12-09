@@ -30,6 +30,7 @@ Each example prints its result and exits with status zero when its checks pass.
 | [string_compare.tforth](../examples/tforth/string_compare.tforth) | Passing two C strings to `strcmp` and interpreting the result. |
 | [strings.tforth](../examples/tforth/strings.tforth) | Passing a Forth string's address and length to a word that prints it. |
 | [stdlib/demo.tforth](../examples/tforth/stdlib/demo.tforth) | Linking reusable TForth math and text words. |
+| [json_demo.tforth](../examples/tforth/json_demo.tforth) | Validating JSON and printing a token from the input buffer. |
 | [wrapping_counter.tforth](../examples/tforth/wrapping_counter.tforth) | Using explicit wrapping arithmetic at the signed integer boundary. |
 
 The `stdlib` examples use `extern` declarations to share typed words between
@@ -105,6 +106,38 @@ carries the remaining extent.
 Bare double-quoted literals such as `"Hello"` push `cstr` for C interop.
 They support `\n`, `\r`, `\t`, `\\`, and `\"`. TForth also accepts
 `TYPE ( cstr -- )` to print a NUL-terminated string.
+
+## JSON
+
+[The JSON parser](../examples/tforth/stdlib/json.tforth) reads the supplied
+`c-addr i64` byte range and returns offsets into that buffer. It uses no
+heap allocation. Numbers and strings retain their original spelling.
+
+```sh
+./cfabric --link examples/tforth/json_demo.tforth examples/tforth/stdlib/json.tforth
+```
+
+| Word | Stack effect | Result |
+| --- | --- | --- |
+| `json_parse` | `( c-addr i64 -- i64 )` | The input length if it contains exactly one complete JSON value and optional surrounding whitespace. |
+| `json_skip` | `( c-addr i64 pos -- i64 )` | The exclusive end of the value at or after `pos`, skipping leading JSON whitespace. |
+| `json_whitespace` | `( c-addr i64 pos -- i64 )` | The start of the token after whitespace, or the end of the input. |
+| `json_kind` | `( c-addr i64 pos -- i64 )` | The kind at a validated token start. Tags 1 through 7 mean null, false, true, number, string, array, and object. Tag 0 means no value starts there. |
+
+Positions are zero-based byte offsets. `json_parse` and `json_skip`
+return `-1 - offset` on malformed input or when the nesting limit of 128
+arrays and objects is exceeded. Pass a nonnegative length within the
+address's readable extent. The parser validates UTF-8 and Unicode escapes,
+rejects unpaired escaped surrogates, and accepts duplicate member names in
+source order. [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259.html)
+
+The parser source also loads in Gforth using standard words from Core,
+Core Extensions, and Locals Extensions. It assumes decimal input literals,
+8-bit address units, and cells at least 32 bits wide. The TForth types
+appear inside Forth stack-effect comments. The Forth Foundation Library's
+JSON input stream served as a reference for the address-and-length API.
+[Forth LOCALS|](https://forth-standard.org/standard/locals/LOCALS) ·
+[FFL JSON input stream](https://irdvo.nl/FFL/docs/jis.html)
 
 ## Slices and ownership
 

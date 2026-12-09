@@ -22,6 +22,8 @@ SUM_EXAMPLE = EXAMPLES / "sum.tforth"
 STDLIB = EXAMPLES / "stdlib"
 STDLIB_INPUTS = tuple(STDLIB / name for name in ("demo.tforth", "math.tforth", "text.tforth"))
 STDLIB_OUTPUT = "Hello from the TForth library!\n198\n42\n"
+JSON = STDLIB / "json.tforth"
+JSON_DEMO = EXAMPLES / "json_demo.tforth"
 EXAMPLE_OUTPUTS = {
     "c_interop.tforth": "Calling C functions\nabs(-42) = 42\n",
     "factorial.tforth": "5! = 120\n",
@@ -87,6 +89,7 @@ def test_cli():
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run(EXAMPLES / name, stdout=stdout, no_opt=no_opt)
         run("--link", *STDLIB_INPUTS, stdout=STDLIB_OUTPUT, no_opt=no_opt)
+        run("--link", JSON_DEMO, JSON, stdout="-12.5e+4\n", no_opt=no_opt)
         run("-Dmain=renamed", "-Dabort=exit", SUM_EXAMPLE, no_opt=no_opt)
         run("--lang=tforth", "-e", r': main ( -- i64 ) "(100%); \"quote\" \\ slash\t" type '
             '-2147483648 i64>i32 i32>i64 . 0 ;',
@@ -221,6 +224,72 @@ def test_library():
     ordinary_add = ctypes.CFUNCTYPE(I64, I64)(address)
     assert ordinary_add((1 << 63) - 1) == -(1 << 63)
 
+    test_json_library(lib)
+
+
+def test_json_library(lib):
+    assert lib.cf_compile_typed_forth(JSON.read_bytes()) == 0, lib.cf_last_error()
+
+    def json_word(name, *extra):
+        symbol = lib.cf_get_fn(name)
+        assert symbol, name
+        return ctypes.CFUNCTYPE(I64, ctypes.c_void_p, I64, I64, *extra)(symbol)
+
+    parse = json_word(b"json_parse")
+    skip = json_word(b"json_skip", I64)
+    kind = json_word(b"json_kind", I64)
+    valid = (
+        b"true", b"false", b"null", b"  [] \r\n\t", b"{}", b"[0,-0,12,-12.5E+4,0.5e-2,1e99999]",
+        b'{"a":[true,null,{}],"a":2}', b'""', b'"\\u0000\\uD834\\uDD1E"',
+        b'"\\r\\n\\t\\b\\f\\/\\"\\\\"', '"¢€🙂\U0010ffff"'.encode(),
+        b'[' * 128 + b'0' + b']' * 128,
+    )
+    invalid = (
+        (b"", 0), (b" \n", 2), (b"[", 1), (b"[1,]", 3), (b'{"a" 0}', 5),
+        (b'{"a":1,}', 7), (b"true false", 5), (b"trux", 3), (b"01", 1),
+        (b"1.", 2), (b"1e+", 3), (b"-.1", 1), (b'"a\x00b"', 2), (b"true\x00", 4),
+        (b'"\\x00"', 2), (b'"\\u12xz"', 5), (b'"\\udc00"', 3),
+        (b'"\\ud800x"', 7), (b'"\\ud800\\u0041"', 9),
+        (b'"\xf0\x80\x80\x80"', 2), (b'"\xed\xa0\x80"', 2), (b'"\xe2\x82', 3),
+        (b'"\xff"', 1), (b'[' * 129 + b'0' + b']' * 129, 128),
+    )
+    cases = [(data, len(data)) for data in valid] + [
+        (data, -offset - 1) for data, offset in invalid
+    ]
+    for data, expected in cases:
+        # Use exactly the declared extent, including for embedded NUL bytes.
+        storage = ctypes.create_string_buffer(data, len(data))
+        assert parse(storage, len(data), len(data)) == expected, data
+    assert parse(None, 0, 0) == -1
+    assert parse(b"true", 4, 2) == -3
+
+    data = b'  [true, {"x":0}]'
+    size = len(data)
+    assert skip(data, size, size, 0) == size
+    assert skip(data, size, size, 3) == 7
+    assert skip(data, size, size, 8) == size - 1
+    assert skip(data, size, size, -1) == -1
+    assert kind(data, size, size, 0) == 6
+    assert kind(data, size, size, 3) == 3
+    assert kind(data, size, size, 8) == 7
+    assert kind(data, size, size, size) == 0
+
+    if gforth := shutil.which("gforth"):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "json_cases.fs"
+            definitions = []
+            for index, (data, _) in enumerate(cases):
+                name = f"json_case_{index}"
+                definitions.append(f"create {name}")
+                definitions.extend(
+                    " ".join(f"{byte} c," for byte in data[start:start + 32])
+                    for start in range(0, len(data), 32)
+                )
+                definitions.append(f"{name} {len(data)} json_parse .")
+            fixture.write_text("\n".join(definitions) + "\n")
+            result = run(JSON, fixture, "-e", "bye", program=gforth)
+            assert [int(value) for value in result.stdout.split()] == [expected for _, expected in cases]
+
 
 def test_native_output():
     if platform.machine() not in ("arm64", "aarch64"):
@@ -233,6 +302,8 @@ def test_native_output():
             run(program=binary, stdout=stdout)
         run("-o", binary, *STDLIB_INPUTS)
         run(program=binary, stdout=STDLIB_OUTPUT)
+        run("--gc-functions", "-o", binary, JSON_DEMO, JSON)
+        run(program=binary, stdout="-12.5e+4\n")
         if sys.platform in ("darwin", "linux"):
             run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)

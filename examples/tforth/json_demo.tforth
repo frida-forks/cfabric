@@ -1,0 +1,19 @@
+extern json_parse ( c-addr i64 -- i64 ) ;
+extern json_skip ( c-addr i64 i64 -- i64 ) ;
+extern json_whitespace ( c-addr i64 i64 -- i64 ) ;
+
+: print_second ( c-addr i64 -- )
+    LOCALS| size data |
+    data size 1 json_skip 1 + ( after the first comma )
+    data size ROT json_whitespace ( start )
+    DUP data size ROT json_skip ( start end )
+    OVER - ( start length )
+    data ROT CHARS + SWAP TYPE CR
+;
+
+: main ( -- i64 )
+    S" [true, -12.5e+4, null]" 2DUP json_parse
+    0 < IF 2DROP 1 EXIT THEN
+    print_second
+    0
+;

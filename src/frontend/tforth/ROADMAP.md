@@ -29,10 +29,11 @@ conformance or adding whole optional word sets.
 
 - [x] Add `2DUP` and `2DROP` with the existing ownership checks.
 - [ ] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
-- [ ] Add `BEGIN ... UNTIL`, `DO ... LOOP`, `I`, `LEAVE`, and `EXIT`.
+- [x] Add `EXIT` with result and ownership checks, and `RECURSE`.
+- [ ] Add `BEGIN ... UNTIL`, `DO ... LOOP`, `I`, and `LEAVE`.
   Check data stack effects and live loans on every loop and exit edge.
   Follow with Core Extensions `?DO`, `AGAIN`, `CASE`, `NIP`, and `TUCK`.
-- [ ] Add `RECURSE` and decouple dictionary names such as `print-string`
+- [ ] Decouple dictionary names such as `print-string`
   and `empty?` from generated C symbols. Define how standard word lookup
   and inferred effects can coexist with explicit typed signatures and
   forward calls.
@@ -141,7 +142,8 @@ stack. A helper that wants to write through a slice currently takes ownership.
 
 - [ ] Add generic stack effects and element-typed slices. Give generic `dup`
   a `Copy` constraint to preserve the ownership rule for user-defined types.
-- [ ] Add typed locals and destructuring. Moving an owner out of a local
+- [x] Bind input types through `LOCALS|` and allow `TO` on scalar locals.
+- [ ] Add destructuring and owned locals. Moving an owner out of a local
   marks it unavailable. Add `>R`, `R>`, and `R@` with a separate typed
   return stack checked at calls, joins, and exits.
   [Forth locals](https://forth-standard.org/standard/locals) ·
@@ -232,6 +234,10 @@ vocabularies as the model for explicit file-local imports.
 
 ## 11. Use JSON as a standard-library milestone
 
+- [x] Parse complete JSON from a bounded character address and length. Expose
+  byte offsets for syntax errors, source spans, and value kinds. Check UTF-8,
+  escaped surrogates, and nesting depth. Run the same parser source in Gforth.
+  [JSON library example](../../../docs/tforth.md#json)
 - [ ] Build an owned document parser over length-delimited bytes. It should
   return a recoverable error with a byte offset and error kind. Parse full
   number tokens and preserve their decimal text for checked integer or

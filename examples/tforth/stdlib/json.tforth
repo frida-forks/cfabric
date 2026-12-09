@@ -1,0 +1,240 @@
+( JSON over c-addr and byte count. An error is the negated offset minus one. )
+( Positions are zero-based offsets into the original input. )
+
+: json_error ( i64 -- i64 )
+    -1 SWAP -
+;
+
+: json_byte ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    pos 0 < pos size < INVERT OR IF -1 EXIT THEN
+    data pos CHARS + C@
+;
+
+: json_space ( i64 -- bool )
+    LOCALS| byte |
+    byte 32 = byte 9 = OR byte 10 = OR byte 13 = OR
+;
+
+: json_whitespace ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    BEGIN data size pos json_byte json_space WHILE
+        pos 1 + TO pos
+    REPEAT
+    pos
+;
+
+: json_digit ( i64 -- bool )
+    DUP 48 < INVERT SWAP 57 > INVERT AND
+;
+
+: json_digits ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    data size pos json_byte json_digit INVERT IF pos json_error EXIT THEN
+    BEGIN data size pos json_byte json_digit WHILE
+        pos 1 + TO pos
+    REPEAT
+    pos
+;
+
+: json_number ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    data size pos json_byte 45 = IF pos 1 + TO pos THEN
+    data size pos json_byte 48 = IF
+        pos 1 + TO pos
+        data size pos json_byte json_digit IF pos json_error EXIT THEN
+    ELSE
+        data size pos json_digits DUP 0 < IF EXIT THEN TO pos
+    THEN
+    data size pos json_byte 46 = IF
+        data size pos 1 + json_digits DUP 0 < IF EXIT THEN TO pos
+    THEN
+    data size pos json_byte DUP 101 = SWAP 69 = OR IF
+        pos 1 + TO pos
+        data size pos json_byte DUP 43 = SWAP 45 = OR IF pos 1 + TO pos THEN
+        data size pos json_digits EXIT
+    THEN
+    pos
+;
+
+: json_literal ( c-addr i64 i64 c-addr i64 -- i64 )
+    LOCALS| count spelling pos size data |
+    0
+    BEGIN DUP count < WHILE
+        data size pos json_byte OVER spelling SWAP CHARS + C@ <> IF
+            DROP pos json_error EXIT
+        THEN
+        pos 1 + TO pos
+        1 +
+    REPEAT
+    DROP pos
+;
+
+: json_hex ( i64 -- i64 )
+    LOCALS| byte |
+    byte json_digit IF byte 48 - EXIT THEN
+    byte 65 < INVERT byte 70 > INVERT AND IF byte 55 - EXIT THEN
+    byte 97 < INVERT byte 102 > INVERT AND IF byte 87 - EXIT THEN
+    -1
+;
+
+: json_hex4 ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    0 0
+    BEGIN DUP 4 < WHILE
+        ( code digits )
+        data size pos json_byte json_hex
+        DUP 0 < IF DROP 2DROP pos json_error EXIT THEN
+        ROT 16 * + SWAP 1 +
+        pos 1 + TO pos
+    REPEAT
+    DROP
+;
+
+: json_unicode_escape ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    data size pos json_hex4 DUP 0 < IF EXIT THEN
+    DUP 56320 < INVERT OVER 57343 > INVERT AND IF DROP pos json_error EXIT THEN
+    DUP 55296 < INVERT SWAP 56319 > INVERT AND IF
+        pos 4 + TO pos
+        data size pos json_byte 92 <> IF pos json_error EXIT THEN
+        pos 1 + TO pos
+        data size pos json_byte 117 <> IF pos json_error EXIT THEN
+        pos 1 + TO pos
+        data size pos json_hex4 DUP 0 < IF EXIT THEN
+        DUP 56320 < SWAP 57343 > OR IF pos json_error EXIT THEN
+    THEN
+    pos 4 +
+;
+
+: json_short_escape ( i64 -- bool )
+    LOCALS| byte |
+    byte 34 = byte 92 = OR byte 47 = OR
+    byte 98 = OR byte 102 = OR byte 110 = OR byte 114 = OR byte 116 = OR
+;
+
+: json_escape ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    data size pos json_byte
+    DUP 117 = IF DROP data size pos 1 + json_unicode_escape EXIT THEN
+    json_short_escape IF pos 1 + ELSE pos json_error THEN
+;
+
+: json_continuation ( i64 -- bool )
+    DUP 128 < INVERT SWAP 191 > INVERT AND
+;
+
+: json_utf8_second ( i64 i64 -- bool )
+    LOCALS| byte lead |
+    byte json_continuation INVERT IF FALSE EXIT THEN
+    lead 224 = IF byte 160 < INVERT EXIT THEN
+    lead 237 = IF byte 159 > INVERT EXIT THEN
+    lead 240 = IF byte 144 < INVERT EXIT THEN
+    lead 244 = IF byte 143 > INVERT EXIT THEN
+    TRUE
+;
+
+: json_utf8 ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    data size pos json_byte ( lead )
+    DUP 194 < OVER 244 > OR IF DROP pos json_error EXIT THEN
+    pos 1 + TO pos
+    DUP data size pos json_byte json_utf8_second INVERT IF DROP pos json_error EXIT THEN
+    DUP 224 < IF DROP pos 1 + EXIT THEN
+    pos 1 + TO pos
+    data size pos json_byte json_continuation INVERT IF DROP pos json_error EXIT THEN
+    240 < IF pos 1 + EXIT THEN
+    pos 1 + TO pos
+    data size pos json_byte json_continuation INVERT IF pos json_error EXIT THEN
+    pos 1 +
+;
+
+: json_string ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    pos 1 + TO pos
+    BEGIN pos size < WHILE
+        data size pos json_byte
+        DUP 34 = IF DROP pos 1 + EXIT THEN
+        DUP 32 < IF DROP pos json_error EXIT THEN
+        DUP 92 = IF
+            DROP data size pos 1 + json_escape
+        ELSE
+            128 < IF pos 1 + ELSE data size pos json_utf8 THEN
+        THEN
+        DUP 0 < IF EXIT THEN TO pos
+    REPEAT
+    pos json_error
+;
+
+: json_key ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    data size pos json_byte 34 <> IF pos json_error EXIT THEN
+    data size pos json_string DUP 0 < IF EXIT THEN
+    data size ROT json_whitespace TO pos
+    data size pos json_byte 58 <> IF pos json_error EXIT THEN
+    pos 1 +
+;
+
+: json_initial_kind ( i64 -- i64 )
+    LOCALS| byte |
+    byte 110 = IF 1 EXIT THEN ( null )
+    byte 102 = IF 2 EXIT THEN ( false )
+    byte 116 = IF 3 EXIT THEN ( true )
+    byte json_digit byte 45 = OR IF 4 EXIT THEN ( number )
+    byte 34 = IF 5 EXIT THEN ( string )
+    byte 91 = IF 6 EXIT THEN ( array )
+    byte 123 = IF 7 EXIT THEN ( object )
+    0
+;
+
+: json_closer ( bool -- i64 )
+    IF 125 ELSE 93 THEN
+;
+
+: json_value ( c-addr i64 i64 i64 -- i64 )
+    LOCALS| depth pos size data |
+    data size pos json_whitespace TO pos
+    data size pos json_byte json_initial_kind
+    DUP 0 = IF DROP pos json_error EXIT THEN
+    DUP 1 = IF DROP data size pos S" null" json_literal EXIT THEN
+    DUP 2 = IF DROP data size pos S" false" json_literal EXIT THEN
+    DUP 3 = IF DROP data size pos S" true" json_literal EXIT THEN
+    DUP 4 = IF DROP data size pos json_number EXIT THEN
+    DUP 5 = IF DROP data size pos json_string EXIT THEN
+    depth 128 < INVERT IF DROP pos json_error EXIT THEN
+    7 = ( object flag )
+    data size pos 1 + json_whitespace TO pos
+    DUP json_closer data size pos json_byte = IF DROP pos 1 + EXIT THEN
+    BEGIN pos size < WHILE
+        DUP IF
+            data size pos json_key DUP 0 < IF SWAP DROP EXIT THEN TO pos
+        THEN
+        data size pos depth 1 + RECURSE
+        DUP 0 < IF SWAP DROP EXIT THEN
+        data size ROT json_whitespace TO pos
+        DUP json_closer data size pos json_byte = IF DROP pos 1 + EXIT THEN
+        data size pos json_byte 44 <> IF DROP pos json_error EXIT THEN
+        data size pos 1 + json_whitespace TO pos
+    REPEAT
+    DROP pos json_error
+;
+
+( Public words. json_kind classifies the first byte of a validated value. )
+: json_kind ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    data size pos json_whitespace
+    data size ROT json_byte json_initial_kind
+;
+
+: json_skip ( c-addr i64 i64 -- i64 )
+    LOCALS| pos size data |
+    pos 0 < pos size > OR IF -1 EXIT THEN
+    data size pos 0 json_value
+;
+
+: json_parse ( c-addr i64 -- i64 )
+    LOCALS| size data |
+    data size 0 json_skip DUP 0 < IF EXIT THEN
+    data size ROT json_whitespace
+    DUP size <> IF json_error THEN
+;
