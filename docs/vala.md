@@ -461,9 +461,11 @@ for the duration of the call.
 Set `instance_pos` on a delegate to position its user data within the
 callback. Use `pos`, `delegate_target_pos`, and `destroy_notify_pos` on
 native parameters to arrange the arguments of the call itself.
-Delegate signatures can include `ref` and `out` parameters. For an owning
-delegate passed by `ref` or `out` to a native function, CFabric passes
-addresses for the function pointer, user data, and destroy notification.
+Delegate signatures can include `ref` and `out` parameters. When a delegate
+crosses the native ABI by `ref` or `out`, C receives addresses for the
+function pointer and user data, plus a destroy-notifier address for an
+owning delegate. An ignored `out` delegate passes null for all addresses.
+A failed call keeps `ref` updates and discards any unpublished `out` delegate.
 An owned delegate returned from a synchronous native function uses the
 function's return value for the callback and two output pointers for the
 user data and destroy notification. Use `delegate_target_pos` and

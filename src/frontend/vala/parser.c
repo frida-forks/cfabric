@@ -860,7 +860,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             uint32_t initializer = 0;
             bool default_null = false;
             if (vala_take(p, '=')) {
-                bool nullable_out = mode == V_OUT && !type.array && !vala_is_delegate(type);
+                bool nullable_out = mode == V_OUT && !type.array;
                 default_null = external && (type.array || nullable_out || (fn->async && vala_is_delegate(type))) &&
                                vala_take_word(p, CF_STR_LIT("null"));
                 if (!default_null && (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization ||
@@ -873,7 +873,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             }
             bool native_delegate_ref = external && mode != V_IN && vala_delegate_has_target(p, type);
             if (mode != V_IN) {
-                if ((native_delegate_ref && (type.unowned || fn->async)) ||
+                if ((native_delegate_ref && fn->async) ||
                     vala_types_equal(type, VT(TY_VOID)))
                     cf_die(vala_line(p), "Vala: unsupported ref or out parameter type");
                 type.stars++;
@@ -911,7 +911,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 scope = param_attr.scope_set ? param_attr.scope : delegate->scope;
                 if (scope == V_CALLBACK_CALL && owned && !param_attr.scope_set) scope = V_CALLBACK_NOTIFIED;
             }
-            if (native_delegate_ref) scope = V_CALLBACK_NOTIFIED;
+            if (native_delegate_ref && !type.unowned) scope = V_CALLBACK_NOTIFIED;
             if (owned && type.array && (type.unowned || (external && fn->async)))
                 cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
             bool owned_value = (!external || !fn->async) && mode == V_IN && owned &&
@@ -2776,13 +2776,6 @@ static bool declaration(VParser *p, bool *function) {
     } while (vala_take(p, ','));
     return true;
 }
-
-struct VTry {
-    const VTry *parent;
-    uint32_t handler, finally_body, catches, catch_count;
-    uint16_t locals;
-    VExpr error;
-};
 
 static bool statement(VParser *p);
 

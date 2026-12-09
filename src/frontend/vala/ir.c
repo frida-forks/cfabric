@@ -1193,7 +1193,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint16_t callbacks[MAX_CALL_ARGS];
     VExpr terminated_arrays[MAX_CALL_ARGS];
     uint8_t terminated_count = 0;
-    uint16_t native_references[MAX_CALL_ARGS];
+    VDelegateReference native_references[MAX_CALL_ARGS] = {0};
     uint16_t bool_references[MAX_CALL_ARGS] = {0};
     bool omitted_out[MAX_CALL_ARGS] = {0};
     uint8_t callback_count = 0;
@@ -1236,6 +1236,11 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (param->mode == V_OUT && !type.array && args[i].type.base == V_NULL) {
             omitted_out[i] = true;
             lowered[used++] = vala_value(type, args[i].wire);
+            if (param->native_delegate_ref) {
+                VType pointer = {.base = TY_VOID, .stars = 2};
+                lowered[used++] = vala_value(pointer, args[i].wire);
+                if (!type.unowned) lowered[used++] = vala_value(pointer, args[i].wire);
+            }
             continue;
         }
         check_argument_mode(p, args[i], param);
@@ -1266,8 +1271,16 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (param->native_delegate_ref) {
             VType delegate = type;
             delegate.stars--;
-            native_references[i] = vala_native_delegate_reference(p, delegate, arg.wire, param->mode, lowered + used);
-            used += 3;
+            VDelegateReference *reference = &native_references[i];
+            reference->alias = V_NONE;
+            if (param->mode == V_REF) {
+                reference->type = delegate;
+                reference->address = arg.wire;
+                reference->alias = vala_delegate_ref_alias(p, native_references, i, delegate, arg.wire);
+            }
+            reference->storage = vala_native_delegate_reference(p, delegate, arg.wire, param->mode,
+                                                                reference->alias, lowered + used);
+            used += 3 - delegate.unowned;
             continue;
         }
         if (param->mode == V_OUT) {
@@ -1328,7 +1341,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         lowered[used++] = vala_value(VP(TY_VOID), result.wire);
     } else if (native_delegate_result) {
         VExpr slots[3];
-        native_result = vala_native_delegate_reference(p, result.type, V_NONE, V_OUT, slots);
+        native_result = vala_native_delegate_reference(p, result.type, V_NONE, V_OUT, V_NONE, slots);
         lowered[used++] = slots[1];
         if (!result.type.unowned) lowered[used++] = slots[2];
     }
@@ -1424,16 +1437,20 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (!param->native_delegate_ref) continue;
         VType type = param->type;
         type.stars--;
-        VExpr delegate = vala_adopt_native_delegate(p, type, native_references[i]);
+        const VDelegateReference *reference = &native_references[i];
+        uint32_t skip = cf_new_label(vala_line(p));
+        if (reference->alias != V_NONE) vala_branch(p, OP_BRNZ, reference->alias, skip);
+        VExpr delegate = vala_adopt_native_delegate(p, type, reference->storage, false);
         if (param->mode == V_OUT) outputs[i] = delegate;
         else vala_assign(p, argument_storage(args[i], type), delegate, false);
+        if (reference->alias != V_NONE) vala_branch(p, OP_LABEL, V_NONE, skip);
     }
     for (uint8_t i = function->count; i < count; i++) {
         if (bool_references[i]) vala_write_bool_reference(p, outputs[i].wire, bool_references[i], false);
     }
     if (native_delegate_result) {
         vala_store_pointer(p, native_result, 0, wire);
-        result = vala_adopt_native_delegate(p, result.type, native_result);
+        result = vala_adopt_native_delegate(p, result.type, native_result, false);
     }
     if (throws) {
         VTemporary returned = {p->temporaries, &result};

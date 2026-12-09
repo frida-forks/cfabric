@@ -492,7 +492,12 @@ struct VLocal {
     VConstant constant;
 };
 
-typedef struct VTry VTry;
+typedef struct VTry {
+    const struct VTry *parent;
+    uint32_t handler, finally_body, catches, catch_count;
+    uint16_t locals;
+    VExpr error;
+} VTry;
 
 typedef struct {
     uint32_t label;
@@ -667,9 +672,15 @@ void vala_emit_delegates(VParser *p);
 uint16_t vala_signal_method(VParser *p, VNativeSignal signal, const VSignalReference *reference);
 uint16_t vala_native_callback(VParser *p, VExpr delegate, enum VCallbackScope scope, VExpr *args);
 VExpr vala_native_closure(VParser *p, VExpr delegate);
+typedef struct {
+    VType type;
+    uint16_t address, storage, alias;
+} VDelegateReference;
+uint16_t vala_delegate_ref_alias(VParser *p, const VDelegateReference *prior, uint8_t count,
+                                 VType type, uint16_t address);
 uint16_t vala_native_delegate_reference(VParser *p, VType type, uint16_t destination,
-                                       enum VParamMode mode, VExpr *args);
-VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage);
+                                       enum VParamMode mode, uint16_t alias, VExpr *args);
+VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage, bool preserve_native);
 uint16_t vala_export_native_delegate(VParser *p, VExpr value, uint16_t target, uint16_t destroy);
 bool vala_native_bool_reference(const VParam *param);
 uint16_t vala_bridge_bool_reference(VParser *p, uint16_t address, enum VParamMode mode, bool to_native);

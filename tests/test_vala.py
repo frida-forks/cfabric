@@ -6263,6 +6263,11 @@ def test_exported_delegates(directory, hosted):
     borrowed = metadata.split('c:identifier="delegate_demo_view_saved"', 1)[1].split("</function>", 1)[0]
     assert 'closure="1" scope="call"' in borrowed
     assert 'name="result_target" transfer-ownership="none" direction="out" optional="1"' in borrowed
+    borrowed_refs = metadata.split('c:identifier="delegate_demo_borrow_saved"', 1)[1].split("</function>", 1)[0]
+    assert 'direction="out" nullable="1" optional="1" closure="1" scope="call"' in borrowed_refs
+    assert 'direction="inout" nullable="1" closure="3" scope="call"' in borrowed_refs
+    owned_ref = metadata.split('c:identifier="delegate_demo_replace"', 1)[1].split("</function>", 1)[0]
+    assert 'direction="inout" nullable="1" closure="1" scope="notified" destroy="2"' in owned_ref
 
     flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
     rpath = f"-Wl,-rpath,{directory}"
@@ -6288,6 +6293,10 @@ def test_exported_delegates(directory, hosted):
         reference_library = reference / library.name
         shared = ("-dynamiclib",) if sys.platform == "darwin" else ("-shared", "-fPIC")
         expect(run("cc", *shared, "-o", reference_library, reference / "exported_delegates.c", *flags))
+        reference_c_client = reference / "c_client"
+        expect(run("cc", "-DVALAC_WORKAROUND", "-I", reference, "-o", reference_c_client, c_client, reference_library,
+                   f"-Wl,-rpath,{reference}", *flags))
+        expect(run(reference_c_client), output)
         expect(run(CFABRIC, "--vapidir", reference, "--pkg", "delegate-demo", "-o", executable,
                    vala_client, reference_library, f"-Wl,-rpath,{reference}"))
         expect(run(executable), output)

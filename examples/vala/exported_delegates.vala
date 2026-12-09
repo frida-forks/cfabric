@@ -29,6 +29,29 @@ namespace DelegateDemo {
         return saved;
     }
 
+    public void make_out (out Transform? callback, int offset) throws Error {
+        callback = (number, scale) => (int)(number * scale) + offset;
+        if (offset < 0) throw new Error.BAD_OFFSET ("callback output failed");
+    }
+
+    public void replace (ref Transform? callback, int offset) throws Error {
+        if (offset == 0) return;
+        callback = (number, scale) => (int)(number * scale) + offset;
+        if (offset < 0) throw new Error.BAD_OFFSET ("replacement failed");
+    }
+
+    public int replace_alias (ref Transform? first, ref Transform? second, int offset) {
+        first = (number, scale) => (int)(number * scale) + offset;
+        return second == null ? -1 : second (20, 2.0);
+    }
+
+    public int borrow_saved (out unowned Transform? view, ref unowned Transform? previous) {
+        int result = previous == null ? -1 : previous (20, 2.0);
+        previous = saved;
+        view = saved;
+        return result;
+    }
+
     public void clear () {
         saved = null;
     }

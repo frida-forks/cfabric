@@ -37,6 +37,7 @@ static bool public_error_domain(const VRecord *record) {
 }
 
 static const VDelegate *delegate_type(VParser *p, VType type) {
+    type.stars = 0;
     return vala_is_delegate(type) ? &p->unit->delegates[type.base - V_DELEGATE_BASE] : NULL;
 }
 
@@ -195,9 +196,20 @@ static bool direct_variadic_value(VParser *p, VType type) {
            (vala_posix_profile() || !vala_types_equal(type, VT(TY_BOOL)));
 }
 
+static VType api_parameter_value(const VParam *param) {
+    VType value = param->type;
+    value.stars -= param->mode != V_IN;
+    return value;
+}
+
+static bool delegate_parameter_destroy(const VParam *param) {
+    return param->mode == V_IN ? param->owned_value : !param->type.unowned;
+}
+
 static bool callable(VParser *p, const VFunction *fn) {
     if (fn->class_method) return false;
     if (fn->entry || fn->async || !supported_type(p, fn->result)) return false;
+    if (fn->result.stars && delegate_type(p, fn->result)) return false;
     if (fn->variadic && (fn->virtual_slot || !direct_variadic_value(p, fn->result))) return false;
     if (fn->result.array) {
         VType element = vala_array_element(fn->result);
@@ -206,8 +218,10 @@ static bool callable(VParser *p, const VFunction *fn) {
     }
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
+        if (delegate_type(p, param->type) && api_parameter_value(param).stars) return false;
         if (!supported_type(p, param->type) || vala_native_bool_reference(param)) return false;
-        if (fn->variadic && !direct_variadic_value(p, param->type)) return false;
+        if (fn->variadic && (!direct_variadic_value(p, param->type) ||
+                             vala_delegate_has_target(p, api_parameter_value(param)))) return false;
         if (param->type.array && param->mode != V_IN && !vala_posix_profile()) {
             VType element = vala_array_element(param->type);
             element.stars--;
@@ -232,7 +246,7 @@ static unsigned api_parameter_count(VParser *p, const VFunction *fn) {
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         count += param->type.array;
-        if (vala_delegate_has_target(p, param->type)) count += 1 + param->owned_value;
+        if (vala_delegate_has_target(p, api_parameter_value(param))) count += 1 + delegate_parameter_destroy(param);
     }
     return count;
 }
@@ -253,6 +267,60 @@ static void expose_symbol(VParser *p, const VFunction *fn, uint16_t id, const ch
     IPCore *core = &g_cf.cores[id];
     strcpy(core->name, name);
     core->is_static = false;
+}
+
+static void stage_delegate_reference(VParser *p, VDelegateReference *references, uint8_t index, VType type,
+                                     enum VParamMode mode, uint16_t address, uint16_t target, uint16_t destroy) {
+    VDelegateReference *ref = &references[index];
+    uint32_t word = cf_ptr_size();
+    ref->address = address;
+    ref->storage = vala_stack(p, 2 * word, word);
+    ref->alias = V_NONE;
+    if (mode == V_OUT) {
+        vala_copy(p, ref->storage, V_NONE, 2 * word, word);
+        return;
+    }
+
+    ref->type = type;
+    ref->alias = vala_delegate_ref_alias(p, references, index, type, address);
+    uint32_t ready = cf_new_label(vala_line(p));
+    if (ref->alias != V_NONE) vala_branch(p, OP_BRNZ, ref->alias, ready);
+    uint16_t native = vala_stack(p, 3 * word, word);
+    vala_store_pointer(p, native, 0, vala_load_pointer(p, address, 0));
+    vala_store_pointer(p, native, word, vala_load_pointer(p, target, 0));
+    if (!type.unowned) vala_store_pointer(p, native, 2 * word, vala_load_pointer(p, destroy, 0));
+    VExpr value = vala_adopt_native_delegate(p, type, native, true);
+    vala_assign(p, (VExpr){.type = type, .place = V_MEMORY, .wire = ref->storage}, value, true);
+    if (ref->alias != V_NONE) {
+        vala_branch(p, OP_LABEL, V_NONE, ready);
+        ref->storage = vala_node(p, OP_MUX, FLAG_PURE, 0, ref->alias, ref->storage, ref->alias, 0);
+    }
+}
+
+static void write_delegate_references(VParser *p, const VFunction *fn, enum VParamMode mode,
+                                      const VDelegateReference *references, const uint16_t *targets,
+                                      const uint16_t *destroyers) {
+    for (uint8_t i = 0; i < fn->count; i++) {
+        const VParam *param = &p->unit->params[fn->params + i];
+        VType type = api_parameter_value(param);
+        if (param->mode != mode || !vala_delegate_has_target(p, type)) continue;
+        const VDelegateReference *ref = &references[i];
+        uint32_t skip = cf_new_label(vala_line(p));
+        if (mode == V_OUT) vala_branch(p, OP_BRZ, ref->address, skip);
+        if (ref->alias != V_NONE) vala_branch(p, OP_BRNZ, ref->alias, skip);
+        VExpr value = {.type = type, .place = V_MEMORY, .wire = ref->storage, .owned_reference = true};
+        uint16_t callback = vala_export_native_delegate(p, vala_rvalue(p, value), targets[i], destroyers[i]);
+        vala_store_pointer(p, ref->address, 0, callback);
+        if (mode == V_OUT) {
+            uint32_t done = cf_new_label(vala_line(p));
+            vala_branch(p, OP_JMP, V_NONE, done);
+            vala_branch(p, OP_LABEL, V_NONE, skip);
+            vala_discard(p, value);
+            vala_branch(p, OP_LABEL, V_NONE, done);
+        } else if (ref->alias != V_NONE) {
+            vala_branch(p, OP_LABEL, V_NONE, skip);
+        }
+    }
 }
 
 static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
@@ -276,9 +344,11 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     VFunction wrapper = {.result = fn->result, .errors = fn->errors, .error_count = fn->error_count};
     p->function = &wrapper;
     VExpr args[MAX_CALL_ARGS];
+    VDelegateReference references[MAX_CALL_ARGS] = {0};
     uint16_t targets[MAX_CALL_ARGS], destroyers[MAX_CALL_ARGS];
     VExpr metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
     VExpr receiver = vala_value(VT(TY_VOID), V_NONE);
+    VType pointer_out = {.base = TY_VOID, .stars = 2};
     uint8_t at = 0;
     if (fn->receiver && !fn->ctor) {
         VType type = VT(TY_STRUCT_BASE + fn->record);
@@ -293,9 +363,10 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         VType type = native_type(param->type);
         args[i] = vala_value(type, export_parameter(p, &at, type));
         args[i].owned_reference = param->owned_value;
-        if (vala_delegate_has_target(p, param->type)) {
-            targets[i] = export_parameter(p, &at, VP(TY_VOID));
-            destroyers[i] = param->owned_value ? export_parameter(p, &at, VP(TY_VOID)) : V_NONE;
+        if (vala_delegate_has_target(p, api_parameter_value(param))) {
+            VType auxiliary = param->mode == V_IN ? VP(TY_VOID) : pointer_out;
+            targets[i] = export_parameter(p, &at, auxiliary);
+            destroyers[i] = delegate_parameter_destroy(param) ? export_parameter(p, &at, auxiliary) : V_NONE;
         } else if (param->type.array) {
             VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
             args[i].type = param->type;
@@ -313,7 +384,6 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         lengths[i] = export_parameter(p, &at, pointer);
     }
     uint16_t result_destroy = V_NONE;
-    VType pointer_out = {.base = TY_VOID, .stars = 2};
     if (delegate_result) {
         p->result = export_parameter(p, &at, pointer_out);
         if (owned_delegate_result) {
@@ -333,23 +403,52 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         for (unsigned i = 0; i < fn->result.array; i++) zero.lengths[i] = vala_int(p, 0);
         vala_write_array_lengths(p, zero, lengths);
     }
+    bool has_refs = false;
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
-        if (vala_delegate_has_target(p, param->type)) {
+        VType value = api_parameter_value(param);
+        if (param->mode != V_IN && vala_delegate_has_target(p, value)) {
+            stage_delegate_reference(p, references, i, value, param->mode, args[i].wire, targets[i], destroyers[i]);
+            args[i].wire = references[i].storage;
+            has_refs |= param->mode == V_REF;
+        } else if (vala_delegate_has_target(p, value)) {
             uint32_t word = cf_ptr_size();
             uint16_t storage = vala_stack(p, 3 * word, word);
             vala_store_pointer(p, storage, 0, args[i].wire);
             vala_store_pointer(p, storage, word, targets[i]);
             vala_store_pointer(p, storage, 2 * word,
                                destroyers[i] == V_NONE ? vala_int(p, 0) : destroyers[i]);
-            args[i] = vala_adopt_native_delegate(p, param->type, storage);
+            args[i] = vala_adopt_native_delegate(p, param->type, storage, false);
         } else if (!vala_types_equal(args[i].type, param->type)) {
             args[i] = vala_convert(p, args[i], param->type, true);
         }
     }
+    VTry scope = {0};
+    bool write_refs_on_error = has_refs && fn->error_count;
+    if (write_refs_on_error) {
+        VType type = vala_error_type(p);
+        scope.handler = cf_new_label(vala_line(p));
+        scope.error = (VExpr){.type = type, .place = V_SLOT, .wire = vala_slot(p, type)};
+        vala_assign(p, scope.error, vala_value(type, vala_int(p, 0)), true);
+        p->error_scope = &scope;
+    }
     VExpr result = fn->ctor ? vala_construct_typed(p, fn->result, fn->body ? fn : NULL,
                                                   args, fn->count, metadata) :
                              vala_call_function(p, fn, receiver, args, fn->count);
+    if (write_refs_on_error) {
+        p->error_scope = NULL;
+        vala_branch(p, OP_LABEL, V_NONE, scope.handler);
+    }
+    write_delegate_references(p, fn, V_REF, references, targets, destroyers);
+    if (write_refs_on_error) {
+        VExpr error = vala_rvalue(p, scope.error);
+        error.owned_reference = true;
+        uint32_t success = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRZ, error.wire, success);
+        vala_raise(p, error);
+        vala_branch(p, OP_LABEL, V_NONE, success);
+    }
+    write_delegate_references(p, fn, V_OUT, references, targets, destroyers);
     vala_write_array_lengths(p, result, lengths);
     if (delegate_result) {
         result = vala_value(VP(TY_VOID), vala_export_native_delegate(p, result, p->result, result_destroy));
@@ -395,12 +494,16 @@ static void length_name(FILE *file, const char *prefix, unsigned rank, unsigned 
     if (rank > 1) fprintf(file, "_%u", dimension + 1);
 }
 
-static void gir_delegate_data(FILE *file, const char *name, bool output, bool destroy, bool optional) {
-    fprintf(file, "        <parameter name=\"%s\" transfer-ownership=\"none\"%s%s%s>",
-            name, output ? " direction=\"out\"" : " nullable=\"1\"",
+static const char *gir_direction(enum VParamMode mode) {
+    return mode == V_OUT ? " direction=\"out\"" : mode == V_REF ? " direction=\"inout\"" : "";
+}
+
+static void gir_delegate_data(FILE *file, const char *name, enum VParamMode mode, bool destroy, bool optional) {
+    fprintf(file, "        <parameter name=\"%s\" transfer-ownership=\"none\"%s%s%s%s>",
+            name, gir_direction(mode), mode == V_IN ? " nullable=\"1\"" : "",
             destroy ? " scope=\"call\"" : "", optional ? " optional=\"1\"" : "");
-    if (destroy) fprintf(file, "<type name=\"GLib.DestroyNotify\" c:type=\"GDestroyNotify%s\"/>", output ? "*" : "");
-    else fprintf(file, "<type name=\"gpointer\" c:type=\"void%s\"/>", output ? "**" : "*");
+    if (destroy) fprintf(file, "<type name=\"GLib.DestroyNotify\" c:type=\"GDestroyNotify%s\"/>", mode == V_IN ? "" : "*");
+    else fprintf(file, "<type name=\"gpointer\" c:type=\"void%s\"/>", mode == V_IN ? "*" : "**");
     fputs("</parameter>\n", file);
 }
 
@@ -451,19 +554,19 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         VType type = param->type;
-        VType value = type;
-        if (param->mode != V_IN) value.stars--;
-        const char *direction = param->mode == V_OUT ? " direction=\"out\"" :
-                                param->mode == V_REF ? " direction=\"inout\"" : "";
-        bool delegate = vala_delegate_has_target(p, type);
-        bool transfer = param->owned_array || (param->owned_value && !delegate) ||
-                        ((param->mode == V_OUT || (param->mode == V_REF && type.array)) && vala_owns_field(p, value));
+        VType value = api_parameter_value(param);
+        const char *direction = gir_direction(param->mode);
+        bool delegate = vala_delegate_has_target(p, value);
+        bool destroy = delegate && delegate_parameter_destroy(param);
+        bool transfer = !delegate && (param->owned_array || param->owned_value ||
+                        ((param->mode == V_OUT || (param->mode == V_REF && type.array)) && vala_owns_field(p, value)));
         fprintf(file, "        <parameter name=\"%.*s\" transfer-ownership=\"%s\"%s%s",
                 CF_STR_FMT(param->name), transfer ? "full" : "none", direction, type.nullable ? " nullable=\"1\"" : "");
         if (delegate) {
-            fprintf(file, " closure=\"%u\" scope=\"%s\"", index + 1, param->owned_value ? "notified" : "call");
-            if (param->owned_value) fprintf(file, " destroy=\"%u\"", index + 2);
-        } else if (vala_is_delegate(type)) {
+            if (param->mode == V_OUT) fputs(" optional=\"1\"", file);
+            fprintf(file, " closure=\"%u\" scope=\"%s\"", index + 1, destroy ? "notified" : "call");
+            if (destroy) fprintf(file, " destroy=\"%u\"", index + 2);
+        } else if (vala_is_delegate(value)) {
             fputs(" scope=\"call\"", file);
         }
         fputc('>', file);
@@ -474,11 +577,11 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         if (delegate) {
             char data[2 * CF_IDENT_SIZE];
             snprintf(data, sizeof(data), "%.*s_target", CF_STR_FMT(param->name));
-            gir_delegate_data(file, data, false, false, false);
+            gir_delegate_data(file, data, param->mode, false, param->mode == V_OUT);
             index++;
-            if (param->owned_value) {
+            if (destroy) {
                 snprintf(data, sizeof(data), "%.*s_target_destroy_notify", CF_STR_FMT(param->name));
-                gir_delegate_data(file, data, false, true, false);
+                gir_delegate_data(file, data, param->mode, true, false);
                 index++;
             }
         }
@@ -501,8 +604,8 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         fputs("</parameter>\n", file);
     }
     if (delegate_result) {
-        gir_delegate_data(file, "result_target", true, false, fn->result.unowned);
-        if (!fn->result.unowned) gir_delegate_data(file, "result_target_destroy_notify", true, true, false);
+        gir_delegate_data(file, "result_target", V_OUT, false, fn->result.unowned);
+        if (!fn->result.unowned) gir_delegate_data(file, "result_target_destroy_notify", V_OUT, true, false);
     }
     if (fn->variadic)
         fputs("        <parameter name=\"...\" transfer-ownership=\"none\"><varargs/></parameter>\n", file);
@@ -567,11 +670,11 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
             if (type.base == V_TYPE_PARAMETER) type.unowned = !param->owned_value;
             c_type(file, p, type);
             fprintf(file, " arg%u", i);
-            if (vala_delegate_has_target(p, param->type)) {
-                fprintf(file, ", void* target%u", i);
+            if (vala_delegate_has_target(p, api_parameter_value(param))) {
+                fprintf(file, ", void%s target%u", param->mode == V_IN ? "*" : "**", i);
                 count++;
-                if (param->owned_value) {
-                    fprintf(file, ", void (*destroy%u)(void*)", i);
+                if (delegate_parameter_destroy(param)) {
+                    fprintf(file, ", void (%sdestroy%u)(void*)", param->mode == V_IN ? "*" : "**", i);
                     count++;
                 }
             }
