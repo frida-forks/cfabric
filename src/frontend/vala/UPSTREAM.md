@@ -67,3 +67,130 @@ The generated C signature is `counter_add (Counter* self, ...)`.
 The generated `va_start (args, *self)` dereferences `self`.
 Clang diagnoses this because the second argument must identify the last
 named parameter. The generated call should use `va_start (args, self)`.
+
+## Throwing array initializers can run a later element first
+
+Recovered from the cases added in `2319b51` and reproduced with
+`valac 0.56.19` on macOS ARM64. Save as `initializer-order.vala`.
+
+```vala
+errordomain ErrorCase { FAILED }
+
+int first () {
+    print ("first\n");
+    return 1;
+}
+
+int second (bool fail) throws ErrorCase {
+    print ("second\n");
+    if (fail) throw new ErrorCase.FAILED ("failed");
+    return 2;
+}
+
+int main (string[] args) {
+    try {
+        int[] values = { first (), second (args.length > 1) };
+        print ("%d %d\n", values[0], values[1]);
+    } catch (ErrorCase error) {
+        print ("caught\n");
+    }
+    return 0;
+}
+```
+
+```sh
+valac -o initializer-order initializer-order.vala
+./initializer-order
+./initializer-order fail
+valac -C initializer-order.vala
+```
+
+The successful run prints `second`, then `first`, then `1 2`. The
+failing run prints `second` and `caught`. The generated C evaluates the
+second element and checks its error before evaluating the first element.
+Evaluating the initializer in source order calls `first()` in both runs.
+CFabric prints `first` before `second` in both runs.
+
+## A subclass mutates its parent’s owning array class field
+
+Recovered from the cases added in `7b7f450` and reproduced with
+`valac 0.56.19` on macOS ARM64. Save as `class-fields.vala`.
+
+```vala
+class ParentCounter : Object {
+    protected class int[] values = { 10 };
+    protected class int scalar = 10;
+
+    public void show () {
+        print ("%d %d\n", values[0], scalar);
+    }
+}
+
+class ChildCounter : ParentCounter {
+    class construct {
+        values[0] = 100;
+        scalar = 100;
+    }
+}
+
+int main () {
+    var parent = new ParentCounter ();
+    parent.show ();
+    var child = new ChildCounter ();
+    child.show ();
+    parent.show ();
+    return 0;
+}
+```
+
+```sh
+valac -o class-fields class-fields.vala
+./class-fields
+valac -C class-fields.vala
+```
+
+The program prints `10 10`, `100 100`, and `100 10`. The generated
+subclass initializer writes through the inherited array pointer. The
+parent’s scalar stays at `10` while its array element changes to `100`.
+The reference manual describes inherited class members as copies and
+the binding guide describes arrays as singly owned. The expected last
+line is `10 10`, which CFabric produces.
+[Vala Reference Manual](https://gnome.pages.gitlab.gnome.org/vala/manual/classes.html#types-of-class-members)
+[Vala binding guide](https://docs.vala.dev/developer-guides/bindings/writing-a-vapi-manually/03-00-using-auto-memory-management/03-04-binding-to-c-heap-handnlers.html)
+
+## Compatibility observation for `out` arrays on error
+
+Recovered from the cases added in `b152877` and reproduced with
+`valac 0.56.19` on macOS ARM64. The documented behavior of `out`
+parameters does not specify whether a failed call preserves the
+caller’s previous value. Save as `out-on-error.vala`.
+
+```vala
+errordomain ErrorCase { FAILED }
+
+void fail (out int[] values) throws ErrorCase {
+    values = { 7 };
+    throw new ErrorCase.FAILED ("failed");
+}
+
+int main () {
+    int[] values = { 42 };
+    try {
+        fail (out values);
+    } catch (ErrorCase error) {
+        print ("%d\n", values.length);
+    }
+    return 0;
+}
+```
+
+```sh
+valac -o out-on-error out-on-error.vala
+./out-on-error
+valac -C out-on-error.vala
+```
+
+`valac` prints `0`. The generated caller frees the original array
+and copies the empty output before checking `GError`. CFabric checks the
+error before copying outputs, so it leaves the original array in place
+and prints `1`. [Vala parameter directions](https://docs.vala.dev/tutorials/main/04-00-advanced-features/04-03-parameter-directions.html)
