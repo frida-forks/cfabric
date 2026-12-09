@@ -86,6 +86,18 @@ def test_cli():
     for no_opt in (False, True):
         for source, status in cases:
             run("--lang=tforth", "-e", source, expected=status, no_opt=no_opt)
+        run("--lang=tforth", "-e", '." Hello, Forth!" cr',
+            stdout="Hello, Forth!\n", no_opt=no_opt)
+        run("--lang=tforth", "-e", "21 twice\n: twice ( i64 -- i64 ) 2 * ;\n.",
+            stdout="42\n", no_opt=no_opt)
+        run("--lang=tforth", "-e", "-42 i64>i32\nextern abs ( i32 -- i32 ) ;\nabs i32>i64 .",
+            stdout="42\n", no_opt=no_opt)
+        run("--lang=tforth", "-e", "1 slice-new 0 42 slice! borrow\n"
+            ": show_first ( slice -- ) 0 slice@ . drop ;\nshow_first drop",
+            stdout="42\n", no_opt=no_opt)
+        run("--lang=tforth", "-e", '3 begin dup 0 > while dup . 1 - repeat drop '
+            'true if exit then ." continued"',
+            stdout="3\n2\n1\n", no_opt=no_opt)
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run(EXAMPLES / name, stdout=stdout, no_opt=no_opt)
         run("--link", *STDLIB_INPUTS, stdout=STDLIB_OUTPUT, no_opt=no_opt)
@@ -131,6 +143,15 @@ def test_cli():
     run("--overflow-checks", "--lang=tforth", "-e", ": main ( -- i64 ) 1 1 - ;")
 
     rejected = (
+        ("drop", "stack underflow at 'drop'"),
+        ("1 slice-new", "'top-level code' leaves 1 stack values, expected 0"),
+        ("1 slice-new exit", "'top-level code' leaves 1 stack values, expected 0"),
+        ("1 slice-new borrow\n: helper ( -- ) ;\nswap drop drop",
+         "line 3: tforth: cannot 'drop' an owned-slice with a live borrow"),
+        ('." Hello" : main ( -- i64 ) 0 ;', "top-level code cannot be combined with an explicit main"),
+        (": main ( -- i64 ) 0 ;\n42 .", "line 2: tforth: top-level code"),
+        ("true if : helper ( -- ) ; then", "expected 'then'"),
+        ("recurse", "RECURSE requires a word definition"),
         (": main ( -- i64 )\n dup ;", "line 2: tforth: stack underflow"),
         (": main ( -- i64 ) 1 true + ;", "expects i64, got bool"),
         (": main ( -- i64 ) 1 if 1 else 2 then ;", "expects bool, got i64"),
@@ -308,6 +329,8 @@ def test_native_output():
             run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
+            run("--lang=tforth", "-o", binary, "-e", "21 2 * .", no_opt=no_opt)
+            run(program=binary, stdout="42\n")
             run("--lang=tforth", "-o", binary, "-e",
                 ": main ( -- i64 ) 9223372036854775807 1 + drop 0 ;", no_opt=no_opt)
             run(program=binary, expected=-signal.SIGTRAP, error="signed integer overflow")
@@ -333,9 +356,7 @@ def test_native_output():
         caller = root / "caller.tforth"
         caller.write_text('''
             extern c_adjust ( cstr i32 -- i64 ) ;
-            : main ( -- i64 )
-                "tforth" -12 i64>i32 c_adjust dup . 42 = if 0 else 1 then
-            ;
+            "tforth" -12 i64>i32 c_adjust .
         ''')
         helper = root / "helper.c"
         helper.write_text("""

@@ -36,7 +36,7 @@ typedef enum {
 
 typedef struct {
     ForthToken name;
-    ForthLexer body;
+    ForthLexer body, after_declaration;
     ForthType inputs[FORTH_MAX_INPUTS];
     unsigned input_count;
     ForthType result;
@@ -196,6 +196,10 @@ static bool is_token(ForthToken token, const char *name) {
     return same_name(token.text, cf_str_cstr(name));
 }
 
+static bool starts_declaration(ForthToken token) {
+    return is_token(token, ":") || is_token(token, "extern");
+}
+
 static ForthToken expect_token(ForthLexer *lexer, const char *name) {
     ForthToken token = next_token(lexer);
     if (!is_token(token, name))
@@ -290,12 +294,16 @@ static ForthType parse_type(ForthToken token) {
     cf_die(token.line, "tforth: expected i32, i64, bool, cstr, c-addr, slice or owned-slice in the stack effect");
 }
 
-static void read_words(const char *source) {
+static bool read_words(const char *source) {
     ForthLexer lexer = {source, 1};
     bool has_definition = false;
+    int script_line = 0;
     for (ForthToken token = next_code_token(&lexer); token.text.len; token = next_code_token(&lexer)) {
+        if (!starts_declaration(token)) {
+            if (!script_line) script_line = token.line;
+            continue;
+        }
         bool is_extern = is_token(token, "extern");
-        if (!is_extern && !is_token(token, ":")) cf_die(token.line, "tforth: expected ':' or 'extern'");
         if (forth_word_count == MAX_CORES) cf_die(token.line, "tforth: too many words");
         ForthToken name = next_token(&lexer);
         check_name(name);
@@ -326,17 +334,24 @@ static void read_words(const char *source) {
 
         if (is_extern) {
             expect_token(&lexer, ";");
-            continue;
+        } else {
+            has_definition = true;
+            word->body = lexer;
+            do {
+                token = next_code_token(&lexer);
+                if (!token.text.len || starts_declaration(token))
+                    cf_die(token.line, "tforth: expected ';' after '%.*s'", CF_STR_FMT(name.text));
+            } while (!is_token(token, ";"));
         }
-        has_definition = true;
-        word->body = lexer;
-        do {
-            token = next_code_token(&lexer);
-            if (!token.text.len || is_token(token, ":") || is_token(token, "extern"))
-                cf_die(token.line, "tforth: expected ';' after '%.*s'", CF_STR_FMT(name.text));
-        } while (!is_token(token, ";"));
+        word->after_declaration = lexer;
     }
-    if (!has_definition) cf_die(1, "tforth: expected a word definition");
+    if (script_line) {
+        if (find_word((ForthToken){.text = CF_STR_LIT("main")}))
+            cf_die(script_line, "tforth: top-level code cannot be combined with an explicit main");
+    } else if (!has_definition) {
+        cf_die(1, "tforth: expected a word definition or top-level code");
+    }
+    return script_line != 0;
 }
 
 static const char *value_ctype(ForthType type) {
@@ -834,6 +849,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
         break;
     }
     case FORTH_RECURSE:
+        if (!body->word) cf_die(token.line, "tforth: RECURSE requires a word definition");
         emit_call(body, body->word, token);
         break;
     case FORTH_TO: {
@@ -906,15 +922,18 @@ static ForthToken emit_sequence(ForthBody *body, unsigned depth);
 
 static void emit_return(ForthBody *body, ForthToken token) {
     const ForthWord *word = body->word;
-    unsigned expected = word->result != FORTH_VOID;
-    if (body->stack.count != expected)
+    ForthType type = word ? word->result : FORTH_VOID;
+    unsigned expected = type != FORTH_VOID;
+    if (body->stack.count != expected) {
+        CfStr name = word ? word->name.text : CF_STR_LIT("top-level code");
         cf_die(token.line, "tforth: '%.*s' leaves %u stack values, expected %u",
-               CF_STR_FMT(word->name.text), body->stack.count, expected);
+               CF_STR_FMT(name), body->stack.count, expected);
+    }
     if (expected) {
-        ForthValue result = pop_type(&body->stack, word->result, token);
+        ForthValue result = pop_type(&body->stack, type, token);
         emit("return __tf_v%u;\n", result.id);
     } else {
-        emit("return;\n");
+        emit(word ? "return;\n" : "return 0;\n");
     }
     body->reachable = false;
 }
@@ -985,7 +1004,8 @@ static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
     for (;;) {
         ForthToken token = next_code_token(&body->lexer);
         if (!token.text.len || is_token(token, ";") || is_token(token, "else") ||
-            is_token(token, "then") || is_token(token, "while") || is_token(token, "repeat"))
+            is_token(token, "then") || is_token(token, "while") || is_token(token, "repeat") ||
+            (!body->word && starts_declaration(token)))
             return token;
         if (is_token(token, "if") || is_token(token, "begin")) {
             if (depth == FORTH_MAX_NESTING)
@@ -1053,12 +1073,26 @@ static void emit_word(const ForthWord *word) {
     emit("}\n");
 }
 
+static void emit_script(const char *source) {
+    ForthBody body = {.lexer = {source, 1}, .reachable = true};
+    emit("int main(void) {\n");
+    ForthToken end = emit_sequence(&body, 0);
+    for (unsigned i = 0; i < forth_word_count && starts_declaration(end); i++) {
+        body.lexer = forth_words[i].after_declaration;
+        end = emit_sequence(&body, 0);
+    }
+    if (end.text.len)
+        cf_die(end.line, "tforth: unexpected '%.*s' in top-level code", CF_STR_FMT(end.text));
+    if (body.reachable) emit_return(&body, end);
+    emit("}\n");
+}
+
 void typed_forth_compile_pipeline(const char *source, const char *path) {
     const char *previous_file = g_cf.diagnostic_file;
     if (path) g_cf.diagnostic_file = path;
     forth_length = 0;
     forth_word_count = 0;
-    read_words(source);
+    bool has_script = read_words(source);
     emit("#include <stddef.h>\n"
          "extern void abort(void);\nextern void *calloc(size_t, size_t);\nextern void free(void *);\n"
          "extern int printf(const char *, ...);\n");
@@ -1070,6 +1104,7 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
     for (unsigned i = 0; i < forth_word_count; i++) {
         if (!forth_words[i].is_extern) emit_word(&forth_words[i]);
     }
+    if (has_script) emit_script(source);
     g_cf.diagnostic_file = previous_file;
     cf_compile_generated_c(forth_output, cf_target_checks_overflow());
 }

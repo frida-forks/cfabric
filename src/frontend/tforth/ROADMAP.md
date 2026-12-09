@@ -25,7 +25,7 @@ conformance or adding whole optional word sets.
 | Definitions | Required typed stack effect, lowercase C identifier names, forward calls, and recursion by name | Stack-effect comments are optional. The dictionary resolves Forth names, and `RECURSE` calls the current definition. [Colon definitions](https://forth-standard.org/standard/core/Colon) · [RECURSE](https://forth-standard.org/standard/core/RECURSE) |
 | Flags and logic | Distinct `bool` with logical `and`, `or`, and `not`. `if` and `while` require `bool`. | A standard true flag has all bits set, `IF` branches on zero, and `AND` and `OR` operate bitwise on cells. [Flags and cells](https://forth-standard.org/standard/usage) · [IF](https://forth-standard.org/standard/core/IF) · [AND](https://forth-standard.org/standard/core/AND) |
 | Numbers and output | Signed decimal literals and one decimal line per `.` | Input supports `BASE`, radix prefixes, and character literals. Free-field `.` uses `BASE` and a trailing space. [Numeric input and output](https://forth-standard.org/standard/usage) |
-| Program entry | A compiled `main ( -- i64 )` and top-level definitions | The text interpreter executes words in interpretation state as it reads them. [Text interpreter](https://forth-standard.org/standard/usage) |
+| Program entry | Top-level code compiles into an implicit entry point, or an explicit `main ( -- i64 )` can supply an exit status. | The text interpreter executes words in interpretation state as it reads them. [Text interpreter](https://forth-standard.org/standard/usage) |
 
 - [x] Add `2DUP` and `2DROP` with the existing ownership checks.
 - [ ] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
@@ -58,6 +58,8 @@ conformance or adding whole optional word sets.
   [VARIABLE](https://forth-standard.org/standard/core/VARIABLE) ·
   [2@](https://forth-standard.org/standard/core/TwoFetch) ·
   [2!](https://forth-standard.org/standard/core/TwoStore)
+- [x] Compile file-level words with one checked stack and an implicit entry
+  point. Allow definitions and declarations between top-level expressions.
 - [ ] Add a checked top-level interpreter over the same compiler and verifier,
   then expose it in the REPL. Keep its data stack across input lines and
   publish new definitions and stack changes after successful checking. Keep

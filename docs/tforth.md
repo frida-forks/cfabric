@@ -7,7 +7,7 @@ one another through the native C ABI.
 ```sh
 make
 ./cfabric examples/tforth/sum.tforth
-./cfabric --lang=tforth -e ': main ( -- i64 ) 4 square 16 - ; : square ( i64 -- i64 ) dup * ;'
+./cfabric --lang=tforth -e '." Hello, Forth!" CR 21 2 * .'
 make test-tforth
 ```
 
@@ -42,6 +42,22 @@ files. Run the demo with:
 ```
 
 ## Words and control flow
+
+Put executable words at the top level to run a script.
+
+```forth
+21
+: twice ( i64 -- i64 ) 2 * ;
+twice .
+```
+
+Top-level words execute in source order using one checked stack. The stack
+is preserved across definitions and `extern` declarations. Complete a control
+structure before starting a declaration. Forward calls work as they do
+inside definitions.
+Top-level code must leave an empty stack on every exit and returns status
+zero. Use `: main ( -- i64 ) ... ;` to supply a process exit status.
+A source file uses either top-level code or an explicit `main`.
 
 A word definition has the form `: name ( inputs -- result ) body ;`. The
 rightmost input is on top of the stack. A word can take up to 16 inputs and
@@ -85,7 +101,7 @@ WebAssembly. Targets without integer traps reject these checked words.
 
 ## Strings
 
-Inside a word definition, `S" Hello"` pushes a read-only `c-addr` and an
+`S" Hello"` pushes a read-only `c-addr` and an
 `i64` byte count. The literal starts after the first delimiter following
 `S"` and ends at the closing quote or the end of the line. Backslashes are
 literal bytes. The address carries the backing storage's size for bounds
@@ -214,11 +230,12 @@ outside the argument list. Ownership transfers require a uniquely owned,
 provide readable, NUL-terminated storage. Runtime traps terminate without
 unwinding. Normal ownership cleanup follows the word's stack effect.
 
-To run a file directly, define `main` with `( -- i64 )`. It lowers to C
-`int main(void)`. Library words can be compiled with
-`cf_compile_typed_forth()` and looked up with `cf_get_fn()`. The hosted
-output modes can also compile `.tforth` files to native objects or
-executables.
+Top-level code or a definition of `main` supplies the C entry point
+`int main(void)`. Files containing only library words and declarations
+compile without an entry point. The embedding API compiles with
+`cf_compile_typed_forth()` and looks up words or the entry point with
+`cf_get_fn()`. The hosted output modes can also compile `.tforth` files
+to native objects or executables.
 
 ```sh
 ./cfabric -o /tmp/forth-sum examples/tforth/sum.tforth
