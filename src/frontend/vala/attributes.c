@@ -137,6 +137,11 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
 
 static void read_attribute(VParser *p, VAttributes *attr) {
     CfStr name = vala_name(p);
+    if (cf_str_eq(name, CF_STR_LIT("GenericAccessors"))) {
+        if (vala_take(p, '(')) vala_expect(p, ')', "')' after GenericAccessors");
+        attr->generic_accessors = true;
+        return;
+    }
     bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
     bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
     bool signal = cf_str_eq(name, CF_STR_LIT("Signal"));

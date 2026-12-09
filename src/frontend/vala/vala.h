@@ -131,7 +131,7 @@ typedef struct {
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
     bool error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout;
-    bool thread_pool, thread_pool_members;
+    bool thread_pool, thread_pool_members, generic_accessors;
 } VRecord;
 
 enum VSentinel { V_SENTINEL_NONE, V_SENTINEL_NULL, V_SENTINEL_INT };
@@ -253,6 +253,7 @@ typedef struct {
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
     bool no_type_id, no_notify, no_accessor_method, no_wrapper;
+    bool generic_accessors;
     uint8_t signal_run;
 } VAttributes;
 
@@ -572,6 +573,7 @@ VType vala_type_parameter(uint16_t record, unsigned index);
 VType vala_formal_type(VParser *p, uint16_t record);
 VType vala_self_type(VParser *p);
 VExpr vala_generic_metadata(VParser *p, VType parameter, uint16_t instance, unsigned kind);
+VExpr vala_generic_argument_metadata(VParser *p, VType argument, uint16_t instance, unsigned kind);
 void vala_generic_arguments(VParser *p, VType type, VExpr *arguments);
 CfStr vala_generic_property_name(VParser *p, const VRecord *record, unsigned word, char *name);
 void vala_store_generic_metadata(VParser *p, uint16_t record, uint16_t instance, const uint16_t *metadata);
@@ -744,6 +746,7 @@ uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t r
 uint16_t vala_gobject_instance_address(VParser *p, const VRecord *record, uint16_t receiver);
 uint16_t vala_native_virtual_address(VParser *p, const VRecord *record, uint16_t klass, uint16_t slot);
 uint16_t vala_native_interface_target(VParser *p, const VFunction *method, uint16_t klass);
+VExpr vala_native_interface_metadata(VParser *p, uint16_t owner, uint16_t instance, unsigned word);
 VExpr vala_fundamental_reference(VParser *p, VExpr value, bool retain);
 uint16_t vala_allocate(VParser *p, uint32_t size);
 void vala_free(VParser *p, uint16_t pointer);

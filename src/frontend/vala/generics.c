@@ -134,6 +134,11 @@ VExpr vala_generic_metadata(VParser *p, VType parameter, uint16_t instance, unsi
     }
     if (instance == V_NONE) cf_die(vala_line(p), "Vala: a type parameter requires an instance");
     const VRecord *record = &p->unit->records[owner];
+    if (record->interface) {
+        if (!record->generic_accessors)
+            cf_die(vala_line(p), "Vala: interface type metadata requires GenericAccessors");
+        return vala_native_interface_metadata(p, owner, instance, word);
+    }
     uint16_t storage = vala_native_field_address(p, record, instance);
     return vala_value(type, vala_load_pointer(p, storage, metadata_offset(record, word)));
 }
@@ -155,7 +160,7 @@ bool vala_generic_argument_supported(VParser *p, VType type) {
             type.stars || vala_is_enum(type) || (type.base >= TY_BOOL && type.base <= TY_U32));
 }
 
-void vala_generic_arguments(VParser *p, VType type, VExpr *arguments) {
+VExpr vala_generic_argument_metadata(VParser *p, VType argument, uint16_t instance, unsigned kind) {
     static const VBinding string_copy = {
         .path = "g_strdup", .symbol = "g_strdup", .result = VP(TY_VOID),
         .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GLIB,
@@ -168,24 +173,23 @@ void vala_generic_arguments(VParser *p, VType type, VExpr *arguments) {
         .path = "g_object_unref", .symbol = "g_object_unref", .result = VT(TY_VOID),
         .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GOBJECT,
     };
+    if (!vala_generic_argument_supported(p, argument))
+        cf_die(vala_line(p), "Vala: unsupported generic argument representation");
+    if (argument.base == V_TYPE_PARAMETER) return vala_generic_metadata(p, argument, instance, kind);
+    if (kind == V_GENERIC_TYPE) return vala_typeof(p, argument);
+    if (vala_is_gobject(p, argument))
+        return vala_binding_address(p, kind == V_GENERIC_COPY ? &object_copy : &object_destroy);
+    if (argument.base == V_STRING && !argument.stars)
+        return kind == V_GENERIC_COPY ? vala_binding_address(p, &string_copy) : vala_destroy_notify(p, argument);
+    return vala_value(VP(TY_VOID), vala_int(p, 0));
+}
+
+void vala_generic_arguments(VParser *p, VType type, VExpr *arguments) {
     unsigned count = p->unit->records[type.base - TY_STRUCT_BASE].type_param_count;
     for (unsigned i = 0; i < count; i++, arguments += V_GENERIC_WORDS) {
         VType argument = vala_generic_argument(p, type, i);
-        if (argument.base == V_TYPE_PARAMETER) {
-            for (unsigned j = 0; j < V_GENERIC_WORDS; j++)
-                arguments[j] = vala_generic_metadata(p, argument, V_NONE, j);
-            continue;
-        }
-        bool string = argument.base == V_STRING && !argument.stars;
-        bool object = vala_is_gobject(p, argument);
-        if (!vala_generic_argument_supported(p, argument))
-            cf_die(vala_line(p), "Vala: unsupported generic argument representation");
-        arguments[V_GENERIC_TYPE] = vala_typeof(p, argument);
-        VExpr zero = vala_value(VP(TY_VOID), vala_int(p, 0));
-        arguments[V_GENERIC_COPY] = object ? vala_binding_address(p, &object_copy) :
-                                    string ? vala_binding_address(p, &string_copy) : zero;
-        arguments[V_GENERIC_DESTROY] = object ? vala_binding_address(p, &object_destroy) :
-                                       string ? vala_destroy_notify(p, argument) : zero;
+        for (unsigned kind = 0; kind < V_GENERIC_WORDS; kind++)
+            arguments[kind] = vala_generic_argument_metadata(p, argument, V_NONE, kind);
     }
 }
 

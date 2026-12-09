@@ -140,6 +140,26 @@ headers and VAPIs. A C caller passes a `GType`, `GBoxedCopyFunc`, and
 arguments. A Vala caller gets those arguments from the VAPI. CFabric and
 `valac` clients can import the generic class hierarchy from a VAPI.
 
+## Generic interfaces
+
+Source GObject interfaces can declare type parameters. Implementations use
+the substituted signature, and calls through the interface use one GType
+and a pointer-sized ABI for the type parameters.
+
+    interface Reader<T> : GLib.Object {
+        public abstract T read ();
+    }
+
+    class TextReader : GLib.Object, Reader<string> {
+        public string read () { return "hello"; }
+    }
+
+A generic class can also forward its own type parameters to an interface.
+Use `[GenericAccessors]` when a default method needs the implementing
+instance's type metadata, such as for `typeof (T)` or copying a value of
+type `T`. This places the GType, copy-function, and destroy-function
+accessors before the ordinary methods in the interface vtable.
+
 ## Iteration
 
 `foreach` evaluates its collection expression once. For an indexed

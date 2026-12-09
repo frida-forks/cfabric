@@ -147,6 +147,8 @@ const VFunction *vala_interface_implementation(VParser *p, uint16_t id, const VF
     } else if (impl->private || impl->protected) {
         return method;
     }
+    if (impl->external && p->unit->records[method->record].type_param_count)
+        cf_die(vala_line(p), "Vala: a generic interface implementation must have a source definition");
     if (!same_signature(p, impl, method, vala_formal_type(p, owner)))
         cf_die(vala_line(p), "Vala: incompatible implementation of '%.*s'", CF_STR_FMT(method->name));
     check_native_override(p, method);
@@ -236,6 +238,8 @@ static void resolve_class(VParser *p, uint16_t id) {
     }
     if (record->interface && record->type_param_count && !record->gobject)
         cf_die(vala_line(p), "Vala: a generic interface requires a GObject prerequisite");
+    /* GenericAccessors puts metadata getters before the ordinary method slots. */
+    if (record->generic_accessors) record->virtual_count = record->type_param_count * V_GENERIC_WORDS;
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *method = &p->unit->functions[i];
         if (method->record != id) continue;

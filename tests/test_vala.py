@@ -5608,7 +5608,7 @@ def test_generic_interfaces(directory, hosted):
         }
         class NumberReader : Object, Reader<int>, FilteredReader<int> {
             public int read () { return 42; }
-            public int roundtrip (int value) { return value + 1; }
+            public virtual int roundtrip (int value) { return value + 1; }
         }
         class TrackedItem : Object {
             public static int destroyed;
@@ -5657,6 +5657,71 @@ def test_generic_interfaces(directory, hosted):
     """)
     result = run(CFABRIC, bad)
     assert result.returncode == 1 and "incompatible implementation" in result.stderr, result
+    if valac:
+        assert run(valac, "-C", "-d", directory, bad).returncode != 0
+
+
+def test_generic_interface_accessors(directory, hosted):
+    source = fixture(directory, "generic_interface_accessors.vala", """
+        [GenericAccessors]
+        interface Reader<T, U> : Object {
+            public abstract T read (U input);
+            public virtual T duplicate (T value) { T copy = value; return copy; }
+            public Type item_type () { return typeof (T); }
+            public Type input_type () { return typeof (U); }
+        }
+        class TextReader : Object, Reader<string, string> {
+            public string read (string value) { return value + "!"; }
+        }
+        class ForwardReader<A, B> : Object, Reader<B, A> {
+            private B value;
+            public ForwardReader (B value) { this.value = value; }
+            public B read (A input) { return value; }
+        }
+        class TrackedItem : Object {
+            public static int destroyed;
+            ~TrackedItem () { destroyed++; }
+        }
+        TrackedItem make_copy () {
+            Reader<TrackedItem, string> box = new ForwardReader<string, TrackedItem> (new TrackedItem ());
+            assert (box.item_type () == typeof (TrackedItem) && box.input_type () == typeof (string));
+            return box.duplicate (box.read ("ignored"));
+        }
+        void main () {
+            Reader<string, string> text = new TextReader ();
+            string? value = text.read ("hello");
+            string copied = text.duplicate (value);
+            value = null;
+            assert (copied == "hello!");
+            assert (text.item_type () == typeof (string) && text.input_type () == typeof (string));
+            Reader<int, string> number = new ForwardReader<string, int> (-42);
+            assert (number.item_type () == typeof (int));
+            assert (number.duplicate (number.read ("ignored")) == -42);
+            {
+                var item = make_copy ();
+                assert (item != null && TrackedItem.destroyed == 0);
+            }
+            assert (TrackedItem.destroyed == 1);
+        }
+    """)
+    expect(run(CFABRIC, source))
+    if hosted:
+        executable = directory / "generic_interface_accessors"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable))
+    valac = shutil.which("valac")
+    if valac:
+        reference = directory / "generic_interface_accessors_reference"
+        expect(run(valac, "--disable-warnings", "-o", reference, source, cwd=directory))
+        expect(run(reference))
+    bad = fixture(directory, "generic_interface_missing_accessors.vala", """
+        interface Reader<T> : Object {
+            public Type item_type () { return typeof (T); }
+        }
+        void main () {}
+    """)
+    result = run(CFABRIC, bad)
+    assert result.returncode == 1 and "type metadata requires GenericAccessors" in result.stderr, result
     if valac:
         assert run(valac, "-C", "-d", directory, bad).returncode != 0
 
@@ -8364,6 +8429,7 @@ def main():
         test_generic_inheritance(directory, hosted)
         test_generic_overrides(directory, hosted)
         test_generic_interfaces(directory, hosted)
+        test_generic_interface_accessors(directory, hosted)
         test_public_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)

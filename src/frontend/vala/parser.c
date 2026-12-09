@@ -1894,6 +1894,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
             cf_die(vala_line(p), "Vala: generic declarations require a GObject class or interface");
         type_param_count = type_parameter_names(p, type_params);
     }
+    if (attr.generic_accessors && (!interface || !type_param_count))
+        cf_die(vala_line(p), "Vala: GenericAccessors requires a generic interface");
     uint16_t enclosing = p->record;
     if (!predeclare) {
         if (enclosing != V_NO_RECORD) {
@@ -1942,7 +1944,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .dup_function = attr.dup_function, .free_function = attr.free_function,
         .ref_function_void = attr.ref_function_void, .release_core = -1, .parent = V_NO_RECORD,
         .ref_sink_function = attr.ref_sink_function,
-        .type_param_count = type_param_count,
+        .type_param_count = type_param_count, .generic_accessors = attr.generic_accessors,
     };
     memcpy(record->type_params, type_params, type_param_count * sizeof(*type_params));
     if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;

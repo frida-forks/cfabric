@@ -395,10 +395,22 @@ uint16_t vala_native_virtual_address(VParser *p, const VRecord *record, uint16_t
 
 static int32_t interface_slot(uint16_t slot) { return (slot + 1) * cf_ptr_size(); }
 
+static uint16_t native_interface_table(VParser *p, uint16_t owner, uint16_t klass) {
+    VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + owner));
+    return native(p, "g_type_interface_peek", VP(TY_VOID), (VExpr[]){pointer(klass), type}, 2).wire;
+}
+
 uint16_t vala_native_interface_target(VParser *p, const VFunction *method, uint16_t klass) {
-    VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + method->record));
-    VExpr table = native(p, "g_type_interface_peek", VP(TY_VOID), (VExpr[]){pointer(klass), type}, 2);
-    return vala_load_pointer(p, table.wire, interface_slot(method->virtual_slot));
+    uint16_t table = native_interface_table(p, method->record, klass);
+    return vala_load_pointer(p, table, interface_slot(method->virtual_slot));
+}
+
+VExpr vala_native_interface_metadata(VParser *p, uint16_t owner, uint16_t instance, unsigned word) {
+    uint16_t table = native_interface_table(p, owner, vala_load_pointer(p, instance, 0));
+    uint16_t target = vala_load_pointer(p, table, interface_slot(word + 1));
+    VType type = word % V_GENERIC_WORDS == V_GENERIC_TYPE ? vala_gtype() : VP(TY_VOID);
+    VExpr receiver = pointer(instance);
+    return vala_value(type, vala_call_abi(p, OP_CALL_IND, target, type, &receiver, 1, 1));
 }
 
 uint16_t vala_native_base_target(VParser *p, const VFunction *method) {
@@ -672,8 +684,25 @@ static uint16_t interface_thunk(VParser *p, const VFunction *implementation, boo
 
 static void emit_erased_bridge(VParser *p, uint16_t bridge, uint16_t implementation);
 
+static uint16_t emit_interface_metadata(VParser *p, VType iface, unsigned word) {
+    uint16_t id = vala_native_core(p, "interface_generic_metadata", 1);
+    IPCore *core = begin_helper(p, id);
+    uint16_t instance = vala_read_parameter(p, VP(TY_VOID));
+    VType argument = vala_generic_argument(p, iface, word / V_GENERIC_WORDS);
+    VExpr metadata = vala_generic_argument_metadata(p, argument, instance, word % V_GENERIC_WORDS);
+    core->ret_type = vala_abi_type(metadata.type);
+    end_helper(p, core, metadata.wire);
+    return id;
+}
+
 static void emit_interface_init(VParser *p, uint16_t record, const VInterface *entry) {
     const VRecord *iface = &p->unit->records[entry->record];
+    unsigned metadata_count = iface->generic_accessors ? iface->type_param_count * V_GENERIC_WORDS : 0;
+    uint16_t metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+    if (metadata_count) {
+        VType type = vala_interface_type(p, vala_formal_type(p, record), entry);
+        for (unsigned i = 0; i < metadata_count; i++) metadata[i] = emit_interface_metadata(p, type, i);
+    }
     uint16_t bridges[MAX_CORES];
     if (iface->type_param_count) {
         memset(bridges, 0, g_cf.core_count * sizeof(*bridges));
@@ -691,6 +720,8 @@ static void emit_interface_init(VParser *p, uint16_t record, const VInterface *e
     IPCore *core = begin_helper(p, entry->init_core);
     uint16_t table = vala_read_parameter(p, VP(TY_VOID));
     (void)vala_slot(p, VP(TY_VOID));
+    for (unsigned i = 0; i < metadata_count; i++)
+        vala_store_pointer(p, table, interface_slot(i + 1), vala_core_pointer(p, metadata[i]));
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *fn = &p->unit->functions[i];
         if (fn->record != entry->record || (!fn->virtual_slot && !fn->native_virtual)) continue;
