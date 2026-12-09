@@ -1,9 +1,6 @@
 ( An integer stack REPL. The slice holds 64 stack cells followed by 20 token bytes. )
-extern getchar ( -- i32 ) ;
-
 : repl_capacity ( -- i64 ) 64 ;
 : repl_token_limit ( -- i64 ) 20 ;
-: repl_read ( -- i64 ) getchar i32>i64 ;
 
 : repl_space ( i64 -- bool )
     LOCALS| byte |
@@ -11,7 +8,7 @@ extern getchar ( -- i32 ) ;
 ;
 
 : repl_skip_space ( i64 -- i64 )
-    BEGIN DUP repl_space WHILE DROP repl_read REPEAT
+    BEGIN DUP repl_space WHILE DROP KEY REPEAT
 ;
 
 : repl_lower ( i64 -- i64 )
@@ -34,26 +31,29 @@ extern getchar ( -- i32 ) ;
     2DROP TRUE
 ;
 
-( Token codes are 0 for an integer, 1..7 for words, 8 for unknown, 9 for overflow. )
+( Token codes are 0 for an integer, positive for words, -1 for unknown, and -2 for overflow. )
 ( When converting, the caller has already checked the token. Accumulate )
 ( negatively so the minimum signed integer fits as well. )
-: repl_decimal ( slice i64 bool i64 i64 i64 bool -- i64 )
-    LOCALS| negative digit value index convert length |
+: repl_decimal ( slice i64 bool i64 i64 i64 bool bool -- i64 )
+    LOCALS| overflow negative digit value index convert length |
     DUP 0 repl_token_byte DUP 45 = TO negative
     43 = negative OR IF 1 TO index THEN
-    index length = IF DROP 8 EXIT THEN
+    index length = IF DROP -1 EXIT THEN
     BEGIN index length < WHILE
         DUP index repl_token_byte 48 - TO digit
-        digit 0 < digit 9 > OR IF DROP 8 EXIT THEN
-        value -922337203685477580 < IF DROP 9 EXIT THEN
-        value -922337203685477580 = IF
-            negative IF 8 ELSE 7 THEN
-            digit < IF DROP 9 EXIT THEN
+        digit 0 < digit 9 > OR IF DROP -1 EXIT THEN
+        overflow NOT IF
+            value -922337203685477580 <
+            value -922337203685477580 = IF
+                negative IF 8 ELSE 7 THEN digit < OR
+            THEN
+            TO overflow
+            overflow NOT IF value 10 * digit - TO value THEN
         THEN
-        value 10 * digit - TO value
         index 1 + TO index
     REPEAT
     DROP
+    overflow IF -2 EXIT THEN
     convert IF
         negative IF value ELSE 0 value - THEN
     ELSE
@@ -62,7 +62,7 @@ extern getchar ( -- i32 ) ;
 ;
 
 : repl_number ( slice i64 bool -- i64 )
-    0 0 0 FALSE repl_decimal
+    0 0 0 FALSE FALSE repl_decimal
 ;
 
 : repl_opcode ( slice i64 -- i64 )
@@ -73,18 +73,23 @@ extern getchar ( -- i32 ) ;
     DUP length S" ." repl_matches IF DROP 4 EXIT THEN
     DUP length S" dup" repl_matches IF DROP 5 EXIT THEN
     DUP length S" drop" repl_matches IF DROP 6 EXIT THEN
-    DUP length S" bye" repl_matches IF DROP 7 EXIT THEN
+    DUP length S" emit" repl_matches IF DROP 7 EXIT THEN
+    DUP length S" spaces" repl_matches IF DROP 8 EXIT THEN
+    DUP length S" bye" repl_matches IF DROP 9 EXIT THEN
+    DUP length S\" .\"" repl_matches IF DROP 10 EXIT THEN
+    DUP length S" cr" repl_matches IF DROP 11 EXIT THEN
+    DUP length S" space" repl_matches IF DROP 12 EXIT THEN
     length FALSE repl_number
 ;
 
 : repl_error ( i64 i64 -- bool )
     LOCALS| depth opcode |
-    opcode 8 = IF ." Unknown word" CR TRUE EXIT THEN
-    opcode 9 = IF ." Integer out of range" CR TRUE EXIT THEN
+    opcode -1 = IF ." Unknown word" CR TRUE EXIT THEN
+    opcode -2 = IF ." Integer out of range" CR TRUE EXIT THEN
     opcode 0 = opcode 5 = OR depth repl_capacity = AND IF
         ." Stack full" CR TRUE EXIT
     THEN
-    opcode 0 <> IF
+    opcode 1 >= opcode 8 <= AND IF
         opcode 3 <= IF 2 ELSE 1 THEN
         depth > IF ." Stack underflow" CR TRUE EXIT THEN
     THEN
@@ -96,9 +101,23 @@ extern getchar ( -- i32 ) ;
     2 = IF WRAP- ELSE WRAP* THEN
 ;
 
+: repl_line_end ( i64 -- bool )
+    DUP 0 < OVER 10 = OR SWAP 13 = OR
+;
+
+( The delimiter after ." is already read. Skip it unless it ends the line. )
+: repl_print_text ( i64 -- i64 )
+    DUP repl_line_end IF EXIT THEN
+    DROP KEY
+    BEGIN DUP repl_line_end NOT WHILE
+        DUP 34 = IF DROP KEY EXIT THEN
+        EMIT KEY
+    REPEAT
+;
+
 : repl_loop ( owned-slice i64 i64 i64 i64 i64 -- )
     LOCALS| right opcode length byte depth |
-    repl_read repl_skip_space TO byte
+    KEY repl_skip_space TO byte
     BEGIN byte 0 >= WHILE
         0 TO length
         BEGIN byte 0 >= byte repl_space NOT AND WHILE
@@ -108,33 +127,45 @@ extern getchar ( -- i32 ) ;
             ELSE
                 repl_token_limit 1 + TO length
             THEN
-            repl_read TO byte
+            KEY TO byte
         REPEAT
 
         length repl_token_limit > IF
             ." Token too long" CR
         ELSE
             borrow length repl_opcode TO opcode
-            opcode 7 = IF DROP EXIT THEN
+            opcode 9 = IF DROP EXIT THEN
             opcode depth repl_error NOT IF
-                opcode 0 = IF
-                    borrow length TRUE repl_number depth SWAP slice!
-                    depth 1 + TO depth
-                ELSE
-                    opcode 3 <= IF
-                        depth 1 - slice@ TO right
-                        depth 1 - TO depth
-                        depth 1 - slice@ right opcode repl_binary
-                        depth 1 - SWAP slice!
-                    ELSE
-                        opcode 4 = IF depth 1 - TO depth depth slice@ . THEN
-                        opcode 5 = IF
-                            depth 1 - slice@ depth SWAP slice!
-                            depth 1 + TO depth
+                opcode CASE
+                    0 OF
+                        borrow length TRUE repl_number depth SWAP slice!
+                        depth 1 + TO depth
+                    ENDOF
+                    4 OF depth 1 - TO depth depth slice@ . ENDOF
+                    5 OF
+                        depth 1 - slice@ depth SWAP slice!
+                        depth 1 + TO depth
+                    ENDOF
+                    6 OF depth 1 - TO depth ENDOF
+                    7 OF
+                        depth 1 - slice@
+                        DUP 0 < OVER 255 > OR IF
+                            DROP ." Byte out of range" CR
+                        ELSE
+                            EMIT depth 1 - TO depth
                         THEN
-                        opcode 6 = IF depth 1 - TO depth THEN
-                    THEN
-                THEN
+                    ENDOF
+                    8 OF depth 1 - TO depth depth slice@ SPACES ENDOF
+                    10 OF byte repl_print_text TO byte ENDOF
+                    11 OF CR ENDOF
+                    12 OF SPACE ENDOF
+                    SWAP
+                    depth 1 - slice@ TO right
+                    depth 1 - TO depth
+                    depth 1 - slice@ right opcode repl_binary
+                    depth 1 - SWAP slice!
+                    SWAP
+                ENDCASE
             THEN
         THEN
         byte repl_skip_space TO byte
@@ -142,5 +173,5 @@ extern getchar ( -- i32 ) ;
     DROP
 ;
 
-." TForth integer REPL (+ - * . DUP DROP BYE)" CR
+S\" TForth integer REPL (+ - * . DUP DROP .\" CR SPACE SPACES EMIT BYE)" TYPE CR
 repl_capacity repl_token_limit + slice-new 0 0 0 0 0 repl_loop

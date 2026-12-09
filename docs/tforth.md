@@ -45,15 +45,29 @@ files. Run the demo with:
 
 ## Interactive example
 
-Run `./cfabric examples/tforth/repl.tforth` and enter `21`, then `DUP + .`
-on the next line. It prints `42`. Enter `BYE` or send EOF to quit.
+Run the interactive example directly or compile it to a standalone executable.
 
-The example implements a small integer evaluator in TForth, using C's
-`getchar` for input. Its checked slice holds a 64-cell stack and a token
-buffer of up to 20 bytes. It accepts signed decimal `i64` values and the
-fixed words `+`, `-`, `*`, `.`, `DUP`, `DROP`, and `BYE`. Arithmetic wraps
-modulo 2⁶⁴. The roadmap tracks a full TForth REPL that can compile
-definitions entered interactively. [TForth roadmap](../src/frontend/tforth/ROADMAP.md#2-add-checked-forth-storage-and-interpreted-input)
+```sh
+./cfabric examples/tforth/repl.tforth
+./cfabric --exe examples/tforth/repl.tforth
+./a.out
+```
+
+Enter `." Hello World" CR` to print a line. To use the stack across
+input lines, enter `21`, then `DUP + .` on the next line to print `42`.
+Enter `BYE` or send EOF to quit.
+
+The example uses `KEY` for input and maintains a checked 64-cell integer
+stack. It accepts signed decimal `i64` values and the case-insensitive
+words `+`, `-`, `*`, `.`, `DUP`, `DROP`, `."`, `CR`, `SPACE`, `SPACES`,
+`EMIT`, and `BYE`. Arithmetic wraps modulo 2⁶⁴. Ordinary tokens can
+be up to 20 bytes. `."` skips one separator byte and prints all text up
+to the next quote or end of line without adding a newline. `EMIT` consumes
+a byte value from 0 through 255. An out-of-range value stays on the stack
+and produces an error message.
+
+The roadmap tracks a full TForth REPL that can compile definitions entered
+interactively. [TForth roadmap](../src/frontend/tforth/ROADMAP.md#2-add-checked-forth-storage-and-interpreted-input)
 
 ## Words and control flow
 

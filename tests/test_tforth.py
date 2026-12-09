@@ -25,9 +25,9 @@ STDLIB_OUTPUT = "Hello from the TForth library!\n198\n42\n"
 JSON = STDLIB / "json.tforth"
 JSON_DEMO = EXAMPLES / "json_demo.tforth"
 REPL = EXAMPLES / "repl.tforth"
-REPL_BANNER = "TForth integer REPL (+ - * . DUP DROP BYE)\n"
-REPL_INPUT = "21\nDUP + .\n6 7 *\n4 - .\n99 DROP\nBYE\n0 .\n"
-REPL_OUTPUT = REPL_BANNER + "42\n38\n"
+REPL_BANNER = 'TForth integer REPL (+ - * . DUP DROP ." CR SPACE SPACES EMIT BYE)\n'
+REPL_INPUT = '21\n." Hello World" CR\nDUP + .\n6 7 *\n4 - .\n99 DROP\n." Hello World"\nBYE\n0 .\n'
+REPL_OUTPUT = REPL_BANNER + "Hello World\n42\n38\nHello World"
 EXAMPLE_OUTPUTS = {
     "c_interop.tforth": "Calling C functions\nabs(-42) = 42\n",
     "factorial.tforth": "5! = 120\n",
@@ -407,12 +407,20 @@ def test_repl():
         run(REPL, input_text=REPL_INPUT, stdout=REPL_OUTPUT, no_opt=no_opt)
         run(REPL, input_text="21\t+21 + . -9223372036854775808 . 17 .",
             stdout=REPL_BANNER + "42\n-9223372036854775808\n17\n", no_opt=no_opt)
-        run(REPL, input_text="1x + 9223372036854775808 -9223372036854775809 "
+        run(REPL, input_text="1x 9223372036854775808x + 9223372036854775808 -9223372036854775809 "
             + "x" * 21 + " 9223372036854775807 1 + .",
-            stdout=REPL_BANNER + "Unknown word\nStack underflow\nInteger out of range\n"
+            stdout=REPL_BANNER + "Unknown word\nUnknown word\nStack underflow\nInteger out of range\n"
             "Integer out of range\nToken too long\n-9223372036854775808\n", no_opt=no_opt)
-        run(REPL, input_text="1 " * 64 + "2 DUP .",
-            stdout=REPL_BANNER + "Stack full\nStack full\n1\n", no_opt=no_opt)
+        run(REPL, input_text="1 " * 64 + '2 DUP ." Full stack" CR .',
+            stdout=REPL_BANNER + "Stack full\nStack full\nFull stack\n1\n", no_opt=no_opt)
+        run(REPL, input_text='65 eMiT SpAcE 2 SPACES ."  café \\ 100% (Mixed Case)"cR ." "CR',
+            stdout=REPL_BANNER + "A    café \\ 100% (Mixed Case)\n\n", no_opt=no_opt)
+        run(REPL, input_text='." no closing quote\r\nCR ." \n." ends at EOF',
+            stdout=REPL_BANNER + "no closing quote\nends at EOF", no_opt=no_opt)
+        run(REPL, input_text="EMIT SPACES -1 EMIT . 256 EMIT . -2 SPACES 42 .",
+            stdout=REPL_BANNER + "Stack underflow\nStack underflow\nByte out of range\n-1\n"
+            "Byte out of range\n256\n42\n", no_opt=no_opt)
+
 
 def test_console_and_files():
     console = (': print_char ( -- ) [char] ; emit ; '
@@ -635,7 +643,7 @@ def test_native_output():
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run("-o", binary, EXAMPLES / name)
             run(program=binary, stdout=stdout)
-        run("-o", binary, REPL)
+        run("--exe", "-o", binary, REPL)
         run(program=binary, input_text=REPL_INPUT, stdout=REPL_OUTPUT)
         run("-o", binary, *STDLIB_INPUTS)
         run(program=binary, stdout=STDLIB_OUTPUT)
