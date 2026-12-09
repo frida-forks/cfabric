@@ -132,7 +132,7 @@ static void print_usage(void) {
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.s ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
-        "  --gc-functions        Discard unreachable functions in native macOS ARM64 links\n"
+        "  --gc-functions        Discard unreachable functions in native ARM64 links\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -254,7 +254,7 @@ static void die_trailing_args(int argc, char **argv, int start) {
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
     bool vala_source = false, c_source = false, ts_source = false, typed_forth_source = false;
-    bool asm_source = false;
+    bool asm_source = false, gc_functions = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -265,6 +265,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
         if (!strcmp(arg, "--exe")) output = true;
+        if (!strcmp(arg, "--gc-functions")) gc_functions = true;
         if (!strcmp(arg, "-o")) { output = true; i++; continue; }
         if (!strcmp(arg, "--jobs") || !strncmp(arg, "--jobs=", 7)) {
             jobs = true;
@@ -291,7 +292,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     }
     return first_artifact || link_flag ||
            (output && (artifact || (vala_source && c_source) ||
-                       ((jobs || ts_source || typed_forth_source || asm_source) && files > 1)));
+                       ((jobs || gc_functions || ts_source || typed_forth_source || asm_source) && files > 1)));
 }
 
 static enum {
@@ -311,6 +312,11 @@ static bool uses_macho_objects(void) {
     if (g_os_sel == OS_SEL_HOST) return true;
 #endif
     return g_os_sel == OS_SEL_MACOS || g_os_sel == OS_SEL_IOS;
+}
+
+static char *native_gc_flag(void) {
+    if (!(g_cf.cli_flags & CLI_GC_FUNCTIONS)) return NULL;
+    return uses_macho_objects() ? "-Wl,-dead_strip" : "-Wl,--gc-sections";
 }
 
 static int wait_for_tool(pid_t pid, const char *action) {
@@ -678,22 +684,21 @@ static int write_hosted(const char *input, const char *output, bool object) {
             rc = write_par_runtime_c(par_rt_path, g_cf.par_threads);
         }
         if (rc == 0) {
-            bool gc = (g_cf.cli_flags & CLI_GC_FUNCTIONS) != 0;
+            char *gc_flag = native_gc_flag();
             if (par_rt_path[0]) {
 #ifdef __APPLE__
                 char *args[] = {"cc", "-O2", object_path, par_rt_path,
-                                "-o", binary, "-lm", "-lpthread", gc ? "-Wl,-dead_strip" : NULL, NULL};
+                                "-o", binary, "-lm", "-lpthread", gc_flag, NULL};
 #else
-                (void)gc;
                 char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
-                                "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
+                                "-o", binary, "-lm", "-ldl", "-lpthread", gc_flag, NULL};
 #endif
                 rc = link_hosted(args, temp_dir);
             } else {
 #ifdef __APPLE__
-                char *args[] = {"cc", object_path, "-o", binary, "-lm", gc ? "-Wl,-dead_strip" : NULL, NULL};
+                char *args[] = {"cc", object_path, "-o", binary, "-lm", gc_flag, NULL};
 #else
-                char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
+                char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", gc_flag, NULL};
 #endif
                 rc = link_hosted(args, temp_dir);
             }
@@ -797,9 +802,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #endif
     int first = 0;
     args[first++] = "cc";
-#ifdef __APPLE__
-    if (g_cf.cli_flags & CLI_GC_FUNCTIONS) args[first++] = "-Wl,-dead_strip";
-#endif
+    char *gc_flag = native_gc_flag();
+    if (gc_flag) args[first++] = gc_flag;
     if (shared) {
 #ifdef __APPLE__
         args[first++] = "-dynamiclib";
@@ -1535,13 +1539,13 @@ int main(int argc, char **argv) {
     configure_packages();
     if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
 #ifdef CF_HOSTED_ARM64
-        if (g_cf.target_arch != ARCH_ARM64 || !uses_macho_objects())
-            cf_die(0, "--gc-functions requires macOS ARM64 object or executable output");
+        if (g_cf.target_arch != ARCH_ARM64 || g_cf.target_os == CF_OS_WINDOWS)
+            cf_die(0, "--gc-functions requires ARM64 object or executable output");
         if (link_mode || special_output || dependency_scan ||
             (!native_inputs && !out_path && !(g_cf.cli_flags & CLI_HOSTED)))
             cf_die(0, "--gc-functions requires -c, --exe, or a native link");
 #else
-        cf_die(0, "--gc-functions requires macOS ARM64 object or executable output");
+        cf_die(0, "--gc-functions requires a macOS or Linux ARM64 host");
 #endif
     }
     if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))
@@ -1691,9 +1695,10 @@ int main(int argc, char **argv) {
     }
 
 #ifdef CF_HOSTED_ARM64
-    /* Mach-O executables link the same symbol-based object format as -c.
+    /* Mach-O and garbage-collected ELF executables link the same object format as -c.
      * The requested output kind is still tracked by object. */
-    if ((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_arch == ARCH_ARM64 && uses_macho_objects()) {
+    if ((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_arch == ARCH_ARM64 &&
+        (uses_macho_objects() || (g_cf.cli_flags & CLI_GC_FUNCTIONS))) {
         g_cf.cli_flags &= ~CLI_HOSTED_EXE;
         g_cf.cli_flags |= CLI_HOSTED_OBJ;
     }

@@ -68,6 +68,7 @@ typedef uint64_t Elf64_Off;
 #define STV_PROTECTED 3
 
 #define SHN_UNDEF 0
+#define SHN_LORESERVE 0xff00
 
 #define ELF64_ST_BIND(i)    ((i) >> 4)
 #define ELF64_ST_INFO(b, t) (((b) << 4) + ((t) & 0xf))

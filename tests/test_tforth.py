@@ -219,7 +219,7 @@ def test_native_output():
             run(program=binary, stdout=stdout)
         run("-o", binary, *STDLIB_INPUTS)
         run(program=binary, stdout=STDLIB_OUTPUT)
-        if sys.platform == "darwin":
+        if sys.platform in ("darwin", "linux"):
             run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):

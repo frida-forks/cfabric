@@ -332,17 +332,19 @@ With `--exe`, `-o` can also follow the source, and the output defaults to `a.out
 ./a.out
 ```
 
-On macOS ARM64, `--gc-functions` lets the native linker remove functions
+On macOS and Linux ARM64, `--gc-functions` lets the native linker remove functions
 unreachable from the entry point, exported interfaces, or explicit roots.
 Use it for single- or multi-file executable builds. Pass it with `-c`
-when preparing objects for a later `-dead_strip` link.
+when preparing objects for a later `-dead_strip` (macOS) or
+`--gc-sections` (Linux) link.
 
 ```sh
-./cfabric --gc-functions -o app main.c library.o
-./cfabric --gc-functions -Wl,-u,_keep_me -o app main.c library.o
+./cfabric --gc-functions -o app main.c library.c
+./cfabric --gc-functions -Wl,-u,_keep_me -o app main.c library.c  # macOS
+./cfabric --gc-functions -Wl,-u,keep_me -o app main.c library.c   # Linux
 ```
 
-The second command retains the external C function `keep_me` and its
+The `-u` flag retains the external C function `keep_me` and its
 dependencies even without a call to it. Calls inside reachable functions,
 including an external `memset` of a buffer the program never reads back,
 still run. Use `-O0` when you want to disable optional optimizations

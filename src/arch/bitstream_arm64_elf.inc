@@ -17,12 +17,23 @@ typedef struct {
 } ArmElfSection;
 
 typedef struct {
-    ArmElfSection sections[E_COUNT];
+    uint32_t offset;
+    uint32_t core;
+    unsigned section;
+    uint32_t symbol;
+} ElfFunction;
+
+typedef struct {
+    ArmElfSection *sections;
+    unsigned section_count;
+    ElfFunction *functions;
+    unsigned function_count;
     Elf64_Sym *symbols;
     uint32_t *index;
     size_t index_capacity;
     uint32_t symbol_count;
     unsigned current;
+    unsigned current_reloc;
 } ArmElfObject;
 
 static void elf_append(ArmElfSection *section, const void *data, size_t size) {
@@ -39,6 +50,21 @@ static uint32_t elf_string(ArmElfSection *section, const char *name) {
     uint32_t offset = (uint32_t)section->header.sh_size;
     elf_append(section, name, strlen(name) + 1);
     return offset;
+}
+
+static unsigned elf_add_section(ArmElfObject *obj, const char *name, Elf64_Shdr header) {
+    if (obj->section_count >= SHN_LORESERVE - 1) cf_die(0, "too many ELF sections");
+    unsigned id = obj->section_count++;
+    header.sh_name = elf_string(&obj->sections[E_SHSTRTAB], name);
+    obj->sections[id].header = header;
+    return id;
+}
+
+static Elf64_Shdr elf_reloc_header(unsigned target) {
+    return (Elf64_Shdr){
+        .sh_type = SHT_RELA, .sh_flags = SHF_INFO_LINK, .sh_addralign = 8,
+        .sh_entsize = sizeof(Elf64_Rela), .sh_link = E_SYMTAB, .sh_info = target,
+    };
 }
 
 static uint32_t elf_symbol(ArmElfObject *obj, const char *name) {
@@ -76,13 +102,31 @@ static void elf_define(ArmElfObject *obj, const char *name, unsigned section, un
     sym->st_size = size;
 }
 
-static uint32_t elf_reference(ArmElfObject *obj, ArmSymbolRef target) {
-    uint32_t id = elf_symbol(obj, target.name);
+static const ElfFunction *elf_function_at(const ArmElfObject *obj, uint32_t offset) {
+    unsigned low = 0, high = obj->function_count;
+    if (!high || offset < obj->functions[0].offset) return NULL;
+    while (low + 1 < high) {
+        unsigned middle = low + (high - low) / 2;
+        if (obj->functions[middle].offset <= offset) low = middle;
+        else high = middle;
+    }
+    return &obj->functions[low];
+}
+
+static uint32_t elf_reference(ArmElfObject *obj, ArmSymbolRef *target) {
+    if (obj->function_count && !strcmp(target->name, ARM_ASM_CODE)) {
+        const ElfFunction *fn = elf_function_at(obj, (uint32_t)target->addend);
+        if (fn) {
+            target->addend -= fn->offset;
+            return fn->symbol;
+        }
+    }
+    uint32_t id = elf_symbol(obj, target->name);
     Elf64_Sym *sym = &obj->symbols[id];
-    if (target.external && sym->st_shndx == SHN_UNDEF) {
-        if (target.external->visibility > VIS_DEFAULT)
-            sym->st_other = (unsigned char)elf_visibility(target.external->visibility);
-        if (target.external->weak_undefined)
+    if (target->external && sym->st_shndx == SHN_UNDEF) {
+        if (target->external->visibility > VIS_DEFAULT)
+            sym->st_other = (unsigned char)elf_visibility(target->external->visibility);
+        if (target->external->weak_undefined)
             sym->st_info = ELF64_ST_INFO(STB_WEAK, STT_NOTYPE);
     }
     return id;
@@ -95,15 +139,22 @@ static void elf_reloc(ArmElfSection *section, uint64_t offset, uint32_t symbol,
 }
 
 static void elf_code_relocs(ArmElfObject *obj) {
-    ArmElfSection *relocs = &obj->sections[E_RELA_TEXT];
     for (uint32_t i = 0; i < s_reloc_count; i++) {
         const ArmReloc *reloc = &s_relocs[i];
+        ArmElfSection *relocs = &obj->sections[E_RELA_TEXT];
+        uint32_t offset = reloc->offset;
+        const ElfFunction *fn = elf_function_at(obj, offset);
+        if (fn) {
+            relocs = &obj->sections[fn->section + 1];
+            offset -= fn->offset;
+        }
         char local[32];
         bool got;
         ArmSymbolRef target = arm_reloc_symbol(reloc, local, &got);
-        uint32_t id = elf_reference(obj, target), offset = reloc->offset;
-        if (reloc->kind == RELOC_CALL || reloc->kind == RELOC_CALL_EXTERN) {
-            elf_reloc(relocs, offset, id, R_AARCH64_CALL26, target.addend);
+        uint32_t id = elf_reference(obj, &target);
+        if (reloc->kind == RELOC_CALL || reloc->kind == RELOC_CALL_EXTERN || reloc->kind == RELOC_TAIL) {
+            unsigned type = reloc->kind == RELOC_TAIL ? R_AARCH64_JUMP26 : R_AARCH64_CALL26;
+            elf_reloc(relocs, offset, id, type, target.addend);
             continue;
         }
         if (reloc->kind == RELOC_GLOBAL_LDST) {
@@ -118,7 +169,7 @@ static void elf_code_relocs(ArmElfObject *obj) {
         if (got) {
             uint32_t rd = reloc->reg;
             uint32_t instruction = 0xF9400000u | (rd << 5) | rd;
-            memcpy(g_cf.jit_buf + offset + 4, &instruction, sizeof(instruction));
+            memcpy(g_cf.jit_buf + reloc->offset + 4, &instruction, sizeof(instruction));
         }
         elf_reloc(relocs, offset, id, got ? R_AARCH64_ADR_GOT_PAGE : R_AARCH64_ADR_PREL_PG_HI21, target.addend);
         elf_reloc(relocs, offset + 4, id, got ? R_AARCH64_LD64_GOT_LO12_NC : R_AARCH64_ADD_ABS_LO12_NC, target.addend);
@@ -128,6 +179,15 @@ static void elf_code_relocs(ArmElfObject *obj) {
 static void elf_global_begin(void *ctx, const GlobalVar *var, bool initialized) {
     ArmElfObject *obj = ctx;
     unsigned section = initialized ? E_DATA : E_BSS;
+    obj->current_reloc = E_RELA_DATA;
+    if (g_cf.cli_flags & CLI_GC_FUNCTIONS) {
+        char name[32];
+        snprintf(name, sizeof(name), "%s.cf.%u", initialized ? ".data" : ".bss",
+                 (unsigned)(var - g_cf.globals));
+        section = elf_add_section(obj, name, obj->sections[section].header);
+        obj->sections[section].header.sh_size = 0;
+        obj->current_reloc = 0;
+    }
     obj->current = section;
     ArmElfSection *out = &obj->sections[section];
     unsigned align = var->alignment ? var->alignment : cf_type_align(var->type);
@@ -154,9 +214,15 @@ static void elf_global_pointer(void *ctx, const GlobalInit *init) {
     ArmElfObject *obj = ctx;
     char local[32];
     ArmSymbolRef target = pointer_init_symbol(init, local);
-    uint32_t id = elf_reference(obj, target);
-    ArmElfSection *data = &obj->sections[E_DATA];
-    elf_reloc(&obj->sections[E_RELA_DATA], data->header.sh_size, id, R_AARCH64_ABS64, target.addend);
+    uint32_t id = elf_reference(obj, &target);
+    ArmElfSection *data = &obj->sections[obj->current];
+    if (!obj->current_reloc) {
+        char name[48];
+        snprintf(name, sizeof(name), ".rela%s",
+                 (const char *)obj->sections[E_SHSTRTAB].data + data->header.sh_name);
+        obj->current_reloc = elf_add_section(obj, name, elf_reloc_header(obj->current));
+    }
+    elf_reloc(&obj->sections[obj->current_reloc], data->header.sh_size, id, R_AARCH64_ABS64, target.addend);
     elf_append(data, NULL, sizeof(uint64_t));
 }
 
@@ -188,8 +254,9 @@ static void elf_finish_symbols(ArmElfObject *obj) {
         }
         if (pass == 0) out->header.sh_info = index;
     }
-    for (unsigned i = E_RELA_TEXT; i <= E_RELA_INIT; i++) {
+    for (unsigned i = 1; i < obj->section_count; i++) {
         ArmElfSection *section = &obj->sections[i];
+        if (section->header.sh_type != SHT_RELA) continue;
         Elf64_Rela *relocs = section->data;
         size_t count = section->header.sh_size / sizeof(*relocs);
         for (size_t j = 0; j < count; j++) {
@@ -201,15 +268,59 @@ static void elf_finish_symbols(ArmElfObject *obj) {
 
 static uint8_t g_elf_osabi = ELFOSABI_NONE;
 
+static int elf_compare_function(const void *left, const void *right) {
+    uint32_t a = ((const ElfFunction *)left)->offset;
+    uint32_t b = ((const ElfFunction *)right)->offset;
+    return (a > b) - (a < b);
+}
+
+static void elf_split_text(ArmElfObject *obj) {
+    /* Standalone assembly can use raw branches or fall through named labels.
+     * Keep its text together. Compiler-generated functions have relocations
+     * for every reference that crosses a function boundary. */
+    if (arm_object_is_asm()) return;
+
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        const IPCore *core = &g_cf.cores[i];
+        if (core->is_defined && core->jit_offset < g_cf.jit_len)
+            obj->functions[obj->function_count++] = (ElfFunction){.offset = core->jit_offset, .core = i};
+    }
+    if (!obj->function_count) return;
+    qsort(obj->functions, obj->function_count, sizeof(*obj->functions), elf_compare_function);
+    obj->sections[E_TEXT].header.sh_size = obj->functions[0].offset;
+    for (unsigned i = 0; i < obj->function_count; i++) {
+        ElfFunction *fn = &obj->functions[i];
+        const IPCore *core = &g_cf.cores[fn->core];
+        uint32_t end = i + 1 < obj->function_count ? obj->functions[i + 1].offset : g_cf.jit_len;
+        uint32_t size = end - fn->offset;
+        char section[32], reloc[48], mapping[32], local[32];
+        snprintf(section, sizeof(section), ".text.cf.%u", fn->core);
+        snprintf(reloc, sizeof(reloc), ".rela%s", section);
+        snprintf(mapping, sizeof(mapping), "$x.%u", fn->core);
+        fn->section = elf_add_section(obj, section, (Elf64_Shdr){
+            .sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC | SHF_EXECINSTR,
+            .sh_addralign = 8, .sh_size = size,
+        });
+        obj->sections[fn->section].data = g_cf.jit_buf + fn->offset;
+        elf_add_section(obj, reloc, elf_reloc_header(fn->section));
+        elf_define(obj, mapping, fn->section, STB_LOCAL, STT_NOTYPE, VIS_DEFAULT, 0, 0);
+        fn->symbol = elf_symbol(obj, mapping);
+        const char *prefix;
+        const char *name = object_core_name(fn->core, local, &prefix);
+        unsigned binding = core->is_static ? STB_LOCAL : core->weak ? STB_WEAK : STB_GLOBAL;
+        elf_define(obj, name, fn->section, binding, STT_FUNC, core->visibility, 0, size);
+    }
+}
+
 static bool elf_write(FILE *out, ArmElfObject *obj) {
     Elf64_Ehdr header = {
         .e_ident = { ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3, ELFCLASS64, ELFDATA2LSB, EV_CURRENT },
         .e_type = ET_REL, .e_machine = EM_AARCH64, .e_version = EV_CURRENT,
         .e_ehsize = sizeof(Elf64_Ehdr), .e_shentsize = sizeof(Elf64_Shdr),
-        .e_shnum = E_COUNT, .e_shstrndx = E_SHSTRTAB,
+        .e_shnum = (Elf64_Half)obj->section_count, .e_shstrndx = E_SHSTRTAB,
     };
     uint64_t offset = sizeof(header);
-    for (unsigned i = 1; i < E_COUNT; i++) {
+    for (unsigned i = 1; i < obj->section_count; i++) {
         Elf64_Shdr *sh = &obj->sections[i].header;
         uint64_t mask = sh->sh_addralign - 1;
         sh->sh_offset = (offset + mask) & ~mask;
@@ -219,7 +330,7 @@ static bool elf_write(FILE *out, ArmElfObject *obj) {
     header.e_shoff = (offset + 7) & ~UINT64_C(7);
     fwrite(&header, sizeof(header), 1, out);
     offset = sizeof(header);
-    for (unsigned i = 1; i < E_COUNT; i++) {
+    for (unsigned i = 1; i < obj->section_count; i++) {
         const ArmElfSection *section = &obj->sections[i];
         const Elf64_Shdr *sh = &section->header;
         if (sh->sh_type == SHT_NOBITS) continue;
@@ -228,7 +339,7 @@ static bool elf_write(FILE *out, ArmElfObject *obj) {
         offset = sh->sh_offset + sh->sh_size;
     }
     cf_write_zeros(out, header.e_shoff - offset);
-    for (unsigned i = 0; i < E_COUNT; i++)
+    for (unsigned i = 0; i < obj->section_count; i++)
         fwrite(&obj->sections[i].header, sizeof(Elf64_Shdr), 1, out);
     return !ferror(out);
 }
@@ -259,35 +370,38 @@ bool cf_arm64_write_elf(FILE *out) {
         "", ".text", ".rodata", ".data", ".bss", ".init_array", ".note.GNU-stack",
         ".rela.text", ".rela.data", ".rela.init_array", ".symtab", ".strtab", ".shstrtab",
     };
-    ArmElfObject obj = {
-        .sections = {
-            [E_TEXT] = { { .sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC | SHF_EXECINSTR,
-                           .sh_addralign = 8, .sh_size = g_cf.jit_len }, g_cf.jit_buf, 0 },
-            [E_RODATA] = { { .sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC,
-                             .sh_addralign = 16, .sh_size = g_cf.str_used }, g_cf.str_pool, 0 },
-            [E_DATA] = { .header = { .sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC | SHF_WRITE, .sh_addralign = 1 } },
-            [E_BSS] = { .header = { .sh_type = SHT_NOBITS, .sh_flags = SHF_ALLOC | SHF_WRITE, .sh_addralign = 1 } },
-            [E_INIT] = { .header = { .sh_type = SHT_INIT_ARRAY, .sh_flags = SHF_ALLOC | SHF_WRITE,
-                           .sh_addralign = 8, .sh_entsize = 8 } },
-            [E_STACK] = { .header = { .sh_type = SHT_PROGBITS, .sh_addralign = 1 } },
-            [E_SYMTAB] = { .header = { .sh_type = SHT_SYMTAB, .sh_link = E_STRTAB, .sh_addralign = 8,
-                             .sh_entsize = sizeof(Elf64_Sym) } },
-            [E_STRTAB] = { .header = { .sh_type = SHT_STRTAB, .sh_addralign = 1 } },
-            [E_SHSTRTAB] = { .header = { .sh_type = SHT_STRTAB, .sh_addralign = 1 } },
-        },
+    ArmElfSection sections[E_COUNT] = {
+        [E_TEXT] = { { .sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC | SHF_EXECINSTR,
+                       .sh_addralign = 8, .sh_size = g_cf.jit_len }, g_cf.jit_buf, 0 },
+        [E_RODATA] = { { .sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC,
+                         .sh_addralign = 16, .sh_size = g_cf.str_used }, g_cf.str_pool, 0 },
+        [E_DATA] = { .header = { .sh_type = SHT_PROGBITS, .sh_flags = SHF_ALLOC | SHF_WRITE, .sh_addralign = 1 } },
+        [E_BSS] = { .header = { .sh_type = SHT_NOBITS, .sh_flags = SHF_ALLOC | SHF_WRITE, .sh_addralign = 1 } },
+        [E_INIT] = { .header = { .sh_type = SHT_INIT_ARRAY, .sh_flags = SHF_ALLOC | SHF_WRITE,
+                       .sh_addralign = 8, .sh_entsize = 8 } },
+        [E_STACK] = { .header = { .sh_type = SHT_PROGBITS, .sh_addralign = 1 } },
+        [E_SYMTAB] = { .header = { .sh_type = SHT_SYMTAB, .sh_link = E_STRTAB, .sh_addralign = 8,
+                         .sh_entsize = sizeof(Elf64_Sym) } },
+        [E_STRTAB] = { .header = { .sh_type = SHT_STRTAB, .sh_addralign = 1 } },
+        [E_SHSTRTAB] = { .header = { .sh_type = SHT_STRTAB, .sh_addralign = 1 } },
     };
+    ArmElfObject obj = {.sections = sections, .section_count = E_COUNT};
+    bool gc = (g_cf.cli_flags & CLI_GC_FUNCTIONS) != 0;
+    if (gc) {
+        size_t capacity = E_COUNT + 2 * ((size_t)g_cf.core_count + g_cf.global_count);
+        obj.sections = calloc(capacity, sizeof(*obj.sections));
+        obj.functions = calloc(g_cf.core_count ? g_cf.core_count : 1, sizeof(*obj.functions));
+        if (!obj.sections || !obj.functions) cf_die(0, "cannot allocate ELF function sections");
+        memcpy(obj.sections, sections, sizeof(sections));
+    }
     for (unsigned i = E_RELA_TEXT; i <= E_RELA_INIT; i++) {
         static const unsigned targets[] = { E_TEXT, E_DATA, E_INIT };
-        obj.sections[i].header = (Elf64_Shdr){
-            .sh_type = SHT_RELA, .sh_flags = SHF_INFO_LINK, .sh_addralign = 8,
-            .sh_entsize = sizeof(Elf64_Rela), .sh_link = E_SYMTAB,
-            .sh_info = targets[i - E_RELA_TEXT],
-        };
+        obj.sections[i].header = elf_reloc_header(targets[i - E_RELA_TEXT]);
     }
     for (unsigned i = 0; i < E_COUNT; i++)
         obj.sections[i].header.sh_name = elf_string(&obj.sections[E_SHSTRTAB], section_names[i]);
     elf_string(&obj.sections[E_STRTAB], "");
-    size_t symbol_limit = g_cf.global_count + g_cf.core_count + g_cf.extern_count + 8;
+    size_t symbol_limit = g_cf.global_count + (gc ? 2 : 1) * g_cf.core_count + g_cf.extern_count + 8;
     obj.index_capacity = 16;
     while (obj.index_capacity < symbol_limit * 2) obj.index_capacity *= 2;
     obj.index = calloc(obj.index_capacity, sizeof(*obj.index));
@@ -300,11 +414,14 @@ bool cf_arm64_write_elf(FILE *out) {
     elf_define(&obj, "$x", E_TEXT, STB_LOCAL, STT_NOTYPE, VIS_DEFAULT, 0, 0);
     elf_define(&obj, ARM_ASM_CODE, E_TEXT, STB_LOCAL, STT_NOTYPE, VIS_DEFAULT, 0, 0);
     elf_define(&obj, ARM_ASM_STRINGS, E_RODATA, STB_LOCAL, STT_NOTYPE, VIS_DEFAULT, 0, 0);
-    for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        const IPCore *core = &g_cf.cores[i];
-        if (object ? (!core->is_defined || core->is_static) : i != (uint32_t)g_cf.main_core_id) continue;
-        elf_define(&obj, core->name, E_TEXT, core->weak ? STB_WEAK : STB_GLOBAL,
-                   STT_FUNC, core->visibility, core->jit_offset, 0);
+    if (gc) elf_split_text(&obj);
+    if (!obj.function_count) {
+        for (uint32_t i = 0; i < g_cf.core_count; i++) {
+            const IPCore *core = &g_cf.cores[i];
+            if (object ? (!core->is_defined || core->is_static) : i != (uint32_t)g_cf.main_core_id) continue;
+            elf_define(&obj, core->name, E_TEXT, core->weak ? STB_WEAK : STB_GLOBAL,
+                       STT_FUNC, core->visibility, core->jit_offset, 0);
+        }
     }
     bool ok = true;
     if (object) {
@@ -326,7 +443,11 @@ bool cf_arm64_write_elf(FILE *out) {
         elf_finish_symbols(&obj);
         ok = elf_write(out, &obj);
     }
-    for (unsigned i = E_DATA; i < E_COUNT; i++) free(obj.sections[i].data);
+    for (unsigned i = E_DATA; i < obj.section_count; i++) {
+        if (!(obj.sections[i].header.sh_flags & SHF_EXECINSTR)) free(obj.sections[i].data);
+    }
+    if (gc) free(obj.sections);
+    free(obj.functions);
     free(obj.symbols);
     free(obj.index);
     return ok;

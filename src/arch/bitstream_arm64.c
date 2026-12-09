@@ -1106,6 +1106,8 @@ static uint32_t try_emit_arm64_shrink_wrap(const IPCore *core, uint32_t *out_ski
 
 static void emit_one_core_arm64(IPCore *core) {
     uint32_t core_idx = (uint32_t)(core - g_cf.cores);
+    if ((g_cf.cli_flags & CLI_GC_FUNCTIONS) && (s_off & 4u))
+        emit32(0xD503201Fu); /* Keep inline literals aligned when functions move independently. */
     core->jit_offset = s_off;
     s_dynamic_stack = core->dynamic_stack;
 
@@ -3321,6 +3323,11 @@ void cf_bitstream_emit_arm64(void) {
 #define ARM_ASM_CODE ARM_ASM_LOCAL "cf_code"
 #define ARM_ASM_DATA ARM_ASM_LOCAL "cf_data"
 #define ARM_ASM_STRINGS ARM_ASM_LOCAL "cf_strings"
+
+static bool arm_object_is_asm(void) {
+    /* A standalone assembly translation unit creates only assembly cores. */
+    return g_cf.core_count && g_cf.cores[0].is_asm;
+}
 
 static const char *object_core_name(uint32_t id, char local[32], const char **prefix) {
     const IPCore *core = &g_cf.cores[id];

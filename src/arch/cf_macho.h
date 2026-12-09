@@ -35,6 +35,7 @@
 #define N_PEXT 0x10
 #define N_WEAK_REF 0x0040
 #define N_WEAK_DEF 0x0080
+#define N_ALT_ENTRY 0x0200
 
 #define ARM64_RELOC_UNSIGNED 0
 #define ARM64_RELOC_BRANCH26 2

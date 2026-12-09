@@ -292,8 +292,9 @@ def check_atomic_diagnostics(directory):
 
 
 def check_gc_functions(directory):
-    if sys.platform != "darwin" or platform.machine() != "arm64":
+    if sys.platform not in ("darwin", "linux") or platform.machine() not in ("arm64", "aarch64"):
         return
+    prefix = "_" if sys.platform == "darwin" else ""
     src = os.path.join(directory, "gc.c")
     binary = os.path.join(directory, "gc")
     with open(src, "w") as f:
@@ -307,6 +308,17 @@ def check_gc_functions(directory):
 
             int unused_leaf(void) { return 99; }
             int unused_path(void) { return unused_leaf(); }
+            int unused_callback(int n) { return n + 3; }
+            int (*unused_pointer)(int) = unused_callback;
+
+            static __attribute__((noinline)) int dispatch(int n) {
+                static void *targets[] = {&&fail, &&ok};
+                goto *targets[n];
+            fail:
+                return 1;
+            ok:
+                return 0;
+            }
 
             int keep_me(void) {
                 char buffer[64];
@@ -317,27 +329,34 @@ def check_gc_functions(directory):
             int main(void) {
                 char buffer[64];
                 memset(buffer, 1, sizeof buffer);
-                return callback(tail(20)) != 42;
+                return callback(tail(20)) != 42 || dispatch(1);
             }
         """)
 
-    def build_and_inspect(*args):
-        result = run([CF, *args, "-o", binary, src], directory)
+    def build_and_inspect(*args, extra=()):
+        result = run([CF, *args, "-o", binary, src, *extra], directory)
         assert result.returncode == 0, result
         result = run([binary], directory)
         assert result.returncode == 0, result
         result = run(["nm", binary], directory)
         assert result.returncode == 0, result
-        return {line.split()[-1] for line in result.stdout.splitlines() if line}
+        symbols = (line.split()[-1] for line in result.stdout.splitlines() if line)
+        return {symbol[len(prefix):].split("@", 1)[0] for symbol in symbols if symbol.startswith(prefix)}
 
-    baseline = build_and_inspect()
-    assert {"_unused_leaf", "_unused_path", "_keep_me"} <= baseline, baseline
+    unused = {"unused_leaf", "unused_path", "unused_callback", "unused_pointer"}
+    baseline = build_and_inspect(f"-Wl,-u,{prefix}main")
+    assert unused | {"keep_me"} <= baseline, baseline
     for opt in ("-O0", "-O2"):
         symbols = build_and_inspect(opt, "--gc-functions")
-        assert not {"_unused_leaf", "_unused_path", "_keep_me"} & symbols, symbols
-        assert "_memset" in symbols, symbols
-        symbols = build_and_inspect(opt, "--gc-functions", "-Wl,-u,_keep_me")
-        assert "_keep_me" in symbols and "_unused_path" not in symbols, symbols
+        assert not (unused | {"keep_me"}) & symbols, symbols
+        assert "memset" in symbols, symbols
+        symbols = build_and_inspect(opt, "--gc-functions", f"-Wl,-u,{prefix}keep_me")
+        assert "keep_me" in symbols and not unused & symbols, symbols
+    extra = os.path.join(directory, "gc-extra.c")
+    with open(extra, "w") as f:
+        f.write("int unused_translation_unit(void) { return 1; }\n")
+    symbols = build_and_inspect("--gc-functions", extra=(extra,))
+    assert "unused_translation_unit" not in symbols, symbols
 
 
 def main():
