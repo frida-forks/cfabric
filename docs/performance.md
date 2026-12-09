@@ -69,25 +69,30 @@ numbers are conservative and ratios are the meaningful result.
 
 | Engine | Compile geomean | vs. CFabric (wall) |
 | :--- | ---: | ---: |
-| **CFabric (in-process pipeline, `--stats`)** | **0.704 ms** | 1.95× |
-| **CFabric (wall, `--emit-only`, incl. process start)** | **1.373 ms** | — |
-| TinyCC 0.9.27 | 2.9 ms | **CFabric 2.1× faster** |
-| GCC 14.2 `-O2` | 37.6 ms | **CFabric 27× faster** |
-| Clang 19.1 `-O2` | 70.2 ms | **CFabric 51× faster** |
+| **CFabric (in-process pipeline, `--stats`)** | **0.554 ms** | 1.94× |
+| **CFabric (wall, `--emit-only`, incl. process start)** | **1.076 ms** | — |
+| TinyCC 0.9.27 | 2.5 ms | **CFabric 2.3× faster** |
+| GCC 14.2 `-O2` | 33.1 ms | **CFabric 31× faster** |
+| Clang 19.1 `-O2` | 65.1 ms | **CFabric 60× faster** |
 
 Generated-code size (geomean over the same 46 programs): **CFabric 1423 B**
 vs TinyCC 2021 B, GCC 2100 B, Clang 2310 B — CFabric emits **0.70×** the bytes
 of the smallest of the three. Linked executable size: TinyCC 4801 B,
 GCC 16416 B, Clang 16716 B.
 
-CFabric is faster than TinyCC on 42 of 46 programs. The four exceptions are
-`38_fortran_selfhost.c` (125.8 ms vs 2.8 ms), `28_switch_tree.c` (7.2 vs 3.6),
-`examples/c/sudoku_dlx.c` (5.6 vs 3.3) and `34_frame_spill_layout.c`
-(3.5 vs 2.5). Profiling with `CF_LINK_TRACE`/`CF_OPT_TRACE` attributes the
-first three to the optimizer (`opt` 1.7–3.9 ms) and `38_fortran_selfhost.c`
-to the x86-64 emitter (123 ms of its 126 ms wall): its `vm_exec` core is a
-long run of `CONST` + `MEM_ST` pairs, and the per-constant forward use scan in
-`src/arch/bitstream_x64.c` is quadratic in the core size for that shape.
+CFabric is faster than TinyCC on 43 of 46 programs. The three exceptions are
+`38_fortran_selfhost.c` (8.1 ms vs 2.6), `28_switch_tree.c` (4.1 vs 2.3) and
+`examples/c/sudoku_dlx.c` (3.8 vs 2.4); profiling with
+`CF_LINK_TRACE`/`CF_OPT_TRACE` attributes the latter two to the optimizer
+(`opt` 3.4–3.9 ms).
+
+The first run of this matrix had a fourth, much larger outlier:
+`38_fortran_selfhost.c` at 126 ms, 123 of them in the x86-64 emitter. Its
+`vm_exec` core is a long run of `CONST` + `MEM_ST` pairs, and the
+per-constant forward use scan in `src/arch/bitstream_x64.c` was quadratic in
+the core size for that shape. Replacing it with a single per-core use-summary
+pass brought that program to **8.1 ms** (emit 0.43 ms) with byte-identical
+output, and improved the compile geomean from 0.704 ms to 0.554 ms.
 
 ---
 
