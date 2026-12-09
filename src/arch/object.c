@@ -173,21 +173,21 @@ static void symbol_definition(const ObjectAsm *obj, const char *name, bool local
                               bool weak, unsigned visibility, bool function, bool tls) {
     FILE *out = obj->out;
     if (!local) {
-        fprintf(out, "\t.globl \"%s\"\n", name);
-        if (weak) fprintf(out, "\t%s \"%s\"\n", obj->macho ? ".weak_definition" : ".weak", name);
+        fprintf(out, "\t.globl %s\n", name);
+        if (weak) fprintf(out, "\t%s %s\n", obj->macho ? ".weak_definition" : ".weak", name);
         if (visibility >= VIS_HIDDEN) {
-            if (obj->macho) fprintf(out, "\t.private_extern \"%s\"\n", name);
+            if (obj->macho) fprintf(out, "\t.private_extern %s\n", name);
             else {
                 const char *dir = visibility == VIS_PROTECTED ? ".protected" :
                                   visibility == VIS_INTERNAL ? ".internal" : ".hidden";
-                fprintf(out, "\t%s \"%s\"\n", dir, name);
+                fprintf(out, "\t%s %s\n", dir, name);
             }
         }
     }
     if (!obj->macho)
-        fprintf(out, "\t.type \"%s\",@%s\n", name,
+        fprintf(out, "\t.type %s,@%s\n", name,
                 function ? "function" : tls ? "tls_object" : "object");
-    fprintf(out, "\"%s\":\n", name);
+    fprintf(out, "%s:\n", name);
 }
 
 static const GlobalVar *asm_global_at(const ObjectAsm *obj, uint32_t off) {
@@ -245,18 +245,18 @@ static void asm_address(const ObjectAsm *obj, const ObjectRef *ref) {
     if (tls) {
         /* Initial-exec TLS: load the thread-pointer offset from the GOT and
          * add it to the thread pointer (%fs:0) emitted by the backend. */
-        fprintf(out, "\tmovq \"%s\"@gottpoff(%%rip), %s\n", name, x64_registers[ref->reg]);
+        fprintf(out, "\tmovq %s@gottpoff(%%rip), %s\n", name, x64_registers[ref->reg]);
     } else if (obj->risc_v) {
         /* The two instructions must remain eight bytes even with RVC enabled. */
         fprintf(out, ".Lcf_hi_%u:\n", ref->offset);
-        fprintf(out, "\tauipc x%u, %%%s(\"%s\"+%u)\n", ref->reg,
+        fprintf(out, "\tauipc x%u, %%%s(%s+%u)\n", ref->reg,
                 got ? "got_pcrel_hi" : "pcrel_hi", name, addend);
         if (got)
             fprintf(out, "\tld x%u, %%pcrel_lo(.Lcf_hi_%u)(x%u)\n", ref->reg, ref->offset, ref->reg);
         else
             fprintf(out, "\taddi x%u, x%u, %%pcrel_lo(.Lcf_hi_%u)\n", ref->reg, ref->reg, ref->offset);
     } else {
-        fprintf(out, "\t%s \"%s\"%s+%u(%%rip), %s\n", got ? "movq" : "leaq", name,
+        fprintf(out, "\t%s %s%s+%u(%%rip), %s\n", got ? "movq" : "leaq", name,
                 got ? "@GOTPCREL" : "", addend, x64_registers[ref->reg]);
     }
 }
@@ -306,7 +306,7 @@ static void asm_global_begin(void *ctx, const GlobalVar *var, bool initialized) 
     global_name(obj, var, name);
     if (!obj->macho && !tls) fprintf(out, ".Lcf_data_%u:\n", id);
     symbol_definition(obj, name, var->is_static, var->weak, var->visibility, false, tls);
-    if (!obj->macho) fprintf(out, "\t.size \"%s\",%u\n", name, var->byte_size);
+    if (!obj->macho) fprintf(out, "\t.size %s,%u\n", name, var->byte_size);
 }
 
 static void asm_zeros(void *ctx, uint32_t count) {
@@ -351,7 +351,7 @@ static void asm_init_pointer(void *ctx, const GlobalInit *init) {
         cf_die(0, "invalid symbolic initializer");
         return;
     }
-    fprintf(obj->out, "\t.quad \"%s\"%+lld\n", name, (long long)addend);
+    fprintf(obj->out, "\t.quad %s%+lld\n", name, (long long)addend);
 }
 
 bool cf_object_write_asm(FILE *out, bool macho) {
@@ -370,7 +370,7 @@ bool cf_object_write_asm(FILE *out, bool macho) {
         if (!g_cf.externs[i].weak_undefined) continue;
         char name[CF_IDENT_SIZE + 2];
         extern_name(&obj, &g_cf.externs[i], name);
-        fprintf(out, "\t%s \"%s\"\n", macho ? ".weak_reference" : ".weak", name);
+        fprintf(out, "\t%s %s\n", macho ? ".weak_reference" : ".weak", name);
     }
     fputs("\t.text\n", out);
     if (asm_input) {
@@ -405,7 +405,7 @@ bool cf_object_write_asm(FILE *out, bool macho) {
             fprintf(out, "\t.balign %u\n", obj.risc_v ? 8u : (g_cf.cli_flags & CLI_DENSITY ? 4u : 16u));
             symbol_definition(&obj, name, core->is_static, core->weak, core->visibility, true, false);
             asm_text(&obj, core->jit_offset, end, &next_ref);
-            if (!macho) fprintf(out, "\t.size \"%s\",.-\"%s\"\n", name, name);
+            if (!macho) fprintf(out, "\t.size %s,.-%s\n", name, name);
         }
         free(cores);
     }

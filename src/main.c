@@ -630,6 +630,12 @@ static int assemble_hosted_object(const char *path) {
             snprintf(target, sizeof(target), "--target=%s-%s", arch, os);
             args[0] = "clang";
             args[argc++] = target;
+        } else if (uses_macho_objects() && g_cf.target_arch == ARCH_X64) {
+            /* cfabric-x64 can run under Rosetta on an arm64 host where
+             * native_link_target() is true, but the host `cc` defaults to
+             * arm64.  Force the assembler to emit x86-64. */
+            args[argc++] = "-arch";
+            args[argc++] = "x86_64";
         }
         const char *assembler = getenv("CF_ASSEMBLER");
         if (assembler && *assembler) args[0] = (char *)assembler;

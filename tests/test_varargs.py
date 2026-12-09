@@ -177,19 +177,24 @@ def main():
                 return 1
             print("  [PASS] linked object forwards the native va_list")
 
-        # Other targets must reject the construct loudly, never miscompile it.
-        for arch in ("x64", "rv64"):
-            cmd = [CF, "--arch=" + arch, "--emit-only", src] if arch == "rv64" else \
-                  [os.path.join(ROOT, "cfabric-x64"), src]
-            if arch == "x64" and not os.path.exists(cmd[0]):
-                continue
-            r = run(cmd)
-            msg = (r.stderr or "") + (r.stdout or "")
-            if r.returncode == 0 or "variadic" not in msg:
-                print("  [FAIL] %s did not reject varargs clearly: rc=%d %s"
-                      % (arch, r.returncode, msg.strip()[:160]))
+        # x86-64 has a varargs ABI in the JIT: it must match clang, not reject.
+        x64 = os.path.join(ROOT, "cfabric-x64")
+        if os.path.exists(x64):
+            r = run([x64, src])
+            if r.returncode != 0 or r.stdout != want.stdout:
+                print("  [FAIL] x64 varargs output: %r vs %r"
+                      % (r.stdout, want.stdout))
                 return 1
-            print("  [PASS] %s rejects variadic definitions with a clear message" % arch)
+            print("  [PASS] x64 matches clang byte for byte")
+
+        # RV64 has no varargs ABI: reject loudly, never miscompile.
+        r = run([CF, "--arch=rv64", "--emit-only", src])
+        msg = (r.stderr or "") + (r.stdout or "")
+        if r.returncode == 0 or "variadic" not in msg:
+            print("  [FAIL] rv64 did not reject varargs clearly: rc=%d %s"
+                  % (r.returncode, msg.strip()[:160]))
+            return 1
+        print("  [PASS] rv64 rejects variadic definitions with a clear message")
     return 0
 
 
