@@ -198,9 +198,11 @@ typedef struct {
 } VContractCall;
 
 typedef struct {
-    Node *nodes;
+    size_t offset;
     uint32_t count;
 } VObjectBatch;
+
+typedef CF_VEC(Node) VObjectNodes;
 
 typedef struct {
     uint32_t batch, first, end;
@@ -371,6 +373,7 @@ typedef struct {
     size_t case_count, case_capacity;
     VMemberInitializers member_initializers;
     VObjectBatch *object_batches;
+    VObjectNodes object_nodes;
     VObjectBody object_bodies[MAX_CORES];
     size_t object_batch_count, object_batch_capacity, object_batch_next;
     VContractGuard *contract_guards;

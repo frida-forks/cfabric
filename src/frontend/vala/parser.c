@@ -4707,7 +4707,8 @@ static void check_contract_calls(VParser *p) {
         for (uint32_t j = 0; j < fn->guard_count; j++) {
             const VContractGuard *guard = &u->contract_guards[fn->first_guard + j];
             uint64_t value;
-            const Node *nodes = guard->batch < u->object_batch_count ? u->object_batches[guard->batch].nodes : g_cf.nodes;
+            const Node *nodes = guard->batch < u->object_batch_count
+                ? u->object_nodes.data + u->object_batches[guard->batch].offset : g_cf.nodes;
             if (!vala_contract_guard(p, nodes, guard->wire, site, &value) || value)
                 continue;
             const char *file = vala_source_path(u, guard->source);

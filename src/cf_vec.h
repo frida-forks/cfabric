@@ -8,6 +8,14 @@
 
 /* Start with a zero-initialized vector. On failure, data and capacity remain
  * valid. A successful growth invalidates pointers into the old allocation. */
+static inline void *cf_vec_reserve_exact(void *data, size_t *capacity, size_t count, size_t element_size) {
+    if (!element_size || count > SIZE_MAX / element_size) return NULL;
+    if (count <= *capacity) return data;
+    void *result = realloc(data, count * element_size);
+    if (result) *capacity = count;
+    return result;
+}
+
 static inline void *cf_vec_reserve(void *data, size_t *capacity, size_t count, size_t element_size) {
     if (!element_size || count > SIZE_MAX / element_size) return NULL;
     if (count <= *capacity) return data;
@@ -18,9 +26,7 @@ static inline void *cf_vec_reserve(void *data, size_t *capacity, size_t count, s
     if (next > max_capacity) next = max_capacity;
     if (next < count) next = count;
 
-    void *result = realloc(data, next * element_size);
-    if (result) *capacity = next;
-    return result;
+    return cf_vec_reserve_exact(data, capacity, next, element_size);
 }
 
 #endif
