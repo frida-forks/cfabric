@@ -905,6 +905,7 @@ typedef struct {
     bool      object_ir_batched;
     bool      function_gc_prepared;
     bool      partial_object_ir;
+    bool      object_batching;   /* CF_OBJECT_JOBS requested on x86-64 */
 
     /* Error Trapping for libcfabric */
     int       lib_mode;
@@ -957,7 +958,10 @@ static inline bool cf_wchar_is_unsigned(void) {
 static inline bool cf_char_is_unsigned(void) { return cf_target_ilp32(); }
 
 static inline bool cf_batches_object_ir(void) {
-    return (g_cf.cli_flags & CLI_HOSTED_OBJ) && g_cf.target_arch == ARCH_ARM64 && !g_cf.par_threads;
+    if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) || g_cf.par_threads) return false;
+    if (g_cf.target_arch == ARCH_ARM64) return true;
+    /* x86-64 batches serially on request; parallel object workers are ARM64. */
+    return g_cf.target_arch == ARCH_X64 && g_cf.object_batching;
 }
 
 static inline bool cf_target_gpu(void) {
@@ -1321,6 +1325,9 @@ bool     cf_arm64_write_macho(FILE *out);
 bool     cf_arm64_write_macho_platform(FILE *out, uint32_t platform);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
+void     cf_x64_emit_start(void);
+void     cf_x64_emit_batch(void);
+void     cf_x64_emit_finish(void);
 enum CfX64FixKind {
     CF_X64_FIX_LBL_REL32 = 0,
     CF_X64_FIX_CORE_REL32,

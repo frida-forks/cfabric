@@ -50,6 +50,14 @@ All notable changes to CFabric are recorded here. The format follows
   of the shared data arena, so threads and units no longer share thread-local
   state. Covered by the pthread isolation check in `test_x64_tls` and the
   multi-unit check in `tests/test_libcfabric.py`.
+- **x86-64 object-IR batching** (`src/arch/bitstream_x64.c`,
+  `src/ir/codegen.c`). Setting `CF_OBJECT_JOBS` now batches hosted x86-64
+  object compiles: each function batch is optimized, allocated and emitted
+  before the next is loaded, so a translation unit can exceed the 16-bit
+  `MAX_NODES` wire space. The emitter is split into start/batch/finish, and
+  text sections are written in final code order because batches follow body
+  order rather than core-id order. `test_pipelined_object` now covers
+  x86-64.
 - **`--overflow-checks`: runtime signed-integer overflow traps
   (`src/frontend/c/c_synth.c`, `src/arch/bitstream_wasm.c`)**. Signed `int` and
   `long long` `+`, `-`, `*`, `/`, `%`, unary `-`, `++`/`--` and compound

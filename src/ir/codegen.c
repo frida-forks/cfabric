@@ -45,24 +45,28 @@ int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
     bool trace = getenv("CF_LINK_TRACE") != NULL;
     bool time_phases = trace || (g_cf.cli_flags & CLI_DUMP_STATS);
     int64_t opt_ns = 0, pnr_ns = 0, emit_ns = 0;
+    bool arm = g_cf.target_arch == ARCH_ARM64;
     g_cf.object_ir_batched = true;
     cf_fabric_write_enable();
-    cf_arm64_emit_start();
+    if (arm) cf_arm64_emit_start();
+    else cf_x64_emit_start();
     while (load(context)) {
         int64_t before = time_phases ? cf_now_ns() : 0;
         cf_opt_netlist();
         int64_t after_opt = time_phases ? cf_now_ns() : 0;
-        cf_pnr_allocate(ARCH_ARM64);
+        cf_pnr_allocate(g_cf.target_arch);
         int64_t after_pnr = time_phases ? cf_now_ns() : 0;
         if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
-        cf_arm64_emit_batch();
+        if (arm) cf_arm64_emit_batch();
+        else cf_x64_emit_batch();
         if (time_phases) {
             opt_ns += after_opt - before;
             pnr_ns += after_pnr - after_opt;
             emit_ns += cf_now_ns() - after_pnr;
         }
     }
-    cf_arm64_emit_finish();
+    if (arm) cf_arm64_emit_finish();
+    else cf_x64_emit_finish();
     cf_fabric_exec_enable();
     g_cf.compile_ns = cf_now_ns() - start;
     g_cf.parse_ns = parsed - start;

@@ -1659,6 +1659,8 @@ int main(int argc, char **argv) {
         (void)dependency_target;
         cf_die(0, "-M requires the C frontend");
     }
+    /* CF_OBJECT_JOBS also opts x86-64 into serial object-IR batching. */
+    if (getenv("CF_OBJECT_JOBS")) g_cf.object_batching = true;
     if (native_inputs) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
             (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))

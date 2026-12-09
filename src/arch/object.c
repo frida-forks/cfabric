@@ -13,6 +13,15 @@ static int compare_init_word(const void *ap, const void *bp) {
     return (a > b) - (a < b);
 }
 
+/* Batches emit functions in body order, not core-id order, so text sections
+ * are walked by their final code offset. */
+static int compare_core_offset(const void *ap, const void *bp) {
+    const IPCore *a = *(const IPCore *const *)ap;
+    const IPCore *b = *(const IPCore *const *)bp;
+    if (a->jit_offset != b->jit_offset) return a->jit_offset < b->jit_offset ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
 static int compare_object_offset(const void *ap, const void *bp) {
     const GlobalVar *a = *(const GlobalVar *const *)ap;
     const GlobalVar *b = *(const GlobalVar *const *)bp;
@@ -256,10 +265,15 @@ static void asm_text(const ObjectAsm *obj, uint32_t from, uint32_t end, size_t *
     uint32_t size = obj->risc_v ? 8u : 7u;
     while (*next < s_ref_count && s_refs[*next].offset < end) {
         const ObjectRef *ref = &s_refs[(*next)++];
+        if (ref->offset < from || ref->offset + size > end)
+            cf_die(0, "native object: reference at %u outside [%u,%u)",
+                   ref->offset, from, end);
         asm_bytes(obj->out, g_cf.jit_buf + from, ref->offset - from);
         asm_address(obj, ref);
         from = ref->offset + size;
     }
+    if (from > end)
+        cf_die(0, "native object: text range ends at %u before %u", end, from);
     asm_bytes(obj->out, g_cf.jit_buf + from, end - from);
 }
 
@@ -373,13 +387,17 @@ bool cf_object_write_asm(FILE *out, bool macho) {
         }
     } else {
         size_t next_ref = 0;
-        uint32_t first = 0;
-        while (first < g_cf.core_count && !g_cf.cores[first].is_defined) first++;
-        for (uint32_t id = first, next; id < g_cf.core_count; id = next) {
-            const IPCore *core = &g_cf.cores[id];
-            next = id + 1;
-            while (next < g_cf.core_count && !g_cf.cores[next].is_defined) next++;
-            uint32_t end = next < g_cf.core_count ? g_cf.cores[next].jit_offset : g_cf.jit_len;
+        const IPCore **cores = malloc((g_cf.core_count + 1u) * sizeof(*cores));
+        if (!cores) cf_die(0, "cannot allocate native object core order");
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < g_cf.core_count; i++)
+            if (g_cf.cores[i].is_defined && g_cf.cores[i].jit_offset != UINT32_MAX)
+                cores[count++] = &g_cf.cores[i];
+        qsort(cores, count, sizeof(*cores), compare_core_offset);
+        for (uint32_t k = 0; k < count; k++) {
+            const IPCore *core = cores[k];
+            uint32_t id = (uint32_t)(core - g_cf.cores);
+            uint32_t end = k + 1 < count ? cores[k + 1]->jit_offset : g_cf.jit_len;
             char name[CF_IDENT_SIZE + 2];
             core_name(&obj, id, name);
             if (obj.split && !macho)
@@ -389,6 +407,7 @@ bool cf_object_write_asm(FILE *out, bool macho) {
             asm_text(&obj, core->jit_offset, end, &next_ref);
             if (!macho) fprintf(out, "\t.size \"%s\",.-\"%s\"\n", name, name);
         }
+        free(cores);
     }
     if (g_cf.str_used) {
         fputs(macho ? "\t.section __TEXT,__const\nLcf_strings:\n"

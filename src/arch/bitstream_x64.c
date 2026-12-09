@@ -102,6 +102,7 @@ static uint32_t s_epi_lbl;
 static bool     s_win64;
 static bool     s_dynamic_stack;   /* alloca: rsp is lowered during the body */
 static int32_t  s_x87_scratch;     /* 16-byte frame scratch for x87 <-> SSE/GPR */
+static uint32_t s_x64_fix_start;   /* first fixup owned by this emit run */
 /* Hosted ELF object on Linux x86-64: absolute references are left as
  * relocations for the object writer instead of being patched to runtime
  * addresses.  Distinct from s_win64, which targets a fixed-address PE image. */
@@ -2828,9 +2829,12 @@ static void emit_one_core_x64(IPCore *core) {
     eb(0xC3); /* ret */
 }
 
-void cf_bitstream_emit_x64(void) {
+/* Begin an emit run.  Batched object output calls batch() once per IR batch
+ * and finish() after the last one, so the run's state (fixups, labels,
+ * object references) must persist across batches. */
+void cf_x64_emit_start(void) {
     bool link = cf_link_active();
-    uint32_t fix_start = link ? s_fix_cnt : 0;
+    s_x64_fix_start = link ? s_fix_cnt : 0;
     s_off         = link ? g_cf.jit_base_off : 0;
     s_end         = cf_jit_capacity();
     if (!link) s_fix_cnt = 0;
@@ -2838,12 +2842,21 @@ void cf_bitstream_emit_x64(void) {
     s_win64       = cf_target_windows();
     memset(s_lbl_seen, 0, sizeof(s_lbl_seen));
     cf_object_reset_refs();
+    /* Batches are emitted in body order, which need not match core-id order.
+     * Mark unemitted cores so consumers can tell them apart. */
+    for (uint32_t c = 0; c < g_cf.core_count; c++) g_cf.cores[c].jit_offset = UINT32_MAX;
+}
 
+void cf_x64_emit_batch(void) {
     bool split = x64_native_object() ||
                  (s_win64 && (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
                              (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS));
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!g_cf.cores[c].is_defined) continue;
+        /* Batched IR only holds the functions loaded for this batch; the
+         * others have an empty range until their own batch runs. */
+        if (g_cf.object_ir_batched &&
+            g_cf.cores[c].start_node == g_cf.cores[c].end_node) continue;
         /* Align each function entry to 16 bytes; 4 is enough for --density. */
         unsigned fentry = (g_cf.cli_flags & CLI_DENSITY) ? 4u : 16u;
         while (s_off & (fentry - 1u)) eb(0x90);
@@ -2866,7 +2879,10 @@ void cf_bitstream_emit_x64(void) {
             s_fp_pool_cnt = 0;
         }
     }
+}
 
+void cf_x64_emit_finish(void) {
+    bool link = cf_link_active();
     /* Emit 8-byte aligned read-only FP constant pool right after executable code */
     uint32_t fp_pool_base = 0;
     if (s_fp_pool_cnt > 0) {
@@ -2876,7 +2892,7 @@ void cf_bitstream_emit_x64(void) {
     }
 
     /* Patch uniform rel32 branches, calls, FP pool loads & abs64 core addresses */
-    for (uint32_t i = fix_start; i < s_fix_cnt; i++) {
+    for (uint32_t i = s_x64_fix_start; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
         if (link && s_win64 && s_fixups[i].kind == XFIX_CORE_ABS64) {
             s_fixups[i].kind = XFIX_IMAGE_CODE64;
@@ -2923,6 +2939,12 @@ void cf_bitstream_emit_x64(void) {
     }
 
     g_cf.jit_len = s_off;
+}
+
+void cf_bitstream_emit_x64(void) {
+    cf_x64_emit_start();
+    cf_x64_emit_batch();
+    cf_x64_emit_finish();
 }
 
 /* Resolve the absolute addresses that a Windows image layout determines.  The

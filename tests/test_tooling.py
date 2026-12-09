@@ -600,7 +600,10 @@ def test_macho_tls_extern(td):
 
 
 def test_pipelined_object(td):
-    if sys.platform not in ("darwin", "linux") or os.uname().machine not in ("arm64", "aarch64"):
+    arm = (sys.platform in ("darwin", "linux") and
+           os.uname().machine in ("arm64", "aarch64"))
+    x64 = sys.platform == "linux" and os.uname().machine == "x86_64"
+    if not (arm or x64):
         return True
 
     source = os.path.join(td, "object-batches.c")
@@ -644,13 +647,15 @@ def test_pipelined_object(td):
         """)
 
     for jobs in ("1", "3"):
+        if x64 and jobs == "3":
+            continue  # x86-64 batches serially; forked object workers are ARM64
         obj = os.path.join(td, f"object-batches-{jobs}.o")
         binary = os.path.join(td, f"object-batches-{jobs}")
         env = {**os.environ, "CF_OBJECT_JOBS": jobs, "CF_LINK_TRACE": "1"}
         compile_argv = [CF, "--grow-buffers", "-c", "-o", obj, source]
         r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
         pipeline = re.search(r"\[object\] pipelined (\d+) batches", r.stderr)
-        if r.returncode or (jobs == "3" and not (
+        if r.returncode or (arm and jobs == "3" and not (
                 pipeline and int(pipeline[1]) >= 3 and "including body parsing" in r.stderr)):
             print(f"  [FAIL] object batches with jobs={jobs}: {r.returncode} {r.stderr!r}")
             return False
@@ -664,7 +669,8 @@ def test_pipelined_object(td):
         end = f.tell()
         f.write("void diagnostic(void) { __attribute__((unknown_test_attr)) int local = 1; }\n")
     r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
-    if r.returncode or "serial fallback" not in r.stderr or r.stderr.count("unknown_test_attr") != 1:
+    if (r.returncode or r.stderr.count("unknown_test_attr") != 1 or
+            (arm and "serial fallback" not in r.stderr)):
         print(f"  [FAIL] warning from a parser worker: {r.returncode} {r.stderr!r}")
         return False
     with open(obj, "rb") as f:
@@ -689,7 +695,7 @@ def test_pipelined_object(td):
         print(f"  [FAIL] a block-scope prototype reached an earlier body: {r.returncode} {r.stderr!r}")
         return False
 
-    print("  [PASS] parallel native batches preserve calls, computed gotos and output on error")
+    print("  [PASS] native object batches preserve calls, computed gotos and output on error")
     return True
 
 

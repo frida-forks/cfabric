@@ -14,6 +14,11 @@ available natively on this host (see below).
   `--jobs` linking, `-shared`/`-fPIC` shared libraries and `-pie`. Function
   interposition through the PLT works; data interposition (copy
   relocations) does not.
+- **Object-IR batching**: large hosted object compiles process IR one
+  function batch at a time when `CF_OBJECT_JOBS` is set, keeping only that
+  batch's nodes live so a translation unit can exceed `MAX_NODES`. x86-64
+  batches serially in one process; ARM64 also forks workers. Covered by
+  `test_pipelined_object` in `tests/test_tooling.py`.
 - **Static data caveat**: a hosted executable that combines a large static
   data object with a function-pointer initializer currently references the
   pointer at the wrong offset (observed: `fn` stored at `0x4010` but loaded
@@ -55,7 +60,7 @@ Each of these is a substantial cross-cutting feature, not a local fix.
 
 | Gap | Where | Why it is large |
 | :--- | :--- | :--- |
-| Object-IR batching / parallel object pipeline | `src/ir/codegen.c`, `src/arch/bitstream_arm64_parallel.inc` | The batch pipeline is hard-wired to ARM64, which is why the large generated object test (`tests/test_tooling.py`) stays ARM64-only. A single huge generated function also exceeds the 16-bit wire space (`MAX_NODES`). |
+| Parallel object workers (x86-64) | `src/arch/bitstream_arm64_parallel.inc` | x86-64 object-IR batching runs serially in one process (`CF_OBJECT_JOBS`); the forked worker pipeline is still ARM64-only. Separately, a single function larger than the 16-bit wire space (`MAX_NODES`) cannot be emitted even with batching. |
 
 ## Runtime performance
 
