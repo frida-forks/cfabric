@@ -416,6 +416,8 @@ static void x_str_xmm16_rbp(int src, int32_t neg_off) {
 static int load_xint(uint16_t w, int scratch) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
+        if (g_cf_remat[w] && n->op == OP_CONST)
+            { x_mov_ri64(scratch, (uint64_t)g_cf.consts[n->imm]); return scratch; }
         x_ldr_rbp(scratch, s_spill_off + (int32_t)n->next * x64_spill_stride());
         return scratch;
     }
@@ -429,7 +431,7 @@ static int load_xint(uint16_t w, int scratch) {
 static bool spill_disp(uint16_t w, int32_t *disp) {
     if (w == WIRE_NONE) return false;
     const Node *m = &g_cf.nodes[w];
-    if (m->reg != REG_SPILLED) return false;
+    if (m->reg != REG_SPILLED || g_cf_remat[w]) return false;
     *disp = -(s_spill_off + (int32_t)m->next * x64_spill_stride());
     return true;
 }
@@ -448,6 +450,7 @@ static int dst_xint(const Node *n, int scratch) {
 }
 
 static void store_xint(const Node *n, int r) {
+    if (g_cf_remat[n - g_cf.nodes]) return;   /* re-materialised at each use */
     if (n->reg == REG_SPILLED) {
         x_str_rbp(r, s_spill_off + (int32_t)n->next * x64_spill_stride());
     }
