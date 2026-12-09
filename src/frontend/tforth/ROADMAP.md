@@ -43,9 +43,10 @@ conformance or adding whole optional word sets.
   and `empty?` from generated C symbols. Define how standard word lookup
   and inferred effects can coexist with explicit typed signatures and
   forward calls.
-- [ ] Specify how `BASE` affects input and output across script compilation
-  and interactive interpretation. Preserve the decimal-line behavior of
-  existing scripts.
+- [x] Add source-order `HEX` and `DECIMAL`, a checked output `BASE` cell,
+  and single-cell pictured formatting. Preserve decimal-line output by
+  default.
+- [ ] Apply base changes to interactive token parsing in a full interpreter.
 - [ ] Port relevant Annex F cases for each supported word. Run them
   with optimization enabled and disabled, and run shared examples on
   a reference Forth implementation. [Forth 2012 test suite](https://forth-standard.org/standard/testsuite)

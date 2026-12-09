@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     const char *cursor;
     int line;
+    unsigned radix;
 } ForthLexer;
 
 typedef enum {
@@ -40,6 +41,7 @@ typedef enum {
     FORTH_STRING,
     FORTH_FILE,
     FORTH_FILE_MODE,
+    FORTH_BASE_CELL,
     FORTH_CELL_I32,
     FORTH_CELL_I64,
     FORTH_CELL_BOOL,
@@ -54,7 +56,8 @@ typedef enum {
     FORTH_EXTERNAL,
     FORTH_CONSTANT,
     FORTH_VARIABLE,
-    FORTH_PAIR_VARIABLE
+    FORTH_PAIR_VARIABLE,
+    FORTH_RADIX_DIRECTIVE
 } ForthWordKind;
 
 typedef struct {
@@ -140,6 +143,8 @@ typedef enum {
     FORTH_OPEN_FILE, FORTH_CREATE_FILE, FORTH_CLOSE_FILE, FORTH_READ_FILE, FORTH_WRITE_FILE,
     FORTH_READ_LINE, FORTH_WRITE_LINE, FORTH_FLUSH_FILE, FORTH_FILE_POSITION, FORTH_FILE_SIZE,
     FORTH_REPOSITION_FILE,
+    FORTH_DECIMAL, FORTH_HEX, FORTH_PICTURE_START, FORTH_PICTURE_DIGIT, FORTH_PICTURE_DIGITS,
+    FORTH_PICTURE_END, FORTH_HOLD, FORTH_SIGN,
     FORTH_INVERT, FORTH_RECURSE, FORTH_TO,
     FORTH_USER_WORD
 } ForthPrimitive;
@@ -183,6 +188,9 @@ static const char *const primitive_names[] = {
     [FORTH_READ_LINE] = "read-line", [FORTH_WRITE_LINE] = "write-line", [FORTH_FLUSH_FILE] = "flush-file",
     [FORTH_FILE_POSITION] = "file-position", [FORTH_REPOSITION_FILE] = "reposition-file",
     [FORTH_FILE_SIZE] = "file-size",
+    [FORTH_DECIMAL] = "decimal", [FORTH_HEX] = "hex", [FORTH_PICTURE_START] = "<#",
+    [FORTH_PICTURE_DIGIT] = "#", [FORTH_PICTURE_DIGITS] = "#s", [FORTH_PICTURE_END] = "#>",
+    [FORTH_HOLD] = "hold", [FORTH_SIGN] = "sign",
     [FORTH_INVERT] = "invert", [FORTH_RECURSE] = "recurse", [FORTH_TO] = "to",
 };
 
@@ -194,6 +202,7 @@ static const char *const type_names[] = {
     [FORTH_MUT_SLICE] = "mut-slice",
     [FORTH_STR] = "str", [FORTH_STRING] = "string",
     [FORTH_FILE] = "file", [FORTH_FILE_MODE] = "file mode",
+    [FORTH_BASE_CELL] = "base cell",
     [FORTH_CELL_I32] = "i32 cell", [FORTH_CELL_I64] = "i64 cell", [FORTH_CELL_BOOL] = "bool cell",
     [FORTH_CELL_PAIR_I32] = "i32 cell pair", [FORTH_CELL_PAIR_I64] = "i64 cell pair",
     [FORTH_CELL_PAIR_BOOL] = "bool cell pair",
@@ -207,6 +216,8 @@ static ForthWord forth_words[MAX_CORES];
 static unsigned forth_word_count;
 static bool forth_utf8_used, forth_byte_compare_used, forth_byte_copy_used;
 static bool forth_input_used, forth_file_used;
+static bool forth_base_used, forth_picture_used;
+static bool forth_print_used;
 
 static void emit(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void emit(const char *format, ...) {
@@ -416,7 +427,11 @@ static ForthType parse_type(ForthToken token) {
            "owned-bytes or str in the stack effect");
 }
 
-static bool integer_literal(ForthToken token, int64_t *result);
+static bool integer_literal(ForthToken token, unsigned default_radix, int64_t *result);
+
+static bool is_radix_directive(ForthToken token) {
+    return is_token(token, "hex") || is_token(token, "decimal");
+}
 
 static ForthWordKind declaration_kind(ForthToken token, ForthLexer *lexer) {
     if (is_token(token, ":")) return FORTH_DEFINITION;
@@ -445,7 +460,7 @@ static void read_storage(ForthWord *word, ForthToken token, ForthLexer *lexer) {
             word->literal = is_token(token, "true");
         } else {
             word->result = FORTH_I64;
-            if (!integer_literal(token, &word->literal))
+            if (!integer_literal(token, lexer->radix, &word->literal))
                 cf_die(token.line, "tforth: CONSTANT requires a preceding scalar literal");
         }
     } else {
@@ -463,10 +478,19 @@ static void read_storage(ForthWord *word, ForthToken token, ForthLexer *lexer) {
 }
 
 static bool read_words(const char *source) {
-    ForthLexer lexer = {source, 1};
+    ForthLexer lexer = {.cursor = source, .line = 1, .radix = 10};
     bool has_definition = false;
     int script_line = 0;
     for (ForthToken token = next_code_token(&lexer); token.text.len; token = next_code_token(&lexer)) {
+        if (is_radix_directive(token)) {
+            if (forth_word_count == MAX_CORES) cf_die(token.line, "tforth: too many words");
+            lexer.radix = is_token(token, "hex") ? 16 : 10;
+            forth_words[forth_word_count++] = (ForthWord){
+                .kind = FORTH_RADIX_DIRECTIVE, .declaration_start = token.text.ptr,
+                .after_declaration = lexer,
+            };
+            continue;
+        }
         ForthWordKind kind = declaration_kind(token, &lexer);
         if (kind == FORTH_NO_DECLARATION) {
             if (!script_line) script_line = token.line;
@@ -527,7 +551,7 @@ static bool read_words(const char *source) {
     if (script_line) {
         if (find_word((ForthToken){.text = CF_STR_LIT("main")}))
             cf_die(script_line, "tforth: top-level code cannot be combined with an explicit main");
-    } else if (!has_definition) {
+    } else if (!has_definition && !forth_word_count) {
         cf_die(1, "tforth: expected a word definition or top-level code");
     }
     return script_line != 0;
@@ -615,6 +639,7 @@ static ForthValue copy_value(ForthBody *body, ForthValue source, ForthToken toke
 }
 
 static void assign(ForthValue dest, ForthValue source) {
+    if (dest.type == FORTH_BASE_CELL) return;
     if (has_extent(dest.type))
         emit("__tf_p%u = __tf_p%u;\n__tf_n%u = __tf_n%u;\n", dest.id, source.id, dest.id, source.id);
     else
@@ -728,19 +753,19 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
 
 static unsigned literal_digit(unsigned char c) {
     if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return 16;
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    return 36;
 }
 
-static bool integer_literal(ForthToken token, int64_t *result) {
+static bool integer_literal(ForthToken token, unsigned default_radix, int64_t *result) {
     const char *p = token.text.ptr;
     const char *end = p + token.text.len;
     if (token.text.len == 3 && p[0] == '\'' && p[2] == '\'' && p[1] >= ' ' && p[1] <= '~') {
         *result = (unsigned char)p[1];
         return true;
     }
-    unsigned radix = 10;
+    unsigned radix = default_radix;
     if (*p == '#' || *p == '$' || *p == '%') {
         radix = *p == '$' ? 16 : *p == '%' ? 2 : 10;
         p++;
@@ -791,6 +816,21 @@ static void emit_word_use(ForthBody *body, const ForthWord *word, ForthToken tok
 
 static void emit_cell_access(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
     ForthValue address = pop(&body->stack, token);
+    if (address.type == FORTH_BASE_CELL) {
+        if (primitive == FORTH_STORE) {
+            ForthValue value = pop_type(&body->stack, FORTH_I64, token);
+            require_hosted(token);
+            emit("if (__tf_v%u < 2LL || __tf_v%u > 36LL) abort();\n__tf_base = __tf_v%u;\n",
+                 value.id, value.id, value.id);
+        } else if (primitive == FORTH_FETCH) {
+            ForthValue value = new_value(body, FORTH_I64, token);
+            emit("long long __tf_v%u = __tf_base;\n", value.id);
+            push(&body->stack, value, token);
+        } else {
+            cf_die(token.line, "tforth: '%.*s' requires a two-cell variable", CF_STR_FMT(token.text));
+        }
+        return;
+    }
     if (address.type < FORTH_CELL_I32 || address.type > FORTH_CELL_PAIR_BOOL)
         cf_die(token.line, "tforth: '%.*s' expects a variable cell, got %s",
                CF_STR_FMT(token.text), type_names[address.type]);
@@ -1185,6 +1225,62 @@ static void emit_file_op(ForthBody *body, ForthToken token, ForthPrimitive primi
         cf_die(token.line, "tforth: invalid file operation");
     }
     push(stack, status, token);
+}
+
+static const char format_digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+static void emit_number_print(ForthBody *body, ForthToken token, bool unsigned_value) {
+    require_hosted(token);
+    ForthValue value = pop_type(&body->stack, FORTH_I64, token);
+    forth_base_used = true;
+    forth_print_used = true;
+    emit("__tf_print_number(__tf_v%u, %d);\n", value.id, unsigned_value);
+}
+
+static void emit_picture(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    require_hosted(token);
+    forth_base_used = forth_picture_used = true;
+    ForthStack *stack = &body->stack;
+    if (primitive == FORTH_PICTURE_START) {
+        emit("__tf_picture_at = 128LL;\n");
+        return;
+    }
+    if (primitive == FORTH_PICTURE_END) {
+        (void)pop_type(stack, FORTH_I64, token);
+        ForthValue bytes = new_value(body, FORTH_OWNED_BYTES, token);
+        ForthValue view = new_value(body, FORTH_CADDR, token);
+        ForthValue count = new_value(body, FORTH_I64, token);
+        view.owner = bytes.owner;
+        emit("long long __tf_n%u = 128LL - __tf_picture_at;\n"
+             "unsigned char *__tf_p%u = __tf_n%u ? calloc((size_t)__tf_n%u, 1) : 0;\n"
+             "if (__tf_n%u && !__tf_p%u) abort();\n"
+             "for (long long __tf_copy%u = 0; __tf_copy%u < __tf_n%u; ++__tf_copy%u)\n"
+             "__tf_p%u[__tf_copy%u] = __tf_picture[__tf_picture_at + __tf_copy%u];\n"
+             "const char *__tf_p%u = (const char *)__tf_p%u;\n"
+             "long long __tf_n%u = __tf_n%u;\nlong long __tf_v%u = __tf_n%u;\n",
+             bytes.id, bytes.id, bytes.id, bytes.id, bytes.id, bytes.id,
+             bytes.id, bytes.id, bytes.id, bytes.id, bytes.id, bytes.id, bytes.id,
+             view.id, bytes.id, view.id, bytes.id, count.id, bytes.id);
+        push(stack, bytes, token);
+        push(stack, view, token);
+        push(stack, count, token);
+        return;
+    }
+    ForthValue value = pop_type(stack, FORTH_I64, token);
+    if (primitive == FORTH_HOLD) {
+        emit("if ((unsigned long long)__tf_v%u > 255ULL) abort();\n__tf_hold((unsigned char)__tf_v%u);\n",
+             value.id, value.id);
+    } else if (primitive == FORTH_SIGN) {
+        emit("if (__tf_v%u < 0LL) __tf_hold(45);\n", value.id);
+    } else {
+        ForthValue bits = new_value(body, FORTH_I64, token);
+        emit("unsigned long long __tf_v%u = (unsigned long long)__tf_v%u;\n", bits.id, value.id);
+        if (primitive == FORTH_PICTURE_DIGITS) emit("do {\n");
+        emit("__tf_hold((unsigned char)\"%s\"[__tf_v%u %% (unsigned long long)__tf_base]);\n"
+             "__tf_v%u /= (unsigned long long)__tf_base;\n", format_digits, bits.id, bits.id);
+        if (primitive == FORTH_PICTURE_DIGITS) emit("} while (__tf_v%u);\n", bits.id);
+        emit_signed_bits(body, token, bits);
+    }
 }
 
 static ForthValue byte_view(ForthBody *body, ForthToken token, ForthValue source, ForthType type) {
@@ -1691,13 +1787,22 @@ static void emit_atom(ForthBody *body, ForthToken token) {
         break;
     case FORTH_PRINT_INT:
     case FORTH_PRINT_UNSIGNED: {
-        require_hosted(token);
-        ForthValue value = pop_type(stack, FORTH_I64, token);
-        if (primitive == FORTH_PRINT_UNSIGNED)
-            emit("printf(\"%%llu\\n\", (unsigned long long)__tf_v%u);\n", value.id);
-        else emit("printf(\"%%lld\\n\", __tf_v%u);\n", value.id);
+        emit_number_print(body, token, primitive == FORTH_PRINT_UNSIGNED);
         break;
     }
+    case FORTH_DECIMAL:
+    case FORTH_HEX:
+        forth_base_used = true;
+        emit("__tf_base = %uLL;\n", primitive == FORTH_HEX ? 16U : 10U);
+        break;
+    case FORTH_PICTURE_START:
+    case FORTH_PICTURE_DIGIT:
+    case FORTH_PICTURE_DIGITS:
+    case FORTH_PICTURE_END:
+    case FORTH_HOLD:
+    case FORTH_SIGN:
+        emit_picture(body, token, primitive);
+        break;
     case FORTH_TYPE:
         emit_type(body, token);
         break;
@@ -1852,8 +1957,12 @@ static void emit_atom(ForthBody *body, ForthToken token) {
             emit_loop_index(body, token, is_token(token, "j"));
         else if (is_token(token, "count")) emit_counted_view(body, token);
         else if (is_token(token, "depth")) emit_literal(body, token, FORTH_I64, stack->count);
+        else if (is_token(token, "base")) {
+            forth_base_used = true;
+            push(stack, (ForthValue){.type = FORTH_BASE_CELL}, token);
+        }
         else if (is_token(token, "char")) emit_character_name(body, token);
-        else if (integer_literal(token, &literal)) emit_literal(body, token, FORTH_I64, literal);
+        else if (integer_literal(token, body->lexer.radix, &literal)) emit_literal(body, token, FORTH_I64, literal);
         else cf_die(token.line, "tforth: unknown word '%.*s'", CF_STR_FMT(token.text));
         break;
     }
@@ -2258,11 +2367,16 @@ static void emit_word(const ForthWord *word) {
 }
 
 static void emit_script(const char *source) {
-    ForthBody body = {.lexer = {source, 1}, .reachable = true};
+    ForthBody body = {.lexer = {.cursor = source, .line = 1, .radix = 10}, .reachable = true};
     emit("int main(void) {\n");
     ForthToken end = emit_sequence(&body, 0);
     while (at_script_declaration(&body, end)) {
-        body.lexer = forth_words[body.next_declaration++].after_declaration;
+        const ForthWord *word = &forth_words[body.next_declaration++];
+        body.lexer = word->after_declaration;
+        if (body.reachable && word->kind == FORTH_RADIX_DIRECTIVE) {
+            forth_base_used = true;
+            emit("__tf_base = %uLL;\n", body.lexer.radix);
+        }
         end = emit_sequence(&body, 0);
     }
     if (end.text.len)
@@ -2355,6 +2469,28 @@ static void emit_io_helpers(void) {
          "return ferror(file) ? -1LL : 0LL;\n}\n");
 }
 
+static void emit_format_helpers(void) {
+    if (forth_base_used) emit("static long long __tf_base = 10;\n");
+    if (forth_print_used) {
+        emit("static void __tf_print_number(long long value, int as_unsigned) {\n"
+             "if (__tf_base == 10LL) {\n"
+             "if (as_unsigned) printf(\"%%llu\\n\", (unsigned long long)value);\n"
+             "else printf(\"%%lld\\n\", value);\nreturn;\n}\n"
+             "char text[65];\nint pos = 64;\ntext[pos] = 0;\n"
+             "unsigned long long magnitude = (unsigned long long)value;\n"
+             "_Bool negative = !as_unsigned && value < 0LL;\n"
+             "if (negative) magnitude = 0ULL - magnitude;\n"
+             "do { text[--pos] = \"%s\"[magnitude %% (unsigned long long)__tf_base];\n"
+             "magnitude /= (unsigned long long)__tf_base;\n} while (magnitude);\n"
+             "if (negative) text[--pos] = '-';\nprintf(\"%%s\\n\", text + pos);\n}\n", format_digits);
+    }
+    if (forth_picture_used) {
+        emit("static unsigned char __tf_picture[128];\nstatic long long __tf_picture_at = 128;\n"
+             "static void __tf_hold(unsigned char ch) {\n"
+             "if (!__tf_picture_at) abort();\n__tf_picture[--__tf_picture_at] = ch;\n}\n");
+    }
+}
+
 void typed_forth_compile_pipeline(const char *source, const char *path) {
     const char *previous_file = g_cf.diagnostic_file;
     if (path) g_cf.diagnostic_file = path;
@@ -2362,6 +2498,7 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
     forth_word_count = 0;
     forth_utf8_used = forth_byte_compare_used = forth_byte_copy_used = false;
     forth_input_used = forth_file_used = false;
+    forth_base_used = forth_picture_used = forth_print_used = false;
     bool has_script = read_words(source);
     emit("#include <stddef.h>\n"
          "extern void abort(void);\nextern void *calloc(size_t, size_t);\nextern void free(void *);\n"
@@ -2377,13 +2514,15 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
          "static int __tf_fseek(void *, long long, int);\n"
          "static size_t __tf_fread(void *, size_t, size_t, void *);\n"
          "static long long __tf_write(void *, const char *, long long, int);\n"
-         "static long long __tf_read_line(void *, unsigned char *, long long, long long *, _Bool *);\n");
+         "static long long __tf_read_line(void *, unsigned char *, long long, long long *, _Bool *);\n"
+         "static long long __tf_base, __tf_picture_at;\nstatic unsigned char __tf_picture[128];\n"
+         "static void __tf_print_number(long long, int);\nstatic void __tf_hold(unsigned char);\n");
     for (unsigned i = 0; i < forth_word_count; i++) {
         const ForthWord *word = &forth_words[i];
         if (word->kind == FORTH_VARIABLE || word->kind == FORTH_PAIR_VARIABLE) {
             emit("static %s __tf_storage%u%s;\n", value_ctype(word->result), i,
                  word->kind == FORTH_PAIR_VARIABLE ? "[2]" : "");
-        } else if (word->kind != FORTH_CONSTANT) {
+        } else if (word->kind == FORTH_DEFINITION || word->kind == FORTH_EXTERNAL) {
             if (word->kind == FORTH_EXTERNAL) emit("extern ");
             signature(word);
             emit(";\n");
@@ -2395,6 +2534,7 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
     if (has_script) emit_script(source);
     emit_string_helpers();
     emit_io_helpers();
+    emit_format_helpers();
     g_cf.diagnostic_file = previous_file;
     cf_compile_generated_c(forth_output, cf_target_checks_overflow());
 }

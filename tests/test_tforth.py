@@ -88,6 +88,13 @@ def test_cli():
          "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
     )
     output_cases = (
+        ("255 . hex ff . base @ decimal . 255 . 2 base ! 5 . #10 base !", "255\nFF\n16\n255\n101\n"),
+        ("hex : sixteen ( -- i64 ) 10 ; decimal sixteen . "
+         ": use_hex ( -- ) hex 255 . decimal ; use_hex 255 . 36 base ! 35 .", "16\nFF\n255\nZ\n"),
+        ("123 <# #s #> type drop cr "
+         "12 <# # 58 hold #s -1 sign #> "
+         "45 <# #s #> type drop space type drop cr "
+         "hex -1 <# #s #> type drop cr", "123\n45 -1:2\nFFFFFFFFFFFFFFFF\n"),
         ("40 >r 2 r@ + . r> . 1 2 2>r 2r@ . . 2r> . .", "42\n40\n2\n1\n2\n1\n"),
         ("true if 40 >r else 7 >r then 2 r> + . "
          "10 >r 3 0 do r> i + >r loop r> .", "42\n13\n"),
@@ -206,6 +213,7 @@ def test_cli():
                        "1 bytes-new borrow-mut 1 + 65 swap c! drop",
                        "1 bytes-new borrow-mut 256 swap c! drop"):
             run("--lang=tforth", "-e", source, expected=-signal.SIGABRT, no_opt=no_opt)
+        run("--lang=tforth", "-e", "1 base !", expected=-signal.SIGABRT, no_opt=no_opt)
         for source in ('S" x" -1 /string 2drop', 'S" x" 2 /string 2drop',
                        'S" abc" drop 4 S" a" search drop 2drop',
                        'S" a" drop -1 S" b" compare drop',
@@ -250,6 +258,8 @@ def test_cli():
     run("--overflow-checks", "--lang=tforth", "-e", ": main ( -- i64 ) 1 1 - ;")
 
     rejected = (
+        ("1 <# #s #> 2drop dup", "cannot copy an owned-bytes"),
+        ("1 <# #s #> drop swap drop drop", "with a live borrow"),
         ("r>", "stack underflow at 'r>'"),
         ("42 >r", "return stack must be empty"),
         ("1 slice-new >r r@", "cannot copy an owned-slice"),
@@ -373,7 +383,7 @@ def test_cli():
         ("$-8000000000000001 .", "i64 literal out of range"),
         ("%102 .", "unknown word '%102'"),
         ("$G .", "unknown word '$G'"),
-        ("# .", "unknown word '#'"),
+        ("# .", "stack underflow at '#'"),
         (": main ( -- i64 ) missing ;", "unknown word"),
         (": main ( -- i64 ) 0 ; : main ( -- i64 ) 0 ;", "duplicate word"),
         (": main ( -- i64 ) 0 ( unclosed", "unterminated comment"),

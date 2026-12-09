@@ -165,11 +165,32 @@ order. Each word has its own return stack and must empty it on every
 return. Branches and loops check both stacks. A view on the return stack
 still borrows its owner, and copy operations obey the same rules as `DUP`.
 
-`. ( i64 -- )` prints a decimal integer followed by a newline.
+`. ( i64 -- )` prints a signed integer followed by a newline, using
+decimal by default. `U.` prints the unsigned interpretation.
 `i32>i64` widens a signed integer.
 `i64>i32` checks the range and traps on overflow. Checked arithmetic and
 narrowing use CFabric's existing integer lowering on ARM64, x86-64, RV64, and
 WebAssembly. Targets without integer traps reject these checked words.
+
+### Number base and formatting
+
+`HEX` and `DECIMAL` at file scope select the radix of following
+unprefixed literals, including literals in subsequent definitions.
+In scripts they also change the output base. Inside a definition they
+change the output base when the word runs. Explicit `#`, `$`, and `%`
+prefixes always select their own radix. `BASE @` reads the output base,
+and `BASE !` sets it to a value from 2 through 36.
+
+Pictured formatting works on the unsigned interpretation of one `i64`
+cell. `<#` starts formatting. `#` prepends one digit and returns the
+quotient. `#S` prepends digits until the quotient is zero, including one
+digit for zero. `HOLD` prepends a byte, and `SIGN` prepends a minus sign
+for a negative input. `#>` consumes the remaining quotient and returns
+`( owned-bytes c-addr i64 )`. Consume the view before dropping its owner.
+
+```forth
+123 <# #S #> TYPE DROP CR
+```
 
 ## Constants and variables
 
