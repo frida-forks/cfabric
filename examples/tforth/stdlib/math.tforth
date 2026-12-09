@@ -1,0 +1,12 @@
+: i64_min ( i64 i64 -- i64 )
+    2dup > if swap then drop
+;
+
+: i64_max ( i64 i64 -- i64 )
+    2dup < if swap then drop
+;
+
+: i64_clamp ( i64 i64 i64 -- i64 )
+    ( value lower upper, with lower <= upper )
+    rot rot i64_max swap i64_min
+;

@@ -29,7 +29,16 @@ Each example prints its result and exits with status zero when its checks pass.
 | [c_interop.tforth](../examples/tforth/c_interop.tforth) | Calling C's `puts` and `abs`. |
 | [string_compare.tforth](../examples/tforth/string_compare.tforth) | Passing two C strings to `strcmp` and interpreting the result. |
 | [strings.tforth](../examples/tforth/strings.tforth) | Passing a Forth string's address and length to a word that prints it. |
+| [stdlib/demo.tforth](../examples/tforth/stdlib/demo.tforth) | Linking reusable TForth math and text words. |
 | [wrapping_counter.tforth](../examples/tforth/wrapping_counter.tforth) | Using explicit wrapping arithmetic at the signed integer boundary. |
+
+The `stdlib` examples use `extern` declarations to share typed words between
+files. Run the demo with:
+
+```sh
+./cfabric --link examples/tforth/stdlib/demo.tforth \
+    examples/tforth/stdlib/math.tforth examples/tforth/stdlib/text.tforth
+```
 
 ## Words and control flow
 
@@ -56,7 +65,7 @@ Addition, subtraction, and multiplication trap on signed `i64` overflow.
 Division rounds toward zero. Division and remainder trap on a zero divisor
 or on `INT64_MIN` with a divisor of `-1`. Use `wrap+`, `wrap-`, or `wrap*` for
 explicit arithmetic modulo 2⁶⁴. Boolean words are `and`, `or`, and `not`. Stack words are
-`dup`, `over`, `swap`, `rot`, `-rot`, `2swap`, and `drop`.
+`dup`, `over`, `swap`, `rot`, `-rot`, `2dup`, `2swap`, `drop`, and `2drop`.
 
 `. ( i64 -- )` prints a decimal integer followed by a newline.
 `i32>i64` widens a signed integer.
@@ -72,6 +81,10 @@ Inside a word definition, `S" Hello"` pushes a read-only `c-addr` and an
 literal bytes. The address carries the backing storage's size for bounds
 checks. `TYPE ( c-addr i64 -- )` writes exactly the requested number of
 bytes and aborts if the count is negative or exceeds the available size.
+Like CFabric's `CfStr`, the pair describes a length-delimited byte range.
+`C@` loads the first byte as a nonnegative `i64`. `CHAR+` advances one
+byte and reduces the available extent by one. Both abort on an empty
+range. `CHARS` is the identity because a character occupies one byte.
 `." Hello"` prints a literal directly and `CR` prints a newline.
 [Forth Core S"](https://forth-standard.org/standard/core/Sq) ·
 [Forth Core TYPE](https://forth-standard.org/standard/core/TYPE) ·
@@ -115,7 +128,8 @@ and call it by name. Match the C prototype using `i32` for `int`, `i64` for
 `long long`, `bool` for `_Bool`, and `cstr` for `const char *` arguments.
 Results can be `i32`, `i64`, `bool`, or empty for `void`. C callees receive
 `cstr` arguments as read-only, NUL-terminated strings for the duration of
-the call. `extern` is a trusted declaration. The callee must honor the ABI,
+the call. A `c-addr` argument passes a read-only pointer and a byte extent
+as two C parameters. `extern` is a trusted declaration. The callee must honor the ABI,
 return normally, and preserve the lifetime of TForth values.
 
 ```forth

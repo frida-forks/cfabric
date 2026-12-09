@@ -61,12 +61,14 @@ typedef struct {
 } ForthBody;
 
 typedef enum {
-    FORTH_DUP, FORTH_OVER, FORTH_SWAP, FORTH_ROT, FORTH_NROT, FORTH_PAIR_SWAP, FORTH_DROP,
+    FORTH_DUP, FORTH_OVER, FORTH_PAIR_DUP, FORTH_SWAP, FORTH_ROT, FORTH_NROT, FORTH_PAIR_SWAP,
+    FORTH_DROP, FORTH_PAIR_DROP,
     FORTH_ADD, FORTH_SUB, FORTH_MUL, FORTH_DIV, FORTH_MOD,
     FORTH_EQ, FORTH_NE, FORTH_LT, FORTH_LE, FORTH_GT, FORTH_GE,
     FORTH_AND, FORTH_OR, FORTH_NOT,
     FORTH_TRUE, FORTH_FALSE,
     FORTH_PRINT_INT, FORTH_TYPE, FORTH_CR, FORTH_NARROW, FORTH_WIDEN,
+    FORTH_CHAR_GET, FORTH_CHAR_NEXT, FORTH_CHARS,
     FORTH_WRAP_ADD, FORTH_WRAP_SUB, FORTH_WRAP_MUL,
     FORTH_NEW, FORTH_BORROW, FORTH_LEN, FORTH_GET, FORTH_SET,
     FORTH_USER_WORD
@@ -75,12 +77,14 @@ typedef enum {
 static const char *const primitive_names[] = {
     [FORTH_DUP] = "dup", [FORTH_OVER] = "over", [FORTH_SWAP] = "swap", [FORTH_ROT] = "rot",
     [FORTH_NROT] = "-rot", [FORTH_PAIR_SWAP] = "2swap", [FORTH_DROP] = "drop",
+    [FORTH_PAIR_DUP] = "2dup", [FORTH_PAIR_DROP] = "2drop",
     [FORTH_ADD] = "+", [FORTH_SUB] = "-", [FORTH_MUL] = "*", [FORTH_DIV] = "/",
     [FORTH_MOD] = "mod", [FORTH_EQ] = "=", [FORTH_NE] = "<>", [FORTH_LT] = "<",
     [FORTH_LE] = "<=", [FORTH_GT] = ">", [FORTH_GE] = ">=",
     [FORTH_AND] = "and", [FORTH_OR] = "or", [FORTH_NOT] = "not",
     [FORTH_TRUE] = "true", [FORTH_FALSE] = "false",
     [FORTH_PRINT_INT] = ".", [FORTH_TYPE] = "type", [FORTH_CR] = "cr",
+    [FORTH_CHAR_GET] = "c@", [FORTH_CHAR_NEXT] = "char+", [FORTH_CHARS] = "chars",
     [FORTH_NARROW] = "i64>i32", [FORTH_WIDEN] = "i32>i64",
     [FORTH_WRAP_ADD] = "wrap+", [FORTH_WRAP_SUB] = "wrap-", [FORTH_WRAP_MUL] = "wrap*",
     [FORTH_NEW] = "slice-new", [FORTH_BORROW] = "borrow", [FORTH_LEN] = "slice-len",
@@ -286,8 +290,6 @@ static void read_words(const char *source) {
             ForthType type = parse_type(token);
             if (is_extern && is_slice(type))
                 cf_die(token.line, "tforth: extern declarations cannot take slice arguments");
-            if (is_extern && type == FORTH_CADDR)
-                cf_die(token.line, "tforth: extern declarations cannot take c-addr arguments");
             word->inputs[word->input_count++] = type;
             token = next_token(&lexer);
         }
@@ -408,10 +410,26 @@ static void require_unborrowed(ForthStack *stack, ForthValue owner, ForthToken t
     }
 }
 
+static void duplicate(ForthStack *stack, unsigned depth, ForthToken token) {
+    ForthValue value = peek(stack, depth, token);
+    if (value.type == FORTH_OWNED_SLICE)
+        cf_die(token.line, "tforth: cannot copy an owned-slice with '%.*s'", CF_STR_FMT(token.text));
+    push(stack, value, token);
+}
+
 static void require_hosted(ForthToken token) {
     if ((g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG)) ||
         (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 && g_cf.target_arch != ARCH_RV64))
         cf_die(token.line, "tforth: '%.*s' requires a hosted native target", CF_STR_FMT(token.text));
+}
+
+static void discard(ForthStack *stack, ForthToken token) {
+    ForthValue value = pop(stack, token);
+    if (value.type == FORTH_OWNED_SLICE) {
+        require_hosted(token);
+        require_unborrowed(stack, value, token);
+        emit("free(__tf_p%u);\n", value.id);
+    }
 }
 
 static void require_checked_arithmetic(ForthToken token) {
@@ -626,6 +644,20 @@ static void emit_type(ForthBody *body, ForthToken token) {
     emit_bytes(body, token, address, count);
 }
 
+static void emit_char_access(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    require_hosted(token);
+    ForthValue address = pop_type(&body->stack, FORTH_CADDR, token);
+    emit("if (!__tf_n%u) abort();\n", address.id);
+    ForthValue result = new_value(body, primitive == FORTH_CHAR_GET ? FORTH_I64 : FORTH_CADDR, token);
+    if (primitive == FORTH_CHAR_GET) {
+        emit("long long __tf_v%u = (unsigned char)__tf_p%u[0];\n", result.id, address.id);
+    } else {
+        emit("const char *__tf_p%u = __tf_p%u + 1;\nlong long __tf_n%u = __tf_n%u - 1;\n",
+             result.id, address.id, result.id, address.id);
+    }
+    push(&body->stack, result, token);
+}
+
 static void emit_quoted(ForthBody *body, ForthToken token) {
     bool print = *token.text.ptr == '.';
     if (print) require_hosted(token);
@@ -662,13 +694,13 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     ForthPrimitive primitive = find_primitive(token);
     switch (primitive) {
     case FORTH_DUP:
-    case FORTH_OVER: {
-        ForthValue value = peek(stack, primitive == FORTH_OVER, token);
-        if (value.type == FORTH_OWNED_SLICE)
-            cf_die(token.line, "tforth: cannot copy an owned-slice with '%.*s'", CF_STR_FMT(token.text));
-        push(stack, value, token);
+    case FORTH_OVER:
+        duplicate(stack, primitive == FORTH_OVER, token);
         break;
-    }
+    case FORTH_PAIR_DUP:
+        duplicate(stack, 1, token);
+        duplicate(stack, 1, token);
+        break;
     case FORTH_SWAP:
         reorder_stack(stack, token, (const unsigned[]){1, 0}, 2);
         break;
@@ -681,15 +713,13 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_PAIR_SWAP:
         reorder_stack(stack, token, (const unsigned[]){2, 3, 0, 1}, 4);
         break;
-    case FORTH_DROP: {
-        ForthValue value = pop(stack, token);
-        if (value.type == FORTH_OWNED_SLICE) {
-            require_hosted(token);
-            require_unborrowed(stack, value, token);
-            emit("free(__tf_p%u);\n", value.id);
-        }
+    case FORTH_PAIR_DROP:
+        (void)peek(stack, 1, token);
+        discard(stack, token);
+        /* Fall through to drop the remaining item. */
+    case FORTH_DROP:
+        discard(stack, token);
         break;
-    }
     case FORTH_TRUE:
     case FORTH_FALSE:
         emit_literal(body, token, FORTH_BOOL, primitive == FORTH_TRUE);
@@ -706,6 +736,13 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_CR:
         require_hosted(token);
         emit("printf(\"\\n\");\n");
+        break;
+    case FORTH_CHAR_GET:
+    case FORTH_CHAR_NEXT:
+        emit_char_access(body, token, primitive);
+        break;
+    case FORTH_CHARS:
+        expect_type(peek(stack, 0, token), FORTH_I64, token);
         break;
     case FORTH_NARROW:
     case FORTH_WIDEN:

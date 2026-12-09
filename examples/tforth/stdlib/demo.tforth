@@ -1,0 +1,10 @@
+extern i64_clamp ( i64 i64 i64 -- i64 ) ;
+extern text_writeln ( c-addr i64 -- ) ;
+extern text_byte_sum ( c-addr i64 -- i64 ) ;
+
+: main ( -- i64 )
+    S" Hello from the TForth library!" text_writeln
+    S" ABC" text_byte_sum .
+    99 0 42 i64_clamp .
+    0
+;

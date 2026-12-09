@@ -1,0 +1,13 @@
+: text_writeln ( c-addr i64 -- )
+    TYPE CR
+;
+
+: text_byte_sum ( c-addr i64 -- i64 )
+    0 -rot
+    begin dup 0 > while
+        ( sum address remaining )
+        over C@ -rot 2swap + -rot
+        swap CHAR+ swap 1 -
+    repeat
+    2drop
+;

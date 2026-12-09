@@ -27,9 +27,8 @@ conformance or adding whole optional word sets.
 | Numbers and output | Signed decimal literals and one decimal line per `.` | Input supports `BASE`, radix prefixes, and character literals. Free-field `.` uses `BASE` and a trailing space. [Numeric input and output](https://forth-standard.org/standard/usage) |
 | Program entry | A compiled `main ( -- i64 )` and top-level definitions | The text interpreter executes words in interpretation state as it reads them. [Text interpreter](https://forth-standard.org/standard/usage) |
 
-- [ ] Add `1+`, `1-`, `0=`, `0<`, `2DUP`, `2DROP`, `2OVER`,
-  `EMIT`, and `SPACE`. Apply the existing ownership check to each copied
-  stack item.
+- [x] Add `2DUP` and `2DROP` with the existing ownership checks.
+- [ ] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
 - [ ] Add `BEGIN ... UNTIL`, `DO ... LOOP`, `I`, `LEAVE`, and `EXIT`.
   Check data stack effects and live loans on every loop and exit edge.
   Follow with Core Extensions `?DO`, `AGAIN`, `CASE`, `NIP`, and `TUCK`.
@@ -46,12 +45,11 @@ conformance or adding whole optional word sets.
 
 ## 2. Add checked Forth storage and interpreted input
 
-- [ ] Add `C@` and `CHAR+` for bounded character storage, and `CHARS`
-  for converting character counts to address units. Check the remaining
-  extent after address arithmetic. Add
-  `C!` for writable storage once exclusive access is tracked.
+- [x] Add `C@` and `CHAR+` for bounded character storage, and `CHARS`
+  for converting character counts to address units.
   [Core character access](https://forth-standard.org/standard/core/CFetch) ·
   [CHAR+](https://forth-standard.org/standard/core/CHARPlus)
+- [ ] Add `C!` for writable storage once exclusive access is tracked.
 - [ ] Add `CONSTANT`, `VARIABLE`, `@`, `!`, `2@`, and `2!` with
   typed, aligned cells and checked initialization. A variable reserves one
   cell. A stored string pair needs two cells and backing bytes that stay

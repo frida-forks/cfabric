@@ -19,6 +19,9 @@ LIBRARY = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / (
 )
 EXAMPLES = ROOT / "examples" / "tforth"
 SUM_EXAMPLE = EXAMPLES / "sum.tforth"
+STDLIB = EXAMPLES / "stdlib"
+STDLIB_INPUTS = tuple(STDLIB / name for name in ("demo.tforth", "math.tforth", "text.tforth"))
+STDLIB_OUTPUT = "Hello from the TForth library!\n198\n42\n"
 EXAMPLE_OUTPUTS = {
     "c_interop.tforth": "Calling C functions\nabs(-42) = 42\n",
     "factorial.tforth": "5! = 120\n",
@@ -75,6 +78,7 @@ def test_cli():
             run("--lang=tforth", "-e", source, expected=status, no_opt=no_opt)
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run(EXAMPLES / name, stdout=stdout, no_opt=no_opt)
+        run("--link", *STDLIB_INPUTS, stdout=STDLIB_OUTPUT, no_opt=no_opt)
         run("-Dmain=renamed", "-Dabort=exit", SUM_EXAMPLE, no_opt=no_opt)
         run("--lang=tforth", "-e", r': main ( -- i64 ) "(100%); \"quote\" \\ slash\t" type '
             '-2147483648 i64>i32 i32>i64 . 0 ;',
@@ -86,6 +90,11 @@ def test_cli():
             stdout="end of line", no_opt=no_opt)
         for count in ("-1", "4"):
             run("--lang=tforth", "-e", f': main ( -- i64 ) s" abc" drop {count} type 0 ;',
+                expected=-signal.SIGABRT, no_opt=no_opt)
+        run("--lang=tforth", "-e", ': main ( -- i64 ) S" xé" drop CHAR+ C@ 1 CHARS - ;',
+            expected=194, no_opt=no_opt)
+        for body in ('S" " drop C@', 'S" x" drop CHAR+ C@', 'S" " drop CHAR+ drop 0'):
+            run("--lang=tforth", "-e", f": main ( -- i64 ) {body} ;",
                 expected=-signal.SIGABRT, no_opt=no_opt)
         for body in ("0 slice-new 0 slice@ swap drop", "1 slice-new -1 slice@ swap drop",
                      "1 slice-new 1 42 slice! drop 0", "-1 slice-new drop 0",
@@ -118,6 +127,7 @@ def test_cli():
          "ownership differs"),
         (": main ( -- i64 ) 1 slice-new dup drop drop 0 ;", "cannot copy an owned-slice"),
         (": main ( -- i64 ) 1 slice-new 0 over drop drop 0 ;", "cannot copy an owned-slice"),
+        (": main ( -- i64 ) 1 slice-new 0 2dup 2drop 2drop 0 ;", "cannot copy an owned-slice"),
         (": main ( -- i64 ) 1 slice-new borrow swap drop drop 0 ;", "live borrow"),
         (": main ( -- i64 ) 1 slice-new borrow swap 0 1 slice! drop drop 0 ;", "live borrow"),
         (": main ( -- i64 ) 1 slice-new borrow dup drop swap drop drop 0 ;", "live borrow"),
@@ -207,6 +217,8 @@ def test_native_output():
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run("-o", binary, EXAMPLES / name)
             run(program=binary, stdout=stdout)
+        run("-o", binary, *STDLIB_INPUTS)
+        run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
             run("--lang=tforth", "-o", binary, "-e",
                 ": main ( -- i64 ) 9223372036854775807 1 + drop 0 ;", no_opt=no_opt)
