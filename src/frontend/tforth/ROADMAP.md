@@ -28,11 +28,12 @@ conformance or adding whole optional word sets.
 | Program entry | Top-level code compiles into an implicit entry point, or an explicit `main ( -- i64 )` can supply an exit status. | The text interpreter executes words in interpretation state as it reads them. [Text interpreter](https://forth-standard.org/standard/usage) |
 
 - [x] Add `2DUP` and `2DROP` with the existing ownership checks.
-- [ ] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
+- [x] Add `1+`, `1-`, `0=`, `0<`, `2OVER`, `EMIT`, and `SPACE`.
 - [x] Add `EXIT` with result and ownership checks, and `RECURSE`.
-- [ ] Add `BEGIN ... UNTIL`, `DO ... LOOP`, `I`, and `LEAVE`.
-  Check data stack effects and live loans on every loop and exit edge.
-  Follow with Core Extensions `?DO`, `AGAIN`, `CASE`, `NIP`, and `TUCK`.
+- [x] Add `BEGIN ... UNTIL`, `BEGIN ... AGAIN`, `DO ... LOOP`, `?DO`, `I`,
+  `LEAVE`, and `CASE ... OF ... ENDOF ... ENDCASE`. Check data stack
+  effects and live loans on back-edges and at joins.
+- [ ] Add Core Extensions `NIP` and `TUCK`.
 - [ ] Decouple dictionary names such as `print-string`
   and `empty?` from generated C symbols. Define how standard word lookup
   and inferred effects can coexist with explicit typed signatures and

@@ -94,18 +94,38 @@ same stack shape. Omitting `else` gives the false branch an empty body.
 `begin ... while ... repeat` runs the test up to `while`, which consumes a
 `bool`. If true, execution runs the body and returns to `begin` with the
 original stack shape. If false, execution continues after `repeat` with the
-stack left by the test. Joins also check that owners and the sources of their
-borrows agree.
+stack left by the test. `BEGIN ... UNTIL` runs the body and ends when its
+test produces `true`. `BEGIN ... AGAIN` repeats unconditionally.
+
+`DO` and `?DO` take `( limit start -- )` as two `i64` values. `DO` enters
+the body immediately. `?DO` skips it when the bounds are equal. `LOOP`
+increments the index modulo 2⁶⁴ and ends when it equals the limit. `I`
+copies the innermost counted loop's current index, and `LEAVE` exits that
+loop immediately. [Forth DO](https://forth-standard.org/standard/core/DO) ·
+[Forth ?DO](https://forth-standard.org/standard/core/qDO)
+
+`CASE` accepts an `i64`, `i32`, or `bool` selector. Each `OF` compares a
+value of the same type with the selector. A match consumes both values,
+runs the arm, and skips to the end at `ENDOF`. Otherwise the selector
+remains available to the following arms and the default code. `ENDCASE`
+drops the selector on the default path. [Forth CASE](https://forth-standard.org/standard/core/CASE)
+
+Loop back-edges, `LEAVE` exits, and `CASE` arms check that stack types,
+owners, and borrow origins agree where control flow joins.
 
 Use `( ... )` for comments and a backslash for a line comment. Literals are
 signed decimal `i64` values and `true` or `false`. Integer words include
 `+`, `-`, `*`, `/`, `mod`, `=`, `<>`, `<`, `<=`, `>`, and `>=`.
-Addition, subtraction, and multiplication trap on signed `i64` overflow.
+`1+` and `1-` increment and decrement an `i64`. Addition, subtraction,
+and multiplication trap on signed `i64` overflow.
 Division rounds toward zero. Division and remainder trap on a zero divisor
 or on `INT64_MIN` with a divisor of `-1`. Use `wrap+`, `wrap-`, or `wrap*` for
 explicit arithmetic modulo 2⁶⁴. Boolean words are `and`, `or`, and `not`.
+`0=` and `0<` test an `i64` for zero or a negative value and return `bool`.
 `INVERT` negates a boolean or complements every bit of an `i64`. Stack words are
-`dup`, `over`, `swap`, `rot`, `-rot`, `2dup`, `2swap`, `drop`, and `2drop`.
+`dup`, `over`, `swap`, `rot`, `-rot`, `2dup`, `2over`, `2swap`, `drop`, and
+`2drop`. `2OVER ( a b c d -- a b c d a b )` applies the same ownership
+copy checks as `DUP`. [Forth 2OVER](https://forth-standard.org/standard/core/TwoOVER)
 
 `. ( i64 -- )` prints a decimal integer followed by a newline.
 `i32>i64` widens a signed integer.
@@ -128,10 +148,13 @@ range. `CHARS` is the identity because a character occupies one byte.
 `+` also accepts a `c-addr` and a nonnegative byte offset in either order.
 The offset can reach the end of the range, and the resulting address
 carries the remaining extent.
-`." Hello"` prints a literal directly and `CR` prints a newline.
+`." Hello"` prints a literal directly. `CR` prints a newline and `SPACE`
+prints one space. `EMIT ( i64 -- )` writes one byte on a hosted target
+and aborts for values outside 0 through 255.
 [Forth Core S"](https://forth-standard.org/standard/core/Sq) ·
 [Forth Core TYPE](https://forth-standard.org/standard/core/TYPE) ·
-[Forth Core ."](https://forth-standard.org/standard/core/Dotq)
+[Forth Core ."](https://forth-standard.org/standard/core/Dotq) ·
+[Forth EMIT](https://forth-standard.org/standard/core/EMIT)
 
 Bare double-quoted literals such as `"Hello"` push `cstr` for C interop.
 They support `\n`, `\r`, `\t`, `\\`, and `\"`. TForth also accepts

@@ -87,9 +87,31 @@ def test_cli():
         (": main ( -- i64 ) 1 slice-new borrow false if dup drop then "
          "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
     )
+    output_cases = (
+        ("41 1+ . -1 1- . 0 0= -1 0< and 1 0< not and 1 0= not and if 42 . then",
+         "42\n-2\n42\n"),
+        ("65 emit space 195 emit 169 emit 0 emit cr", "A é\0\n"),
+        ("1 2 3 4 2over . . . . . .", "2\n1\n4\n3\n2\n1\n"),
+        ("3 4 1 slice-new true 2over . . 2drop 2drop", "4\n3\n"),
+        (": countdown ( i64 -- i64 ) begin 1- dup 0= if exit then again ; 3 countdown . "
+         "3 begin dup . 1- dup 0= until drop", "0\n3\n2\n1\n"),
+        ("0 5 1 do i + loop . 42 3 3 ?do 1- loop . 0 3 0 ?do i + loop .", "10\n42\n3\n"),
+        ("2 0 do i . 3 0 do i . i 1 = if leave then loop i . loop", "0\n0\n1\n0\n1\n0\n1\n1\n"),
+        ("-9223372036854775807 9223372036854775807 do i . loop",
+         "9223372036854775807\n-9223372036854775808\n"),
+        (": select_exit ( bool -- i64 ) 4 0 do if 42 leave else 37 leave then loop ; "
+         "true select_exit . false select_exit . 7 7 do i . leave loop", "42\n37\n7\n"),
+        (": choose ( i64 -- i64 ) case 1 of 10 endof 2 of 20 endof 30 swap endcase ; "
+         "1 choose . 2 choose . 3 choose . true case true of 42 . endof endcase", "10\n20\n30\n42\n"),
+        (": increase ( i64 -- i64 ) locals| i | i 1+ ; 41 increase .", "42\n"),
+        ("1 slice-new 0 42 slice! borrow 2 0 do i 0= if leave then loop "
+         "0 slice@ . 2drop", "42\n"),
+    )
     for no_opt in (False, True):
         for source, status in cases:
             run("--lang=tforth", "-e", source, expected=status, no_opt=no_opt)
+        for source, stdout in output_cases:
+            run("--lang=tforth", "-e", source, stdout=stdout, no_opt=no_opt)
         run("--lang=tforth", "-e", '." Hello, Forth!" cr',
             stdout="Hello, Forth!\n", no_opt=no_opt)
         run("--lang=tforth", "-e", "21 twice\n: twice ( i64 -- i64 ) 2 * ;\n.",
@@ -118,6 +140,8 @@ def test_cli():
         for count in ("-1", "4"):
             run("--lang=tforth", "-e", f': main ( -- i64 ) s" abc" drop {count} type 0 ;',
                 expected=-signal.SIGABRT, no_opt=no_opt)
+        for byte in ("-1", "256"):
+            run("--lang=tforth", "-e", f"{byte} emit", expected=-signal.SIGABRT, no_opt=no_opt)
         run("--lang=tforth", "-e", ': main ( -- i64 ) S" xé" drop CHAR+ C@ 1 CHARS - ;',
             expected=194, no_opt=no_opt)
         for body in ('S" " drop C@', 'S" x" drop CHAR+ C@', 'S" " drop CHAR+ drop 0'):
@@ -134,6 +158,8 @@ def test_cli():
         for body, error in (
             ("9223372036854775807 1 + drop 0", "signed integer overflow"),
             ("-9223372036854775808 1 - drop 0", "signed integer overflow"),
+            ("9223372036854775807 1+ drop 0", "signed integer overflow"),
+            ("-9223372036854775808 1- drop 0", "signed integer overflow"),
             ("3037000500 3037000500 * drop 0", "signed integer overflow"),
             ("1 0 /", "division by zero"),
             ("-9223372036854775808 -1 mod", "signed integer overflow"),
@@ -148,6 +174,30 @@ def test_cli():
 
     rejected = (
         ("drop", "stack underflow at 'drop'"),
+        ("1 2 3 2over", "stack underflow at '2over'"),
+        ("1 slice-new 2 3 4 2over", "cannot copy an owned-slice with '2over'"),
+        ("1 1 slice-new 3 4 2over", "cannot copy an owned-slice with '2over'"),
+        ("true 1+", "expects i64, got bool"),
+        ("true 0=", "expects i64, got bool"),
+        ("true emit", "expects i64, got bool"),
+        ("i", "'i' requires an enclosing DO or ?DO"),
+        ("leave", "'leave' requires an enclosing DO or ?DO"),
+        ("begin 0 until", "'until' expects bool, got i64"),
+        ("begin 0 false until drop", "stack depth differs at 'until'"),
+        ("begin 0 again", "stack depth differs at 'again'"),
+        ("2 true do loop", "'do' expects i64, got bool"),
+        ("2 0 do", "expected 'loop'"),
+        ("0 0 ?do 42 leave loop drop", "stack depth differs at 'leave'"),
+        ("1 slice-new 2 0 do borrow loop 2drop", "stack depth differs at 'loop'"),
+        ("1 slice-new borrow 2 0 do i 0= if leave then loop swap drop drop", "live borrow"),
+        ("1 slice-new 1 slice-new 2 0 do i 0= if swap leave then loop 2drop",
+         "ownership differs at 'loop'"),
+        ("1 case true of endof endcase", "'of' expects i64, got bool"),
+        ("1 case 1 of endcase", "expected 'endof'"),
+        ("1 case 1 of endof", "expected 'endcase'"),
+        ("1 case 1 of 42 endof endcase", "stack depth differs at 'endcase'"),
+        ("1 slice-new 1 slice-new 1 case 0 of swap endof endcase 2drop",
+         "ownership differs at 'endcase'"),
         ("1 slice-new", "'top-level code' leaves 1 stack values, expected 0"),
         ("1 slice-new exit", "'top-level code' leaves 1 stack values, expected 0"),
         ("1 slice-new borrow\n: helper ( -- ) ;\nswap drop drop",
@@ -348,6 +398,9 @@ def test_native_output():
             run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
+            run("--lang=tforth", "-o", binary, "-e", "2 0 do 65 i + emit loop space 41 1+ .",
+                no_opt=no_opt)
+            run(program=binary, stdout="AB 42\n")
             run("--lang=tforth", "-o", binary, "-e", "21 2 * .", no_opt=no_opt)
             run(program=binary, stdout="42\n")
             run("--lang=tforth", "-o", binary, "-e",
@@ -482,14 +535,23 @@ def test_wasm_arithmetic():
         : product ( i64 i64 -- i64 ) * ;
         : quotient ( i64 i64 -- i64 ) / ;
         : narrow ( i64 -- i32 ) i64>i32 ;
+        : increment ( i64 -- i64 ) 1+ ;
+        : decrement ( i64 -- i64 ) 1- ;
+        : sum_indices ( i64 -- i64 ) 0 swap 0 ?do i + loop ;
+        : choose ( i64 -- i64 ) case 1 of 42 endof 0 swap endcase ;
     """
     script = """
         const bytes = require('fs').readFileSync(process.argv[1]);
-        const { add, product, quotient, narrow } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+        const { add, product, quotient, narrow, increment, decrement, sum_indices, choose } =
+            new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
         if (add(20n, 22n) !== 42n || product(6n, 7n) !== 42n ||
-            quotient(84n, 2n) !== 42n || narrow(42n) !== 42n) throw new Error('wrong arithmetic result');
+            quotient(84n, 2n) !== 42n || narrow(42n) !== 42n ||
+            increment(41n) !== 42n || decrement(43n) !== 42n) throw new Error('wrong arithmetic result');
+        if (sum_indices(0n) !== 0n || sum_indices(5n) !== 10n ||
+            choose(1n) !== 42n || choose(2n) !== 0n) throw new Error('wrong control flow result');
         for (const fail of [() => add(9223372036854775807n, 1n), () => product(3037000500n, 3037000500n),
-                            () => quotient(1n, 0n), () => narrow(2147483648n)]) {
+                            () => quotient(1n, 0n), () => narrow(2147483648n),
+                            () => increment(9223372036854775807n), () => decrement(-9223372036854775808n)]) {
             try { fail(); } catch (error) {
                 if (error instanceof WebAssembly.RuntimeError) continue;
                 throw error;
