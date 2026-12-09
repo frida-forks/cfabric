@@ -2208,7 +2208,13 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t base = n->aux == VA_GR_TOP ? va_gr_top :
                             n->aux == VA_VR_TOP ? va_vr_top : va_stack_base;
             uint32_t rd = dst_int_reg(n, 8);
-            a_frame_addr(rd, base + (uint32_t)n->imm, s_vararg_stack);
+            uint32_t offset = base + (uint32_t)n->imm;
+            /* Address incoming stack arguments from the saved frame pointer,
+             * which stays fixed while SP moves to stage outgoing arguments. */
+            if (n->aux == VA_STACK && !arm_frameless)
+                a_add_imm(rd, 29, offset - (arm_merged ? 0u : s_frame_size));
+            else
+                a_frame_addr(rd, offset, s_vararg_stack);
             store_int_dst(n, rd);
             break;
         }

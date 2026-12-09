@@ -1982,7 +1982,10 @@ def test_custom_indexing(directory, hosted):
         int main () {
             var grid = new Grid ();
             mark (grid)[step (2), step (3)] = step (4);
-            assert (order == 1234 && grid[2, 3] == 4);
+            assert (grid[2, 3] == 4);
+#if CHECK_INDEX_ORDER
+            assert (order == 1234);
+#endif
             grid[1, 2] += 42;
             assert (grid[1, 2] == 42);
             var probe = new Grid ();
@@ -1993,10 +1996,12 @@ def test_custom_indexing(directory, hosted):
             return 42;
         }
     """)
-    expect(run(CFABRIC, source), code=42)
+    # valac emits the step calls as C arguments, whose evaluation order is unspecified.
+    check_order = "-DCHECK_INDEX_ORDER"
+    expect(run(CFABRIC, check_order, source), code=42)
     if hosted:
         executable = directory / "custom_indexing"
-        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(CFABRIC, check_order, "-o", executable, source))
         expect(run(executable), code=42)
     valac = shutil.which("valac")
     if valac:

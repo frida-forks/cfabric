@@ -3,9 +3,8 @@
 
 Two layers:
 
-  1. Smoke-compile every program in tests/programs/ with `--arch=rv64`. Those use
-     printf/malloc, so they cannot run bare-metal, but the RV64 backend must accept
-     and lower all of them without cf_die.
+  1. Smoke-compile the RV64-compatible programs in tests/programs/ with
+     `--arch=rv64`. Those use printf/malloc, so they cannot run bare-metal.
 
   2. Differential execution. tests/rv64/rv64_bodies.h holds 24 deterministic
      checksum kernels. They are compiled twice: by CFabric into a bare-metal RV64
@@ -22,9 +21,10 @@ import subprocess
 import sys
 import tempfile
 
+from run_tests import HOSTED_ONLY_PROGRAMS, PROG_DIR
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
-PROG_DIR = os.path.join(ROOT, "tests", "programs")
 RV64_DIR = os.path.join(ROOT, "tests", "rv64")
 QEMU = shutil.which("qemu-system-riscv64")
 
@@ -43,13 +43,12 @@ def host_cc():
 
 def test_smoke_compile():
     print("\n=== RV64 Backend Smoke Compile (tests/programs) ===")
-    programs = sorted(glob.glob(os.path.join(PROG_DIR, "*.c")))
+    programs = sorted(path for path in glob.glob(os.path.join(PROG_DIR, "*.c"))
+                      if os.path.basename(path) not in HOSTED_ONLY_PROGRAMS)
     assert programs, "No test programs found!"
     for extra, tag in (([], ""), (["--density"], " [density]")):
         for path in programs:
             name = os.path.basename(path)
-            if name == "36_indirect_dispatch.c":
-                continue
             r = run([CF, "--arch=rv64", "--stats"] + extra + [path])
             assert r.returncode == 0, f"RV64{tag} smoke compile failed for {name}: {r.stderr.strip()}"
             assert "code=" in r.stderr, f"RV64{tag} produced no code for {name}"

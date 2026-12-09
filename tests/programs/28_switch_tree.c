@@ -1,6 +1,7 @@
 /* Switch dispatch lowering: decision tree, ranges, signedness, nesting.
  * Every sub-case prints a value; the golden output is compared against the
  * clang/gcc-compiled build by tests/run_tests.py. */
+#include <stdint.h>
 #include <stdio.h>
 
 static int dense(int x) {

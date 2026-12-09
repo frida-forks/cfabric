@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+import run_tests
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
 
@@ -67,9 +69,7 @@ def main():
 
     # 1. The differential program suite, executed by the RV64 CFabric under
     #    QEMU and compared with the native clang oracle (same C semantics).
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from run_tests import test_arch
-    if not test_arch("RV64 (qemu-user)", [qemu, CF], [], 4):
+    if not run_tests.test_arch("RV64 (qemu-user)", [qemu, CF], [], 4, target="rv64"):
         fails += 1
 
     # 2. Multi-TU linking, including large aggregates returned by value.  The

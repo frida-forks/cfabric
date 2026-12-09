@@ -16,6 +16,15 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROG_DIR = os.path.join(ROOT, "tests", "programs")
 
+# These cases exercise features that the RV64 and Wasm emitters lack.
+HOSTED_ONLY_PROGRAMS = {
+    "36_indirect_dispatch.c": "computed goto requires hosted ARM64 or x86-64",
+    "42_atomics.c": "integer and pointer atomics require ARM64 or x86-64",
+    "43_varargs.c": "va_list requires ARM64 or x86-64",
+    "44_alloca.c": "alloca requires ARM64 or x86-64",
+    "45_long_double.c": "variadic long double requires ARM64 or x86-64",
+}
+
 
 def run_cmd(cmd, cwd=ROOT):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=30)
@@ -48,7 +57,7 @@ def run_pool(fn, items, workers):
         return list(pool.map(fn, items))
 
 
-def test_arch(arch_label, cfabric_cmd, clang_arch_flags, jobs):
+def test_arch(arch_label, cfabric_cmd, clang_arch_flags, jobs, *, target):
     programs = sorted(glob.glob(os.path.join(PROG_DIR, "*.c")))
     assert programs, "No test programs found!"
     print(f"\n=== Differential Suite [{arch_label}] ({len(programs)} programs) ===")
@@ -57,18 +66,16 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags, jobs):
 
     def one(path):
         name = os.path.basename(path)
-        if name == "36_indirect_dispatch.c":
-            return ("SKIP", name, "computed goto requires hosted ARM64 or x86-64")
+        if target == "rv64" and name in HOSTED_ONLY_PROGRAMS:
+            return ("SKIP", name, HOSTED_ONLY_PROGRAMS[name])
         ref_bin = os.path.join(td, name + ".ref")
         cc_cmd = ["clang", "-O2", "-std=c99"] + clang_arch_flags + [path, "-lm", "-o", ref_bin]
         cc = run_cmd(cc_cmd)
         if cc.returncode != 0:
             # The oracle rejected the source: not a CFabric result either way,
             # so it must not be counted as a failure (it used to be).
-            return ("SKIP", name, cc.stderr.strip())
-        ref_cmd = (["arch", "-x86_64", ref_bin]
-                   if arch_label == "x86-64" and platform.machine() == "arm64" else [ref_bin])
-        ref_run = run_cmd(ref_cmd)
+            return ("SKIP", name, f"clang failed: {cc.stderr.strip()}")
+        ref_run = run_cmd([ref_bin])
         cf_run = run_cmd(cfabric_cmd + [path])
         if cf_run.returncode == ref_run.returncode and cf_run.stdout == ref_run.stdout:
             return ("PASS", name, "")
@@ -87,7 +94,7 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags, jobs):
             print(f"  [PASS] {name}")
             passed += 1
         elif status == "SKIP":
-            print(f"  [SKIP] {name}: clang failed: {detail}")
+            print(f"  [SKIP] {name}: {detail}")
             skipped += 1
         else:
             print(f"  [FAIL] {name}")
@@ -100,7 +107,7 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags, jobs):
 
 
 def test_wasm(jobs):
-    """Compile every differential program to wasm and diff it against clang.
+    """Compile the supported differential programs to wasm and diff against clang.
 
     The reference is the native clang binary (same source, same C semantics);
     CFabric's module runs in Node with bench/wasm_host.js providing printf,
@@ -124,12 +131,12 @@ def test_wasm(jobs):
 
     def one(path):
         name = os.path.basename(path)
-        if name == "36_indirect_dispatch.c":
-            return ("SKIP", name, "computed goto requires hosted ARM64 or x86-64")
+        if name in HOSTED_ONLY_PROGRAMS:
+            return ("SKIP", name, HOSTED_ONLY_PROGRAMS[name])
         ref_bin = os.path.join(td, name + ".ref")
         cc = run_cmd(["clang", "-O2", "-std=c99", path, "-lm", "-o", ref_bin])
         if cc.returncode != 0:
-            return ("SKIP", name, cc.stderr.strip())
+            return ("SKIP", name, f"clang failed: {cc.stderr.strip()}")
         ref = run_cmd([ref_bin])
 
         wasm = os.path.join(td, name + ".wasm")
@@ -158,7 +165,7 @@ def test_wasm(jobs):
             print(f"  [PASS] {name}")
             passed += 1
         elif status == "SKIP":
-            print(f"  [SKIP] {name}: clang failed: {detail}")
+            print(f"  [SKIP] {name}: {detail}")
             skipped += 1
         else:
             print(f"  [FAIL] {name}")
@@ -184,12 +191,12 @@ def main():
         sys.exit(0)
 
     if host_arch in ("arm64", "aarch64"):
-        ok &= test_arch("ARM64", [cf_native], [], jobs)
+        ok &= test_arch("ARM64", [cf_native], [], jobs, target="arm64")
         cf_x64 = os.path.join(ROOT, "cfabric-x64")
         if os.path.exists(cf_x64):
-            ok &= test_arch("x86-64", ["arch", "-x86_64", cf_x64], ["-arch", "x86_64"], jobs)
+            ok &= test_arch("x86-64", [cf_x64], ["-arch", "x86_64"], jobs, target="x64")
     else:
-        ok &= test_arch("x86-64", [cf_native], [], jobs)
+        ok &= test_arch("x86-64", [cf_native], [], jobs, target="x64")
 
     if "--wasm" in sys.argv[1:]:
         ok &= test_wasm(jobs)

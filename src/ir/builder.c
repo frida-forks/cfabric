@@ -66,24 +66,30 @@ static uint16_t va_storage(IPCore *core, uint16_t storage, uint32_t size, int li
 
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
     check_va_space(13, line);
-    unsigned gp = 0, fp = 0;
-    unsigned gp_limit = g_cf.target_arch == ARCH_X64 ? 6 : 8;
+    unsigned gp = 0, fp = 0, on_stack = 0;
+    bool x64 = g_cf.target_arch == ARCH_X64;
+    unsigned gp_limit = x64 ? 6 : 8;
     for (uint8_t i = 0; i < core->num_params; i++) {
         CType type = g_cf.param_types[core->param_offset + i];
-        if (ty_is_float(type) || ty_is_quad(type)) fp++;
-        else gp++;
+        /* Walk x86-64 named arguments in order, as in the prologue. The
+         * x87 memory class consumes stack space and leaves both banks alone. */
+        if (x64 && ty_is_quad(type)) {
+            on_stack = ((on_stack + 15u) & ~15u) + 16;
+        } else if (ty_is_float(type) || ty_is_quad(type)) {
+            if (fp < 8) fp++;
+            else if (x64) on_stack += 8;
+        } else {
+            if (gp < gp_limit) gp++;
+            else if (x64) on_stack += 8;
+        }
     }
     /* ARM64 derives the stack cursor from the incoming parameter layout. */
-    unsigned on_stack = g_cf.target_arch == ARCH_X64 ?
-        (gp > gp_limit ? gp - gp_limit : 0) + (fp > 8 ? fp - 8 : 0) : 0;
-    if (gp > gp_limit) gp = gp_limit;
-    if (fp > 8) fp = 8;
-    uint16_t stack = va_base(VA_STACK, 8 * on_stack);
+    uint16_t stack = va_base(VA_STACK, on_stack);
     uint32_t size = va_record_size();
     if (!size) return stack;
     core->uses_va_start = true;
     uint16_t list = va_storage(core, storage, size, line);
-    if (g_cf.target_arch == ARCH_X64) {
+    if (x64) {
         va_store(list, 0, MEM_U32, va_int((int)gp * 8));
         va_store(list, 4, MEM_U32, va_int(48 + (int)fp * 16));
         va_store(list, 8, MEM_I64, stack);
@@ -117,8 +123,16 @@ uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) 
     }
     bool fp = ty_is_float(type);
     bool arm = cf_ir_uses_arm_va_record();
-    uint32_t offset_at = arm ? (fp ? offsetof(ArmVaList, vr_offs) : offsetof(ArmVaList, gr_offs)) : fp ? 4 : 0;
     uint32_t stack_at = arm ? offsetof(ArmVaList, stack) : 8;
+    if (g_cf.target_arch == ARCH_X64 && ty_is_quad(type)) {
+        /* SysV x87 arguments always occupy an aligned overflow slot. */
+        uint16_t stack = va_load(list, stack_at, MEM_I64);
+        uint16_t unaligned = va_add(stack, va_int(15));
+        uint16_t aligned = cf_ir_append(OP_AND, FLAG_PURE, 0, unaligned, va_int(-16), WIRE_NONE, 0);
+        va_store(list, stack_at, MEM_I64, va_add(aligned, va_int(16)));
+        return aligned;
+    }
+    uint32_t offset_at = arm ? (fp ? offsetof(ArmVaList, vr_offs) : offsetof(ArmVaList, gr_offs)) : fp ? 4 : 0;
     uint32_t reg_at = arm ? (fp ? offsetof(ArmVaList, vr_top) : offsetof(ArmVaList, gr_top)) : 16;
     uint8_t offset_type = arm ? MEM_I32 : MEM_U32;
     uint16_t offset = va_load(list, offset_at, offset_type);

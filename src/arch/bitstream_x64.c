@@ -2278,7 +2278,8 @@ static void emit_one_core_x64(IPCore *core) {
                 x_mov_extern(rd, &g_cf.externs[n->imm]);
             } else if (is_bm) {
                 uint64_t base = (uint64_t)(uintptr_t)cf_jit_data_ptr();
-                uint32_t off = (n->imm < g_cf.global_count) ? g_cf.globals[n->imm].data_off : 0u;
+                uint32_t id = (uint32_t)n->imm;
+                uint32_t off = id < g_cf.global_count ? g_cf.globals[id].data_off : 0u;
                 x_mov_ri64(rd, base + off);
             } else {
                 const GlobalVar *var = &g_cf.globals[n->imm];
