@@ -404,6 +404,38 @@ def test_repl():
         run(REPL, input_text="1 " * 64 + "2 DUP .",
             stdout=REPL_BANNER + "Stack full\nStack full\n1\n", no_opt=no_opt)
 
+def test_console_and_files():
+    console = (': print_char ( -- ) [char] ; emit ; '
+               'char X emit 2 spaces print_char cr key . '
+               '16 bytes-new borrow-mut 16 accept swap borrow rot type drop cr key .')
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "data.txt"
+        script = root / "files.tforth"
+        script.write_text(f'S" {path}" w/o create-file . S" alpha" rot write-line . '
+                          'S" beta" rot write-file . flush-file . file-position . . close-file . '
+                          f'S" {path}" w/o open-file . close-file . '
+                          f'S" {path}" r/o open-file . file-size . . >r '
+                          '8 bytes-new borrow-mut 8 r> read-line . if . else drop then >r '
+                          'borrow 5 type cr drop '
+                          '6 r> reposition-file . >r '
+                          '8 bytes-new borrow-mut 8 r> read-file . swap close-file . '
+                          'swap borrow rot type cr drop')
+        expected = "0\n0\n0\n0\n0\n10\n0\n0\n0\n0\n0\n10\n0\n5\nalpha\n0\n0\n0\nbeta\n"
+        for no_opt in (False, True):
+            run("--lang=tforth", "-e", console, input_text="Zhello\n",
+                stdout="X  ;\n90\nhello\n-1\n", no_opt=no_opt)
+            run(script, stdout=expected, no_opt=no_opt)
+            assert path.read_bytes() == b"alpha\nbeta"
+            run("--lang=tforth", "-e", f'S" {root / "missing"}" r/o open-file . close-file .',
+                stdout="-1\n-1\n", no_opt=no_opt)
+            run("--lang=tforth", "-e", r'S\" nul\zname" r/o open-file . drop',
+                stdout="-1\n", no_opt=no_opt)
+        if platform.machine() in ("arm64", "aarch64"):
+            binary = root / "files"
+            run("-o", binary, script)
+            run(program=binary, stdout=expected)
+
 
 def test_library():
     lib = ctypes.CDLL(str(LIBRARY))
@@ -732,6 +764,7 @@ if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
     test_repl()
+    test_console_and_files()
     test_library()
     test_native_output()
     test_abi_guards()

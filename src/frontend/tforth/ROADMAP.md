@@ -72,6 +72,9 @@ conformance or adding whole optional word sets.
   publish new definitions and stack changes after successful checking. Keep
   existing execution tokens tied to their definitions after redefinition.
 - [x] Compile escaped `S\"` and counted `C"` literals and add bounded `COUNT`.
+- [x] Add `KEY`, bounded `ACCEPT`, `SPACES`, `CHAR`, and `[CHAR]`.
+- [x] Add owned file handles with basic open, create, read, write, line,
+  position, size, flush, and close operations.
 - [ ] Add interpretation semantics for `S"` after the interpreter can
   track how long transient input buffers live. Core defines compiled `S"`
   and `."`. The optional File-Access word set defines interpreted `S"`.

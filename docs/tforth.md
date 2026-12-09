@@ -270,6 +270,36 @@ grown storage. `drop` releases the allocation. A live view prevents
 growth or release. Owned strings stay in the creating word or script.
 A `str` can be passed to another word while its backing storage stays live.
 
+## Console and file access
+
+`KEY` returns the next input byte as an `i64` and returns `-1` at EOF.
+`ACCEPT ( mut-c-addr i64 -- i64 )` consumes a writable view, reads up to
+the requested limit or a newline, and returns the byte count without the
+newline. `SPACES` writes a nonnegative count of spaces. `CHAR` and
+`[CHAR]` take the first byte of the following source token.
+
+File words operate on hosted targets. `R/O`, `W/O`, and `R/W` push a
+mode. `BIN` keeps that mode, since the streams already use binary I/O.
+Filenames use bounded `c-addr i64` ranges and reject embedded NUL.
+
+| Word | Stack effect |
+| --- | --- |
+| `OPEN-FILE`, `CREATE-FILE` | `( c-addr i64 mode -- file ior )` |
+| `CLOSE-FILE` | `( file -- ior )` |
+| `READ-FILE` | `( mut-c-addr i64 file -- file count ior )` |
+| `READ-LINE` | `( mut-c-addr i64 file -- file count bool ior )` |
+| `WRITE-FILE`, `WRITE-LINE` | `( c-addr i64 file -- file ior )` |
+| `FLUSH-FILE` | `( file -- file ior )` |
+| `FILE-POSITION`, `FILE-SIZE` | `( file -- file i64 ior )` |
+| `REPOSITION-FILE` | `( i64 file -- file ior )` |
+
+A file is a noncopyable handle local to the word. Operations return the
+handle for the next operation, and `CLOSE-FILE` or `DROP` consumes it.
+An `ior` of zero means success. On open failure, consume the unopened
+handle with `DROP` or `CLOSE-FILE`. `CREATE-FILE` truncates an existing
+file. `READ-LINE` stops at LF, which it consumes without storing, and
+returns `false` when it reaches EOF before reading any bytes.
+
 ## JSON
 
 [The JSON parser](../examples/tforth/stdlib/json.tforth) reads the supplied

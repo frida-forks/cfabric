@@ -2,6 +2,7 @@
 #include "frontend.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -37,6 +38,8 @@ typedef enum {
     FORTH_MUT_CADDR,
     FORTH_MUT_SLICE,
     FORTH_STRING,
+    FORTH_FILE,
+    FORTH_FILE_MODE,
     FORTH_CELL_I32,
     FORTH_CELL_I64,
     FORTH_CELL_BOOL,
@@ -132,6 +135,11 @@ typedef enum {
     FORTH_STRING_SKIP, FORTH_COMPARE, FORTH_SEARCH,
     FORTH_UTF8, FORTH_IS_UTF8, FORTH_STR_SLICE, FORTH_STR_LEN, FORTH_STR_BYTES,
     FORTH_STRING_NEW, FORTH_STRING_APPEND,
+    FORTH_KEY, FORTH_ACCEPT, FORTH_SPACES, FORTH_CHAR_LITERAL,
+    FORTH_READ_ONLY, FORTH_WRITE_ONLY, FORTH_READ_WRITE, FORTH_BIN,
+    FORTH_OPEN_FILE, FORTH_CREATE_FILE, FORTH_CLOSE_FILE, FORTH_READ_FILE, FORTH_WRITE_FILE,
+    FORTH_READ_LINE, FORTH_WRITE_LINE, FORTH_FLUSH_FILE, FORTH_FILE_POSITION, FORTH_FILE_SIZE,
+    FORTH_REPOSITION_FILE,
     FORTH_INVERT, FORTH_RECURSE, FORTH_TO,
     FORTH_USER_WORD
 } ForthPrimitive;
@@ -167,6 +175,14 @@ static const char *const primitive_names[] = {
     [FORTH_UTF8] = "utf8", [FORTH_IS_UTF8] = "utf8?", [FORTH_STR_SLICE] = "str-slice",
     [FORTH_STR_LEN] = "str-len", [FORTH_STR_BYTES] = "str>bytes",
     [FORTH_STRING_NEW] = "string-new", [FORTH_STRING_APPEND] = "string-append",
+    [FORTH_KEY] = "key", [FORTH_ACCEPT] = "accept", [FORTH_SPACES] = "spaces",
+    [FORTH_CHAR_LITERAL] = "[char]",
+    [FORTH_READ_ONLY] = "r/o", [FORTH_WRITE_ONLY] = "w/o", [FORTH_READ_WRITE] = "r/w", [FORTH_BIN] = "bin",
+    [FORTH_OPEN_FILE] = "open-file", [FORTH_CREATE_FILE] = "create-file", [FORTH_CLOSE_FILE] = "close-file",
+    [FORTH_READ_FILE] = "read-file", [FORTH_WRITE_FILE] = "write-file",
+    [FORTH_READ_LINE] = "read-line", [FORTH_WRITE_LINE] = "write-line", [FORTH_FLUSH_FILE] = "flush-file",
+    [FORTH_FILE_POSITION] = "file-position", [FORTH_REPOSITION_FILE] = "reposition-file",
+    [FORTH_FILE_SIZE] = "file-size",
     [FORTH_INVERT] = "invert", [FORTH_RECURSE] = "recurse", [FORTH_TO] = "to",
 };
 
@@ -177,6 +193,7 @@ static const char *const type_names[] = {
     [FORTH_OWNED_BYTES] = "owned-bytes", [FORTH_MUT_CADDR] = "mut-c-addr",
     [FORTH_MUT_SLICE] = "mut-slice",
     [FORTH_STR] = "str", [FORTH_STRING] = "string",
+    [FORTH_FILE] = "file", [FORTH_FILE_MODE] = "file mode",
     [FORTH_CELL_I32] = "i32 cell", [FORTH_CELL_I64] = "i64 cell", [FORTH_CELL_BOOL] = "bool cell",
     [FORTH_CELL_PAIR_I32] = "i32 cell pair", [FORTH_CELL_PAIR_I64] = "i64 cell pair",
     [FORTH_CELL_PAIR_BOOL] = "bool cell pair",
@@ -189,6 +206,7 @@ static size_t forth_length, forth_capacity;
 static ForthWord forth_words[MAX_CORES];
 static unsigned forth_word_count;
 static bool forth_utf8_used, forth_byte_compare_used, forth_byte_copy_used;
+static bool forth_input_used, forth_file_used;
 
 static void emit(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void emit(const char *format, ...) {
@@ -373,7 +391,8 @@ static bool is_slice(ForthType type) {
 }
 
 static bool is_owner(ForthType type) {
-    return type == FORTH_OWNED_SLICE || type == FORTH_OWNED_BYTES || type == FORTH_STRING;
+    return type == FORTH_OWNED_SLICE || type == FORTH_OWNED_BYTES || type == FORTH_STRING ||
+           type == FORTH_FILE;
 }
 
 static bool is_byte_view(ForthType type) {
@@ -406,10 +425,15 @@ static ForthWordKind declaration_kind(ForthToken token, ForthLexer *lexer) {
     if (is_token(token, "2variable")) return FORTH_PAIR_VARIABLE;
     if (is_token(token, "constant"))
         cf_die(token.line, "tforth: CONSTANT requires a preceding scalar literal");
+    if (is_token(token, "char") || is_token(token, "[char]")) return FORTH_NO_DECLARATION;
     ForthLexer next = *lexer;
     if (!is_token(next_code_token(&next), "constant")) return FORTH_NO_DECLARATION;
     *lexer = next;
     return FORTH_CONSTANT;
+}
+
+static bool is_char_word(ForthToken token) {
+    return is_token(token, "char") || is_token(token, "[char]");
 }
 
 static void read_storage(ForthWord *word, ForthToken token, ForthLexer *lexer) {
@@ -446,6 +470,7 @@ static bool read_words(const char *source) {
         ForthWordKind kind = declaration_kind(token, &lexer);
         if (kind == FORTH_NO_DECLARATION) {
             if (!script_line) script_line = token.line;
+            if (is_char_word(token)) (void)next_token(&lexer);
             continue;
         }
         if (forth_word_count == MAX_CORES) cf_die(token.line, "tforth: too many words");
@@ -492,6 +517,7 @@ static bool read_words(const char *source) {
             word->body = lexer;
             do {
                 token = next_code_token(&lexer);
+                if (is_char_word(token)) (void)next_token(&lexer);
                 if (!token.text.len || is_token(token, ":") || is_token(token, "extern"))
                     cf_die(token.line, "tforth: expected ';' after '%.*s'", CF_STR_FMT(name.text));
             } while (!is_token(token, ";"));
@@ -516,6 +542,7 @@ static const char *value_ctype(ForthType type) {
         [FORTH_OWNED_BYTES] = "unsigned char *", [FORTH_MUT_CADDR] = "unsigned char *",
         [FORTH_MUT_SLICE] = "long long *",
         [FORTH_STR] = "const char *", [FORTH_STRING] = "char *",
+        [FORTH_FILE] = "void *", [FORTH_FILE_MODE] = "int",
         [FORTH_CELL_I32] = "int *", [FORTH_CELL_I64] = "long long *", [FORTH_CELL_BOOL] = "_Bool *",
         [FORTH_CELL_PAIR_I32] = "int *", [FORTH_CELL_PAIR_I64] = "long long *",
         [FORTH_CELL_PAIR_BOOL] = "_Bool *",
@@ -639,7 +666,7 @@ static void check_owner_access(const ForthBody *body, ForthValue owner, ForthTok
 static void check_copy(ForthValue value, ForthToken token) {
     if (is_owner(value.type) || is_exclusive_view(value.type))
         cf_die(token.line, "tforth: cannot copy %s %s with '%.*s'",
-               is_owner(value.type) && value.type != FORTH_STRING ? "an" : "a",
+               is_owner(value.type) && value.type != FORTH_STRING && value.type != FORTH_FILE ? "an" : "a",
                type_names[value.type], CF_STR_FMT(token.text));
 }
 
@@ -660,7 +687,12 @@ static void discard(ForthBody *body, ForthToken token) {
     if (is_owner(value.type)) {
         require_hosted(token);
         check_owner_access(body, value, token, true);
-        emit("free(__tf_p%u);\n", value.id);
+        if (value.type == FORTH_FILE) {
+            forth_file_used = true;
+            emit("if (__tf_v%u) (void)__tf_fclose(__tf_v%u);\n", value.id, value.id);
+        } else {
+            emit("free(__tf_p%u);\n", value.id);
+        }
     }
 }
 
@@ -949,7 +981,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
     case FORTH_BORROW:
     case FORTH_BORROW_MUT: {
         ForthValue owner = pop(stack, token);
-        if (!is_owner(owner.type))
+        if (!is_owner(owner.type) || owner.type == FORTH_FILE)
             cf_die(token.line, "tforth: '%.*s' expects an owned buffer, got %s",
                    CF_STR_FMT(token.text), type_names[owner.type]);
         bool exclusive = primitive == FORTH_BORROW_MUT;
@@ -1024,13 +1056,135 @@ typedef struct {
     ForthValue address, count;
 } ForthByteRange;
 
-static ForthByteRange pop_byte_range(ForthBody *body, ForthToken token) {
+static ForthByteRange pop_byte_range_as(ForthBody *body, ForthToken token, ForthType type) {
     ForthByteRange range;
     range.count = pop_type(&body->stack, FORTH_I64, token);
-    range.address = pop_type(&body->stack, FORTH_CADDR, token);
+    range.address = pop_type(&body->stack, type, token);
     emit("if (__tf_v%u < 0 || __tf_v%u > __tf_n%u) abort();\n",
          range.count.id, range.count.id, range.address.id);
     return range;
+}
+
+static ForthByteRange pop_byte_range(ForthBody *body, ForthToken token) {
+    return pop_byte_range_as(body, token, FORTH_CADDR);
+}
+
+static void emit_console(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    require_hosted(token);
+    if (primitive == FORTH_KEY) {
+        ForthValue byte = new_value(body, FORTH_I64, token);
+        forth_input_used = true;
+        emit("long long __tf_v%u = __tf_getchar();\n"
+             "if (__tf_v%u < 0LL) __tf_v%u = -1LL;\n", byte.id, byte.id, byte.id);
+        push(&body->stack, byte, token);
+    } else if (primitive == FORTH_ACCEPT) {
+        ForthByteRange range = pop_byte_range_as(body, token, FORTH_MUT_CADDR);
+        ForthValue count = new_value(body, FORTH_I64, token);
+        forth_input_used = true;
+        emit("long long __tf_v%u = 0;\n"
+             "while (__tf_v%u < __tf_v%u) {\n"
+             "int ch = __tf_getchar();\nif (ch < 0 || ch == 10) break;\n"
+             "__tf_p%u[__tf_v%u++] = (unsigned char)ch;\n}\n",
+             count.id, count.id, range.count.id, range.address.id, count.id);
+        push(&body->stack, count, token);
+    } else {
+        ForthValue count = pop_type(&body->stack, FORTH_I64, token);
+        ForthValue index = new_value(body, FORTH_I64, token);
+        emit("for (long long __tf_v%u = 0; __tf_v%u < __tf_v%u; ++__tf_v%u) printf(\" \");\n",
+             index.id, index.id, count.id, index.id);
+    }
+}
+
+static void emit_open_file(ForthBody *body, ForthToken token, bool create) {
+    ForthValue mode = pop_type(&body->stack, FORTH_FILE_MODE, token);
+    ForthByteRange path = pop_byte_range(body, token);
+    ForthValue file = new_value(body, FORTH_FILE, token);
+    ForthValue status = new_value(body, FORTH_I64, token);
+    emit("void *__tf_v%u = __tf_open(__tf_p%u, __tf_v%u, __tf_v%u, %d);\n"
+         "long long __tf_v%u = __tf_v%u ? 0LL : -1LL;\n",
+         file.id, path.address.id, path.count.id, mode.id, create, status.id, file.id);
+    push(&body->stack, file, token);
+    push(&body->stack, status, token);
+}
+
+static void emit_file_transfer(ForthBody *body, ForthToken token, ForthPrimitive primitive, ForthValue file) {
+    bool read = primitive == FORTH_READ_FILE || primitive == FORTH_READ_LINE;
+    ForthByteRange range = pop_byte_range_as(body, token, read ? FORTH_MUT_CADDR : FORTH_CADDR);
+    ForthValue status = new_value(body, FORTH_I64, token);
+    unsigned p = range.address.id, n = range.count.id, f = file.id;
+    push(&body->stack, file, token);
+    if (primitive == FORTH_READ_LINE) {
+        ForthValue count = new_value(body, FORTH_I64, token);
+        ForthValue flag = new_value(body, FORTH_BOOL, token);
+        emit("long long __tf_v%u = 0;\n_Bool __tf_v%u = 0;\n"
+             "long long __tf_v%u = __tf_v%u ? __tf_read_line(__tf_v%u, __tf_p%u, __tf_v%u, "
+             "&__tf_v%u, &__tf_v%u) : -1LL;\n",
+             count.id, flag.id, status.id, f, f, p, n, count.id, flag.id);
+        push(&body->stack, count, token);
+        push(&body->stack, flag, token);
+    } else if (read) {
+        ForthValue count = new_value(body, FORTH_I64, token);
+        emit("long long __tf_v%u = (__tf_v%u && __tf_v%u) ? "
+             "(long long)__tf_fread(__tf_p%u, 1, (size_t)__tf_v%u, __tf_v%u) : 0LL;\n"
+             "long long __tf_v%u = (!__tf_v%u || __tf_ferror(__tf_v%u)) ? -1LL : 0LL;\n",
+             count.id, f, n, p, n, f, status.id, f, f);
+        push(&body->stack, count, token);
+    } else {
+        emit("long long __tf_v%u = __tf_v%u ? __tf_write(__tf_v%u, __tf_p%u, __tf_v%u, %d) : -1LL;\n",
+             status.id, f, f, p, n, primitive == FORTH_WRITE_LINE);
+    }
+    push(&body->stack, status, token);
+}
+
+static void emit_file_op(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    require_hosted(token);
+    ForthStack *stack = &body->stack;
+    if (primitive >= FORTH_READ_ONLY && primitive <= FORTH_READ_WRITE) {
+        emit_literal(body, token, FORTH_FILE_MODE, primitive - FORTH_READ_ONLY);
+        return;
+    }
+    if (primitive == FORTH_BIN) {
+        expect_type(peek(stack, 0, token), FORTH_FILE_MODE, token);
+        return; /* File words use binary mode throughout. */
+    }
+    forth_file_used = true;
+    if (primitive == FORTH_OPEN_FILE || primitive == FORTH_CREATE_FILE) {
+        emit_open_file(body, token, primitive == FORTH_CREATE_FILE);
+        return;
+    }
+    ForthValue file = pop_type(stack, FORTH_FILE, token);
+    if (primitive >= FORTH_READ_FILE && primitive <= FORTH_WRITE_LINE) {
+        emit_file_transfer(body, token, primitive, file);
+        return;
+    }
+    ForthValue status = new_value(body, FORTH_I64, token);
+    if (primitive != FORTH_CLOSE_FILE && primitive != FORTH_REPOSITION_FILE) push(stack, file, token);
+    switch (primitive) {
+    case FORTH_CLOSE_FILE:
+    case FORTH_FLUSH_FILE:
+        emit("long long __tf_v%u = __tf_v%u ? __tf_%s(__tf_v%u) : -1LL;\n",
+             status.id, file.id, primitive == FORTH_CLOSE_FILE ? "fclose" : "fflush", file.id);
+        break;
+    case FORTH_FILE_POSITION:
+    case FORTH_FILE_SIZE: {
+        ForthValue pos = new_value(body, FORTH_I64, token);
+        emit("long long __tf_v%u = __tf_v%u ? __tf_%s(__tf_v%u) : -1LL;\n"
+             "long long __tf_v%u = __tf_v%u < 0LL ? -1LL : 0LL;\n",
+             pos.id, file.id, primitive == FORTH_FILE_SIZE ? "fsize" : "ftell", file.id, status.id, pos.id);
+        push(stack, pos, token);
+        break;
+    }
+    case FORTH_REPOSITION_FILE: {
+        ForthValue pos = pop_type(stack, FORTH_I64, token);
+        emit("long long __tf_v%u = (__tf_v%u && __tf_v%u >= 0LL) ? __tf_fseek(__tf_v%u, __tf_v%u, 0) : -1LL;\n",
+             status.id, file.id, pos.id, file.id, pos.id);
+        push(stack, file, token);
+        break;
+    }
+    default:
+        cf_die(token.line, "tforth: invalid file operation");
+    }
+    push(stack, status, token);
 }
 
 static ForthValue byte_view(ForthBody *body, ForthToken token, ForthValue source, ForthType type) {
@@ -1428,6 +1582,12 @@ static void emit_indexed_stack(ForthBody *body, ForthToken token, bool roll) {
     push(stack, selected, token);
 }
 
+static void emit_character_name(ForthBody *body, ForthToken token) {
+    ForthToken name = next_token(&body->lexer);
+    if (!name.text.len) cf_die(name.line, "tforth: expected a character name");
+    emit_literal(body, token, FORTH_I64, (unsigned char)*name.text.ptr);
+}
+
 static void emit_atom(ForthBody *body, ForthToken token) {
     ForthStack *stack = &body->stack;
     if (token.quoted.ptr) {
@@ -1540,6 +1700,31 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     }
     case FORTH_TYPE:
         emit_type(body, token);
+        break;
+    case FORTH_KEY:
+    case FORTH_ACCEPT:
+    case FORTH_SPACES:
+        emit_console(body, token, primitive);
+        break;
+    case FORTH_CHAR_LITERAL:
+        emit_character_name(body, token);
+        break;
+    case FORTH_READ_ONLY:
+    case FORTH_WRITE_ONLY:
+    case FORTH_READ_WRITE:
+    case FORTH_BIN:
+    case FORTH_OPEN_FILE:
+    case FORTH_CREATE_FILE:
+    case FORTH_CLOSE_FILE:
+    case FORTH_READ_FILE:
+    case FORTH_WRITE_FILE:
+    case FORTH_READ_LINE:
+    case FORTH_WRITE_LINE:
+    case FORTH_FLUSH_FILE:
+    case FORTH_FILE_POSITION:
+    case FORTH_FILE_SIZE:
+    case FORTH_REPOSITION_FILE:
+        emit_file_op(body, token, primitive);
         break;
     case FORTH_STRING_SKIP:
     case FORTH_COMPARE:
@@ -1667,6 +1852,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
             emit_loop_index(body, token, is_token(token, "j"));
         else if (is_token(token, "count")) emit_counted_view(body, token);
         else if (is_token(token, "depth")) emit_literal(body, token, FORTH_I64, stack->count);
+        else if (is_token(token, "char")) emit_character_name(body, token);
         else if (integer_literal(token, &literal)) emit_literal(body, token, FORTH_I64, literal);
         else cf_die(token.line, "tforth: unknown word '%.*s'", CF_STR_FMT(token.text));
         break;
@@ -2010,6 +2196,8 @@ static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
                 body->loop_depth--;
             }
             else emit_atom(body, token);
+        } else if (is_char_word(token)) {
+            (void)next_token(&body->lexer);
         }
     }
 }
@@ -2118,19 +2306,78 @@ static void emit_string_helpers(void) {
     }
 }
 
+static void emit_io_helpers(void) {
+    if (forth_input_used) {
+        emit("extern int getchar(void);\n"
+             "static int __tf_getchar(void) { return getchar(); }\n");
+    }
+    if (!forth_file_used) return;
+    emit("extern void *fopen(const char *, const char *);\n"
+         "extern int fclose(void *);\nextern int fflush(void *);\n"
+         "extern int ferror(void *);\nextern int fgetc(void *);\n"
+         "extern int ungetc(int, void *);\nextern int fputc(int, void *);\n"
+         "extern int open(const char *, int, ...);\nextern int close(int);\n"
+         "extern void *fdopen(int, const char *);\n"
+         "extern int fseek(void *, long, int);\n"
+         "extern long ftell(void *);\n"
+         "extern size_t fread(void *, size_t, size_t, void *);\n"
+         "extern size_t fwrite(const void *, size_t, size_t, void *);\n"
+         "static int __tf_fclose(void *f) { return fclose(f); }\n"
+         "static int __tf_fflush(void *f) { return fflush(f); }\n"
+         "static int __tf_ferror(void *f) { return ferror(f); }\n"
+         "static long long __tf_ftell(void *f) { return (long long)ftell(f); }\n"
+         "static int __tf_fseek(void *f, long long p, int whence) { return fseek(f, (long)p, whence); }\n"
+         "static long long __tf_fsize(void *f) {\n"
+         "long current = ftell(f);\nif (current < 0 || fseek(f, 0, 2)) return -1LL;\n"
+         "long size = ftell(f);\nif (fseek(f, current, 0)) return -1LL;\nreturn (long long)size;\n}\n"
+         "static size_t __tf_fread(void *p, size_t s, size_t n, void *f) { return fread(p, s, n, f); }\n");
+    emit("static void *__tf_open(const char *p, long long n, int mode, int create) {\n"
+         "if (!n || n == 9223372036854775807LL || (create && !mode)) return 0;\n"
+         "char *path = calloc((size_t)n + 1U, 1);\nif (!path) return 0;\n"
+         "for (long long i = 0; i < n; ++i) {\n"
+         "if (!p[i]) { free(path); return 0; }\npath[i] = p[i];\n}\n"
+         "const char *access = mode == 0 ? \"rb\" : mode == 1 ? \"wb\" : \"w+b\";\n"
+         "void *file;\n"
+         "if (!create && mode == 1) {\n"
+         "int fd = open(path, %d);\nfile = fd >= 0 ? fdopen(fd, \"wb\") : 0;\n"
+         "if (fd >= 0 && !file) (void)close(fd);\n"
+         "} else {\n"
+         "if (!create && mode == 2) access = \"r+b\";\nfile = fopen(path, access);\n"
+         "}\nfree(path);\nreturn file;\n}\n", O_WRONLY);
+    emit("static long long __tf_write(void *file, const char *p, long long n, int line) {\n"
+         "if (n && fwrite(p, 1, (size_t)n, file) != (size_t)n) return -1LL;\n"
+         "if (line && fputc(10, file) < 0) return -1LL;\nreturn 0LL;\n}\n"
+         "static long long __tf_read_line(void *file, unsigned char *p, long long max, long long *n, _Bool *flag) {\n"
+         "long long i = 0;\nint ch = fgetc(file);\n*flag = ch >= 0;\n"
+         "while (ch >= 0 && ch != 10 && i < max) {\n"
+         "p[i++] = (unsigned char)ch;\nch = fgetc(file);\n}\n*n = i;\n"
+         "if (ch >= 0 && ch != 10 && ungetc(ch, file) < 0) return -1LL;\n"
+         "return ferror(file) ? -1LL : 0LL;\n}\n");
+}
+
 void typed_forth_compile_pipeline(const char *source, const char *path) {
     const char *previous_file = g_cf.diagnostic_file;
     if (path) g_cf.diagnostic_file = path;
     forth_length = 0;
     forth_word_count = 0;
     forth_utf8_used = forth_byte_compare_used = forth_byte_copy_used = false;
+    forth_input_used = forth_file_used = false;
     bool has_script = read_words(source);
     emit("#include <stddef.h>\n"
          "extern void abort(void);\nextern void *calloc(size_t, size_t);\nextern void free(void *);\n"
          "extern int printf(const char *, ...);\n"
          "static _Bool __tf_valid_utf8(const char *, long long);\n"
          "static int __tf_byte_compare(const char *, const char *, long long);\n"
-         "static void __tf_byte_copy(char *, const char *, long long);\n");
+         "static void __tf_byte_copy(char *, const char *, long long);\n"
+         "static int __tf_getchar(void);\n"
+         "static void *__tf_open(const char *, long long, int, int);\n"
+         "static int __tf_fclose(void *);\nstatic int __tf_fflush(void *);\nstatic int __tf_ferror(void *);\n"
+         "static long long __tf_ftell(void *);\n"
+         "static long long __tf_fsize(void *);\n"
+         "static int __tf_fseek(void *, long long, int);\n"
+         "static size_t __tf_fread(void *, size_t, size_t, void *);\n"
+         "static long long __tf_write(void *, const char *, long long, int);\n"
+         "static long long __tf_read_line(void *, unsigned char *, long long, long long *, _Bool *);\n");
     for (unsigned i = 0; i < forth_word_count; i++) {
         const ForthWord *word = &forth_words[i];
         if (word->kind == FORTH_VARIABLE || word->kind == FORTH_PAIR_VARIABLE) {
@@ -2147,6 +2394,7 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
     }
     if (has_script) emit_script(source);
     emit_string_helpers();
+    emit_io_helpers();
     g_cf.diagnostic_file = previous_file;
     cf_compile_generated_c(forth_output, cf_target_checks_overflow());
 }
