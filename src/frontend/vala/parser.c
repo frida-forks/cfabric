@@ -897,7 +897,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
             bool owned_value = (!external || !fn->async) && mode == V_IN && owned &&
                                (vala_is_class(p, type) || vala_owns_string(type) ||
-                                vala_owns_parameter(type)) && !type.unowned;
+                                vala_owns_parameter(type) || (!external && delegate_target)) && !type.unowned;
             if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !owned_value)
                 cf_die(vala_line(p), "Vala: unsupported explicit owned parameter");
             if (fn->async && !external && mode == V_IN && !owned_value &&
@@ -1018,6 +1018,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                              CF_STR_FMT(prefix), part, CF_STR_FMT(name));
             if (n < 0 || (size_t)n >= sizeof(cname)) cf_die(vala_line(p), "Vala: external name too long");
             attr.cname = cf_str(cname, (size_t)n);
+        } else if (!attr.cname.len && !prefix.ptr && !record && p->binding_source && p->space.len) {
+            vala_api_symbol(p, fn, NULL, name, cname);
+            attr.cname = cf_str_cstr(cname);
         } else if (!attr.cname.len) {
             attr.cname = name;
         }
@@ -1511,7 +1514,7 @@ static void declare_delegate(VParser *p, bool predeclare, VAttributes attr, uint
         if (p->unit->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
         p->unit->delegates[p->unit->delegate_count++] =
             (VDelegate){.name = name, .space = p->space, .no_target = attr.no_target, .enclosing = p->record,
-                        .scope = attr.scope,
+                        .scope = attr.scope, .c_name = attr.cname, .binding_source = p->binding_source,
                         .access = declared_access(mods, p->binding_source ? V_ACCESS_PUBLIC : V_ACCESS_INTERNAL)};
         skip_initializer(p, ';');
     } else {
@@ -4878,10 +4881,11 @@ static void compile_sources(const char *source, const char *path, const char *co
     vala_emit_enum_types(&p);
     vala_emit_async_callback(&p);
     vala_save_object_batch(&p, false);
-    vala_emit_delegates(&p);
-    vala_save_object_batch(&p, false);
     if (vala_cli.api_output[VALA_HEADER] || vala_cli.api_output[VALA_VAPI] || vala_cli.api_output[VALA_GIR])
         vala_emit_public_api(&p);
+    vala_save_object_batch(&p, false);
+    vala_emit_delegates(&p);
+    vala_save_object_batch(&p, false);
     check_contract_calls(&p);
     vala_emit_collection_helpers(&p);
     vala_emit_thread_pool_worker(&p);

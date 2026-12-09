@@ -468,6 +468,11 @@ An owned delegate returned from a synchronous native function uses the
 function's return value for the callback and two output pointers for the
 user data and destroy notification. Use `delegate_target_pos` and
 `destroy_notify_pos` on the function if the C signature reorders the outputs.
+Generated library headers, VAPIs, and GIR describe supported public delegates.
+A native caller passes the callback and its data to a borrowed parameter,
+and also passes a destroy notification to an `owned` parameter. An owned
+result supplies both output pointers, allowing the caller to invoke and
+release the returned callback.
 
 `--pkg NAME` also looks for `NAME.vapi` in the Vala data directories.
 `--vapidir DIR` adds a search directory ahead of the installed bindings.

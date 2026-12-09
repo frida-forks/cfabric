@@ -229,7 +229,7 @@ typedef struct {
 enum { V_GENERIC_TYPE, V_GENERIC_COPY, V_GENERIC_DESTROY, V_GENERIC_WORDS };
 
 typedef struct {
-    CfStr name, space;
+    CfStr name, space, c_name;
     VType result;
     uint32_t params, errors, error_count;
     uint8_t count, access;
@@ -237,7 +237,7 @@ typedef struct {
     uint16_t native_callback[2], native_import;
     uint8_t target_index;
     enum VCallbackScope scope;
-    bool no_target;
+    bool no_target, binding_source;
 } VDelegate;
 
 typedef struct {

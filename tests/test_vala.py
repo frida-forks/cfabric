@@ -6069,6 +6069,56 @@ def test_public_api(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_exported_delegates(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    directory = directory / "exported-delegates"
+    directory.mkdir()
+    examples = ROOT / "examples"
+    source = examples / "vala/exported_delegates.vala"
+    vala_client = examples / "vala/exported_delegates_client.vala"
+    c_client = examples / "c/vala/exported_delegates_client.c"
+    library = directory / ("libdelegate-demo.dylib" if sys.platform == "darwin" else "libdelegate-demo.so")
+    gir = directory / "DelegateDemo-1.0.gir"
+    output = "exported delegates: 42\n"
+    expect(run(CFABRIC, "--library=delegate-demo", "-H", "delegate_demo.h", "--gir", gir,
+               "-shared", "-o", library, source, cwd=directory))
+
+    compiler = shutil.which("g-ir-compiler")
+    if compiler:
+        expect(run(compiler, gir, "-o", directory / "DelegateDemo-1.0.typelib"))
+    assert 'closure="1" scope="notified" destroy="2"' in gir.read_text()
+
+    flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
+    rpath = f"-Wl,-rpath,{directory}"
+    executable = directory / "c_client"
+    expect(run("cc", "-I", directory, "-o", executable, c_client, library, rpath, *flags))
+    expect(run(executable), output)
+    executable = directory / "cfabric_client"
+    expect(run(CFABRIC, "--vapidir", directory, "--pkg", "delegate-demo", "-o", executable,
+               vala_client, library, rpath))
+    expect(run(executable), output)
+
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "valac_client"
+        expect(run(valac, "--disable-warnings", "-X", "-w", "--vapidir", directory, "--pkg", "delegate-demo",
+                   "-o", executable, "-X", f"-I{directory}", "-X", library, "-X", rpath, vala_client, cwd=directory))
+        expect(run(executable), output)
+        reference = directory / "reference"
+        reference.mkdir()
+        expect(run(valac, "-C", "--basedir", source.parent, "-d", reference, "--library=delegate-demo",
+                   "-H", reference / "delegate_demo.h", "--vapi", reference / "delegate-demo.vapi",
+                   source, cwd=reference))
+        reference_library = reference / library.name
+        shared = ("-dynamiclib",) if sys.platform == "darwin" else ("-shared", "-fPIC")
+        expect(run("cc", *shared, "-o", reference_library, reference / "exported_delegates.c", *flags))
+        expect(run(CFABRIC, "--vapidir", reference, "--pkg", "delegate-demo", "-o", executable,
+                   vala_client, reference_library, f"-Wl,-rpath,{reference}"))
+        expect(run(executable), output)
+
+
 def test_public_array_returns(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -8701,6 +8751,7 @@ def main():
         test_generic_interface_accessors(directory, hosted)
         test_public_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
+        test_exported_delegates(directory, hosted)
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)
         test_native_terminated_arrays(directory, hosted)

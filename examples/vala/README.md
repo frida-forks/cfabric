@@ -14,6 +14,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `glib_callbacks.vala` | Bound methods and capturing lambdas passed to GLib idle sources | `42` |
 | `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
 | `native_delegate_results.vala` and `native_delegate_results.c` | C callback factories, returned user data and destroy notifications, and a Vala callback returned through C | `native delegate results: 42` |
+| `exported_delegates.vala` and its C and Vala clients | Shared-library delegate parameters and results, callback ownership, and propagation of a native `GError` | `exported delegates: 42` |
 | `managed_structs.vala` | A struct with a capturing delegate and boxed value, struct copying, and `ref` and `out` parameters | `40 42` |
 | `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |
 | `constants.vala` | Local `const` declarations and a constant expression | `3 x 4 = 12 cells` |
@@ -67,6 +68,25 @@ cc -c examples/c/vala/native_delegate_results.c -o /tmp/cfabric-vala-delegate-re
     -o /tmp/cfabric-vala-delegate-results examples/vala/native_delegate_results.vala \
     /tmp/cfabric-vala-delegate-results.o
 /tmp/cfabric-vala-delegate-results
+```
+
+Build a shared library and run both delegate clients on hosted macOS. The
+same example can be built with a `.so` on Linux.
+
+```sh
+root=$PWD
+build=$(mktemp -d)
+(
+    cd "$build" || exit $?
+    "$root/cfabric" --library=delegate-demo -H delegate_demo.h --gir DelegateDemo-1.0.gir \
+        -shared -o libdelegate-demo.dylib "$root/examples/vala/exported_delegates.vala" || exit $?
+    cc -I . "$root/examples/c/vala/exported_delegates_client.c" ./libdelegate-demo.dylib \
+        -Wl,-rpath,"$build" $(pkg-config --cflags --libs gobject-2.0) -o c-client || exit $?
+    "$root/cfabric" --vapidir . --pkg delegate-demo -o vala-client \
+        "$root/examples/vala/exported_delegates_client.vala" ./libdelegate-demo.dylib \
+        -Wl,-rpath,"$build" || exit $?
+    ./c-client && ./vala-client
+)
 ```
 
 Use the reference compiler to check the POSIX profile or GLib bindings.
