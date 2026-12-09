@@ -9,6 +9,7 @@
  *   - Bare-metal M-mode kernel support (--bare-metal --arch=rv64)
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "object.h"
 #include "rv64_enc.h"
 
 #include <stdlib.h>
@@ -40,6 +41,7 @@ static const uint8_t RV_FP_PIN[12]  = { 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26
 enum RvFixKind {
     RFIX_LBL_B13 = 0,   /* B-type conditional branch (+/-4 KB) */
     RFIX_LBL_J21,       /* J-type unconditional jump (+/-1 MB) */
+    RFIX_LBL_PCREL,     /* AUIPC + ADDI -> address of local label */
     RFIX_CORE_JAL,      /* JAL ra, core->jit_offset */
     RFIX_CORE_TAIL,     /* JAL zero, core->body_offset */
     RFIX_CORE_PCREL,    /* AUIPC + ADDI -> core->jit_offset */
@@ -262,6 +264,12 @@ static inline void rv_srai(uint32_t rd, uint32_t r1, uint32_t sh) {
 }
 static inline void rv_lui(uint32_t rd, uint32_t imm20)             { emit32(enc_u(imm20, rd, 0x37)); }
 static inline void rv_auipc(uint32_t rd, uint32_t imm20)           { emit32(enc_u(imm20, rd, 0x17)); }
+
+static void rv_object_addr(unsigned rd, enum CfObjectTarget kind, uint32_t target) {
+    cf_object_add_ref(s_off, kind, target, rd);
+    rv_auipc(rd, 0);
+    emit32(enc_i(0, rd, 0, rd, 0x13));
+}
 static inline void rv_ld(uint32_t rd, uint32_t r1, int32_t off) {
     if (dens() && off >= 0 && (off & 7) == 0 && off <= 248 &&
         rvc_low(rd) && rvc_low(r1)) {
@@ -331,6 +339,37 @@ static void rv_mov_imm64(uint32_t rd, uint64_t val) {
     rv_auipc(rd, 0);
     emit32(enc_i(0, rd, 3, rd, 0x03)); /* uncompressed: RFIX_POOL_LD patches poff+4 */
 }
+
+static void rv_mov_extern(unsigned rd, ExternFn *symbol) {
+    if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
+        rv_object_addr(rd, CF_OBJ_EXTERN, (uint32_t)(symbol - g_cf.externs));
+        return;
+    }
+    if (!symbol->resolved_addr) {
+        if (cf_link_active()) {
+            symbol->resolved_addr = cf_link_lookup(symbol->name);
+            if (!symbol->resolved_addr)
+                symbol->resolved_addr = cf_resolve_extern_quiet(symbol->name);
+        } else {
+            symbol->resolved_addr = cf_resolve_extern(symbol->name);
+        }
+    }
+    if (symbol->resolved_addr) {
+        rv_mov_imm64(rd, (uint64_t)(uintptr_t)symbol->resolved_addr);
+        return;
+    }
+    if (!cf_link_active())
+        cf_die(0, "unresolved external symbol '%s' (not available for this target)", symbol->name);
+
+    /* Skip the address literal and load it after the linker patches it. */
+    emit32(enc_j(12, RV_ZERO));
+    cf_link_record_reloc(s_off, symbol->name);
+    emit32(0);
+    emit32(0);
+    rv_auipc(rd, 0);
+    emit32(enc_i(-8, rd, 3, rd, 0x03));
+}
+
 
 /* SWAR popcount/ctz mask cache state (body of rv_popcount is after the
  * stack helpers, since it needs rv_sp_ld). */
@@ -1574,6 +1613,14 @@ static void emit_one_core_rv64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
+        case OP_LABEL_ADDR: {
+            uint32_t rd = dst_int_reg(n, RV_T0);
+            add_fixup(RFIX_LBL_PCREL, (uint32_t)n->imm);
+            rv_auipc(rd, 0);
+            emit32(enc_i(0, rd, 0, rd, 0x13));
+            store_int_dst(n, rd);
+            break;
+        }
         case OP_VA_BASE:
             cf_die(0, "variadic function definitions are not implemented for RV64 yet");
             break;
@@ -1585,33 +1632,32 @@ static void emit_one_core_rv64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             uint32_t rd = dst_int_reg(n, RV_T0);
-            uint64_t addr = is_bm ? (BM_RV64_DATA_BASE + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)cf_jit_data_ptr() + (uint64_t)(uint32_t)n->imm);
-            rv_mov_imm64(rd, addr);
+            if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
+                rv_object_addr(rd, CF_OBJ_GLOBAL, (uint32_t)n->imm);
+            } else {
+                uint64_t base = is_bm ? BM_RV64_DATA_BASE : (uint64_t)(uintptr_t)cf_jit_data_ptr();
+                rv_mov_imm64(rd, base + (uint32_t)n->imm);
+            }
             store_int_dst(n, rd);
             break;
         }
         case OP_STR_ADDR: {
             uint32_t rd = dst_int_reg(n, RV_T0);
-            uint64_t addr = is_bm ? (BM_RV64_STR_BASE + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)cf_jit_strings_ptr() + (uint64_t)(uint32_t)n->imm);
-            rv_mov_imm64(rd, addr);
+            if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
+                rv_object_addr(rd, CF_OBJ_STRING, (uint32_t)n->imm);
+            } else {
+                uint64_t base = is_bm ? BM_RV64_STR_BASE : (uint64_t)(uintptr_t)cf_jit_strings_ptr();
+                rv_mov_imm64(rd, base + (uint32_t)n->imm);
+            }
             store_int_dst(n, rd);
             break;
         }
         case OP_CORE_ADDR: {
             uint32_t rd = dst_int_reg(n, RV_T0);
             if (n->aux == 1) {
-                ExternFn *ef = &g_cf.externs[n->imm];
-                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-                if (!ef->resolved_addr) {
-                    /* Never emit a call through address 0: an extern that
-                     * dlsym cannot resolve is a hard error on every target, not
-                     * just the host -- a cross build used to call address 0. */
-                    cf_die(0, "unresolved external symbol '%s' (not available for this target)",
-                           ef->name);
-                }
-                rv_mov_imm64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
+                rv_mov_extern(rd, &g_cf.externs[n->imm]);
+            } else if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
+                rv_object_addr(rd, CF_OBJ_CORE, (uint32_t)n->imm);
             } else {
                 /* PC-relative auipc + addi (+/-2 GB): works identically in JIT & bare-metal! */
                 add_fixup(RFIX_CORE_PCREL, (uint32_t)n->imm);
@@ -1731,6 +1777,9 @@ static void emit_one_core_rv64(IPCore *core) {
         case OP_LABEL:
             s_lbl_off[n->imm] = s_off;
             break;
+        case OP_JMP_IND:
+            rv_jalr(RV_ZERO, load_int_op(n->in0, RV_T0), 0);
+            break;
         case OP_JMP:
             if (dens()) {
                 uint32_t known = s_lbl_off[n->imm];
@@ -1782,8 +1831,13 @@ static void emit_one_core_rv64(IPCore *core) {
             break;
         case OP_CORE_CALL: {
             uint32_t arg_stk = flush_pending_args(REG_NONE);
-            add_fixup(RFIX_CORE_JAL, (uint32_t)n->imm);
-            emit32(enc_j(0, RV_RA));
+            if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
+                rv_object_addr(RV_T0, CF_OBJ_CORE, (uint32_t)n->imm);
+                rv_jalr(RV_RA, RV_T0, 0);
+            } else {
+                add_fixup(RFIX_CORE_JAL, (uint32_t)n->imm);
+                emit32(enc_j(0, RV_RA));
+            }
             if (arg_stk > 0) rv_add_imm(RV_SP, RV_SP, (int32_t)arg_stk, RV_T0);
             if (is_fp) {
                 uint32_t fd = dst_fp_reg(n, RV_FT0);
@@ -1819,40 +1873,8 @@ static void emit_one_core_rv64(IPCore *core) {
                 break;
             }
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
-            uint32_t arg_stk;
-            if (cf_link_active()) {
-                /* In link mode only the program's own symbols bind at emit
-                 * time; libc and later TUs become relocations patched once
-                 * every TU has been compiled. */
-                if (!ef->resolved_addr) ef->resolved_addr = cf_link_lookup(ef->name);
-                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
-                arg_stk = flush_pending_args(REG_NONE);
-                if (ef->resolved_addr) {
-                    rv_mov_imm64(RV_T0, (uint64_t)(uintptr_t)ef->resolved_addr);
-                } else {
-                    /* jal over an 8-byte literal that the linker patches in
-                     * place, then load it pc-relative:
-                     *   jal x0, 12 ; .8byte addr ; auipc t0, 0 ; ld t0, -8(t0) */
-                    emit32(enc_j(12, RV_ZERO));
-                    uint32_t lit = s_off;
-                    emit32(0);
-                    emit32(0);
-                    cf_link_record_reloc(lit, ef->name);
-                    rv_auipc(RV_T0, 0);
-                    emit32(enc_i(-8, RV_T0, 3, RV_T0, 0x03)); /* ld t0, -8(t0) */
-                }
-            } else {
-                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-                if (!ef->resolved_addr) {
-                    /* Never emit a call through address 0: an extern that
-                     * dlsym cannot resolve is a hard error on every target, not
-                     * just the host -- a cross build used to call address 0. */
-                    cf_die(0, "unresolved external symbol '%s' (not available for this target)",
-                           ef->name);
-                }
-                arg_stk = flush_pending_args(REG_NONE);
-                rv_mov_imm64(RV_T0, (uint64_t)(uintptr_t)ef->resolved_addr);
-            }
+            uint32_t arg_stk = flush_pending_args(REG_NONE);
+            rv_mov_extern(RV_T0, ef);
             rv_jalr(RV_RA, RV_T0, 0);
             if (arg_stk > 0) rv_add_imm(RV_SP, RV_SP, (int32_t)arg_stk, RV_T0);
             if (is_fp) {
@@ -1978,6 +2000,30 @@ static void emit_one_core_rv64(IPCore *core) {
     rv_jalr(RV_ZERO, RV_RA, 0); /* ret */
 }
 
+static void patch_rv_pair(uint32_t offset, int32_t delta) {
+    uint32_t lo = (uint32_t)delta & 0xFFFu;
+    uint32_t hi = (((uint32_t)delta + 0x800u) >> 12) & 0xFFFFFu;
+    uint32_t words[2];
+    memcpy(words, g_cf.jit_buf + offset, sizeof(words));
+    words[0] = (words[0] & 0xFFFu) | (hi << 12);
+    words[1] = (words[1] & 0xFFFFFu) | (lo << 20);
+    memcpy(g_cf.jit_buf + offset, words, sizeof(words));
+}
+
+static uint32_t emit_rv_pool(void) {
+    if (!s_pool_cnt) return 0;
+    while (s_off & 7u) {
+        if (dens()) emit16(rvc_nop());
+        else emit32(0x00000013u);
+    }
+    uint32_t base = s_off, size = s_pool_cnt * 8u;
+    if (s_off + size > s_end) cf_die(0, "RV64 literal pool buffer overflow");
+    memcpy(g_cf.jit_buf + s_off, s_pool, size);
+    s_off += size;
+    s_pool_cnt = 0;
+    return base;
+}
+
 void cf_bitstream_emit_rv64(void) {
     /* In link mode each TU is appended at its own slab offset. */
     s_off      = cf_link_active() ? g_cf.jit_base_off : 0;
@@ -1985,24 +2031,36 @@ void cf_bitstream_emit_rv64(void) {
     s_fix_cnt  = 0;
     s_pool_cnt = 0;
     memset(s_lbl_off, 0xFF, sizeof(s_lbl_off));
+    cf_object_reset_refs();
 
+    bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!g_cf.cores[c].is_defined) continue;
+        if (object) {
+            while (s_off & 7u) {
+                if (dens()) emit16(rvc_nop());
+                else emit32(0x00000013u);
+            }
+        }
+        uint32_t first = s_fix_cnt;
         emit_one_core_rv64(&g_cf.cores[c]);
+        if (object && s_pool_cnt) {
+            uint32_t base = emit_rv_pool(), next = first;
+            for (uint32_t i = first; i < s_fix_cnt; i++) {
+                const RvFixup *fixup = &s_fixups[i];
+                if (fixup->kind == RFIX_POOL_LD || fixup->kind == RFIX_POOL_I32_FLW) {
+                    uint32_t target = base + fixup->target_id * 8u;
+                    patch_rv_pair(fixup->patch_off, (int32_t)target - (int32_t)fixup->patch_off);
+                } else {
+                    s_fixups[next++] = *fixup;
+                }
+            }
+            s_fix_cnt = next;
+        }
     }
 
     /* Emit 8-byte aligned PC-relative constant/FP pool right after executable code */
-    uint32_t pool_base = 0;
-    if (s_pool_cnt > 0) {
-        while (s_off & 7u) {
-            if (dens()) emit16(rvc_nop());
-            else        emit32(0x00000013u); /* addi x0, x0, 0 */
-        }
-        pool_base = s_off;
-        if (s_off + s_pool_cnt * 8u > s_end) cf_die(0, "RV64 literal pool buffer overflow");
-        memcpy(g_cf.jit_buf + s_off, s_pool, (size_t)s_pool_cnt * 8u);
-        s_off += s_pool_cnt * 8u;
-    }
+    uint32_t pool_base = emit_rv_pool();
 
     /* Patch all forward branches, calls, and PC-relative literal pool pairs */
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
@@ -2013,6 +2071,7 @@ void cf_bitstream_emit_rv64(void) {
 
         switch (kind) {
         case RFIX_LBL_B13:
+        case RFIX_LBL_PCREL:
         case RFIX_LBL_J21:     target = s_lbl_off[tid]; break;
         case RFIX_CORE_JAL:
         case RFIX_CORE_PCREL:  target = g_cf.cores[tid].jit_offset; break;
@@ -2049,17 +2108,13 @@ void cf_bitstream_emit_rv64(void) {
             memcpy(g_cf.jit_buf + poff, &insn, 4);
         } else {
             /* AUIPC + I-type (ADDI / LD / FLD / FLW): +/-2 GB PC-relative */
-            int32_t lo12  = (delta << 20) >> 20;
-            uint32_t hi20 = (uint32_t)(delta - lo12) >> 12;
-            uint32_t w0 = 0, w1 = 0;
-            memcpy(&w0, g_cf.jit_buf + poff, 4);
-            memcpy(&w1, g_cf.jit_buf + poff + 4u, 4);
-            w0 = (w0 & 0xFFFu) | ((hi20 & 0xFFFFFu) << 12);
-            w1 = (w1 & 0xFFFFFu) | (((uint32_t)lo12 & 0xFFFu) << 20);
-            memcpy(g_cf.jit_buf + poff, &w0, 4);
-            memcpy(g_cf.jit_buf + poff + 4u, &w1, 4);
+            patch_rv_pair(poff, delta);
         }
     }
 
     g_cf.jit_len = s_off;
+}
+
+uint32_t cf_rv64_label_offset(uint32_t id) {
+    return id < MAX_LABELS ? s_lbl_off[id] : 0;
 }

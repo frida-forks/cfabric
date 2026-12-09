@@ -13,6 +13,7 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 #include "frontend/frontend.h"
+#include "arch/object.h"
 #if CF_FRONTEND_VALA
 #include "frontend/vala/cli.h"
 #endif
@@ -40,8 +41,8 @@ static CfLanguage input_language(const char *path) {
 #include <sys/stat.h>
 #include "binopt/binopt.h"
 
-#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
-#define CF_HOSTED_ARM64 1
+#if defined(__linux__) || defined(__APPLE__)
+#define CF_HOSTED_POSIX 1
 #include <limits.h>
 #include <spawn.h>
 
@@ -139,11 +140,11 @@ static void print_usage(void) {
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
         "  --exe                  Emit a native executable or Windows x64 PE32+ (default: a.out / a.exe)\n"
-        "  -c                     Emit a native ARM64 object or Windows x64 COFF object\n"
-        "  -shared                Link a native ARM64 shared library (default: a.out)\n"
+        "  -c                     Emit an ELF, Mach-O, or Windows x64 COFF object\n"
+        "  -shared                Link a native shared library (default: a.out)\n"
         "  -dynamiclib            macOS: Alias for -shared\n"
         "  -dynamic               macOS: Use dynamic linking\n"
-        "  <object> ...           Link native ARM64 objects and libraries into an executable\n"
+        "  <object> ...           Link native objects and libraries into an executable\n"
         "  -M [-MT target]       Print C source and header dependencies as a make rule\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
         "  --grow-buffers         Allow larger sources, headers, and label tables (default: static)\n"
@@ -315,12 +316,26 @@ static bool same_file(const char *input, const char *output) {
            src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
 }
 
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_POSIX
 static bool uses_macho_objects(void) {
 #ifdef __APPLE__
     if (g_os_sel == OS_SEL_HOST) return true;
 #endif
     return g_os_sel == OS_SEL_MACOS || g_os_sel == OS_SEL_IOS;
+}
+
+static bool native_object_target(void) {
+    return g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
+           (g_cf.target_arch == ARCH_RV64 && !uses_macho_objects());
+}
+
+static bool native_link_target(void) {
+    if (cf_target_windows() || !native_object_target() || g_cf.target_arch != HOST_ARCH) return false;
+#ifdef __APPLE__
+    return g_os_sel == OS_SEL_HOST || g_os_sel == OS_SEL_MACOS;
+#else
+    return g_os_sel == OS_SEL_HOST || g_os_sel == OS_SEL_LINUX;
+#endif
 }
 
 static char *native_gc_flag(void) {
@@ -357,7 +372,7 @@ static int run_cc(char *const args[], const char *action) {
     pid_t pid;
     int err = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
     if (err) {
-        fprintf(stderr, "cfabric: cannot run cc to %s: %s\n", action, strerror(err));
+        fprintf(stderr, "cfabric: cannot run %s to %s: %s\n", args[0], action, strerror(err));
         return 1;
     }
     return wait_for_tool(pid, action);
@@ -592,7 +607,49 @@ static int merge_vala_header_bridges(const char *path) {
 }
 #endif
 
+static int assemble_hosted_object(const char *path) {
+    char source[PATH_MAX + 32];
+    if (snprintf(source, sizeof(source), "%s.s", path) >= (int)sizeof(source))
+        cf_die(0, "temporary assembly path is too long");
+    FILE *out = fopen(source, "w");
+    if (!out) cf_die(0, "cannot create temporary assembly: %s", strerror(errno));
+    bool ok = cf_object_write_asm(out, uses_macho_objects());
+    if (fclose(out) != 0) ok = false;
+    int rc = 1;
+    if (ok) {
+        char target[96], *args[12] = {"cc"};
+        int argc = 1;
+        if (!native_link_target()) {
+            const char *arch = g_cf.target_arch == ARCH_RV64 ? "riscv64" : "x86_64";
+            const char *os = "unknown-linux-gnu";
+            if (uses_macho_objects()) os = g_os_sel == OS_SEL_IOS ? "apple-ios13.0-simulator" : "apple-macos11";
+            else if (g_os_sel == OS_SEL_FREEBSD) os = "unknown-freebsd";
+            else if (g_os_sel == OS_SEL_NETBSD) os = "unknown-netbsd";
+            else if (g_os_sel == OS_SEL_OPENBSD) os = "unknown-openbsd";
+            else if (g_os_sel == OS_SEL_ANDROID) os = "linux-android";
+            snprintf(target, sizeof(target), "--target=%s-%s", arch, os);
+            args[0] = "clang";
+            args[argc++] = target;
+        }
+        const char *assembler = getenv("CF_ASSEMBLER");
+        if (assembler && *assembler) args[0] = (char *)assembler;
+        if (g_cf.target_arch == ARCH_RV64) {
+            args[argc++] = g_cf.cli_flags & CLI_ZBB ? "-march=rv64gc_zbb" : "-march=rv64gc";
+            args[argc++] = "-mabi=lp64d";
+        }
+        args[argc++] = "-c";
+        args[argc++] = source;
+        args[argc++] = "-o";
+        args[argc++] = (char *)path;
+        args[argc] = NULL;
+        rc = run_cc(args, "assemble native object");
+    }
+    unlink(source);
+    return rc;
+}
+
 static int write_hosted_object(const char *path) {
+    if (g_cf.target_arch != ARCH_ARM64) return assemble_hosted_object(path);
     FILE *out = fopen(path, "wb");
     if (!out) {
         fprintf(stderr, "cfabric: cannot create temporary object: %s\n", strerror(errno));
@@ -626,7 +683,7 @@ static void require_native_package(const char *name) {
 #if CF_FRONTEND_TS
 static int stage_ts_runtime(const char *dir, char *path, size_t capacity) {
     static const unsigned char archive[] = {
-#include "../build/cf_ts_runtime.inc"
+#include "cf_ts_runtime.inc"
     };
     snprintf(path, capacity, "%s/libcf_ts_runtime.a", dir);
     FILE *file = fopen(path, "wb");
@@ -1606,8 +1663,8 @@ int main(int argc, char **argv) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
             (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))
             cf_die(0, "native linking cannot be combined with another output mode");
-#ifdef CF_HOSTED_ARM64
-        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "native linking requires the ARM64 target");
+#ifdef CF_HOSTED_POSIX
+        if (!native_link_target()) cf_die(0, "native linking requires the host architecture and object format");
         /* A shared library's C sources must be compiled position-independent,
          * whether the serial system-cc path or the --jobs worker compiles them. */
         if (shared) g_cf.cli_flags |= CLI_PIC;
@@ -1615,7 +1672,7 @@ int main(int argc, char **argv) {
         free(native_inputs);
         return rc;
 #else
-        cf_die(0, "native linking is available on Linux and macOS ARM64 hosts");
+        cf_die(0, "native linking is available on Linux and macOS");
 #endif
     }
     /* A trailing -o belongs to the program unless an output mode was selected. */
@@ -1665,8 +1722,9 @@ int main(int argc, char **argv) {
             }
             if (!out_path && !object) out_path = "a.exe";
         } else {
-#ifdef CF_HOSTED_ARM64
-        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "%s requires the native ARM64 target", hosted_mode);
+#ifdef CF_HOSTED_POSIX
+        if (object ? !native_object_target() : !native_link_target())
+            cf_die(0, "%s is unavailable for this architecture and object format", hosted_mode);
         die_trailing_args(argc, argv, prog_arg_start);
         if (!out_path && input_arg && object) {
             const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
@@ -1680,8 +1738,7 @@ int main(int argc, char **argv) {
         }
         if (!out_path && !object) out_path = "a.out";
 #else
-        if (object) cf_die(0, "-c is available on Linux and macOS ARM64 hosts");
-        cf_die(0, "--exe is available on Linux ARM64 hosts");
+        cf_die(0, "%s is available on Linux and macOS", hosted_mode);
 #endif
         }
     }
@@ -1727,11 +1784,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-#ifdef CF_HOSTED_ARM64
-    /* Mach-O and garbage-collected ELF executables link the same object format as -c.
-     * The requested output kind is still tracked by object. */
-    if ((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_arch == ARCH_ARM64 &&
-        (uses_macho_objects() || (g_cf.cli_flags & CLI_GC_FUNCTIONS))) {
+#ifdef CF_HOSTED_POSIX
+    /* The requested output kind is still tracked by object. */
+    if ((g_cf.cli_flags & CLI_HOSTED_EXE) && !cf_target_windows() &&
+        (g_cf.target_arch != ARCH_ARM64 || uses_macho_objects() ||
+         (g_cf.cli_flags & CLI_GC_FUNCTIONS))) {
         g_cf.cli_flags &= ~CLI_HOSTED_EXE;
         g_cf.cli_flags |= CLI_HOSTED_OBJ;
     }
@@ -1765,7 +1822,7 @@ int main(int argc, char **argv) {
     }
 #if CF_FRONTEND_VALA
     if (vala_input_count) {
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_POSIX
         if (out_path) {
             for (int i = 0; i < vala_input_count; i++)
                 if (same_file(vala_inputs[i], out_path)) cf_die(0, "output '%s' is an input file", out_path);
@@ -1795,7 +1852,7 @@ int main(int argc, char **argv) {
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
         return rc;
     }
-#ifdef CF_HOSTED_ARM64
+#ifdef CF_HOSTED_POSIX
     if (g_cf.cli_flags & CLI_HOSTED) {
         int rc = write_hosted(input_arg, out_path, object);
         if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))

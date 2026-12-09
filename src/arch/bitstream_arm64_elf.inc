@@ -236,7 +236,7 @@ static void elf_global_static_bss(void *ctx, uint32_t size) {
     elf_append(out, NULL, size);
 }
 
-static const ArmGlobalWriter elf_global_writer = {
+static const CfObjectGlobals elf_global_writer = {
     elf_global_begin, elf_global_zeros, elf_global_bytes, elf_global_pointer, NULL,
     elf_global_static_bss,
 };
@@ -425,7 +425,7 @@ bool cf_arm64_write_elf(FILE *out) {
     }
     bool ok = true;
     if (object) {
-        ok = write_object_globals(&obj, &elf_global_writer);
+        ok = cf_object_write_globals(&obj, &elf_global_writer);
     } else {
         obj.sections[E_BSS].header.sh_addralign = 16;
         obj.sections[E_BSS].header.sh_size = g_cf.data_used;

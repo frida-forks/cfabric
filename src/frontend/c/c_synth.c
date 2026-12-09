@@ -6722,8 +6722,9 @@ static UserLabel *get_or_alloc_user_label(CfStr name) {
 
 static void check_computed_goto_target(void) {
     if ((g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)) ||
-        (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64))
-        cf_die((int)cur_line(), "computed goto requires a hosted ARM64 or x86-64 target");
+        (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
+         g_cf.target_arch != ARCH_RV64))
+        cf_die((int)cur_line(), "computed goto requires a hosted ARM64, x86-64 or RV64 target");
 }
 
 static uint32_t parse_label_address(void) {

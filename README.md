@@ -323,8 +323,8 @@ cores and catching regressions, not timing signoff.
 
 See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation, and to `--timing` and the `CRITPATH` gap tag. [`docs/timing-analysis.md`](docs/timing-analysis.md) covers how to read the timing table, the heat × depth workflow, and what a corpus audit found.
 
-On Linux ARM64, put `-o` before the C file to save a native executable.
-CFabric writes the native object and invokes `cc` to link it.
+On macOS and Linux, put `-o` before the C file to save a native executable.
+CFabric emits the native object and invokes `cc` to link it.
 With `--exe`, `-o` can also follow the source, and the output defaults to `a.out`.
 
 ```sh
@@ -332,23 +332,27 @@ With `--exe`, `-o` can also follow the source, and the output defaults to `a.out
 ./a.out
 ```
 
-On macOS and Linux ARM64, `--gc-functions` lets the native linker remove functions
-unreachable from the entry point, exported interfaces, or explicit roots.
-Use it for single- or multi-file executable builds. Pass it with `-c`
-when preparing objects for a later `-dead_strip` (macOS) or
-`--gc-sections` (Linux) link.
+`--gc-functions` removes functions unreachable from the entry point, exported
+interfaces, or explicit roots. It works with single- and multi-file hosted builds,
+in-process links, Windows executables, WebAssembly, and bare-metal images.
+WebAssembly and Verilog keep public functions as exports or top-level modules.
+Use `--keep-function=NAME` at the final link to retain a function and its
+dependencies. For a system linker, use the function's external C name.
+
+Pass `--gc-functions` with `-c` to prepare an object for a later dead-stripping link.
+ELF (ARM64, x86-64, and RV64) uses `--gc-sections`, Mach-O (ARM64 and x86-64) uses
+`-dead_strip`, and Windows x64 COFF uses `/OPT:REF`.
 
 ```sh
 ./cfabric --gc-functions -o app main.c library.c
+./cfabric --gc-functions --keep-function=keep_me -o app main.c library.c
 ./cfabric --gc-functions -Wl,-u,_keep_me -o app main.c library.c  # macOS
-./cfabric --gc-functions -Wl,-u,keep_me -o app main.c library.c   # Linux
+./cfabric --target=x86_64-windows --gc-functions --exe -o app.exe main.c library.c
 ```
 
-The `-u` flag retains the external C function `keep_me` and its
-dependencies even without a call to it. Calls inside reachable functions,
-including an external `memset` of a buffer the program never reads back,
-still run. Use `-O0` when you want to disable optional optimizations
-within function bodies.
+The native linker's `-u` option also retains an external symbol. Calls inside
+reachable functions, including an external `memset` of a buffer the program
+never reads back, still run.
 
 Experimental GPU targets: `--gpu=cuda` emits PTX, `--gpu=hip` emits HIP C and
 `--gpu=metal` emits MSL, all launched in-process through lazily `dlopen`ed
@@ -377,8 +381,10 @@ translation units and runs the linked program in the JIT.
 ./cfabric --link main.c helpers.c
 ```
 
-On ARM64, `-c` writes a position-independent object directly, in Mach-O format
-on macOS and ELF format on Linux. Executables and shared libraries use the
+On macOS, `-c` writes ARM64 and x86-64 Mach-O objects. On Linux, it writes ARM64,
+x86-64, and RV64 ELF objects. The x86-64 and RV64 writers use the
+system assembler. Set `CF_ASSEMBLER` to a target-capable Clang when cross-compiling
+on a host whose Clang lacks the target. Executables and shared libraries use the
 system linker. On macOS, CFabric can start linker setup while compiling a
 single C source with the system compiler driver. For large inputs, it can also
 combine library requests that resolve to the same system SDK stub. `-fPIC`

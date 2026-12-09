@@ -292,7 +292,8 @@ def check_atomic_diagnostics(directory):
 
 
 def check_gc_functions(directory):
-    if sys.platform not in ("darwin", "linux") or platform.machine() not in ("arm64", "aarch64"):
+    if sys.platform not in ("darwin", "linux") or platform.machine() not in (
+            "arm64", "aarch64", "x86_64", "riscv64"):
         return
     prefix = "_" if sys.platform == "darwin" else ""
     src = os.path.join(directory, "gc.c")
@@ -367,7 +368,8 @@ def check_gc_inprocess(directory):
     with open(a, "w") as f:
         f.write("""
             extern int answer(int);
-            int main(void) { return answer(40) != 42; }
+            static int (*entry)(int) = answer;
+            int main(void) { return entry(40) != 42; }
         """)
     with open(b, "w") as f:
         f.write("""

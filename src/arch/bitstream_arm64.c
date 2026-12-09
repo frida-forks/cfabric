@@ -9,6 +9,7 @@
  * ============================================================================ */
 
 #include "cfabric_ir.h"
+#include "object.h"
 #include "frontend/assembly.h"
 #include "util.h"
 
@@ -3314,7 +3315,7 @@ void cf_bitstream_emit_arm64(void) {
 #include "bitstream_arm64_parallel.inc"
 #endif
 
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#if defined(__APPLE__) || defined(__linux__)
 #ifdef __APPLE__
 #define ARM_ASM_PREFIX "_"
 /* Retain named local symbols as relocation targets in large sections. */
@@ -3484,105 +3485,6 @@ static ArmSymbolRef pointer_init_symbol(const GlobalInit *init, char local[32]) 
     default: target.name = ARM_ASM_STRINGS; break;
     }
     return target;
-}
-
-/* Preserve source order for writes to the same aligned word, including
- * repeated designators. Every supported scalar fits in a single word. */
-static int compare_init_word(const void *ap, const void *bp) {
-    const GlobalInit *a = *(const GlobalInit *const *)ap;
-    const GlobalInit *b = *(const GlobalInit *const *)bp;
-    uint32_t wa = a->data_off / 8, wb = b->data_off / 8;
-    if (wa != wb) return wa < wb ? -1 : 1;
-    return (a > b) - (a < b);
-}
-
-static int compare_object_offset(const void *ap, const void *bp) {
-    const GlobalVar *a = *(const GlobalVar *const *)ap;
-    const GlobalVar *b = *(const GlobalVar *const *)bp;
-    if (a->data_off != b->data_off) return a->data_off < b->data_off ? -1 : 1;
-    return (a > b) - (a < b);
-}
-
-typedef struct {
-    void (*begin)(void *ctx, const GlobalVar *var, bool initialized);
-    void (*zeros)(void *ctx, uint32_t count);
-    void (*bytes)(void *ctx, const uint8_t *bytes, uint32_t count);
-    void (*pointer)(void *ctx, const GlobalInit *init);
-    void (*end)(void *ctx, const GlobalVar *var);
-    void (*static_bss)(void *ctx, uint32_t size);
-} ArmGlobalWriter;
-
-static bool write_object_globals(void *ctx, const ArmGlobalWriter *writer) {
-    uint32_t count, next = 0;
-    const GlobalInit *inits = cf_global_initializers(&count);
-    const GlobalInit **ordered = malloc((count ? count : 1) * sizeof(*ordered));
-    if (!ordered) cf_die(0, "cannot sort global initializers");
-    for (uint32_t i = 0; i < count; i++) ordered[i] = &inits[i];
-    qsort(ordered, count, sizeof(ordered[0]), compare_init_word);
-
-    const GlobalVar **objects = malloc((g_cf.global_count ? g_cf.global_count : 1) * sizeof(*objects));
-    if (!objects) {
-        free(ordered);
-        cf_die(0, "cannot sort global objects");
-    }
-    uint32_t object_count = 0;
-    bool by_offset = true;
-    for (uint32_t i = 0; i < g_cf.global_count; i++) {
-        const GlobalVar *var = &g_cf.globals[i];
-        if (var->replacement) continue;
-        if (object_count && objects[object_count - 1]->data_off > var->data_off) by_offset = false;
-        objects[object_count++] = var;
-    }
-    if (!by_offset) qsort(objects, object_count, sizeof(objects[0]), compare_object_offset);
-    if (g_cf.static_bss_size > 0 && writer->static_bss)
-        writer->static_bss(ctx, g_cf.static_bss_size);
-    for (uint32_t i = 0; i < object_count; i++) {
-        const GlobalVar *var = objects[i];
-        if (var->in_static_bss) continue;
-        uint32_t off = var->data_off, end = off + var->byte_size;
-        writer->begin(ctx, var, next < count && ordered[next]->data_off < end);
-
-        while (next < count && ordered[next]->data_off < end) {
-            uint32_t word = ordered[next]->data_off & ~7u;
-            uint32_t stop = word + 8 < end ? word + 8 : end;
-            if (off < word) {
-                writer->zeros(ctx, word - off);
-                off = word;
-            }
-            uint8_t bytes[8] = {0};
-            const GlobalInit *pointer = NULL;
-            do {
-                const GlobalInit *init = ordered[next++];
-                uint32_t width = cf_mem_width(init->mem_kind);
-                if (init->data_off < off || width > stop - init->data_off) {
-                    fprintf(stderr, "cfabric: invalid initializer layout for '%s'\n", var->name);
-                    free(objects);
-                    free(ordered);
-                    return false;
-                }
-                if (init->sym_kind == INIT_VALUE) {
-                    for (uint32_t b = 0; b < width; b++)
-                        bytes[init->data_off - off + b] = (uint8_t)((uint64_t)init->val >> (b * 8));
-                    pointer = NULL;
-                } else if (init->sym_kind == INIT_MASKED_BYTE) {
-                    uint8_t *byte = &bytes[init->data_off - off];
-                    *byte = (uint8_t)((*byte & ~init->sym_id) | init->val);
-                    pointer = NULL;
-                } else {
-                    memset(bytes, 0, sizeof(bytes));
-                    pointer = init;
-                }
-            } while (next < count && ordered[next]->data_off < stop);
-            if (pointer) writer->pointer(ctx, pointer);
-            else writer->bytes(ctx, bytes, stop - off);
-            off = stop;
-        }
-        if (off < end) writer->zeros(ctx, end - off);
-        if (writer->end) writer->end(ctx, var);
-    }
-    free(objects);
-    free(ordered);
-    return true;
 }
 
 static void *object_reserve(void *old, size_t *capacity, size_t count, size_t item_size) {

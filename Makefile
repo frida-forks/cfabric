@@ -57,6 +57,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/bitstream_68k.c \
              src/arch/m68k_enc.c \
              src/arch/bitstream_wasm.c \
+             src/arch/object.c \
              src/arch/coff_x64.c \
              src/arch/pe_x64.c \
              src/gpu/gpu_emitter.c \
@@ -135,11 +136,12 @@ build/.cflags: FORCE | build
 
 build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -Ibuild -c -o $@ $<
 
 ifneq ($(filter ts,$(FRONTENDS)),)
 TS_RUNTIME := build/libcf_ts_runtime.a
 TS_RUNTIME_OBJS := build/ts_runtime_standalone.o build/ts_json_standalone.o
+TS_ARCHIVE_BYTES = LC_ALL=C od -An -v -tu1 $< | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}'
 
 $(TS_RUNTIME_OBJS): build/%_standalone.o: src/frontend/ts/%.c build/.cflags | build
 	$(CC) $(CPPFLAGS) $(filter-out -fsanitize% -fprofile% -fcoverage% -flto%,$(CFLAGS)) -c -o $@ $<
@@ -152,10 +154,27 @@ $(TS_RUNTIME): $(TS_RUNTIME_OBJS)
 
 # The CLI ships its small standalone runtime inside the compiler binary.
 build/cf_ts_runtime.inc: $(TS_RUNTIME)
-	LC_ALL=C od -An -v -tu1 $< | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
+	$(TS_ARCHIVE_BYTES) > $@.tmp
 	mv $@.tmp $@
 
 build/main.o: build/cf_ts_runtime.inc
+ifeq ($(UNAME_S),Darwin)
+X64_TS_RUNTIME_OBJS := $(patsubst build/%,build_x64/%,$(TS_RUNTIME_OBJS))
+$(X64_TS_RUNTIME_OBJS): build_x64/%_standalone.o: src/frontend/ts/%.c build_x64/.cflags | build_x64
+	$(CC) $(CPPFLAGS) $(filter-out -fsanitize% -fprofile% -fcoverage% -flto%,$(X64_CFLAGS)) -c -o $@ $<
+
+-include $(X64_TS_RUNTIME_OBJS:.o=.d)
+
+build_x64/libcf_ts_runtime.a: $(X64_TS_RUNTIME_OBJS)
+	$(AR) rcs $@.tmp $^
+	mv $@.tmp $@
+
+build_x64/cf_ts_runtime.inc: build_x64/libcf_ts_runtime.a
+	$(TS_ARCHIVE_BYTES) > $@.tmp
+	mv $@.tmp $@
+
+build_x64/main.o: build_x64/cf_ts_runtime.inc
+endif
 endif
 
 # -MMD -MP (see CFLAGS) keeps a .d beside every .o, so a header edit rebuilds
@@ -179,7 +198,7 @@ build_x64/.cflags: FORCE | build_x64
 
 build_x64/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build_x64/.cflags | build_x64
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(X64_CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(X64_CFLAGS) -Ibuild_x64 -c -o $@ $<
 
 $(X64_TARGET): $(X64_CLI_OBJS)
 	$(CC) $(X64_CFLAGS) -o $@ $(X64_CLI_OBJS) $(LDFLAGS)

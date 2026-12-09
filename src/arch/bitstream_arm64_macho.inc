@@ -227,7 +227,7 @@ static void macho_global_static_bss(void *ctx, uint32_t size) {
     macho_append(bss, NULL, size);
 }
 
-static const ArmGlobalWriter macho_global_writer = {
+static const CfObjectGlobals macho_global_writer = {
     macho_global_begin, macho_global_zeros, macho_global_bytes, macho_global_pointer, NULL,
     macho_global_static_bss,
 };
@@ -423,7 +423,7 @@ bool cf_arm64_write_macho(FILE *out) {
         macho_define(&obj, prefix, name, M_TEXT, core->jit_offset,
                      !core->is_static, core->weak, core->visibility);
     }
-    bool ok = write_object_globals(&obj, &macho_global_writer);
+    bool ok = cf_object_write_globals(&obj, &macho_global_writer);
     if (ok) {
         /* Emission may leave the MAP_JIT mapping read/execute only. */
         cf_fabric_write_enable();

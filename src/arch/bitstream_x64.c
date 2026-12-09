@@ -8,6 +8,7 @@
  *   - Conflict-free SysV AMD64 call staging (guarantees 16B rsp alignment & al=#xmm)
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "object.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -284,7 +285,23 @@ static void x_mov_ri64(int dst, uint64_t val) {
     }
 }
 
+static bool x64_native_object(void) {
+    return (g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_target_windows();
+}
+
+static void x_object_addr(int dst, enum CfObjectTarget kind, uint32_t target) {
+    cf_object_add_ref(s_off, kind, target, (unsigned)dst);
+    rex(true, dst, 0, 0);
+    eb(0x8D);
+    eb(0x05u | ((dst & 7) << 3));
+    e32(0);
+}
+
 static void x_mov_extern(int dst, ExternFn *ef) {
+    if (x64_native_object()) {
+        x_object_addr(dst, CF_OBJ_EXTERN, (uint32_t)(ef - g_cf.externs));
+        return;
+    }
     if (cf_target_windows() && !(g_cf.cli_flags & CLI_BARE_METAL)) {
         if (ef->is_var && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_link_active())
             cf_die(0, "Windows image: extern data symbol '%s' is not supported yet", ef->name);
@@ -782,15 +799,25 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                 rex(false, 0, 0, r); eb((uint8_t)(0x58 + (r & 7)));
             }
             if (!s_cur_x64_frameless) eb(0x5D);
-            eb(0xE9); /* jmp rel32 callee */
-            add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
+            if (x64_native_object()) {
+                x_object_addr(X_R11, CF_OBJ_CORE, (uint32_t)cn->imm);
+                rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(4, X_R11);
+            } else {
+                eb(0xE9); /* jmp rel32 callee */
+                add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
+            }
         }
         return;
     }
 
     if (cn->op == OP_CORE_CALL) {
-        eb(0xE8); /* call rel32 */
-        add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
+        if (x64_native_object()) {
+            x_object_addr(X_R11, CF_OBJ_CORE, (uint32_t)cn->imm);
+            rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11);
+        } else {
+            eb(0xE8); /* call rel32 */
+            add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
+        }
     } else if (cn->op == OP_CALL_IND) {
         if (!s_win64) x_mov_ri64(X_RAX, (uint64_t)n_fp);
         rex(true, X_R11, 0, X_RSP); eb(0x8B); modrm_mem(X_R11, X_RSP, -1, 0, (int32_t)s_indirect_off);
@@ -1779,6 +1806,8 @@ static void emit_one_core_x64(IPCore *core) {
             if (s_win64) {
                 uint32_t off = (uint32_t)n->imm + (cf_link_active() ? g_cf.data_base : 0u);
                 x_mov_fixup64(rd, XFIX_ABS_DATA, off);
+            } else if (x64_native_object()) {
+                x_object_addr(rd, CF_OBJ_GLOBAL, (uint32_t)n->imm);
             } else {
                 uint64_t base = is_bm ? BM_X64_GLOBALS_ADDR : (uint64_t)(uintptr_t)cf_jit_data_ptr();
                 x_mov_ri64(rd, base + (uint32_t)n->imm);
@@ -1793,6 +1822,8 @@ static void emit_one_core_x64(IPCore *core) {
                 if (cf_link_active())
                     off += g_cf.data_base + ((g_cf.data_used + 15u) & ~15u);
                 x_mov_fixup64(rd, XFIX_ABS_STRING, off);
+            } else if (x64_native_object()) {
+                x_object_addr(rd, CF_OBJ_STRING, (uint32_t)n->imm);
             } else {
                 uint64_t base = is_bm ? BM_X64_STR_BASE : (uint64_t)(uintptr_t)cf_jit_strings_ptr();
                 x_mov_ri64(rd, base + (uint32_t)n->imm);
@@ -1804,6 +1835,8 @@ static void emit_one_core_x64(IPCore *core) {
             int rd = dst_xint(n, X_RAX);
             if (n->aux == 1) {
                 x_mov_extern(rd, &g_cf.externs[n->imm]);
+            } else if (x64_native_object()) {
+                x_object_addr(rd, CF_OBJ_CORE, (uint32_t)n->imm);
             } else {
                 x_movabs_opcode(rd);
                 if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
@@ -2279,9 +2312,11 @@ void cf_bitstream_emit_x64(void) {
     s_fp_pool_cnt = 0;
     s_win64       = cf_target_windows();
     memset(s_lbl_seen, 0, sizeof(s_lbl_seen));
+    cf_object_reset_refs();
 
-    bool split = s_win64 && (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
-                            (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS);
+    bool split = x64_native_object() ||
+                 (s_win64 && (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
+                             (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS));
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!g_cf.cores[c].is_defined) continue;
         /* Align each function entry to 16 bytes; 4 is enough for --density. */
