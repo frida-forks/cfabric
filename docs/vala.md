@@ -493,7 +493,11 @@ passes the binding's GType to `g_boxed_copy` and `g_boxed_free`.
 Source classes can implement imported interfaces such as `GLib.Initable` and
 override supported virtual methods declared by imported classes. CFabric
 uses the installed C headers and package flags to determine native vtable
-offsets. Bindings that require C macros, by-value aggregates, or generic ABI
+offsets. A supported ordinary struct parameter passes a pointer to a copy
+of its fields. A native function returning such a struct takes a pointer
+to zero-initialized result storage after the regular parameters. Compatible
+managed fields such as strings keep their Vala ownership in the result.
+Bindings that require C macros, register-passed aggregates, or generic ABI
 lowering need further support.
 
 With `--pkg gio-2.0` in the GObject profile, `async` functions and GObject

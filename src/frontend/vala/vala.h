@@ -131,7 +131,7 @@ typedef struct {
     uint8_t enum_kind, access, type_param_count;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout;
+    bool error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout, simple_type;
     bool thread_pool, thread_pool_members, generic_accessors;
 } VRecord;
 
@@ -256,7 +256,7 @@ typedef struct {
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
     bool no_type_id, no_notify, no_accessor_method, no_wrapper;
-    bool generic_accessors;
+    bool generic_accessors, simple_type;
     uint8_t signal_run;
 } VAttributes;
 

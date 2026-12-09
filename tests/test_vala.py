@@ -4252,6 +4252,32 @@ def test_native_delegate_results(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_native_record_values(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not hosted or not pkg_config or run(pkg_config, "--exists", "glib-2.0").returncode:
+        return
+    examples = ROOT / "examples"
+    headers = examples / "c/vala"
+    bridge = headers / "native_record_values.c"
+    bindings = examples / "vala"
+    source = bindings / "native_record_values.vala"
+    output = "native record values: 42 after\n"
+    object_file = directory / "native_record_values.o"
+    flags = shlex.split(run(pkg_config, "--cflags", "glib-2.0").stdout)
+    expect(run("cc", "-c", *flags, "-o", object_file, bridge))
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        executable = directory / "native_record_values"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "--pkg", "native-record-demo", "--vapidir", bindings,
+                   "-o", executable, source, object_file, env={**os.environ, **options}))
+        expect(run(executable), output)
+    if shutil.which("valac"):
+        reference = directory / "native_record_values_reference"
+        expect(run("valac", "--disable-warnings", "-X", "-w", "-X", "-I" + str(headers),
+                   "--pkg", "native-record-demo", "--vapidir", bindings,
+                   "-d", directory, "-o", reference, source, bridge))
+        expect(run(reference), output)
+
+
 def test_managed_aggregates(directory, hosted):
     source = fixture(directory, "managed_aggregates.vala", """
         delegate int Mapper (int n);
@@ -8724,6 +8750,7 @@ def main():
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)
         test_native_delegate_results(directory, hosted)
+        test_native_record_values(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
         test_unowned_foreach(directory, hosted)

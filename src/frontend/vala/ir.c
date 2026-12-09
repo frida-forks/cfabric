@@ -1052,6 +1052,18 @@ static const VFunction *native_interface_wrapper(VParser *p, const VFunction *me
     return NULL;
 }
 
+static bool native_record_fields(VParser *p, VType type) {
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    if (record->simple_type || record->native_weakref) return false;
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VType field = p->unit->fields[record->first_field + i].type;
+        if (field.array || field.boxed_value || vala_is_delegate(field) || field.base == V_TYPE_PARAMETER ||
+            (!vala_posix_profile() && vala_types_equal(field, VT(TY_BOOL)))) return false;
+        if (vala_is_struct(p, field) && !native_record_fields(p, field)) return false;
+    }
+    return true;
+}
+
 static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver,
                            VExpr *args, uint8_t count, bool dispatch_body, const VExpr *metadata) {
     vala_require_runtime(p);
@@ -1142,6 +1154,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint8_t callback_count = 0;
     uint8_t used = 0;
     bool indirect = vala_is_struct(p, function->result);
+    bool native_record_result = indirect && function->external;
     bool delegate_result = vala_delegate_has_target(p, function->result);
     bool native_delegate_result = delegate_result && function->external;
     uint16_t native_result = V_NONE;
@@ -1149,7 +1162,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (indirect) {
         result.temporary_record = true;
         result.wire = vala_stack(p, vala_size(p, result.type), vala_align(p, result.type));
-        lowered[used++] = vala_value(VP(TY_VOID), result.wire);
+        if (native_record_result) {
+            if (!native_record_fields(p, result.type))
+                cf_die(vala_line(p), "Vala: unsupported native record result ABI");
+            vala_copy(p, result.wire, V_NONE, vala_size(p, result.type), vala_align(p, result.type));
+            result.owned_reference = vala_owns_storage(p, result.type);
+        } else {
+            lowered[used++] = vala_value(VP(TY_VOID), result.wire);
+        }
     } else if (delegate_result && !native_delegate_result) {
         result.length = vala_stack(p, cf_ptr_size(), cf_ptr_size());
         lowered[used++] = vala_value(VP(TY_VOID), result.length);
@@ -1177,6 +1197,15 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
+        if (function->external && param->mode == V_IN && vala_is_struct(p, type)) {
+            if (!native_record_fields(p, type))
+                cf_die(vala_line(p), "Vala: unsupported native record parameter ABI");
+            uint32_t size = vala_size(p, type), align = vala_align(p, type);
+            uint16_t copy = vala_stack(p, size, align);
+            /* The native callee borrows the fields of the caller's value copy. */
+            vala_copy(p, copy, arg.wire, size, align);
+            arg = vala_value(VP(TY_VOID), copy);
+        }
         if (param->native_terminated_array) {
             /* An arbitrary Vala array or slice need not have a terminator. */
             VExpr terminated = copy_terminated_array(p, arg, param->owned_array);
@@ -1247,7 +1276,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             lowered[used++] = vala_value(VP(length_type.base), address);
         }
     }
-    if (native_delegate_result) {
+    if (native_record_result) {
+        lowered[used++] = vala_value(VP(TY_VOID), result.wire);
+    } else if (native_delegate_result) {
         VExpr slots[3];
         native_result = vala_native_delegate_reference(p, result.type, V_NONE, V_OUT, slots);
         lowered[used++] = slots[1];
@@ -1354,7 +1385,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     if (throws) {
         VTemporary returned = {p->temporaries, &result};
-        if (native_delegate_result) p->temporaries = &returned;
+        if (result.owned_reference) p->temporaries = &returned;
         vala_check_call_error(p, error_address, receiver, args, count, outputs, count);
         p->temporaries = returned.parent;
     }

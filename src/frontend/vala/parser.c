@@ -735,7 +735,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         cf_die(vala_line(p), "Vala: invalid modifier for a virtual method");
     if ((mods & MOD_ABSTRACT) && !record->abstract && !record->interface)
         cf_die(vala_line(p), "Vala: an abstract method requires an abstract class");
-    if (external && (vala_is_struct(p, result) || (ctor && (!record || !record->foreign))))
+    bool record_result = vala_is_struct(p, result);
+    if (external && ((record_result && (native_virtual || (mods & MOD_ASYNC))) ||
+                     (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
     bool delegate_result = vala_delegate_has_target(p, result);
     if (external && delegate_result && (result.unowned || native_virtual || (mods & MOD_ASYNC)))
@@ -809,7 +811,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     VParam params[MAX_CALL_ARGS];
     double positions[MAX_CALL_ARGS] = {0};
     uint8_t abi_count = 0;
-    if (vala_is_struct(p, result) || (delegate_result && !external))
+    if (!external && (record_result || delegate_result))
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
     VType receiver_type = record && record->enum_kind ? vala_record_type(p, p->record) : VP(TY_VOID);
     if (fn->receiver && !fn->receiver_last) types[abi_count++] = vala_abi_type(receiver_type);
@@ -859,7 +861,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     cf_die(vala_line(p), "Vala: unsupported ref or out parameter type");
                 type.stars++;
             }
-            if (external && vala_is_struct(p, type)) {
+            if (native_virtual && vala_is_struct(p, type)) {
                 const VRecord *aggregate = &p->unit->records[type.base - TY_STRUCT_BASE];
                 if (!aggregate->native_gvalue && !aggregate->native_c_layout)
                     cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
@@ -996,7 +998,11 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             types[abi_count++] = vala_abi_type(VP(native_array_length ? native_array_length : TY_I32));
         }
     }
-    if (external && delegate_result) {
+    if (external && record_result) {
+        if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
+        positions[abi_count] = -3;
+        types[abi_count++] = vala_abi_type(VP(TY_VOID));
+    } else if (external && delegate_result) {
         if (abi_count + 2 > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         CType output = {.base = TY_VOID, .ptr_depth = 2};
         positions[abi_count] = attr.delegate_target_pos_set ? attr.delegate_target_pos : -3;
@@ -1026,7 +1032,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         }
         char symbol[CF_IDENT_SIZE];
         vala_symbol(p, symbol, attr.cname);
-        VType abi_result = fn->modifies_receiver ? VP(TY_VOID) : result;
+        VType abi_result = record_result ? VT(TY_VOID) : fn->modifies_receiver ? VP(TY_VOID) : result;
         if (fn->async) vala_define_async(p, fn, types, positions, abi_count, symbol, attr.finish_name);
         else {
             vala_native_parameter_order(fn, types, positions, abi_count);
@@ -1978,7 +1984,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .dup_function = attr.dup_function, .free_function = attr.free_function,
         .ref_function_void = attr.ref_function_void, .release_core = -1, .parent = V_NO_RECORD,
         .ref_sink_function = attr.ref_sink_function,
-        .type_param_count = type_param_count, .generic_accessors = attr.generic_accessors,
+        .type_param_count = type_param_count, .generic_accessors = attr.generic_accessors, .simple_type = attr.simple_type,
     };
     memcpy(record->type_params, type_params, type_param_count * sizeof(*type_params));
     if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;

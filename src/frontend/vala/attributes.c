@@ -148,6 +148,11 @@ static void read_attribute(VParser *p, VAttributes *attr) {
     bool format_function = cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
                            cf_str_eq(name, CF_STR_LIT("ScanfFormat"));
     if (format_function) attr->format_function = true;
+    if (cf_str_eq(name, CF_STR_LIT("SimpleType"))) {
+        attr->simple_type = true;
+        if (vala_take(p, '(')) vala_expect(p, ')', "')' after SimpleType");
+        return;
+    }
     if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
                               cf_str_eq(name, CF_STR_LIT("GIR")) ||
                               cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
@@ -158,7 +163,6 @@ static void read_attribute(VParser *p, VAttributes *attr) {
                               cf_str_eq(name, CF_STR_LIT("ConcreteAccessor")) ||
                               cf_str_eq(name, CF_STR_LIT("FormatArg")) ||
                               cf_str_eq(name, CF_STR_LIT("Immutable")) ||
-                              cf_str_eq(name, CF_STR_LIT("SimpleType")) ||
                               cf_str_eq(name, CF_STR_LIT("IntegerType")))) {
         if (!vala_take(p, '(')) return;
         unsigned depth = 1;
