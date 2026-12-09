@@ -504,6 +504,18 @@ build. CFabric reads the field layout from the header and uses the host C
 compiler to lower the call's aggregate ABI.
 Bindings that require C macros or generic ABI lowering need further support.
 
+On hosted ARM64 and x86-64 for macOS and Linux, a source function or
+nonvirtual method can declare `...` after its fixed parameters. Use
+`va_list ()` in its body, `args.arg<T> ()` for scalar and reference
+arguments, and `va_list.copy (args)` to read independently from the same
+position. A cursor can be passed to a native function with a `va_list`
+parameter. Keep the cursor within the variadic call's lifetime. Vala
+callers append a null sentinel by default. `[PrintfFormat]`,
+`[ScanfFormat]`, and explicit `[CCode (sentinel = ...)]` control that
+behavior. Use an explicit C name to call a source variadic function from
+a linked C object. On macOS ARM64, fixed parameters passed on the stack
+currently require eight-byte ABI types.
+
 With `--pkg gio-2.0` in the GObject profile, `async` functions and GObject
 methods can start with `.begin()` and retrieve the result or error in a
 completion callback with `.end()`. Within an async function, use `yield`

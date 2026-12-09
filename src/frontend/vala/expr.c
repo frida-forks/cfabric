@@ -1181,6 +1181,19 @@ static VExpr string_bytes(VParser *p, VExpr receiver, bool copy) {
 
 static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     CfStr name = vala_name(p);
+    if (!arrow && vala_types_equal(receiver.type, VT(V_VA_LIST)) && cf_str_eq(name, CF_STR_LIT("arg"))) {
+        VType type = p->expected;
+        if (vala_kind(p) != '(') {
+            vala_expect_type_open(p, "'<' after va_list.arg");
+            type = vala_type(p, true);
+            vala_type_close(p, "'>' after va_list.arg type");
+        } else if (type.base == TY_VOID || type.base == UINT16_MAX) {
+            cf_die(vala_line(p), "Vala: va_list.arg requires a type argument or an expected type");
+        }
+        vala_expect(p, '(', "'(' after va_list.arg");
+        vala_expect(p, ')', "')' after va_list.arg");
+        return vala_va_arg(p, receiver, type);
+    }
     VExpr property;
     if (!arrow && vala_kind(p) != '(' && vala_collection_property(p, receiver, name, &property))
         return property;
@@ -1992,6 +2005,25 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     name[length] = '\0';
 
     CfStr scope = prefix.len ? vala_qualified_space(p, prefix) : prefix;
+    if (vala_kind(p) == '(') {
+        bool copy = cf_str_eq(part, CF_STR_LIT("copy")) &&
+            vala_builtin_type(previous, vala_parent_namespace(scope)) == V_VA_LIST;
+        if (copy || vala_builtin_type(part, scope) == V_VA_LIST) {
+            vala_require_runtime(p);
+            int line = vala_line(p);
+            VType type = VT(V_VA_LIST);
+            vala_expect(p, '(', "'(' after va_list constructor");
+            if (copy) {
+                VExpr source = vala_convert(p, vala_expected_expr(p, type), type, false);
+                vala_expect(p, ')', "')' after va_list.copy source");
+                return vala_value(type, cf_ir_va_copy(p->core, V_NONE, source.wire, line));
+            }
+            vala_expect(p, ')', "')' after va_list");
+            if (!p->core->is_variadic)
+                cf_die(line, "Vala: va_list() requires a variadic method body");
+            return vala_value(type, cf_ir_va_start(p->core, V_NONE, line));
+        }
+    }
     if (vala_kind(p) == '<' && (!strcmp(name, "Bus.get_proxy_sync") ||
                                 !strcmp(name, "GLib.Bus.get_proxy_sync"))) {
         vala_expect_type_open(p, "'<' after D-Bus proxy");

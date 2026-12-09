@@ -244,7 +244,7 @@ uint16_t vala_builtin_type(CfStr name, CfStr space) {
         {"int32", TY_I32}, {"uint32", TY_U32}, {"unichar", TY_U32},
         {"int64", TY_I64}, {"uint64", TY_U64}, {"float", TY_F32}, {"double", TY_F64},
         {"string", V_STRING}, {"pid_t", TY_I32}, {"uid_t", TY_U32},
-        {"gid_t", TY_U32},
+        {"gid_t", TY_U32}, {"va_list", V_VA_LIST},
     };
     if ((!space.len || cf_str_eq(space, CF_STR_LIT("GLib"))) && vala_has_glib()) {
         if (cf_str_eq(name, CF_STR_LIT("Quark"))) return TY_U32;
@@ -487,6 +487,9 @@ VType vala_type(VParser *p, bool required) {
     }
     if (required && type.base == V_TYPE_PARAMETER && (type.array || type.stars))
         cf_die(vala_line(p), "Vala: arrays and pointers of type parameters are unsupported");
+    if (required && !p->binding_source && type.base == V_VA_LIST &&
+        (type.array || type.stars || type.nullable))
+        cf_die(vala_line(p), "Vala: va_list requires a non-null cursor value");
     /* Ownership qualifiers have no effect on scalars and raw pointers. */
     type.unowned = unowned && (type.array || type.boxed_value || vala_types_equal(type, VT(V_STRING)) ||
         type.base == V_TYPE_PARAMETER || vala_is_class(p, type) || vala_is_delegate(type) || vala_is_struct(p, type));
@@ -704,6 +707,17 @@ static CfStr native_function_prefix(VParser *p, const VRecord *record, char pref
     return cf_str(prefix, used);
 }
 
+static void check_variadic_stack_abi(VParser *p, const CType *types, uint8_t count) {
+    if (g_cf.target_os != CF_OS_DARWIN || g_cf.target_arch != ARCH_ARM64) return;
+    unsigned gp = 0, fp = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        unsigned reg = ty_is_float(types[i]) ? fp++ : gp++;
+        /* The backend currently allocates and reads eight bytes for each fixed stack argument. */
+        if (reg >= 8 && cf_type_size(types[i]) < 8)
+            cf_die(vala_line(p), "Vala: packed fixed stack arguments in Darwin ARM64 variadic methods are unsupported");
+    }
+}
+
 static void define_function(VParser *p, CfStr name, VType result, uint16_t mods, bool ctor,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
@@ -713,6 +727,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     bool generic_instance = record && record->type_param_count && !(mods & (MOD_STATIC | MOD_CLASS | MOD_ASYNC));
     if (result.base == V_TYPE_PARAMETER && !generic_instance)
         cf_die(vala_line(p), "Vala: this method cannot return a type parameter");
+    if (result.base == V_VA_LIST)
+        cf_die(vala_line(p), "Vala: methods cannot return va_list");
     bool native_virtual = p->binding_source && record && record->gobject && !ctor &&
         !(mods & (MOD_STATIC | MOD_ASYNC)) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
     bool native_required = native_virtual && (mods & MOD_ABSTRACT);
@@ -825,12 +841,19 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     vala_expect(p, '(', "'('");
     if (!vala_take(p, ')')) {
         do {
-            if (external && vala_take(p, V_DOTS)) {
+            if (vala_take(p, V_DOTS)) {
                 if (!fn->count && !fn->receiver)
-                    cf_die(vala_line(p), "Vala: variadic extern requires a fixed parameter");
+                    cf_die(vala_line(p), "Vala: variadic methods require a fixed parameter");
+                if (!external && (ctor || is_local || implemented_interface || (record && record->interface) ||
+                    (mods & (MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE | MOD_ASYNC))))
+                    cf_die(vala_line(p), "Vala: unsupported variadic method declaration");
+                if (!external && ((g_cf.target_os != CF_OS_DARWIN && g_cf.target_os != CF_OS_LINUX) ||
+                    (g_cf.target_arch != ARCH_X64 && g_cf.target_arch != ARCH_ARM64) ||
+                    (g_cf.target_arch == ARCH_ARM64 && (g_cf.target_os == CF_OS_DARWIN) != CF_ABI_DARWIN)))
+                    cf_die(vala_line(p), "Vala: variadic method definitions are unsupported for this target ABI");
                 fn->variadic = true;
                 fn->variadic_sentinel = attr.sentinel_set ? attr.sentinel :
-                    p->binding_source && !attr.format_function ? V_SENTINEL_NULL : V_SENTINEL_NONE;
+                    (p->binding_source || !external) && !attr.format_function ? V_SENTINEL_NULL : V_SENTINEL_NONE;
                 fn->sentinel_value = attr.sentinel_value;
                 break;
             }
@@ -838,6 +861,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             enum VParamMode mode = vala_arg_mode(p);
             bool owned = vala_take_word(p, CF_STR_LIT("owned"));
             VType type = parse_parameter_type(p);
+            if (type.base == V_VA_LIST && (fn->async || mode != V_IN || owned) && !p->binding_source)
+                cf_die(vala_line(p), "Vala: va_list requires a borrowed synchronous parameter");
             if (type.base == V_TYPE_PARAMETER && (!generic_instance || mode != V_IN))
                 cf_die(vala_line(p), "Vala: this parameter requires a concrete type");
             check_type_access(p, type, mods, fallback, p->record, "parameter");
@@ -1059,9 +1084,11 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         return;
     }
     if (g_cf.core_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    if (fn->variadic) check_variadic_stack_abi(p, types, abi_count);
     fn->core = (uint16_t)g_cf.core_count++;
     fn->entry = !is_local && !ctor && !fn->receiver && cf_str_eq(name, CF_STR_LIT("main"));
     if (fn->entry) {
+        if (fn->variadic) cf_die(vala_line(p), "Vala: main cannot be variadic");
         if (fn->error_count) cf_die(vala_line(p), "Vala: main cannot throw errors");
         if (mods & MOD_INLINE) cf_die(vala_line(p), "Vala: main cannot be inline");
         if (g_cf.main_core_id >= 0) cf_die(vala_line(p), "Vala: multiple entry points");
@@ -1084,6 +1111,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     set_core_name(p, core, fn);
     if (attr.cname.len && !fn->entry) vala_symbol(p, core->name, attr.cname);
     core->is_defined = !fn->abstract;
+    core->is_variadic = fn->variadic;
     core->is_static = !fn->entry && ((record && !attr.cname.len) || fn->private);
     core->inline_hint = (mods & MOD_INLINE) != 0;
     core->ret_type = vala_abi_type(fn->entry ? VT(TY_I32) : vala_is_struct(p, result) ? VT(TY_VOID) : result);
@@ -1327,7 +1355,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         if (!record->is_class || record->compact || (mods & ~(MOD_ACCESS | MOD_VIRTUAL)))
             cf_die(vala_line(p), "Vala: invalid modifier or owner for signal");
         VType result = vala_type(p, true);
-        if (result.array || result.boxed_value || result.unowned ||
+        if (result.array || result.boxed_value || result.unowned || result.base == V_VA_LIST ||
             vala_is_struct(p, result) || vala_is_delegate(result))
             cf_die(vala_line(p), "Vala: unsupported signal result");
         VNativeSignal signal = {
@@ -1358,7 +1386,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                     (parameter.length_pos <= signal.count + 1.0 || parameter.length_pos >= signal.count + 2.0))
                     cf_die(vala_line(p), "Vala: a signal array length must immediately follow the array");
                 if (abi_count > MAX_CALL_ARGS - 2 - returns || type.array > 1 ||
-                    type.boxed_value || vala_is_struct(p, type) ||
+                    type.boxed_value || type.base == V_VA_LIST || vala_is_struct(p, type) ||
                     vala_is_delegate(type) || vala_types_equal(type, VT(TY_VOID)))
                     cf_die(vala_line(p), "Vala: unsupported signal parameter");
                 VUnit *u = p->unit;
@@ -1482,6 +1510,8 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         return;
     }
     if (implemented_interface || (mods & (MOD_INLINE | MOD_ASYNC))) cf_die(vala_line(p), "Vala: expected a method");
+    if (type.base == V_VA_LIST)
+        cf_die(vala_line(p), "Vala: va_list cannot be stored in a field or property");
     bool is_static = (mods & MOD_STATIC) != 0;
     if (type.base == V_TYPE_PARAMETER && (is_static || class_member))
         cf_die(vala_line(p), "Vala: a type-parameter field requires instance storage");
@@ -1539,7 +1569,7 @@ static void declare_delegate(VParser *p, bool predeclare, VAttributes attr, uint
         CfStr name = vala_name(p);
         int id = local_delegate(p, p->space, name);
         VDelegate *delegate = &p->unit->delegates[id];
-        if (result.array || vala_is_struct(p, result) || vala_delegate_has_target(p, result))
+        if (result.array || result.base == V_VA_LIST || vala_is_struct(p, result) || vala_delegate_has_target(p, result))
             cf_die(vala_line(p), "Vala: delegate return type must be scalar or a reference");
         check_type_access(p, result, mods, delegate->access, p->record, "delegate return");
         delegate->result = result;
@@ -1554,7 +1584,7 @@ static void declare_delegate(VParser *p, bool predeclare, VAttributes attr, uint
                 bool native_value = p->binding_source && vala_is_struct(p, type) &&
                     p->unit->records[type.base - TY_STRUCT_BASE].native_gvalue;
                 if (delegate->count == MAX_CALL_ARGS - !delegate->no_target ||
-                    type.array || (mode == V_IN && vala_is_struct(p, type) && !native_value) ||
+                    type.array || type.base == V_VA_LIST || (mode == V_IN && vala_is_struct(p, type) && !native_value) ||
                     vala_delegate_has_target(p, type) ||
                     vala_types_equal(type, VT(TY_VOID)))
                     cf_die(vala_line(p), "Vala: unsupported delegate parameter");
@@ -1938,6 +1968,12 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
     if (!class_type && !interface && !enum_type && !error_type && !vala_take_word(p, CF_STR_LIT("struct"))) return false;
     CfStr name = vala_name(p);
+    if (p->binding_source && !class_type && !interface && !enum_type && !error_type &&
+        vala_builtin_type(name, p->space) == V_VA_LIST) {
+        skip_record_header(p);
+        skip_block(p);
+        return true;
+    }
     CfStr type_params[V_MAX_GENERIC_PARAMS];
     uint8_t type_param_count = 0;
     if (vala_take(p, '<')) {
@@ -2060,6 +2096,8 @@ static void define_nested_records(VParser *p) {
 }
 
 static void declare_global_field(VParser *p, VType type, CfStr name, uint16_t mods, VAttributes attr) {
+    if (type.base == V_VA_LIST)
+        cf_die(vala_line(p), "Vala: va_list cannot be stored in a namespace field");
     if (p->binding_source || (mods & ~(MOD_ACCESS | MOD_STATIC)) || (mods & MOD_PROTECTED) ||
         vala_types_equal(type, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: unsupported namespace field type or modifier");
@@ -4159,6 +4197,8 @@ static uint16_t capture_closure(VParser *p, VFunction *fn, bool no_target, uint3
             shadowed |= cf_str_eq(binding->name, u->captures[j].name);
         if (shadowed) continue;
         VCapture capture = {.name = binding->name, .type = binding->value.type, .constant = binding->constant};
+        if (capture.type.base == V_VA_LIST)
+            cf_die(vala_line(p), "Vala: a delegate cannot capture va_list");
         if (!capture.constant.type.base) {
             if (no_target)
                 cf_die(vala_line(p), "Vala: a delegate without a target cannot capture '%.*s'", CF_STR_FMT(binding->name));
@@ -4453,6 +4493,8 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         VType type = value.type;
         VCapture capture = {.name = local_var->name, .type = type, .offset = data_size,
                             .constant = local_var->constant, .boxed = value.boxed};
+        if (type.base == V_VA_LIST)
+            cf_die(vala_line(p), "Vala: a signal closure cannot capture va_list");
         if (!capture.constant.type.base) {
             if ((!capture.boxed && (type.array || vala_is_delegate(type) || vala_is_struct(p, type) ||
                                     type.base == V_STRING)) ||

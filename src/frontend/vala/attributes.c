@@ -153,17 +153,16 @@ static void read_attribute(VParser *p, VAttributes *attr) {
         if (vala_take(p, '(')) vala_expect(p, ')', "')' after SimpleType");
         return;
     }
-    if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
+    if (format_function || (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
                               cf_str_eq(name, CF_STR_LIT("GIR")) ||
                               cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
                               cf_str_eq(name, CF_STR_LIT("NoReturn")) ||
                               cf_str_eq(name, CF_STR_LIT("Deprecated")) ||
-                              format_function ||
                               cf_str_eq(name, CF_STR_LIT("HasEmitter")) ||
                               cf_str_eq(name, CF_STR_LIT("ConcreteAccessor")) ||
                               cf_str_eq(name, CF_STR_LIT("FormatArg")) ||
                               cf_str_eq(name, CF_STR_LIT("Immutable")) ||
-                              cf_str_eq(name, CF_STR_LIT("IntegerType")))) {
+                              cf_str_eq(name, CF_STR_LIT("IntegerType"))))) {
         if (!vala_take(p, '(')) return;
         unsigned depth = 1;
         while (depth && vala_kind(p) != V_EOF) {

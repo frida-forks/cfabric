@@ -39,7 +39,7 @@ typedef struct {
 
 #define V_MAX_GENERIC_PARAMS 8
 enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE,
-       V_GTYPE = V_DELEGATE_BASE + MAX_STRUCTS, V_TYPE_PARAMETER };
+       V_GTYPE = V_DELEGATE_BASE + MAX_STRUCTS, V_TYPE_PARAMETER, V_VA_LIST };
 typedef struct {
     uint16_t base;
     uint16_t generic; /* Instantiation index + 1, or owner and index for a type parameter. */
@@ -885,6 +885,7 @@ uint8_t vala_flags(VType type);
 VExpr vala_value(VType type, uint16_t wire);
 VExpr vala_rvalue(VParser *p, VExpr value);
 VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast);
+VExpr vala_va_arg(VParser *p, VExpr list, VType type);
 void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize);
 void vala_assign_output(VParser *p, VExpr argument, VExpr output);
 uint16_t vala_bool(VParser *p, VExpr value);

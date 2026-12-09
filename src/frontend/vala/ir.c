@@ -341,6 +341,8 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         value.type = type;
         return value;
     }
+    if (from.base == V_VA_LIST || type.base == V_VA_LIST)
+        cf_die(vala_line(p), "Vala: va_list can only be used as a cursor");
     if (vala_is_delegate(from) && vala_is_delegate(type)) {
         uint16_t function = p->unit->delegates[from.base - V_DELEGATE_BASE].local_function;
         if (function) return vala_delegate_function(p, &p->unit->functions[function - 1], type, value);
@@ -694,19 +696,38 @@ uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
     return wire;
 }
 
+static VType promoted_vararg(VType type) {
+    if (vala_types_equal(type, VT(TY_F32))) return VT(TY_F64);
+    if (!vala_is_pointer(type) && type.base < TY_I32) return VT(TY_I32);
+    return type;
+}
+
+VExpr vala_va_arg(VParser *p, VExpr list, VType type) {
+    vala_require_runtime(p);
+    if (type.array || type.base == V_VA_LIST || type.base == V_TYPE_PARAMETER ||
+        vala_is_struct(p, type) || vala_delegate_has_target(p, type) || vala_types_equal(type, VT(TY_VOID)))
+        cf_die(vala_line(p), "Vala: va_list.arg requires a scalar or a reference type");
+    if (vala_owns_storage(p, type)) type.unowned = true;
+    VType promoted = promoted_vararg(type);
+    uint16_t cursor = vala_rvalue(p, list).wire;
+    uint16_t next;
+    uint16_t address = cf_ir_va_arg(cursor, vala_abi_type(promoted), &next, vala_line(p));
+    if (next != V_NONE && list.place != V_VALUE)
+        vala_assign(p, list, vala_value(list.type, next), false);
+    VExpr value = {.type = promoted, .place = V_MEMORY, .wire = address};
+    return vala_convert(p, value, type, true);
+}
+
 static VExpr variadic_arg(VParser *p, VExpr arg) {
     VType type = arg.type;
-    if (arg.argument_mode != V_IN || type.array || vala_is_struct(p, type) ||
+    if (arg.argument_mode != V_IN || type.array || type.base == V_VA_LIST || vala_is_struct(p, type) ||
         vala_types_equal(type, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: invalid variadic argument");
     if (vala_is_class(p, type))
         return vala_value(VP(TY_VOID), vala_rvalue(p, arg).wire);
-    if (vala_types_equal(type, VT(TY_F32))) type = VT(TY_F64);
-    else if (!vala_is_pointer(type) && type.base < TY_I32) {
-        if (type.base == TY_BOOL) return vala_value(VT(TY_I32), vala_rvalue(p, arg).wire);
-        type = VT(TY_I32);
-    }
-    return vala_convert(p, arg, type, false);
+    if (vala_types_equal(type, VT(TY_BOOL)))
+        return vala_value(VT(TY_I32), vala_rvalue(p, arg).wire);
+    return vala_convert(p, arg, promoted_vararg(type), false);
 }
 
 static VExpr copy_terminated_array(VParser *p, VExpr value, bool copy_elements) {
@@ -1208,6 +1229,12 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
+        if (type.base == V_VA_LIST) {
+            if (type.stars || type.array || type.nullable || param->mode != V_IN || function->async)
+                cf_die(vala_line(p), "Vala: unsupported va_list parameter ABI");
+            if (cf_ir_uses_arm_va_record())
+                arg.wire = cf_ir_va_copy(p->core, V_NONE, arg.wire, vala_line(p));
+        }
         if (function->external && param->mode == V_IN && vala_is_struct(p, type)) {
             check_native_record(p, function, type);
             uint32_t size = vala_size(p, type), align = vala_align(p, type);

@@ -4306,6 +4306,66 @@ def test_native_struct_values(directory):
         expect(run(reference), output)
 
 
+def test_native_variadic_methods(directory):
+    if sys.platform not in ("darwin", "linux") or platform.machine().lower() not in (
+            "arm64", "aarch64", "x86_64", "amd64"):
+        return
+    examples = ROOT / "examples"
+    headers = examples / "c/vala"
+    bindings = examples / "vala"
+    source = bindings / "native_variadic.vala"
+    bridge = headers / "native_variadic.c"
+    output = "native variadic: 42\n"
+    object_file = directory / "native_variadic_bridge.o"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        executable = directory / "native_variadic"
+        expect(run(CFABRIC, "--profile=posix", "--pkg", "native-variadic-demo", "--vapidir", bindings,
+                   "-o", executable, source, object_file, env={**os.environ, **options}))
+        expect(run(executable), output)
+    if shutil.which("valac"):
+        reference = directory / "native_variadic_reference"
+        expect(run("valac", "--disable-warnings", "--profile=posix", "--pkg", "native-variadic-demo",
+                   "--vapidir", bindings, "-X", "-I" + str(headers), "-d", directory, "-o", reference, source, bridge))
+        expect(run(reference), output)
+
+    invalid = fixture(directory, "invalid_va_start.vala", """
+int main () {
+    va_list args = va_list ();
+    return args.arg<int> ();
+}
+""")
+    result = run(CFABRIC, "--profile=posix", "--emit-only", invalid)
+    expect(result, code=1)
+    assert "va_list() requires a variadic method body" in result.stderr
+
+    promoted = fixture(directory, "promoted_va_args.vala", """
+int read_arguments (int initial, ...) {
+    va_list args = va_list ();
+    float fraction = args.arg<float> ();
+    int8 small = args.arg<int8> ();
+    return initial + (int) fraction + small;
+}
+
+int main () {
+    return read_arguments (39, 2.5f, (int8) 1) == 42 ? 0 : 1;
+}
+""")
+    expect(run(CFABRIC, "--profile=posix", promoted))
+
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        packed = fixture(directory, "packed_va_args.vala", """
+int from_stack (int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, ...) {
+    va_list args = va_list ();
+    return i + j + args.arg<int> ();
+}
+int main () { return from_stack (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 23); }
+""")
+        result = run(CFABRIC, "--profile=posix", "--emit-only", packed)
+        expect(result, code=1)
+        assert "packed fixed stack arguments" in result.stderr
+
+
 def test_managed_aggregates(directory, hosted):
     source = fixture(directory, "managed_aggregates.vala", """
         delegate int Mapper (int n);
@@ -8780,6 +8840,7 @@ def main():
         test_native_delegate_results(directory, hosted)
         test_native_record_values(directory, hosted)
         test_native_struct_values(directory)
+        test_native_variadic_methods(directory)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
         test_unowned_foreach(directory, hosted)
