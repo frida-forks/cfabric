@@ -1143,12 +1143,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint8_t used = 0;
     bool indirect = vala_is_struct(p, function->result);
     bool delegate_result = vala_delegate_has_target(p, function->result);
+    bool native_delegate_result = delegate_result && function->external;
+    uint16_t native_result = V_NONE;
     VExpr result = vala_value(function->result, V_NONE);
     if (indirect) {
         result.temporary_record = true;
         result.wire = vala_stack(p, vala_size(p, result.type), vala_align(p, result.type));
         lowered[used++] = vala_value(VP(TY_VOID), result.wire);
-    } else if (delegate_result) {
+    } else if (delegate_result && !native_delegate_result) {
         result.length = vala_stack(p, cf_ptr_size(), cf_ptr_size());
         lowered[used++] = vala_value(VP(TY_VOID), result.length);
     }
@@ -1245,6 +1247,12 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             lowered[used++] = vala_value(VP(length_type.base), address);
         }
     }
+    if (native_delegate_result) {
+        VExpr slots[3];
+        native_result = vala_native_delegate_reference(p, result.type, V_NONE, V_OUT, slots);
+        lowered[used++] = slots[1];
+        lowered[used++] = slots[2];
+    }
     if (used + count - function->count + throws + (function->local_function && receiver.length != V_NONE) +
         (function->variadic_sentinel != V_SENTINEL_NONE) > MAX_CALL_ARGS)
         cf_die(vala_line(p), "Vala: too many call arguments");
@@ -1340,7 +1348,16 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     for (uint8_t i = function->count; i < count; i++) {
         if (bool_references[i]) vala_write_bool_reference(p, outputs[i].wire, bool_references[i], false);
     }
-    if (throws) vala_check_call_error(p, error_address, receiver, args, count, outputs, count);
+    if (native_delegate_result) {
+        vala_store_pointer(p, native_result, 0, wire);
+        result = vala_adopt_native_delegate(p, result.type, native_result);
+    }
+    if (throws) {
+        VTemporary returned = {p->temporaries, &result};
+        if (native_delegate_result) p->temporaries = &returned;
+        vala_check_call_error(p, error_address, receiver, args, count, outputs, count);
+        p->temporaries = returned.parent;
+    }
     if (function->external) for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
         if (!param->type.array || param->mode == V_IN) continue;
@@ -1371,8 +1388,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         vala_assign(p, receiver, head, true);
         wire = V_NONE;
     }
-    if (!indirect) result.wire = wire;
-    if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
+    if (!indirect && !native_delegate_result) result.wire = wire;
+    if (delegate_result && !native_delegate_result) result.length = vala_load_pointer(p, result.length, 0);
     else if (function->native_array_terminated) {
         result.length = vala_terminated_array_length(p, result);
     } else if (function->native_array_size) {

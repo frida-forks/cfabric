@@ -464,6 +464,10 @@ native parameters to arrange the arguments of the call itself.
 Delegate signatures can include `ref` and `out` parameters. For an owning
 delegate passed by `ref` or `out` to a native function, CFabric passes
 addresses for the function pointer, user data, and destroy notification.
+An owned delegate returned from a synchronous native function uses the
+function's return value for the callback and two output pointers for the
+user data and destroy notification. Use `delegate_target_pos` and
+`destroy_notify_pos` on the function if the C signature reorders the outputs.
 
 `--pkg NAME` also looks for `NAME.vapi` in the Vala data directories.
 `--vapidir DIR` adds a search directory ahead of the installed bindings.

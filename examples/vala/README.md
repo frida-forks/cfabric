@@ -13,6 +13,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `glib.vala` | `using GLib`, the monotonic clock, process environment, and `g_print` | `hello from GLib` |
 | `glib_callbacks.vala` | Bound methods and capturing lambdas passed to GLib idle sources | `42` |
 | `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
+| `native_delegate_results.vala` and `native_delegate_results.c` | C callback factories, returned user data and destroy notifications, and a Vala callback returned through C | `native delegate results: 42` |
 | `managed_structs.vala` | A struct with a capturing delegate and boxed value, struct copying, and `ref` and `out` parameters | `40 42` |
 | `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |
 | `constants.vala` | Local `const` declarations and a constant expression | `3 x 4 = 12 cells` |
@@ -60,6 +61,12 @@ cc -c examples/c/vala/native_callbacks.c -o /tmp/cfabric-vala-callbacks.o
 ./cfabric --profile=posix -o /tmp/cfabric-vala-callbacks \
     examples/vala/native_callbacks.vala /tmp/cfabric-vala-callbacks.o
 /tmp/cfabric-vala-callbacks
+
+cc -c examples/c/vala/native_delegate_results.c -o /tmp/cfabric-vala-delegate-results.o
+./cfabric --profile=posix --vala-c-header=native_delegate_results.h -I examples/c/vala \
+    -o /tmp/cfabric-vala-delegate-results examples/vala/native_delegate_results.vala \
+    /tmp/cfabric-vala-delegate-results.o
+/tmp/cfabric-vala-delegate-results
 ```
 
 Use the reference compiler to check the POSIX profile or GLib bindings.

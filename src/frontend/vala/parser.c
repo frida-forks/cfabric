@@ -737,8 +737,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         cf_die(vala_line(p), "Vala: an abstract method requires an abstract class");
     if (external && (vala_is_struct(p, result) || (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
-    if (external && vala_delegate_has_target(p, result))
-        cf_die(vala_line(p), "Vala: returning native delegates with targets is unsupported");
+    bool delegate_result = vala_delegate_has_target(p, result);
+    if (external && delegate_result && (result.unowned || native_virtual || (mods & MOD_ASYNC)))
+        cf_die(vala_line(p), "Vala: a native delegate result with a target requires an owned nonvirtual synchronous result");
     if (attr.instance_pos_set && attr.instance_pos != 0 && attr.instance_pos != -1)
         cf_die(vala_line(p), "Vala: method instance_pos must be 0 or -1");
     if (ctor && record->is_class) result = VT(TY_STRUCT_BASE + p->record);
@@ -808,7 +809,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     VParam params[MAX_CALL_ARGS];
     double positions[MAX_CALL_ARGS] = {0};
     uint8_t abi_count = 0;
-    if (vala_is_struct(p, result) || vala_delegate_has_target(p, result))
+    if (vala_is_struct(p, result) || (delegate_result && !external))
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
     VType receiver_type = record && record->enum_kind ? vala_record_type(p, p->record) : VP(TY_VOID);
     if (fn->receiver && !fn->receiver_last) types[abi_count++] = vala_abi_type(receiver_type);
@@ -994,6 +995,14 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             positions[abi_count] = length + i * 0.001;
             types[abi_count++] = vala_abi_type(VP(native_array_length ? native_array_length : TY_I32));
         }
+    }
+    if (external && delegate_result) {
+        if (abi_count + 2 > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
+        CType output = {.base = TY_VOID, .ptr_depth = 2};
+        positions[abi_count] = attr.delegate_target_pos_set ? attr.delegate_target_pos : -3;
+        types[abi_count++] = output;
+        positions[abi_count] = attr.destroy_notify_pos_set ? attr.destroy_notify_pos : -2.9;
+        types[abi_count++] = output;
     }
     if (fn->error_count) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");

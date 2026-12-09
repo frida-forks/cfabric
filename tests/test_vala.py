@@ -4193,6 +4193,65 @@ def test_native_callbacks(directory, hosted):
     expect(run(executable), "40\n41\n42\n")
 
 
+def test_native_delegate_results(directory, hosted):
+    if not hosted:
+        return
+    examples = ROOT / "examples"
+    headers = examples / "c/vala"
+    bridge = headers / "native_delegate_results.c"
+    source = examples / "vala/native_delegate_results.vala"
+    output = "native delegate results: 42\n"
+    object_file = directory / "native_delegate_results.o"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        executable = directory / "native_delegate_results"
+        expect(run(CFABRIC, "--profile=posix", "--vala-c-header=native_delegate_results.h", "-I", headers,
+                   "-o", executable, source, object_file, env={**os.environ, **options}))
+        expect(run(executable), output)
+
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "glib-2.0").returncode:
+        return
+    if shutil.which("valac"):
+        reference = directory / "native_delegate_results_reference"
+        expect(run("valac", "--disable-warnings", "-X", "-w", "-X", "-I" + str(headers),
+                   "-d", directory, "-o", reference, source, bridge))
+        expect(run(reference), output)
+
+    failing_bridge = fixture(directory, "failing_delegate_result.c", """
+        #include <glib.h>
+        #include "native_delegate_results.h"
+
+        NativeTransform fail_transform(void **target, int value, GError **error,
+                                       NativeTransformDestroy *destroy) {
+            NativeTransform callback = make_transform(value, target, destroy);
+            g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "failed");
+            return callback;
+        }
+    """)
+    failure = fixture(directory, "failing_delegate_result.vala", """
+        [CCode (instance_pos = 1.5)]
+        delegate int Transform (int number, double scale);
+        [CCode (delegate_target_pos = 0.1, error_pos = 1.5, destroy_notify_pos = -1)]
+        extern Transform fail_transform (int value) throws GLib.Error;
+        extern int released_transforms ();
+        int main () {
+            try {
+                fail_transform (2);
+                return 1;
+            } catch (GLib.Error error) {
+                return error.message == "failed" && released_transforms () == 1 ? 42 : 2;
+            }
+        }
+    """)
+    failing_object = directory / "failing_delegate_result.o"
+    flags = shlex.split(run(pkg_config, "--cflags", "glib-2.0").stdout)
+    expect(run("cc", "-I", headers, *flags, "-c", "-o", failing_object, failing_bridge))
+    executable = directory / "failing_delegate_result"
+    expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, failure, object_file, failing_object))
+    expect(run(executable), code=42)
+
+
 def test_managed_aggregates(directory, hosted):
     source = fixture(directory, "managed_aggregates.vala", """
         delegate int Mapper (int n);
@@ -8614,6 +8673,7 @@ def main():
         test_native_async_progress(directory, hosted)
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)
+        test_native_delegate_results(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
         test_unowned_foreach(directory, hosted)
