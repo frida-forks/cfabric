@@ -36,9 +36,12 @@ typedef struct {
     bool active;
 } VPreprocessor;
 
-enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE, V_GTYPE = V_DELEGATE_BASE + MAX_STRUCTS };
+#define V_MAX_GENERIC_PARAMS 8
+enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE,
+       V_GTYPE = V_DELEGATE_BASE + MAX_STRUCTS, V_TYPE_PARAMETER };
 typedef struct {
     uint16_t base;
+    uint16_t generic; /* Instantiation index + 1, or owner and index for a type parameter. */
     uint8_t stars;
     bool unowned : 1, nullable : 1, boxed_value : 1;
     bool element_nullable : 1, element_boxed : 1, byte_char : 1, unicode_char : 1;
@@ -121,7 +124,9 @@ typedef struct {
     uint32_t static_once;
     VType key_type, element_type;
     enum VCollection collection;
-    uint8_t enum_kind, access;
+    CfStr type_params[V_MAX_GENERIC_PARAMS];
+    uint32_t type_param_offset;
+    uint8_t enum_kind, access, type_param_count;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
     bool error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout;
@@ -198,7 +203,6 @@ typedef struct {
     uint32_t batch, first, end;
 } VObjectBody;
 
-#define V_MAX_GENERIC_PARAMS 8
 typedef struct {
     CfStr name, space;
     CfStr params[V_MAX_GENERIC_PARAMS];
@@ -211,6 +215,13 @@ typedef struct {
     VType arguments[V_MAX_GENERIC_PARAMS];
     uint16_t generic, function;
 } VSpecialization;
+
+typedef struct {
+    VType arguments[V_MAX_GENERIC_PARAMS];
+    uint16_t record;
+} VInstantiation;
+
+enum { V_GENERIC_TYPE, V_GENERIC_COPY, V_GENERIC_DESTROY, V_GENERIC_WORDS };
 
 typedef struct {
     CfStr name, space;
@@ -364,6 +375,8 @@ typedef struct {
     VGeneric generics[MAX_STRUCTS];
     VSpecialization *specializations;
     size_t specialization_count, specialization_capacity;
+    VInstantiation *instantiations;
+    size_t instantiation_count, instantiation_capacity;
     uint16_t generic_count;
     VDelegate delegates[MAX_STRUCTS];
     VImport *imports;
@@ -410,6 +423,8 @@ typedef struct {
     int32_t offset;      /* field displacement for a memory place */
     int32_t box_frame_offset; /* Nonzero when wire addresses the async frame holding the box. */
     uint16_t getter, setter;
+    uint16_t generic_receiver; /* Instance wire + 1 for an erased field. */
+    uint16_t member_arguments;
     uint16_t assignment_local;
     uint32_t error_code;
     enum VPlace place;
@@ -420,6 +435,7 @@ typedef struct {
     bool subscript_owner, subscript_key_owner;
     bool stack_array, managed_array, inline_array_length, fixed_array_lengths, persistent_field;
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
+    bool erased_storage;
 } VExpr;
 
 typedef struct {
@@ -475,6 +491,7 @@ typedef struct {
     VLocal locals[MAX_LOCALS];
     uint16_t local_count;
     uint16_t self, result;
+    const uint16_t *constructor_generics;
     uint16_t result_lengths[V_MAX_ARRAY_RANK];
     uint16_t class_self;
     uint16_t depth;
@@ -528,6 +545,7 @@ void vala_load_bindings(VUnit *unit);
 void vala_project_bindings(VUnit *unit, uint32_t source_end);
 bool vala_binding_package(const char *name);
 void vala_binding_record(VParser *p, VRecord *record, VAttributes attr);
+void vala_api_symbol(VParser *p, const VFunction *fn, const VRecord *record, CfStr name, char *symbol);
 VAttributes vala_attributes(VParser *p);
 void vala_symbol(VParser *p, char *out, CfStr symbol);
 size_t vala_native_words(VParser *p, char *out, size_t used, size_t capacity, CfStr name);
@@ -538,6 +556,16 @@ bool vala_contract_guard(VParser *p, const Node *nodes, uint16_t wire, const VCo
 VExpr vala_number(VParser *p, VToken token);
 uint16_t vala_builtin_type(CfStr name, CfStr space);
 VType vala_type(VParser *p, bool required);
+VType vala_instantiate(VParser *p, uint16_t record, const VType *arguments);
+VType vala_generic_view(VParser *p, VType type, VType receiver);
+VType vala_generic_argument(VParser *p, VType type, unsigned index);
+VType vala_type_parameter(uint16_t record, unsigned index);
+VType vala_self_type(VParser *p);
+VExpr vala_generic_metadata(VParser *p, VType parameter, uint16_t instance, unsigned kind);
+void vala_generic_arguments(VParser *p, VType type, VExpr *arguments);
+void vala_store_generic_metadata(VParser *p, uint16_t record, uint16_t instance, const uint16_t *metadata);
+bool vala_owns_parameter(VType type);
+VExpr vala_generic_reference(VParser *p, VExpr value, bool copy);
 VType vala_nullable_type(VParser *p, VType type);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 bool vala_import_visible(const VParser *p, const VImport *import);
@@ -789,6 +817,8 @@ void vala_emit_static_fields(VParser *p);
 void vala_run_static_init(VParser *p, uint16_t record);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
                      VExpr *args, uint8_t count);
+VExpr vala_construct_typed(VParser *p, VType type, const VFunction *constructor,
+                           VExpr *args, uint8_t count, const VExpr *metadata);
 void vala_emit_reference_helpers(VParser *p);
 void vala_emit_collection_helpers(VParser *p);
 VExpr vala_class_storage(VParser *p, const VField *field, uint16_t klass);
@@ -824,6 +854,7 @@ uint16_t vala_op(VParser *p, uint8_t op, uint16_t a, uint16_t b);
 uint16_t vala_slot(VParser *p, VType type);
 uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment);
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver);
+VExpr vala_project_member(VParser *p, const VField *field, VExpr receiver);
 VExpr vala_class_property(const VField *field, uint16_t klass);
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver);
 VExpr vala_field_place(const VField *field, uint16_t address);

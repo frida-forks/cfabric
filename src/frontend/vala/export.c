@@ -62,16 +62,21 @@ static void record_name(FILE *file, const VRecord *record, bool qualified) {
 }
 
 static bool supported_type(VParser *p, VType type) {
-    if (type.base == V_GTYPE) return true;
+    if (type.base == V_GTYPE || type.base == V_TYPE_PARAMETER) return true;
     if (type.base < sizeof(primitive) / sizeof(*primitive) && primitive[type.base].vala) return true;
     const VRecord *record = type_record(p, type);
-    return record && (public_enum(record) || public_record(record) || root_object(record));
+    if (!record || !(public_enum(record) || public_record(record) || root_object(record))) return false;
+    if (type.generic) for (unsigned i = 0; i < record->type_param_count; i++)
+        if (!supported_type(p, vala_generic_argument(p, type, i))) return false;
+    return true;
 }
 
 static void c_type(FILE *file, VParser *p, VType type) {
     const VRecord *record = type_record(p, type);
     unsigned pointers = type.stars + (type.array != 0) + type.boxed_value + type.element_boxed;
-    if (type.base == V_GTYPE) {
+    if (type.base == V_TYPE_PARAMETER) {
+        fputs(type.unowned ? "gconstpointer" : "gpointer", file);
+    } else if (type.base == V_GTYPE) {
         fputs("GType", file);
     } else if (record) {
         record_name(file, record, false);
@@ -88,8 +93,21 @@ static void c_type(FILE *file, VParser *p, VType type) {
 static void v_type(FILE *file, VParser *p, VType type) {
     if (type.unowned) fputs("unowned ", file);
     const VRecord *record = type_record(p, type);
-    if (type.base == V_GTYPE) fputs("GLib.Type", file);
-    else if (record) record_name(file, record, true);
+    if (type.base == V_TYPE_PARAMETER) {
+        const VRecord *owner = &p->unit->records[type.generic / V_MAX_GENERIC_PARAMS];
+        fprintf(file, "%.*s", CF_STR_FMT(owner->type_params[type.generic % V_MAX_GENERIC_PARAMS]));
+    } else if (type.base == V_GTYPE) fputs("GLib.Type", file);
+    else if (record) {
+        record_name(file, record, true);
+        if (type.generic) {
+            fputc('<', file);
+            for (unsigned i = 0; i < record->type_param_count; i++) {
+                if (i) fputs(", ", file);
+                v_type(file, p, vala_generic_argument(p, type, i));
+            }
+            fputc('>', file);
+        }
+    }
     else fputs(primitive[type.base].vala, file);
     for (unsigned i = 0; i < type.stars; i++) fputc('*', file);
     if (type.array) {
@@ -114,7 +132,7 @@ static char *symbol_word(VParser *p, char *out, char *end, CfStr name, bool word
     return out;
 }
 
-static void api_symbol(VParser *p, const VFunction *fn, const VRecord *record, CfStr name, char *symbol) {
+void vala_api_symbol(VParser *p, const VFunction *fn, const VRecord *record, CfStr name, char *symbol) {
     if (fn && fn->export_name.len) {
         vala_symbol(p, symbol, fn->export_name);
         return;
@@ -153,15 +171,20 @@ static VType native_type(VType type) {
     return type;
 }
 
+static unsigned api_type_parameters(VParser *p, const VFunction *fn) {
+    return fn->ctor ? p->unit->records[fn->record].type_param_count : 0;
+}
+
 static unsigned api_parameter_count(VParser *p, const VFunction *fn) {
-    unsigned count = fn->count;
+    unsigned count = fn->count + api_type_parameters(p, fn) * V_GENERIC_WORDS;
     for (uint8_t i = 0; i < fn->count; i++) count += p->unit->params[fn->params + i].type.array;
     return count;
 }
 
 static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
-    uint8_t count = api_parameter_count(p, fn) + (fn->receiver && !fn->ctor) +
-                    fn->result.array + (fn->error_count != 0);
+    unsigned count = api_parameter_count(p, fn) + (fn->receiver && !fn->ctor) +
+                     fn->result.array + (fn->error_count != 0);
+    if (count > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many exported parameters for '%s'", name);
     uint16_t id = vala_native_core(p, "export", count);
     IPCore *core = p->core = &g_cf.cores[id];
     for (uint16_t i = 0; i < id; i++)
@@ -185,11 +208,17 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     VFunction wrapper = {.result = fn->result, .errors = fn->errors, .error_count = fn->error_count};
     p->function = &wrapper;
     VExpr args[MAX_CALL_ARGS];
+    VExpr metadata[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
     VExpr receiver = vala_value(VT(TY_VOID), V_NONE);
     uint8_t at = 0;
     if (fn->receiver && !fn->ctor) {
         VType type = VT(TY_STRUCT_BASE + fn->record);
         receiver = vala_value(type, vala_read_parameter(p, type));
+        g_cf.param_types[core->param_offset + at++] = vala_abi_type(type);
+    }
+    for (unsigned i = 0; i < api_type_parameters(p, fn) * V_GENERIC_WORDS; i++) {
+        VType type = i % V_GENERIC_WORDS == V_GENERIC_TYPE ? vala_gtype() : VP(TY_VOID);
+        metadata[i] = vala_value(type, vala_read_parameter(p, type));
         g_cf.param_types[core->param_offset + at++] = vala_abi_type(type);
     }
     for (uint8_t i = 0; i < fn->count; i++) {
@@ -230,7 +259,8 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         if (!vala_types_equal(args[i].type, param->type))
             args[i] = vala_convert(p, args[i], param->type, true);
     }
-    VExpr result = fn->ctor ? vala_construct(p, fn->record, fn->body ? fn : NULL, args, fn->count) :
+    VExpr result = fn->ctor ? vala_construct_typed(p, fn->result, fn->body ? fn : NULL,
+                                                  args, fn->count, metadata) :
                              vala_call_function(p, fn, receiver, args, fn->count);
     vala_write_array_lengths(p, result, lengths);
     vala_node(p, OP_RET, vala_flags(result.type), 0, result.wire, V_NONE, V_NONE, 0);
@@ -249,7 +279,7 @@ static void gir_type(FILE *file, VParser *p, VType type) {
     if (record && root_object(record)) fputs("GObject.Object", file);
     else if (record) record_name(file, record, true);
     else if (type.base == V_GTYPE) fputs("GType", file);
-    else if (type.stars && type.base == TY_VOID) fputs("gpointer", file);
+    else if (type.base == V_TYPE_PARAMETER || (type.stars && type.base == TY_VOID)) fputs("gpointer", file);
     else fputs(primitive[type.base].gir, file);
     fputs("\" c:type=\"", file);
     c_type(file, p, type);
@@ -275,14 +305,17 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
     bool self = fn->receiver && !fn->ctor;
     const char *kind = fn->ctor ? "constructor" : self ? "method" : "function";
     /* GIR can associate only one array length with a C pointer. */
-    bool introspectable = fn->result.array <= 1;
-    for (uint8_t i = 0; i < fn->count; i++)
-        introspectable &= p->unit->params[fn->params + i].type.array <= 1;
+    unsigned generics = api_type_parameters(p, fn);
+    bool introspectable = !generics && fn->result.array <= 1 && fn->result.base != V_TYPE_PARAMETER;
+    for (uint8_t i = 0; i < fn->count; i++) {
+        VType type = p->unit->params[fn->params + i].type;
+        introspectable &= type.array <= 1 && type.base != V_TYPE_PARAMETER;
+    }
     fprintf(file, "    <%s name=\"%.*s\" c:identifier=\"%s\"%s%s>\n", kind,
             CF_STR_FMT(name), symbol, fn->error_count ? " throws=\"1\"" : "",
             introspectable ? "" : " introspectable=\"0\"");
     bool owns_result = fn->result.array ? !fn->result.unowned : vala_owns_storage(p, fn->result);
-    bool parameters = fn->count || self || fn->result.array;
+    bool parameters = fn->count || self || fn->result.array || generics;
     fprintf(file, "      <return-value transfer-ownership=\"%s\"%s>",
             owns_result ? "full" : "none",
             fn->result.nullable ? " nullable=\"1\"" : "");
@@ -295,7 +328,16 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         gir_type(file, p, VT(TY_STRUCT_BASE + fn->record));
         fputs("</instance-parameter>\n", file);
     }
-    unsigned index = 0;
+    for (unsigned i = 0; i < generics; i++) {
+        fprintf(file, "        <parameter name=\"type%u\" transfer-ownership=\"none\">", i);
+        gir_type(file, p, vala_gtype());
+        fprintf(file, "</parameter>\n"
+                      "        <parameter name=\"copy%u\" transfer-ownership=\"none\" scope=\"forever\">"
+                      "<type name=\"GObject.BoxedCopyFunc\" c:type=\"GBoxedCopyFunc\"/></parameter>\n"
+                      "        <parameter name=\"destroy%u\" transfer-ownership=\"none\" scope=\"forever\">"
+                      "<type name=\"GLib.DestroyNotify\" c:type=\"GDestroyNotify\"/></parameter>\n", i, i);
+    }
+    unsigned index = generics * V_GENERIC_WORDS;
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         VType type = param->type;
@@ -363,7 +405,7 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
         name = cf_str(accessor, length);
     }
     unsigned count = 0;
-    api_symbol(p, fn, record, name, symbol);
+    vala_api_symbol(p, fn, record, name, symbol);
     if (!callable(p, fn)) cf_die(vala_line(p), "Vala: unsupported public signature for '%s'", symbol);
     emit_wrapper(p, fn, symbol);
 
@@ -376,10 +418,17 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
             fputs(" self", file);
             count++;
         }
+        for (unsigned i = 0; i < api_type_parameters(p, fn); i++) {
+            fprintf(file, "%sGType type%u, GBoxedCopyFunc copy%u, GDestroyNotify destroy%u",
+                    count ? ", " : "", i, i, i);
+            count += V_GENERIC_WORDS;
+        }
         for (uint8_t i = 0; i < fn->count; i++) {
             const VParam *param = &p->unit->params[fn->params + i];
             if (count++) fputs(", ", file);
-            c_type(file, p, param->type);
+            VType type = param->type;
+            if (type.base == V_TYPE_PARAMETER) type.unowned = !param->owned_value;
+            c_type(file, p, type);
             fprintf(file, " arg%u", i);
             for (unsigned dim = 0; dim < param->type.array; dim++) {
                 char prefix[24];
@@ -620,7 +669,7 @@ void vala_emit_public_api(VParser *p) {
         if (!public_record(parent) && !root_object(parent))
             cf_die(vala_line(p), "Vala: public metadata requires a supported public GObject parent");
         char symbol[CF_IDENT_SIZE];
-        api_symbol(p, NULL, record, CF_STR_LIT("get_type"), symbol);
+        vala_api_symbol(p, NULL, record, CF_STR_LIT("get_type"), symbol);
         IPCore *core = &g_cf.cores[record->type_core];
         for (uint16_t j = 0; j < g_cf.core_count; j++)
             if (!strcmp(g_cf.cores[j].name, symbol)) cf_die(vala_line(p), "Vala: duplicate GType symbol '%s'", symbol);
@@ -631,8 +680,15 @@ void vala_emit_public_api(VParser *p) {
             print_namespace(files.vapi, record->space);
             fprintf(files.vapi, "  [CCode (cname = \"");
             record_name(files.vapi, record, false);
-            fprintf(files.vapi, "\", type_id = \"%s ()\", cheader_filename = \"%s\")]\n  public class %.*s : ",
+            fprintf(files.vapi, "\", type_id = \"%s ()\", cheader_filename = \"%s\")]\n  public class %.*s",
                     symbol, vala_cli.api_name[VALA_HEADER], CF_STR_FMT(record->name));
+            if (record->type_param_count) {
+                fputc('<', files.vapi);
+                for (unsigned j = 0; j < record->type_param_count; j++)
+                    fprintf(files.vapi, "%s%.*s", j ? ", " : "", CF_STR_FMT(record->type_params[j]));
+                fputc('>', files.vapi);
+            }
+            fputs(" : ", files.vapi);
             record_name(files.vapi, parent, true);
             fputs(" {\n", files.vapi);
         }
