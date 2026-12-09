@@ -513,8 +513,9 @@ parameter. Keep the cursor within the variadic call's lifetime. Vala
 callers append a null sentinel by default. `[PrintfFormat]`,
 `[ScanfFormat]`, and explicit `[CCode (sentinel = ...)]` control that
 behavior. Use an explicit C name to call a source variadic function from
-a linked C object. On macOS ARM64, fixed parameters passed on the stack
-currently require eight-byte ABI types.
+a linked C object. On macOS ARM64, named scalar stack arguments follow
+the platform's packed layout and the variadic arguments start at the next
+eight-byte boundary.
 
 With `--pkg gio-2.0` in the GObject profile, `async` functions and GObject
 methods can start with `.begin()` and retrieve the result or error in a

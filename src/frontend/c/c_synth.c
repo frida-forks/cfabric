@@ -1465,7 +1465,8 @@ static uint16_t emit_typed_arg(CType type, uint16_t wire, uint8_t *gp, uint8_t *
     else if (quad || (flags & FLAG_FLOAT)) index = (*fp)++;
     else index = (*gp)++;
     uint32_t size = 0;
-    if (g_cf.target_arch == ARCH_CUDA && !ty_is_struct(type))
+    if ((g_cf.target_arch == ARCH_CUDA || (CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64)) &&
+        !ty_is_struct(type))
         size = ty_is_ptr_or_arr(type) ? 8u : cf_type_size(type);
     return emit_node(OP_ARG, flags, index | (quad ? ARG_QUAD : 0),
                      wire, WIRE_NONE, WIRE_NONE, (int32_t)size);

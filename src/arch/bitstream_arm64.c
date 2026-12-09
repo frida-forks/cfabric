@@ -718,8 +718,28 @@ static bool a_arg_stacked(const Node *arg) {
     return (arg->aux & ~ARG_QUAD) >= 8u || (CF_ABI_DARWIN && arg->next != 0xffffu);
 }
 
-static uint32_t a_arg_stack_align(const Node *arg, uint32_t offset) {
-    return arg->aux & ARG_QUAD ? (offset + 15u) & ~15u : offset;
+static uint32_t a_arg_stack_size(const Node *arg) {
+    if (arg->aux & ARG_QUAD) return 16;
+    /* Darwin packs fixed scalars and starts the unnamed arguments on an eight-byte boundary. */
+    if (CF_ABI_DARWIN && arg->next == UINT16_MAX &&
+        (arg->imm == 1 || arg->imm == 2 || arg->imm == 4)) return (uint32_t)arg->imm;
+    return 8;
+}
+
+static uint32_t a_reserve_stack_arg(uint32_t *offset, uint32_t size) {
+    uint32_t start = (*offset + size - 1) & ~(size - 1);
+    *offset = start + size;
+    return start;
+}
+
+static uint8_t a_stack_arg_kind(uint32_t size, bool fp, bool is_unsigned) {
+    if (fp) return size == 4 ? MEM_F32 : MEM_F64;
+    switch (size) {
+    case 1: return is_unsigned ? MEM_U8 : MEM_I8;
+    case 2: return is_unsigned ? MEM_U16 : MEM_I16;
+    case 4: return is_unsigned ? MEM_U32 : MEM_I32;
+    default: return MEM_I64;
+    }
 }
 
 static uint32_t a_arg_address(const Node *arg, uint32_t argument_area) {
@@ -1250,7 +1270,12 @@ static void emit_one_core_arm64(IPCore *core) {
      * moves are ordered topologically (breaking cycles with x16 / d31). */
     uint32_t args_off = arm_frameless ? 0u : (arm_merged ? s_frame_size : s_frame_size + 16u);
     typedef struct { uint8_t dst, src; bool done; } ArmParMv;
-    typedef struct { uint8_t kind, phys, is_f32; uint16_t spill_idx; uint32_t stack_off, quad_off; } ArmStkParam;
+    typedef struct {
+        uint8_t kind, phys;
+        bool quad;
+        uint16_t spill_idx;
+        uint32_t stack_off, quad_off;
+    } ArmStkParam;
     ArmParMv int_mv[8], fp_mv[8];
     bool fp_mv_f32[8];
     int n_int_mv = 0, n_fp_mv = 0;
@@ -1259,46 +1284,41 @@ static void emit_one_core_arm64(IPCore *core) {
 
     uint32_t int_arg = 0, fp_arg = 0, stack_param = args_off;
     for (uint8_t p = 0; p < core->num_params; p++) {
-        uint8_t phys = core->slots[p].phys;
-        if (ty_is_quad(g_cf.param_types[core->param_offset + p])) {
-            uint32_t source = fp_arg++;
-            uint32_t qoff = g_cf.body_params[core->body_param_offset + p].quad_offset;
-            if (source >= 8u) {
-                stack_param = (stack_param + 15u) & ~15u;
-                stk_p[n_stk_p++] = (ArmStkParam){2, 0, 0, 0, stack_param, qoff};
-                stack_param += 16;
-            } else {
-                a_vmem_op(true, source, 31, WIRE_NONE, (int32_t)(s_local_mem_base + qoff));
-            }
-        } else if (core->slots[p].is_fp) {
-            uint32_t sreg = fp_arg++;
-            bool is_f32 = core->slots[p].is_f32 != 0;
-            if (sreg >= 8u) {
-                stk_p[n_stk_p++] = (ArmStkParam){1, phys, (uint8_t)is_f32, core->slots[p].spill_idx, stack_param, 0};
-                stack_param += 8;
-            } else if (phys != REG_SPILLED && phys != REG_NONE) {
+        const FlopSlot *slot = &core->slots[p];
+        CType type = g_cf.param_types[core->param_offset + p];
+        bool quad = ty_is_quad(type);
+        bool fp = slot->is_fp;
+        uint32_t sreg = quad || fp ? fp_arg++ : int_arg++;
+        uint32_t quad_off = quad ? g_cf.body_params[core->body_param_offset + p].quad_offset : 0;
+        uint8_t phys = slot->phys;
+        if (sreg >= 8u) {
+            uint32_t size = quad ? 16 : 8;
+            if (CF_ABI_DARWIN && !quad && !ty_is_ptr_or_arr(type) && !ty_is_struct(type))
+                size = cf_type_size(type);
+            uint32_t offset = a_reserve_stack_arg(&stack_param, size);
+            stk_p[n_stk_p++] = (ArmStkParam){
+                .kind = a_stack_arg_kind(size, fp, ty_is_unsigned(type)), .phys = phys,
+                .quad = quad, .spill_idx = slot->spill_idx, .stack_off = offset, .quad_off = quad_off,
+            };
+        } else if (quad) {
+            a_vmem_op(true, sreg, 31, WIRE_NONE, (int32_t)(s_local_mem_base + quad_off));
+        } else if (fp) {
+            if (phys != REG_SPILLED && phys != REG_NONE) {
                 uint8_t dst = (uint8_t)REG_FP_NUM(phys);
                 if (dst != (uint8_t)sreg) {
-                    fp_mv_f32[n_fp_mv] = is_f32;
+                    fp_mv_f32[n_fp_mv] = slot->is_f32 != 0;
                     fp_mv[n_fp_mv++] = (ArmParMv){dst, (uint8_t)sreg, false};
                 }
             } else if (phys == REG_SPILLED) {
-                a_stack_mem(A_STR_D, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->slots[p].spill_idx * 8u));
+                a_stack_mem(A_STR_D, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)slot->spill_idx * 8u));
             }
-        } else {
-            uint32_t sreg = int_arg++;
-            if (sreg >= 8u) {
-                stk_p[n_stk_p++] = (ArmStkParam){0, phys, 0, core->slots[p].spill_idx, stack_param, 0};
-                stack_param += 8;
-            } else if (phys != REG_SPILLED && phys != REG_NONE) {
-                if (phys != (uint8_t)sreg) {
-                    int_mv[n_int_mv++] = (ArmParMv){phys, (uint8_t)sreg, false};
-                }
-            } else if (phys == REG_SPILLED) {
-                a_stack_mem(A_STR_X, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->slots[p].spill_idx * 8u));
-            }
+        } else if (phys == REG_SPILLED) {
+            a_stack_mem(A_STR_X, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)slot->spill_idx * 8u));
+        } else if (phys != REG_NONE && phys != (uint8_t)sreg) {
+            int_mv[n_int_mv++] = (ArmParMv){phys, (uint8_t)sreg, false};
         }
     }
+    uint32_t va_stack_base = (stack_param + 7u) & ~7u;
 
     for (;;) {
         bool any = false, progressed = false;
@@ -1362,23 +1382,19 @@ static void emit_one_core_arm64(IPCore *core) {
     }
 
     for (int k = 0; k < n_stk_p; k++) {
-        if (stk_p[k].kind == 2) {
-            a_vmem_op(false, 31, 31, WIRE_NONE, (int32_t)stk_p[k].stack_off);
-            a_vmem_op(true, 31, 31, WIRE_NONE, (int32_t)(s_local_mem_base + stk_p[k].quad_off));
-        } else if (stk_p[k].kind == 1) {
-            if (stk_p[k].phys != REG_SPILLED && stk_p[k].phys != REG_NONE) {
-                a_stack_mem(A_LDR_D, REG_FP_NUM(stk_p[k].phys), 31, (int32_t)stk_p[k].stack_off);
-            } else if (stk_p[k].phys == REG_SPILLED) {
-                a_stack_mem(A_LDR_D, 31, 31, (int32_t)stk_p[k].stack_off);
-                a_stack_mem(A_STR_D, 31, 31, (int32_t)(s_extra_int_base + (uint32_t)stk_p[k].spill_idx * 8u));
-            }
-        } else {
-            if (stk_p[k].phys != REG_SPILLED && stk_p[k].phys != REG_NONE) {
-                a_stack_mem(A_LDR_X, stk_p[k].phys, 31, (int32_t)stk_p[k].stack_off);
-            } else if (stk_p[k].phys == REG_SPILLED) {
-                a_stack_mem(A_LDR_X, 16, 31, (int32_t)stk_p[k].stack_off);
-                a_stack_mem(A_STR_X, 16, 31, (int32_t)(s_extra_int_base + (uint32_t)stk_p[k].spill_idx * 8u));
-            }
+        const ArmStkParam *param = &stk_p[k];
+        if (param->quad) {
+            a_vmem_op(false, 31, 31, WIRE_NONE, (int32_t)param->stack_off);
+            a_vmem_op(true, 31, 31, WIRE_NONE, (int32_t)(s_local_mem_base + param->quad_off));
+        } else if (param->phys != REG_NONE) {
+            bool fp = param->kind == MEM_F32 || param->kind == MEM_F64;
+            bool spilled = param->phys == REG_SPILLED;
+            uint32_t reg = fp ? (spilled ? 31u : (uint32_t)REG_FP_NUM(param->phys)) :
+                (spilled ? 16u : param->phys);
+            emit_arm_mem_op(false, param->kind, reg, 31, WIRE_NONE, 0, (int32_t)param->stack_off);
+            if (spilled)
+                a_stack_mem(fp ? A_STR_D : A_STR_X, reg, 31,
+                            (int32_t)(s_extra_int_base + (uint32_t)param->spill_idx * 8u));
         }
     }
 
@@ -2190,7 +2206,7 @@ static void emit_one_core_arm64(IPCore *core) {
         }
         case OP_VA_BASE: {
             uint32_t base = n->aux == VA_GR_TOP ? va_gr_top :
-                            n->aux == VA_VR_TOP ? va_vr_top : args_off;
+                            n->aux == VA_VR_TOP ? va_vr_top : va_stack_base;
             uint32_t rd = dst_int_reg(n, 8);
             a_frame_addr(rd, base + (uint32_t)n->imm, s_vararg_stack);
             store_int_dst(n, rd);
@@ -2753,35 +2769,37 @@ static void emit_one_core_arm64(IPCore *core) {
                     for (uint32_t j = i; j < core->end_node && g_cf.nodes[j].op == OP_ARG; j++) {
                         const Node *arg = &g_cf.nodes[j];
                         if (a_arg_stacked(arg))
-                            size = a_arg_stack_align(arg, size) + ((arg->aux & ARG_QUAD) ? 16u : 8u);
+                            a_reserve_stack_arg(&size, a_arg_stack_size(arg));
                     }
                     s_vararg_stack = (size + 15u) & ~15u;
                     a_sub_imm(31, 31, s_vararg_stack);
                     stack_arg_offset = 0;
                 }
+                uint32_t size = a_arg_stack_size(n);
+                uint32_t offset = a_reserve_stack_arg(&stack_arg_offset, size);
                 if (quad) {
                     uint32_t address = a_arg_address(n, s_vararg_stack);
-                    stack_arg_offset = a_arg_stack_align(n, stack_arg_offset);
-                    for (uint32_t offset = 0; offset < 16; offset += 8) {
-                        emit_arm_mem_op(false, MEM_I64, 16, address, WIRE_NONE, 0, (int32_t)offset);
-                        a_stack_mem(A_STR_X, 16, 31, (int32_t)(stack_arg_offset + offset));
+                    for (uint32_t part = 0; part < 16; part += 8) {
+                        emit_arm_mem_op(false, MEM_I64, 16, address, WIRE_NONE, 0, (int32_t)part);
+                        a_stack_mem(A_STR_X, 16, 31, (int32_t)(offset + part));
                     }
-                    stack_arg_offset += 16;
                     break;
                 }
                 const Node *src = &g_cf.nodes[n->in0];
+                uint32_t reg;
                 if (g_cf_remat[n->in0]) {
-                    uint32_t r = load_int_op(n->in0, 8);
-                    a_stack_mem(A_STR_X, r, 31, (int32_t)stack_arg_offset);
+                    reg = load_int_op(n->in0, 8);
                 } else if (src->reg == REG_SPILLED) {
-                    a_frame_mem(A_LDR_X, 8, s_spill_base + (uint32_t)src->next * 8u, s_vararg_stack);
-                    a_stack_mem(A_STR_X, 8, 31, (int32_t)stack_arg_offset);
+                    reg = is_fp ? 31 : 8;
+                    a_frame_mem(is_fp ? A_LDR_D : A_LDR_X, reg,
+                                s_spill_base + (uint32_t)src->next * 8u, s_vararg_stack);
                 } else if (is_fp) {
-                    a_stack_mem(A_STR_D, REG_FP_NUM(src->reg), 31, (int32_t)stack_arg_offset);
+                    reg = REG_FP_NUM(src->reg);
                 } else {
-                    a_stack_mem(A_STR_X, src->reg, 31, (int32_t)stack_arg_offset);
+                    reg = src->reg;
                 }
-                stack_arg_offset += 8;
+                uint8_t kind = a_stack_arg_kind(size, is_fp, true);
+                emit_arm_mem_op(true, kind, reg, 31, WIRE_NONE, 0, (int32_t)offset);
                 break;
             }
             if (quad) {

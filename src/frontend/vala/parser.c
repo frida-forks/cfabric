@@ -707,17 +707,6 @@ static CfStr native_function_prefix(VParser *p, const VRecord *record, char pref
     return cf_str(prefix, used);
 }
 
-static void check_variadic_stack_abi(VParser *p, const CType *types, uint8_t count) {
-    if (g_cf.target_os != CF_OS_DARWIN || g_cf.target_arch != ARCH_ARM64) return;
-    unsigned gp = 0, fp = 0;
-    for (uint8_t i = 0; i < count; i++) {
-        unsigned reg = ty_is_float(types[i]) ? fp++ : gp++;
-        /* The backend currently allocates and reads eight bytes for each fixed stack argument. */
-        if (reg >= 8 && cf_type_size(types[i]) < 8)
-            cf_die(vala_line(p), "Vala: packed fixed stack arguments in Darwin ARM64 variadic methods are unsupported");
-    }
-}
-
 static void define_function(VParser *p, CfStr name, VType result, uint16_t mods, bool ctor,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
@@ -1084,7 +1073,6 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         return;
     }
     if (g_cf.core_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
-    if (fn->variadic) check_variadic_stack_abi(p, types, abi_count);
     fn->core = (uint16_t)g_cf.core_count++;
     fn->entry = !is_local && !ctor && !fn->receiver && cf_str_eq(name, CF_STR_LIT("main"));
     if (fn->entry) {

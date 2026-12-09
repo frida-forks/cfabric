@@ -4353,18 +4353,6 @@ int main () {
 """)
     expect(run(CFABRIC, "--profile=posix", promoted))
 
-    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
-        packed = fixture(directory, "packed_va_args.vala", """
-int from_stack (int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, ...) {
-    va_list args = va_list ();
-    return i + j + args.arg<int> ();
-}
-int main () { return from_stack (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 23); }
-""")
-        result = run(CFABRIC, "--profile=posix", "--emit-only", packed)
-        expect(result, code=1)
-        assert "packed fixed stack arguments" in result.stderr
-
 
 def test_managed_aggregates(directory, hosted):
     source = fixture(directory, "managed_aggregates.vala", """

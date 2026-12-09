@@ -18,6 +18,19 @@ public int from_stack (int64 a, int64 b, int64 c, int64 d, int64 e,
     return (int) (a + b + c + d + e + f + g + h + i + value);
 }
 
+[CCode (cname = "demo_variadic_vala_packed")]
+public int from_packed_stack (int a, int b, int c, int d, int e, int f, int g, int h,
+                              double p, double q, double r, double s, double t, double u, double v, double w,
+                              int8 marker, uint16 count, float fraction, int first, int middle, int last, ...) {
+    if (a + b + c + d + e + f + g + h != 36 || p + q + r + s + t + u + v + w != 36.0 ||
+        marker != -3 || count != 500 || fraction != 2.5f || first != 11 || middle != 12 || last != 13)
+        return -1;
+    va_list args = va_list ();
+    int number = args.arg<int> ();
+    double adjustment = args.arg<double> ();
+    return number + (int) adjustment;
+}
+
 [PrintfFormat]
 int formatted (string format, ...) {
     va_list args = va_list ();
@@ -40,6 +53,10 @@ int main () {
     if (formatted ("%d", 42) != 42) return 3;
     VariadicCounter counter = { 39 };
     if (counter.add (3) != 42) return 4;
+    if (from_packed_stack (1, 2, 3, 4, 5, 6, 7, 8, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+                           (int8) (-3), (uint16) 500, 2.5f, 11, 12, 13, 39, 3.0) != 42) return 5;
+    if (NativeVariadic.read_packed (1, 2, 3, 4, 5, 6, 7, 8, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+                                   (int8) (-3), (uint16) 500, 2.5f, 11, 12, 13, 39, 3.0) != 42) return 6;
     print ("native variadic: %d\n", value);
     return 0;
 }

@@ -678,7 +678,7 @@ uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
     for (uint8_t i = 0; i < count; i++) {
         uint8_t flags = vala_flags(args[i].type);
         uint16_t arg = vala_node(p, OP_ARG, flags, flags ? fp++ : gp++, args[i].wire,
-                                 V_NONE, V_NONE, (int32_t)vala_size(p, args[i].type));
+                                 V_NONE, V_NONE, (int32_t)cf_type_size(vala_abi_type(args[i].type)));
         g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
     }
     uint16_t callee = op == OP_CALL_IND ? (uint16_t)id : V_NONE;

@@ -73,7 +73,9 @@ uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
         if (ty_is_float(type) || ty_is_quad(type)) fp++;
         else gp++;
     }
-    unsigned on_stack = (gp > gp_limit ? gp - gp_limit : 0) + (fp > 8 ? fp - 8 : 0);
+    /* ARM64 derives the stack cursor from the incoming parameter layout. */
+    unsigned on_stack = g_cf.target_arch == ARCH_X64 ?
+        (gp > gp_limit ? gp - gp_limit : 0) + (fp > 8 ? fp - 8 : 0) : 0;
     if (gp > gp_limit) gp = gp_limit;
     if (fp > 8) fp = 8;
     uint16_t stack = va_base(VA_STACK, 8 * on_stack);
