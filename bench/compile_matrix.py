@@ -6,8 +6,8 @@ artefact models, so two kinds of number are reported:
 
   compile time
     - CFabric: in-process pipeline time (its --stats `compile=` figure, which
-      excludes the ~2.4 ms process start) AND the wall time of a cross-target
-      build (`--arch=x64`, which compiles but never executes) so it can be
+      excludes the ~2.4 ms process start) AND the wall time of a compile-only
+      build (`--emit-only`, which emits but never executes) so it can be
       compared with the others end to end.
     - GCC / TinyCC / Clang: wall time of a full `-std=c99 -O2 -o <exe>` build, i.e.
       parse + codegen + write Mach-O, including process start.
@@ -96,7 +96,7 @@ def best_clock(cmd, runs=5, cwd=None):
 
 
 def text_bytes(path):
-    """Exact __text section size (falls back to file size)."""
+    """Exact .text/__text section size (falls back to file size)."""
     if SIZE:
         r = run([SIZE, "-m", path])
         # Xcode's ld puts code in __text; GCC's ld64 wrapper uses __text_startup
@@ -104,6 +104,11 @@ def text_bytes(path):
         secs = re.findall(r"Section (__text\w*):\s*(\d+)", r.stdout)
         if secs:
             return sum(int(v) for _, v in secs)
+        # GNU size has no -m: its default table is "text data bss dec hex file".
+        r = run([SIZE, path])
+        m = re.search(r"^\s*(\d+)\s+\d+\s+\d+", r.stdout, re.MULTILINE)
+        if m:
+            return int(m.group(1))
     return os.path.getsize(path)
 
 
@@ -112,7 +117,7 @@ def cfabric_stats(src):
     best_us, best_code = None, None
     for _ in range(5):
         r = run([CF, "--stats", src], cwd=ROOT)
-        m = re.search(r"compile=([0-9.]+) us \| .*?code=(\d+) B", r.stderr)
+        m = re.search(r"compile=([0-9.]+) us .*?code=(\d+) B", r.stderr)
         if not m:
             raise RuntimeError(f"no cfabric stats for {src}: {r.stderr[:300]}")
         us, code = float(m.group(1)), int(m.group(2))
@@ -151,8 +156,8 @@ def main():
     for src in files:
         name = os.path.relpath(src, ROOT)
         cf_us, cf_code = cfabric_stats(src)
-        # like-for-like wall clock: cross-target build, never executes the program
-        cf_wall, _ = best_clock([CF, "--arch=x64", src], runs=5, cwd=ROOT)
+        # like-for-like wall clock: compile-only, never executes the program
+        cf_wall, _ = best_clock([CF, "--emit-only", src], runs=5, cwd=ROOT)
 
         gcc_ms = gcc_text = gcc_file = float("nan")
         if GCC:
