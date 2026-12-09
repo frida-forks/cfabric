@@ -2,6 +2,7 @@
 #define CF_VALA_INTERNAL_H
 
 #include "cfabric_ir.h"
+#include "cf_vec.h"
 
 enum VTokenKind {
     V_EOF = 0, V_ID = 256, V_INT, V_REAL, V_TEXT, V_CHAR,
@@ -339,6 +340,8 @@ typedef struct {
 } VAssignment;
 
 typedef struct VLocal VLocal;
+typedef struct VMemberInitializer VMemberInitializer;
+typedef CF_VEC(VMemberInitializer) VMemberInitializers;
 
 typedef struct {
     VToken *tokens;
@@ -366,6 +369,7 @@ typedef struct {
     size_t constant_count, constant_capacity;
     VCase *cases;
     size_t case_count, case_capacity;
+    VMemberInitializers member_initializers;
     VObjectBatch *object_batches;
     VObjectBody object_bodies[MAX_CORES];
     size_t object_batch_count, object_batch_capacity, object_batch_next;
@@ -441,6 +445,11 @@ typedef struct {
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
     bool erased_storage, temporary_receiver;
 } VExpr;
+
+struct VMemberInitializer {
+    uint32_t field;
+    VExpr value;
+};
 
 typedef struct {
     VFunction *method;
@@ -520,8 +529,13 @@ typedef struct {
 
 typedef struct VTemporary {
     const struct VTemporary *parent;
-    const VExpr *value;
+    const VExpr *value; /* NULL for a VInitializerTemporaries range. */
 } VTemporary;
+
+typedef struct {
+    VTemporary temporary;
+    size_t start, end;
+} VInitializerTemporaries;
 
 enum VBindingFlags {
     V_BIND_GLIB = 1,

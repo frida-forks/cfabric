@@ -2770,8 +2770,17 @@ static void unwind_locals(VParser *p, const VTry *stop, uint16_t first) {
 }
 
 void vala_raise(VParser *p, VExpr error) {
-    for (const VTemporary *temporary = p->temporaries; temporary; temporary = temporary->parent)
-        vala_discard(p, *temporary->value);
+    for (const VTemporary *temporary = p->temporaries; temporary; temporary = temporary->parent) {
+        if (temporary->value) {
+            vala_discard(p, *temporary->value);
+        } else {
+            const VInitializerTemporaries *members = (const VInitializerTemporaries *)temporary;
+            for (size_t i = members->end; i > members->start;) {
+                VExpr value = p->unit->member_initializers.data[--i].value;
+                if (value.owned_reference) vala_discard(p, value);
+            }
+        }
+    }
     const VTry *scope = p->error_scope;
     if (scope && (!p->inside_finally || scope != p->finally_boundary)) {
         vala_node(p, OP_FFLOP_WR, 0, 0, error.wire, V_NONE, V_NONE, scope->error.wire);
@@ -4725,6 +4734,7 @@ static void prepare_contract_dispatch(VParser *p) {
 
 void vala_clear_inputs(void) {
     vala_clear_object_batches(&unit);
+    unit.member_initializers.count = 0;
     g_cf.diagnostic_file = NULL;
     while (unit.input_count) free(unit.inputs[--unit.input_count]);
     unit.source_path = NULL;

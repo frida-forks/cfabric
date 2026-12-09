@@ -1,5 +1,4 @@
 #include "vala.h"
-#include "cf_vec.h"
 #include <dlfcn.h>
 #include <float.h>
 #include <stdlib.h>
@@ -352,20 +351,17 @@ static VExpr initialize_struct(VParser *p, uint16_t record, VExpr value) {
     return value;
 }
 
-typedef struct {
-    uint32_t field;
-    VExpr value;
-    VTemporary temporary;
-} VMemberInitializer;
-
 static VExpr construct_initialized_class(VParser *p, VType object_type, VFunction *ctor,
                                           VExpr *args, uint8_t count) {
     uint16_t record = object_type.base - TY_STRUCT_BASE;
-    CF_VEC(VMemberInitializer) initializers = {0};
+    /* Nested initializers use the same buffer and restore its length. */
+    VMemberInitializers *initializers = &p->unit->member_initializers;
+    size_t start = initializers->count;
     const VTemporary *outer = p->temporaries;
     VTemporary arguments[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < count; i++) track_temporary(p, &arguments[i], &args[i]);
-    const VTemporary *argument_temporaries = p->temporaries;
+    VInitializerTemporaries members = {.temporary.parent = p->temporaries, .start = start, .end = start};
+    p->temporaries = &members.temporary;
     while (vala_kind(p) != '}') {
         CfStr name = vala_name(p);
         const VField *field = vala_field(p, record, name);
@@ -378,39 +374,27 @@ static VExpr construct_initialized_class(VParser *p, VType object_type, VFunctio
         VExpr source = vala_convert(p, vala_expected_expr(p, type), type, false);
         if (vala_owns_field(p, type) || vala_is_struct(p, type))
             source = vala_own(p, source);
-        if (initializers.count == initializers.capacity) {
-            /* The temporary chain borrows addresses inside the vector. */
-            p->temporaries = argument_temporaries;
-            VMemberInitializer *data = cf_vec_reserve(initializers.data, &initializers.capacity,
-                                                       initializers.count + 1, sizeof(*data));
-            if (!data) {
-                free(initializers.data);
-                cf_die(vala_line(p), "Vala: cannot grow member initializers");
-            }
-            initializers.data = data;
-            for (size_t i = 0; i < initializers.count; i++)
-                track_temporary(p, &data[i].temporary, &data[i].value);
+        if (members.end == initializers->capacity) {
+            VMemberInitializer *data = cf_vec_reserve(initializers->data, &initializers->capacity,
+                                                       members.end + 1, sizeof(*data));
+            if (!data) cf_die(vala_line(p), "Vala: cannot grow member initializers");
+            initializers->data = data;
         }
-        VMemberInitializer *entry = &initializers.data[initializers.count++];
-        *entry = (VMemberInitializer){.field = index, .value = source};
-        track_temporary(p, &entry->temporary, &entry->value);
+        initializers->data[members.end++] = (VMemberInitializer){index, source};
+        initializers->count = members.end;
         if (!vala_take(p, ',')) break;
     }
     vala_expect(p, '}', "'}' after member initializer");
     /* The constructor call handles its own argument cleanup. */
-    p->temporaries = outer;
-    for (size_t i = 0; i < initializers.count; i++) {
-        VMemberInitializer *entry = &initializers.data[i];
-        track_temporary(p, &entry->temporary, &entry->value);
-    }
+    members.temporary.parent = outer;
     VExpr object = vala_construct_typed(p, object_type, ctor, args, count, NULL);
     p->temporaries = outer;
-    for (size_t i = 0; i < initializers.count; i++) {
-        VMemberInitializer *entry = &initializers.data[i];
-        VExpr target = vala_project_member(p, &p->unit->fields[entry->field], object);
-        vala_assign(p, target, entry->value, false);
+    for (size_t i = start; i < members.end; i++) {
+        VMemberInitializer entry = initializers->data[i];
+        VExpr target = vala_project_member(p, &p->unit->fields[entry.field], object);
+        vala_assign(p, target, entry.value, false);
     }
-    free(initializers.data);
+    initializers->count = start;
     return object;
 }
 

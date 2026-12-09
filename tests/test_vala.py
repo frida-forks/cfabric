@@ -7179,6 +7179,7 @@ def test_class_member_initializer(directory, hosted):
         }
         errordomain BuildError { FAILED }
         class Tracked : Object {
+            public Tracked? child;
             ~Tracked () { released++; }
         }
         class Failing : Object {
@@ -7218,11 +7219,16 @@ def test_class_member_initializer(directory, hosted):
                     value = new Tracked (), value = new Tracked (), value = new Tracked (),
                     value = new Tracked (), value = new Tracked (), value = new Tracked (),
                     value = new Tracked (), value = new Tracked (), value = new Tracked (),
-                    value = fail_initializer (),
+                    value = new Tracked () {
+                        child = new Tracked (), child = new Tracked (), child = new Tracked (),
+                        child = new Tracked (), child = new Tracked (), child = new Tracked (),
+                        child = new Tracked (), child = new Tracked (), child = new Tracked (),
+                        child = fail_initializer (),
+                    },
                 };
                 return 4;
             } catch (BuildError e) {
-                if (released != 12) return 5;
+                if (released != 21) return 5;
             }
             return tab.number + 39;
         }
