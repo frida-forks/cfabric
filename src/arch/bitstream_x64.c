@@ -2026,6 +2026,23 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
+        case OP_TLS_ADDR: {
+            /* JIT only: a defined thread-local lives in the data arena and an
+             * extern one is resolved with dlsym for the running thread.  ELF
+             * objects need real TLS relocations and a .tdata/.tbss section. */
+            if (s_elf_obj)
+                cf_die(0, "x86-64 ELF object TLS is not implemented yet");
+            int rd = dst_xint(n, X_RAX);
+            if (n->aux) {
+                x_mov_extern(rd, &g_cf.externs[n->imm]);
+            } else {
+                uint64_t base = (uint64_t)(uintptr_t)cf_jit_data_ptr();
+                uint32_t off = (n->imm < g_cf.global_count) ? g_cf.globals[n->imm].data_off : 0u;
+                x_mov_ri64(rd, base + off);
+            }
+            store_xint(n, rd);
+            break;
+        }
         case OP_ALLOCA: {
             int count = load_xint(n->in0, X_RAX);
             if (count != X_RAX) x_mov_rr(X_RAX, count);

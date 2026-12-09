@@ -1258,6 +1258,30 @@ def test_frame_padding_regression(td):
     return ok
 
 
+def test_x64_tls(td):
+    """x86-64 JIT TLS: a defined thread-local and extern errno."""
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        print("  [SKIP] x86-64 TLS test requires Linux x86-64")
+        return True
+    src = os.path.join(td, "tls.c")
+    with open(src, "w") as f:
+        f.write(
+            "#include <stdio.h>\n#include <errno.h>\n"
+            "static _Thread_local int t = 5;\n"
+            "int main(void) {\n"
+            "    t += 3; errno = 7;\n"
+            "    int *e = &errno; *e += 1;\n"
+            "    printf(\"%d %d\\n\", t, errno);\n"
+            "    return 0;\n"
+            "}\n")
+    r = run([CF, src], cwd=td)
+    if r.returncode or r.stdout != "8 8\n":
+        print(f"  [FAIL] x86-64 TLS: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        return False
+    print("  [PASS] x86-64 JIT TLS (defined thread-local and extern errno)")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -1272,6 +1296,8 @@ def main():
         if not test_native_object(td):
             fails += 1
         if not test_native_pic_x64(td):
+            fails += 1
+        if not test_x64_tls(td):
             fails += 1
         if not test_macho_object(td):
             fails += 1

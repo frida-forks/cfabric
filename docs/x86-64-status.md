@@ -16,6 +16,10 @@ available natively on this host (see below).
   `R_X86_64_PLT32` for preemptible calls. `-no-pie` remains the default for
   `--exe`; pass `-pie` explicitly to get a PIE (`-fPIC` makes calls
   interposable).
+- **TLS in the JIT**: `_Thread_local` definitions (data arena) and extern TLS
+  such as `errno` (`dlsym` for the running thread). This is single-thread
+  semantics: there is no per-thread TLS block, and ELF object TLS is not
+  implemented.
 - **`alloca` / `__builtin_alloca`**: dynamic stack allocation with calls
   afterwards; register staging is `rbp`-relative, so a lowered `rsp` cannot
   corrupt it. Covered by `tests/programs/44_alloca.c`.
@@ -39,7 +43,7 @@ Each of these is a substantial cross-cutting feature, not a local fix.
 
 | Gap | Where | Why it is large |
 | :--- | :--- | :--- |
-| Thread-local storage | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | Needs `fs:` addressing and ELF TLS relocations (`R_X86_64_TLSGD`/`TPOFF`). |
+| Thread-local storage (object output, multi-thread) | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | The JIT path shares one data arena; real per-thread storage needs a TLS block at runtime, and ELF objects need `.tdata/.tbss` plus `R_X86_64_TLSGD`/`TPOFF` relocations. |
 | 128-bit `long double` | `src/ir/cfabric_ir.h`, `src/frontend/c/c_decl.c` | x86-64 currently maps it to F64; the quad ABI is ARM64-only. |
 | Object-IR batching / parallel object pipeline | `src/ir/codegen.c`, `src/arch/bitstream_arm64_parallel.inc` | The batch pipeline is hard-wired to ARM64, which is why the large generated object test (`tests/test_tooling.py`) stays ARM64-only. |
 
