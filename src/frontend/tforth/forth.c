@@ -69,6 +69,8 @@ typedef struct {
     ForthType type;
     unsigned id;
     unsigned owner; /* Zero for scalars and views from outside the word. */
+    bool literal;
+    int64_t integer;
 } ForthValue;
 
 typedef struct {
@@ -107,7 +109,7 @@ typedef struct {
 
 typedef enum {
     FORTH_DUP, FORTH_OVER, FORTH_PAIR_DUP, FORTH_PAIR_OVER, FORTH_SWAP, FORTH_ROT, FORTH_NROT, FORTH_PAIR_SWAP,
-    FORTH_DROP, FORTH_PAIR_DROP,
+    FORTH_DROP, FORTH_PAIR_DROP, FORTH_NIP, FORTH_TUCK, FORTH_PICK, FORTH_ROLL, FORTH_QDUP,
     FORTH_ADD, FORTH_SUB, FORTH_MUL, FORTH_DIV, FORTH_MOD,
     FORTH_EQ, FORTH_NE, FORTH_LT, FORTH_LE, FORTH_GT, FORTH_GE,
     FORTH_AND, FORTH_OR, FORTH_XOR, FORTH_NOT, FORTH_TO_FLAG, FORTH_FROM_FLAG,
@@ -130,6 +132,8 @@ static const char *const primitive_names[] = {
     [FORTH_DUP] = "dup", [FORTH_OVER] = "over", [FORTH_SWAP] = "swap", [FORTH_ROT] = "rot",
     [FORTH_NROT] = "-rot", [FORTH_PAIR_SWAP] = "2swap", [FORTH_DROP] = "drop",
     [FORTH_PAIR_DUP] = "2dup", [FORTH_PAIR_DROP] = "2drop", [FORTH_PAIR_OVER] = "2over",
+    [FORTH_NIP] = "nip", [FORTH_TUCK] = "tuck",
+    [FORTH_PICK] = "pick", [FORTH_ROLL] = "roll", [FORTH_QDUP] = "?dup",
     [FORTH_ADD] = "+", [FORTH_SUB] = "-", [FORTH_MUL] = "*", [FORTH_DIV] = "/",
     [FORTH_MOD] = "mod", [FORTH_EQ] = "=", [FORTH_NE] = "<>", [FORTH_LT] = "<",
     [FORTH_LE] = "<=", [FORTH_GT] = ">", [FORTH_GE] = ">=",
@@ -550,7 +554,7 @@ static ForthValue pop_type(ForthStack *stack, ForthType type, ForthToken token) 
 static ForthValue new_value(ForthBody *body, ForthType type, ForthToken token) {
     body->locals += has_extent(type) ? 2 : 1;
     if (body->locals > MAX_LOCALS) cf_die(token.line, "tforth: too many locals in word");
-    ForthValue value = {type, body->next_value++, 0};
+    ForthValue value = {.type = type, .id = body->next_value++};
     if (is_owner(type)) value.owner = value.id + 1;
     return value;
 }
@@ -613,12 +617,16 @@ static void check_owner_access(const ForthStack *stack, ForthValue owner, ForthT
     }
 }
 
-static void duplicate(ForthStack *stack, unsigned depth, ForthToken token) {
-    ForthValue value = peek(stack, depth, token);
+static void check_copy(ForthValue value, ForthToken token) {
     if (is_owner(value.type) || is_exclusive_view(value.type))
         cf_die(token.line, "tforth: cannot copy %s %s with '%.*s'",
                is_owner(value.type) && value.type != FORTH_STRING ? "an" : "a",
                type_names[value.type], CF_STR_FMT(token.text));
+}
+
+static void duplicate(ForthStack *stack, unsigned depth, ForthToken token) {
+    ForthValue value = peek(stack, depth, token);
+    check_copy(value, token);
     push(stack, value, token);
 }
 
@@ -706,6 +714,8 @@ static bool integer_literal(ForthToken token, int64_t *result) {
 
 static void emit_literal(ForthBody *body, ForthToken token, ForthType type, int64_t literal) {
     ForthValue value = new_value(body, type, token);
+    value.literal = true;
+    value.integer = literal;
     emit("%s __tf_v%u = ", value_ctype(type), value.id);
     if (literal == INT64_MIN) emit("(-9223372036854775807LL - 1LL);\n");
     else emit("%" PRId64 "LL;\n", literal);
@@ -1275,6 +1285,64 @@ static void emit_loop_index(ForthBody *body, ForthToken token) {
     push(&body->stack, index, token);
 }
 
+static void emit_indexed_stack(ForthBody *body, ForthToken token, bool roll) {
+    ForthStack *stack = &body->stack;
+    ForthValue index = pop_type(stack, FORTH_I64, token);
+    if (!stack->count || (index.literal && (index.integer < 0 || (uint64_t)index.integer >= stack->count)))
+        cf_die(token.line, "tforth: '%.*s' stack index out of range", CF_STR_FMT(token.text));
+    if (index.literal) {
+        unsigned slot = stack->count - 1 - (unsigned)index.integer;
+        if (roll) {
+            ForthValue value = stack->values[slot];
+            memmove(&stack->values[slot], &stack->values[slot + 1],
+                    (stack->count - slot - 1) * sizeof(value));
+            stack->values[stack->count - 1] = value;
+        } else {
+            duplicate(stack, (unsigned)index.integer, token);
+        }
+        return;
+    }
+
+    /* A runtime permutation has one static layout. Permit it only when
+     * all candidate cells agree on type and provenance and can be copied. */
+    ForthValue first = stack->values[0];
+    check_copy(first, token);
+    for (unsigned i = 1; i < stack->count; i++) {
+        ForthValue value = stack->values[i];
+        if (value.type != first.type || value.owner != first.owner)
+            cf_die(token.line, "tforth: '%.*s' needs a literal index for mixed stack types or origins",
+                   CF_STR_FMT(token.text));
+    }
+    require_hosted(token);
+    emit("if (__tf_v%u < 0 || __tf_v%u >= %uLL) abort();\n",
+         index.id, index.id, stack->count);
+    ForthValue selected = copy_value(body, first, token);
+    declare_value(selected);
+    assign(selected, stack->values[stack->count - 1]);
+    ForthStack originals = *stack;
+    for (unsigned depth = 1; depth < originals.count; depth++) {
+        unsigned slot = originals.count - 1 - depth;
+        emit("if (__tf_v%u == %uLL) {\n", index.id, depth);
+        assign(selected, originals.values[slot]);
+        emit("}\n");
+    }
+    if (roll) {
+        stack->count--;
+        for (unsigned slot = 0; slot < stack->count; slot++) {
+            unsigned depth = originals.count - 1 - slot;
+            ForthValue dest = copy_value(body, originals.values[slot], token);
+            declare_value(dest);
+            emit("if (__tf_v%u >= %uLL) {\n", index.id, depth);
+            assign(dest, originals.values[slot + 1]);
+            emit("} else {\n");
+            assign(dest, originals.values[slot]);
+            emit("}\n");
+            stack->values[slot] = dest;
+        }
+    }
+    push(stack, selected, token);
+}
+
 static void emit_atom(ForthBody *body, ForthToken token) {
     ForthStack *stack = &body->stack;
     if (token.quoted.ptr) {
@@ -1324,6 +1392,27 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_PAIR_SWAP:
         reorder_stack(stack, token, (const unsigned[]){2, 3, 0, 1}, 4);
         break;
+    case FORTH_NIP:
+        reorder_stack(stack, token, (const unsigned[]){1, 0}, 2);
+        discard(stack, token);
+        break;
+    case FORTH_TUCK:
+        (void)peek(stack, 1, token);
+        duplicate(stack, 0, token);
+        reorder_stack(stack, token, (const unsigned[]){2, 0, 1}, 3);
+        break;
+    case FORTH_PICK:
+    case FORTH_ROLL:
+        emit_indexed_stack(body, token, primitive == FORTH_ROLL);
+        break;
+    case FORTH_QDUP: {
+        ForthValue value = peek(stack, 0, token);
+        expect_type(value, FORTH_I64, token);
+        if (!value.literal)
+            cf_die(token.line, "tforth: ?DUP requires a known integer stack value");
+        if (value.integer) duplicate(stack, 0, token);
+        break;
+    }
     case FORTH_PAIR_DROP:
         (void)peek(stack, 1, token);
         discard(stack, token);
@@ -1458,6 +1547,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
         if (word) emit_word_use(body, word, token);
         else if (is_token(token, "i")) emit_loop_index(body, token);
         else if (is_token(token, "count")) emit_counted_view(body, token);
+        else if (is_token(token, "depth")) emit_literal(body, token, FORTH_I64, stack->count);
         else if (integer_literal(token, &literal)) emit_literal(body, token, FORTH_I64, literal);
         else cf_die(token.line, "tforth: unknown word '%.*s'", CF_STR_FMT(token.text));
         break;
@@ -1764,7 +1854,7 @@ static void emit_word(const ForthWord *word) {
     for (unsigned i = 0; i < word->input_count; i++) {
         ForthType type = word->inputs[i];
         unsigned owner = is_owner(type) ? i + 1 : 0;
-        push(&body.stack, (ForthValue){type, i, owner}, word->name);
+        push(&body.stack, (ForthValue){.type = type, .id = i, .owner = owner}, word->name);
         body.locals += has_extent(type) ? 5 : 1; /* A bounded address also needs three guard locals. */
     }
     signature(word);

@@ -35,7 +35,8 @@ conformance or adding whole optional word sets.
 - [x] Add `BEGIN ... UNTIL`, `BEGIN ... AGAIN`, `DO ... LOOP`, `?DO`, `I`,
   `LEAVE`, and `CASE ... OF ... ENDOF ... ENDCASE`. Check data stack
   effects and live loans on back-edges and at joins.
-- [ ] Add Core Extensions `NIP` and `TUCK`.
+- [x] Add `NIP`, `TUCK`, `DEPTH`, `PICK`, `ROLL`, and compile-time `?DUP`.
+  Dynamic indexed access requires a homogeneous stack of copyable values.
 - [ ] Decouple dictionary names such as `print-string`
   and `empty?` from generated C symbols. Define how standard word lookup
   and inferred effects can coexist with explicit typed signatures and

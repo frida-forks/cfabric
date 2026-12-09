@@ -88,6 +88,12 @@ def test_cli():
          "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
     )
     output_cases = (
+        ("1 2 nip . 7 9 tuck . . . depth . 42 ?dup + . 0 ?dup .",
+         "2\n9\n7\n9\n0\n84\n0\n"),
+        ("1 2 3 1 pick . 1 roll . . . 1 slice-new 7 1 roll drop . 1 slice-new 7 nip .",
+         "2\n2\n3\n1\n7\n7\n"),
+        (": shuffle ( i64 -- ) locals| n | 4 5 6 n pick . n roll . . . ; "
+         "0 shuffle 1 shuffle 2 shuffle", "6\n6\n5\n4\n5\n5\n6\n4\n4\n4\n6\n5\n"),
         ("$2a %101010 + #-42 + . $-8000000000000000 . #+7 .",
          "42\n-9223372036854775808\n7\n"),
         ("'A' emit '(' emit '\"' emit ';' emit ' ' emit ''' emit cr", "A(\"; '\n"),
@@ -224,6 +230,14 @@ def test_cli():
     run("--overflow-checks", "--lang=tforth", "-e", ": main ( -- i64 ) 1 1 - ;")
 
     rejected = (
+        ("1 slice-new tuck", "stack underflow"),
+        ("0 1 slice-new tuck", "cannot copy an owned-slice"),
+        ("1 slice-new 0 pick", "cannot copy an owned-slice"),
+        ("1 1 pick", "stack index out of range"),
+        ("1 -1 roll", "stack index out of range"),
+        (": p ( i64 -- ) locals| n | 1 true n pick ;", "needs a literal index"),
+        (": p ( i64 -- ) ?dup ;", "?DUP requires a known integer stack value"),
+        ("1 slice-new borrow nip drop", "with a live borrow"),
         ("drop", "stack underflow at 'drop'"),
         ("1 2 3 2over", "stack underflow at '2over'"),
         ("1 slice-new 2 3 4 2over", "cannot copy an owned-slice with '2over'"),

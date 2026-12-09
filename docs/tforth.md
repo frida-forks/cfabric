@@ -139,6 +139,14 @@ Stack words are
 `2drop`. `2OVER ( a b c d -- a b c d a b )` applies the same ownership
 copy checks as `DUP`. [Forth 2OVER](https://forth-standard.org/standard/core/TwoOVER)
 
+`NIP` drops the value below the top, `TUCK` copies the top beneath the
+next value, and `DEPTH` pushes the current stack depth. `PICK` copies
+and `ROLL` moves the item at the supplied index, with index zero at the
+top. A literal index can select across different types. Runtime indices
+require a hosted target and a stack of copyable values of one type and
+borrow origin. `?DUP` duplicates a known nonzero integer. TForth needs
+its value at compile time to determine the resulting stack depth.
+
 `. ( i64 -- )` prints a decimal integer followed by a newline.
 `i32>i64` widens a signed integer.
 `i64>i32` checks the range and traps on overflow. Checked arithmetic and
