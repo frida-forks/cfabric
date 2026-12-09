@@ -55,9 +55,18 @@ typedef struct {
 } ForthStack;
 
 typedef struct {
+    ForthToken name;
+    ForthValue value;
+} ForthLocal;
+
+typedef struct {
     ForthLexer lexer;
+    const ForthWord *word;
     unsigned next_value, locals, next_label;
     ForthStack stack;
+    ForthLocal bindings[FORTH_MAX_INPUTS];
+    unsigned binding_count;
+    bool reachable;
 } ForthBody;
 
 typedef enum {
@@ -71,6 +80,7 @@ typedef enum {
     FORTH_CHAR_GET, FORTH_CHAR_NEXT, FORTH_CHARS,
     FORTH_WRAP_ADD, FORTH_WRAP_SUB, FORTH_WRAP_MUL,
     FORTH_NEW, FORTH_BORROW, FORTH_LEN, FORTH_GET, FORTH_SET,
+    FORTH_INVERT, FORTH_RECURSE, FORTH_TO,
     FORTH_USER_WORD
 } ForthPrimitive;
 
@@ -89,6 +99,7 @@ static const char *const primitive_names[] = {
     [FORTH_WRAP_ADD] = "wrap+", [FORTH_WRAP_SUB] = "wrap-", [FORTH_WRAP_MUL] = "wrap*",
     [FORTH_NEW] = "slice-new", [FORTH_BORROW] = "borrow", [FORTH_LEN] = "slice-len",
     [FORTH_GET] = "slice@", [FORTH_SET] = "slice!",
+    [FORTH_INVERT] = "invert", [FORTH_RECURSE] = "recurse", [FORTH_TO] = "to",
 };
 
 static const char *const type_names[] = {
@@ -177,8 +188,12 @@ static ForthToken next_token(ForthLexer *lexer) {
     return (ForthToken){cf_str_between(start, lexer->cursor), lexer->line, {0}};
 }
 
+static bool same_name(CfStr a, CfStr b) {
+    return a.len == b.len && !strncasecmp(a.ptr, b.ptr, a.len);
+}
+
 static bool is_token(ForthToken token, const char *name) {
-    return token.text.len == strlen(name) && !strncasecmp(token.text.ptr, name, token.text.len);
+    return same_name(token.text, cf_str_cstr(name));
 }
 
 static ForthToken expect_token(ForthLexer *lexer, const char *name) {
@@ -215,7 +230,7 @@ static ForthPrimitive find_primitive(ForthToken token) {
 static const ForthWord *find_word(ForthToken token) {
     for (unsigned i = 0; i < forth_word_count; i++) {
         CfStr name = forth_words[i].name.text;
-        if (token.text.len == name.len && !strncasecmp(token.text.ptr, name.ptr, name.len))
+        if (same_name(token.text, name))
             return &forth_words[i];
     }
     return NULL;
@@ -223,7 +238,7 @@ static const ForthWord *find_word(ForthToken token) {
 
 static bool name_is_reserved(ForthToken token) {
     static const char *const reserved[] = {
-        "if", "else", "then", "begin", "while", "repeat",
+        "if", "else", "then", "begin", "while", "repeat", "exit",
         "i32", "i64", "bool", "cstr", "slice", "abort", "calloc", "free", "printf",
         "size_t", "ptrdiff_t", "wchar_t", "max_align_t", "intptr_t", "uintptr_t",
         "int8_t", "int16_t", "int32_t", "int64_t", "intmax_t",
@@ -241,17 +256,21 @@ static bool name_is_reserved(ForthToken token) {
     return false;
 }
 
-static void check_name(ForthToken token) {
+static void check_identifier(ForthToken token, const char *kind) {
     const char *name = token.text.ptr;
     if (!token.text.len || token.text.len >= CF_IDENT_SIZE || *name < 'a' || *name > 'z')
-        cf_die(token.line, "tforth: expected a lowercase C identifier for the word name");
+        cf_die(token.line, "tforth: expected a lowercase C identifier for the %s name", kind);
     for (size_t i = 1; i < token.text.len; i++) {
         char c = name[i];
         if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_')
-            cf_die(token.line, "tforth: expected a lowercase C identifier for the word name");
+            cf_die(token.line, "tforth: expected a lowercase C identifier for the %s name", kind);
     }
     if (name_is_reserved(token))
-        cf_die(token.line, "tforth: reserved word name '%.*s'", CF_STR_FMT(token.text));
+        cf_die(token.line, "tforth: reserved %s name '%.*s'", kind, CF_STR_FMT(token.text));
+}
+
+static void check_name(ForthToken token) {
+    check_identifier(token, "word");
     if (find_word(token))
         cf_die(token.line, "tforth: duplicate word '%.*s'", CF_STR_FMT(token.text));
 }
@@ -399,6 +418,31 @@ static void assign(ForthValue dest, ForthValue source) {
         emit("__tf_p%u = __tf_p%u;\n__tf_n%u = __tf_n%u;\n", dest.id, source.id, dest.id, source.id);
     else
         emit("__tf_v%u = __tf_v%u;\n", dest.id, source.id);
+}
+
+static const ForthLocal *find_local(const ForthBody *body, ForthToken token) {
+    for (unsigned i = 0; i < body->binding_count; i++)
+        if (same_name(body->bindings[i].name.text, token.text)) return &body->bindings[i];
+    return NULL;
+}
+
+static void bind_locals(ForthBody *body) {
+    ForthLexer lexer = body->lexer;
+    if (!is_token(next_code_token(&lexer), "locals|")) return;
+    for (ForthToken name = next_token(&lexer); !is_token(name, "|"); name = next_token(&lexer)) {
+        check_identifier(name, "local");
+        if (find_local(body, name))
+            cf_die(name.line, "tforth: duplicate local '%.*s'", CF_STR_FMT(name.text));
+        ForthValue value = pop(&body->stack, name);
+        if (is_slice(value.type))
+            cf_die(name.line, "tforth: locals cannot hold slice values");
+        body->bindings[body->binding_count++] = (ForthLocal){name, value};
+    }
+    body->lexer = lexer;
+}
+
+static bool local_is_mutable(ForthValue value) {
+    return value.type == FORTH_I64 || value.type == FORTH_I32 || value.type == FORTH_BOOL;
 }
 
 static void require_unborrowed(ForthStack *stack, ForthValue owner, ForthToken token) {
@@ -644,6 +688,21 @@ static void emit_type(ForthBody *body, ForthToken token) {
     emit_bytes(body, token, address, count);
 }
 
+static void emit_address_add(ForthBody *body, ForthToken token, bool address_on_top) {
+    require_hosted(token);
+    ForthValue right = pop(&body->stack, token);
+    ForthValue left = pop(&body->stack, token);
+    ForthValue address = address_on_top ? right : left;
+    ForthValue offset = expect_type(address_on_top ? left : right, FORTH_I64, token);
+    ForthValue result = new_value(body, FORTH_CADDR, token);
+    emit("if (__tf_v%u < 0 || __tf_v%u > __tf_n%u) abort();\n",
+         offset.id, offset.id, address.id);
+    emit("const char *__tf_p%u = __tf_v%u ? __tf_p%u + __tf_v%u : __tf_p%u;\n"
+         "long long __tf_n%u = __tf_n%u - __tf_v%u;\n",
+         result.id, offset.id, address.id, offset.id, address.id, result.id, address.id, offset.id);
+    push(&body->stack, result, token);
+}
+
 static void emit_char_access(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
     require_hosted(token);
     ForthValue address = pop_type(&body->stack, FORTH_CADDR, token);
@@ -688,6 +747,18 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     if (*token.text.ptr == '"') {
         ForthValue value = new_value(body, FORTH_CSTR, token);
         emit("const char *__tf_v%u = %.*s;\n", value.id, CF_STR_FMT(token.text));
+        push(stack, value, token);
+        return;
+    }
+    const ForthLocal *local = find_local(body, token);
+    if (local) {
+        ForthValue value = local->value;
+        if (local_is_mutable(value)) {
+            /* A later TO must not change a value already on the data stack. */
+            value = copy_value(body, value, token);
+            declare_value(value);
+            assign(value, local->value);
+        }
         push(stack, value, token);
         return;
     }
@@ -744,6 +815,35 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_CHARS:
         expect_type(peek(stack, 0, token), FORTH_I64, token);
         break;
+    case FORTH_ADD:
+        if (peek(stack, 0, token).type == FORTH_CADDR)
+            emit_address_add(body, token, true);
+        else if (peek(stack, 1, token).type == FORTH_CADDR)
+            emit_address_add(body, token, false);
+        else
+            emit_operator(body, token, primitive);
+        break;
+    case FORTH_INVERT: {
+        ForthValue value = pop(stack, token);
+        bool flag = value.type == FORTH_BOOL;
+        if (!flag) expect_type(value, FORTH_I64, token);
+        ForthValue result = new_value(body, value.type, token);
+        emit("%s __tf_v%u = %c__tf_v%u;\n",
+             value_ctype(value.type), result.id, flag ? '!' : '~', value.id);
+        push(stack, result, token);
+        break;
+    }
+    case FORTH_RECURSE:
+        emit_call(body, body->word, token);
+        break;
+    case FORTH_TO: {
+        ForthToken name = next_code_token(&body->lexer);
+        const ForthLocal *target = find_local(body, name);
+        if (!target || !local_is_mutable(target->value))
+            cf_die(name.line, "tforth: TO expects a mutable scalar local");
+        assign(target->value, pop_type(stack, target->value.type, token));
+        break;
+    }
     case FORTH_NARROW:
     case FORTH_WIDEN:
         emit_conversion(body, token, primitive == FORTH_NARROW);
@@ -804,42 +904,81 @@ static ForthStack capture_stack(ForthBody *body, ForthToken token) {
 
 static ForthToken emit_sequence(ForthBody *body, unsigned depth);
 
+static void emit_return(ForthBody *body, ForthToken token) {
+    const ForthWord *word = body->word;
+    unsigned expected = word->result != FORTH_VOID;
+    if (body->stack.count != expected)
+        cf_die(token.line, "tforth: '%.*s' leaves %u stack values, expected %u",
+               CF_STR_FMT(word->name.text), body->stack.count, expected);
+    if (expected) {
+        ForthValue result = pop_type(&body->stack, word->result, token);
+        emit("return __tf_v%u;\n", result.id);
+    } else {
+        emit("return;\n");
+    }
+    body->reachable = false;
+}
+
 static void emit_if(ForthBody *body, ForthToken token, unsigned depth) {
-    ForthValue condition = pop_type(&body->stack, FORTH_BOOL, token);
-    ForthStack entry = body->stack;
+    bool incoming = body->reachable;
     unsigned otherwise = body->next_label++, done = body->next_label++;
-    emit("if (!__tf_v%u) goto __tf_l%u;\n", condition.id, otherwise);
+    if (incoming) {
+        ForthValue condition = pop_type(&body->stack, FORTH_BOOL, token);
+        emit("if (!__tf_v%u) goto __tf_l%u;\n", condition.id, otherwise);
+    }
+    ForthStack entry = body->stack;
     ForthToken delimiter = emit_sequence(body, depth + 1);
-    ForthStack joined = capture_stack(body, delimiter);
-    emit("goto __tf_l%u;\n__tf_l%u:;\n", done, otherwise);
+    bool then_reaches_join = body->reachable;
+    ForthStack joined;
+    if (then_reaches_join) {
+        joined = capture_stack(body, delimiter);
+        emit("goto __tf_l%u;\n", done);
+    }
+    if (incoming) emit("__tf_l%u:;\n", otherwise);
     body->stack = entry;
+    body->reachable = incoming;
     if (is_token(delimiter, "else")) delimiter = emit_sequence(body, depth + 1);
     if (!is_token(delimiter, "then")) cf_die(delimiter.line, "tforth: expected 'then'");
-    check_join(&joined, &body->stack, delimiter);
-    for (unsigned i = 0; i < joined.count; i++) assign(joined.values[i], body->stack.values[i]);
-    emit("__tf_l%u:;\n", done);
-    body->stack = joined;
+    if (then_reaches_join) {
+        if (body->reachable) {
+            check_join(&joined, &body->stack, delimiter);
+            for (unsigned i = 0; i < joined.count; i++) assign(joined.values[i], body->stack.values[i]);
+        }
+        emit("__tf_l%u:;\n", done);
+        body->stack = joined;
+        body->reachable = true;
+    }
 }
 
 static void emit_loop(ForthBody *body, ForthToken token, unsigned depth) {
-    ForthStack entry = capture_stack(body, token);
-    body->stack = entry;
     unsigned begin = body->next_label++, done = body->next_label++;
-    emit("__tf_l%u:;\n", begin);
+    ForthStack entry;
+    if (body->reachable) {
+        entry = capture_stack(body, token);
+        body->stack = entry;
+        emit("__tf_l%u:;\n", begin);
+    }
     ForthToken delimiter = emit_sequence(body, depth + 1);
     if (!is_token(delimiter, "while")) cf_die(delimiter.line, "tforth: expected 'while'");
-    ForthValue condition = pop_type(&body->stack, FORTH_BOOL, delimiter);
+    bool reaches_test = body->reachable;
+    if (reaches_test) {
+        ForthValue condition = pop_type(&body->stack, FORTH_BOOL, delimiter);
+        emit("if (!__tf_v%u) goto __tf_l%u;\n", condition.id, done);
+    }
     /* The failing test can leave aliases of loop inputs. The back-edge is
      * only taken on success, so the exit sees the values from the last test. */
     ForthStack exit_stack = body->stack;
-    emit("if (!__tf_v%u) goto __tf_l%u;\n", condition.id, done);
     delimiter = emit_sequence(body, depth + 1);
     if (!is_token(delimiter, "repeat")) cf_die(delimiter.line, "tforth: expected 'repeat'");
-    check_join(&entry, &body->stack, delimiter);
-    ForthStack next = capture_stack(body, delimiter);
-    for (unsigned i = 0; i < entry.count; i++) assign(entry.values[i], next.values[i]);
-    emit("goto __tf_l%u;\n__tf_l%u:;\n", begin, done);
+    if (body->reachable) {
+        check_join(&entry, &body->stack, delimiter);
+        ForthStack next = capture_stack(body, delimiter);
+        for (unsigned i = 0; i < entry.count; i++) assign(entry.values[i], next.values[i]);
+        emit("goto __tf_l%u;\n", begin);
+    }
+    if (reaches_test) emit("__tf_l%u:;\n", done);
     body->stack = exit_stack;
+    body->reachable = reaches_test;
 }
 
 static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
@@ -853,8 +992,9 @@ static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
                 cf_die(token.line, "tforth: control-flow nesting limit exceeded");
             if (is_token(token, "if")) emit_if(body, token, depth);
             else emit_loop(body, token, depth);
-        } else {
-            emit_atom(body, token);
+        } else if (body->reachable) {
+            if (is_token(token, "exit")) emit_return(body, token);
+            else emit_atom(body, token);
         }
     }
 }
@@ -893,7 +1033,9 @@ static void emit_parameter_guards(const ForthWord *word) {
 }
 
 static void emit_word(const ForthWord *word) {
-    ForthBody body = {.lexer = word->body, .next_value = word->input_count};
+    ForthBody body = {
+        .lexer = word->body, .word = word, .next_value = word->input_count, .reachable = true,
+    };
     for (unsigned i = 0; i < word->input_count; i++) {
         ForthType type = word->inputs[i];
         unsigned owner = type == FORTH_OWNED_SLICE ? i + 1 : 0;
@@ -903,16 +1045,11 @@ static void emit_word(const ForthWord *word) {
     signature(word);
     emit(" {\n");
     emit_parameter_guards(word);
+    bind_locals(&body);
     ForthToken end = emit_sequence(&body, 0);
     if (!is_token(end, ";"))
         cf_die(end.line, "tforth: unexpected '%.*s'", CF_STR_FMT(end.text));
-    if (body.stack.count != (unsigned)(word->result != FORTH_VOID))
-        cf_die(end.line, "tforth: '%.*s' leaves %u stack values, expected %u",
-               CF_STR_FMT(word->name.text), body.stack.count, (unsigned)(word->result != FORTH_VOID));
-    if (word->result != FORTH_VOID) {
-        ForthValue result = pop_type(&body.stack, word->result, end);
-        emit("return __tf_v%u;\n", result.id);
-    }
+    if (body.reachable) emit_return(&body, end);
     emit("}\n");
 }
 

@@ -48,7 +48,15 @@ return one scalar (`i32`, `i64`, or `bool`) or leave the output side empty.
 Inputs also accept `cstr`, `c-addr`, `slice`, and `owned-slice`. Define names as
 lowercase C identifiers starting with a letter. Calls and built-in words are
 case-insensitive.
-Definitions can call later definitions and can recurse.
+Definitions can call later definitions. `RECURSE` calls the current word.
+`EXIT` returns immediately and checks the declared result and ownership
+requirements on that path.
+
+Start a definition with `LOCALS| top bottom |` to bind stack inputs, top
+first. Each local inherits the type of its input. Reading a local pushes
+its current value. `TO name` replaces an integer or boolean local with a
+value of the same type. `c-addr` and `cstr` locals are read-only.
+[Forth LOCALS|](https://forth-standard.org/standard/locals/LOCALS)
 
 `if` consumes a `bool`. Both sides of `if ... else ... then` must produce the
 same stack shape. Omitting `else` gives the false branch an empty body.
@@ -64,7 +72,8 @@ signed decimal `i64` values and `true` or `false`. Integer words include
 Addition, subtraction, and multiplication trap on signed `i64` overflow.
 Division rounds toward zero. Division and remainder trap on a zero divisor
 or on `INT64_MIN` with a divisor of `-1`. Use `wrap+`, `wrap-`, or `wrap*` for
-explicit arithmetic modulo 2⁶⁴. Boolean words are `and`, `or`, and `not`. Stack words are
+explicit arithmetic modulo 2⁶⁴. Boolean words are `and`, `or`, and `not`.
+`INVERT` negates a boolean or complements every bit of an `i64`. Stack words are
 `dup`, `over`, `swap`, `rot`, `-rot`, `2dup`, `2swap`, `drop`, and `2drop`.
 
 `. ( i64 -- )` prints a decimal integer followed by a newline.
@@ -85,6 +94,9 @@ Like CFabric's `CfStr`, the pair describes a length-delimited byte range.
 `C@` loads the first byte as a nonnegative `i64`. `CHAR+` advances one
 byte and reduces the available extent by one. Both abort on an empty
 range. `CHARS` is the identity because a character occupies one byte.
+`+` also accepts a `c-addr` and a nonnegative byte offset in either order.
+The offset can reach the end of the range, and the resulting address
+carries the remaining extent.
 `." Hello"` prints a literal directly and `CR` prints a newline.
 [Forth Core S"](https://forth-standard.org/standard/core/Sq) ·
 [Forth Core TYPE](https://forth-standard.org/standard/core/TYPE) ·

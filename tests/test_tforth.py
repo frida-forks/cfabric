@@ -59,6 +59,14 @@ def test_cli():
          ": factorial ( i64 -- i64 ) dup 1 > if dup 1 - factorial * else drop 1 then ;", 120),
         (": main ( -- i64 ) 42 true if 1 1 - + then ;", 42),
         (": main ( -- i64 ) false if 1 0 / else 42 then ;", 42),
+        (": main ( -- i64 ) 4 2 adjust ; "
+         ": adjust ( i64 i64 -- i64 ) locals| step total | total 40 to total total + step - ;", 42),
+        (": main ( -- i64 ) 5 product ; : product ( i64 -- i64 ) "
+         "dup 1 = if exit then dup 1 - recurse * ;", 120),
+        (": main ( -- i64 ) 42 begin dup 0 > while exit repeat 0 + ;", 42),
+        (": main ( -- i64 ) false if 1 exit else 42 exit then ;", 42),
+        (': main ( -- i64 ) S" x*" drop 1 chars + c@ ;', 42),
+        (': main ( -- i64 ) 1 S" x*" drop + c@ ;', 42),
         (": main ( -- i64 ) 0 42 1 begin dup 0 > while 1 - -rot swap rot repeat "
          "drop drop ;", 42),
         (": main ( -- i64 ) 9223372036854775807 1 wrap+ -9223372036854775808 = "
@@ -95,6 +103,9 @@ def test_cli():
             expected=194, no_opt=no_opt)
         for body in ('S" " drop C@', 'S" x" drop CHAR+ C@', 'S" " drop CHAR+ drop 0'):
             run("--lang=tforth", "-e", f": main ( -- i64 ) {body} ;",
+                expected=-signal.SIGABRT, no_opt=no_opt)
+        for offset in (-1, 2):
+            run("--lang=tforth", "-e", f': main ( -- i64 ) S" x" drop {offset} + drop 0 ;',
                 expected=-signal.SIGABRT, no_opt=no_opt)
         for body in ("0 slice-new 0 slice@ swap drop", "1 slice-new -1 slice@ swap drop",
                      "1 slice-new 1 42 slice! drop 0", "-1 slice-new drop 0",
@@ -137,6 +148,9 @@ def test_cli():
         (": main ( -- i64 ) 1 slice-new borrow dispose 0 ; "
          ": dispose ( owned-slice slice -- ) drop drop ;", "live borrow"),
         (": main ( -- i64 ) 1 slice-new 0 ;", "leaves 2 stack values, expected 1"),
+        (": main ( -- i64 ) 1 slice-new 0 exit ;", "leaves 2 stack values, expected 1"),
+        (": main ( -- i64 ) 1 sample ; : sample ( i64 -- i64 ) locals| value | "
+         "true to value value ;", "expects i64, got bool"),
         (": escape ( slice -- slice ) ;", "borrowed slice cannot be returned"),
         (": main ( -- i64 ) 9223372036854775808 ;", "literal out of range"),
         (": main ( -- i64 ) missing ;", "unknown word"),
