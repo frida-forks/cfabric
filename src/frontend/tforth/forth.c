@@ -15,6 +15,7 @@
 typedef struct {
     CfStr text;
     int line;
+    CfStr quoted;
 } ForthToken;
 
 typedef struct {
@@ -28,6 +29,7 @@ typedef enum {
     FORTH_I64,
     FORTH_BOOL,
     FORTH_CSTR,
+    FORTH_CADDR,
     FORTH_SLICE,
     FORTH_OWNED_SLICE
 } ForthType;
@@ -64,7 +66,7 @@ typedef enum {
     FORTH_EQ, FORTH_NE, FORTH_LT, FORTH_LE, FORTH_GT, FORTH_GE,
     FORTH_AND, FORTH_OR, FORTH_NOT,
     FORTH_TRUE, FORTH_FALSE,
-    FORTH_PRINT_INT, FORTH_TYPE, FORTH_NARROW, FORTH_WIDEN,
+    FORTH_PRINT_INT, FORTH_TYPE, FORTH_CR, FORTH_NARROW, FORTH_WIDEN,
     FORTH_WRAP_ADD, FORTH_WRAP_SUB, FORTH_WRAP_MUL,
     FORTH_NEW, FORTH_BORROW, FORTH_LEN, FORTH_GET, FORTH_SET,
     FORTH_USER_WORD
@@ -78,7 +80,7 @@ static const char *const primitive_names[] = {
     [FORTH_LE] = "<=", [FORTH_GT] = ">", [FORTH_GE] = ">=",
     [FORTH_AND] = "and", [FORTH_OR] = "or", [FORTH_NOT] = "not",
     [FORTH_TRUE] = "true", [FORTH_FALSE] = "false",
-    [FORTH_PRINT_INT] = ".", [FORTH_TYPE] = "type",
+    [FORTH_PRINT_INT] = ".", [FORTH_TYPE] = "type", [FORTH_CR] = "cr",
     [FORTH_NARROW] = "i64>i32", [FORTH_WIDEN] = "i32>i64",
     [FORTH_WRAP_ADD] = "wrap+", [FORTH_WRAP_SUB] = "wrap-", [FORTH_WRAP_MUL] = "wrap*",
     [FORTH_NEW] = "slice-new", [FORTH_BORROW] = "borrow", [FORTH_LEN] = "slice-len",
@@ -87,7 +89,7 @@ static const char *const primitive_names[] = {
 
 static const char *const type_names[] = {
     [FORTH_VOID] = "void", [FORTH_I32] = "i32", [FORTH_I64] = "i64", [FORTH_BOOL] = "bool",
-    [FORTH_CSTR] = "cstr",
+    [FORTH_CSTR] = "cstr", [FORTH_CADDR] = "c-addr",
     [FORTH_SLICE] = "slice", [FORTH_OWNED_SLICE] = "owned-slice",
 };
 
@@ -150,6 +152,15 @@ static ForthToken next_token(ForthLexer *lexer) {
         while (*lexer->cursor && *lexer->cursor != '\n') lexer->cursor++;
     }
     const char *start = lexer->cursor;
+    if ((*start == 's' || *start == 'S' || *start == '.') && start[1] == '"' &&
+        (!start[2] || isspace((unsigned char)start[2]))) {
+        /* Remove the word separator and parse the remainder of this input line. */
+        const char *content = start + 2;
+        if (*content && *content != '\n' && *content != '\r') content++;
+        const char *end = content + strcspn(content, "\"\r\n");
+        lexer->cursor = end + (*end == '"');
+        return (ForthToken){cf_str_between(start, start + 2), lexer->line, cf_str_between(content, end)};
+    }
     if (*start == '"') {
         scan_string(lexer);
     } else if (*start && strchr("():;", *start)) {
@@ -159,7 +170,7 @@ static ForthToken next_token(ForthLexer *lexer) {
                !strchr("():;\"", *lexer->cursor))
             lexer->cursor++;
     }
-    return (ForthToken){cf_str_between(start, lexer->cursor), lexer->line};
+    return (ForthToken){cf_str_between(start, lexer->cursor), lexer->line, {0}};
 }
 
 static bool is_token(ForthToken token, const char *name) {
@@ -245,11 +256,15 @@ static bool is_slice(ForthType type) {
     return type == FORTH_SLICE || type == FORTH_OWNED_SLICE;
 }
 
+static bool has_extent(ForthType type) {
+    return type == FORTH_CADDR || is_slice(type);
+}
+
 static ForthType parse_type(ForthToken token) {
     for (unsigned i = FORTH_I32; i <= FORTH_OWNED_SLICE; i++) {
         if (is_token(token, type_names[i])) return (ForthType)i;
     }
-    cf_die(token.line, "tforth: expected i32, i64, bool, cstr, slice or owned-slice in the stack effect");
+    cf_die(token.line, "tforth: expected i32, i64, bool, cstr, c-addr, slice or owned-slice in the stack effect");
 }
 
 static void read_words(const char *source) {
@@ -271,6 +286,8 @@ static void read_words(const char *source) {
             ForthType type = parse_type(token);
             if (is_extern && is_slice(type))
                 cf_die(token.line, "tforth: extern declarations cannot take slice arguments");
+            if (is_extern && type == FORTH_CADDR)
+                cf_die(token.line, "tforth: extern declarations cannot take c-addr arguments");
             word->inputs[word->input_count++] = type;
             token = next_token(&lexer);
         }
@@ -279,7 +296,7 @@ static void read_words(const char *source) {
             word->result = parse_type(token);
             if (word->result == FORTH_SLICE)
                 cf_die(token.line, "tforth: a borrowed slice cannot be returned");
-            if (word->result == FORTH_OWNED_SLICE || word->result == FORTH_CSTR)
+            if (has_extent(word->result) || word->result == FORTH_CSTR)
                 cf_die(token.line, "tforth: word results must be i32, i64 or bool");
             expect_token(&lexer, ")");
         }
@@ -305,6 +322,8 @@ static const char *value_ctype(ForthType type) {
     static const char *const types[] = {
         [FORTH_VOID] = "void", [FORTH_I32] = "int", [FORTH_I64] = "long long",
         [FORTH_BOOL] = "_Bool", [FORTH_CSTR] = "const char *",
+        [FORTH_CADDR] = "const char *", [FORTH_SLICE] = "const long long *",
+        [FORTH_OWNED_SLICE] = "long long *",
     };
     return types[type];
 }
@@ -315,9 +334,8 @@ static void signature(const ForthWord *word) {
     if (!word->input_count) emit("void");
     for (unsigned i = 0; i < word->input_count; i++) {
         if (i) emit(", ");
-        if (is_slice(word->inputs[i]))
-            emit("%slong long *__tf_p%u, long long __tf_n%u",
-                 word->inputs[i] == FORTH_SLICE ? "const " : "", i, i);
+        if (has_extent(word->inputs[i]))
+            emit("%s __tf_p%u, long long __tf_n%u", value_ctype(word->inputs[i]), i, i);
         else
             emit("%s __tf_v%u", value_ctype(word->inputs[i]), i);
     }
@@ -353,7 +371,7 @@ static ForthValue pop_type(ForthStack *stack, ForthType type, ForthToken token) 
 }
 
 static ForthValue new_value(ForthBody *body, ForthType type, ForthToken token) {
-    body->locals += is_slice(type) ? 2 : 1;
+    body->locals += has_extent(type) ? 2 : 1;
     if (body->locals > MAX_LOCALS) cf_die(token.line, "tforth: too many locals in word");
     ForthValue value = {type, body->next_value++, 0};
     if (type == FORTH_OWNED_SLICE) value.owner = value.id + 1;
@@ -361,9 +379,8 @@ static ForthValue new_value(ForthBody *body, ForthType type, ForthToken token) {
 }
 
 static void declare_value(ForthValue value) {
-    if (is_slice(value.type)) {
-        emit("%slong long *__tf_p%u;\nlong long __tf_n%u;\n",
-             value.type == FORTH_SLICE ? "const " : "", value.id, value.id);
+    if (has_extent(value.type)) {
+        emit("%s __tf_p%u;\nlong long __tf_n%u;\n", value_ctype(value.type), value.id, value.id);
     } else {
         emit("%s __tf_v%u;\n", value_ctype(value.type), value.id);
     }
@@ -376,7 +393,7 @@ static ForthValue copy_value(ForthBody *body, ForthValue source, ForthToken toke
 }
 
 static void assign(ForthValue dest, ForthValue source) {
-    if (is_slice(dest.type))
+    if (has_extent(dest.type))
         emit("__tf_p%u = __tf_p%u;\n__tf_n%u = __tf_n%u;\n", dest.id, source.id, dest.id, source.id);
     else
         emit("__tf_v%u = __tf_v%u;\n", dest.id, source.id);
@@ -421,7 +438,7 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
     emit("%.*s(", CF_STR_FMT(word->name.text));
     for (unsigned i = 0; i < word->input_count; i++) {
         if (i) emit(", ");
-        if (is_slice(args[i].type)) emit("__tf_p%u, __tf_n%u", args[i].id, args[i].id);
+        if (has_extent(args[i].type)) emit("__tf_p%u, __tf_n%u", args[i].id, args[i].id);
         else emit("__tf_v%u", args[i].id);
     }
     emit(");\n");
@@ -587,8 +604,55 @@ static void reorder_stack(ForthStack *stack, ForthToken token, const unsigned *o
     for (unsigned i = 0; i < count; i++) stack->values[stack->count - count + i] = values[order[i]];
 }
 
+static void emit_bytes(ForthBody *body, ForthToken token, ForthValue address, ForthValue count) {
+    ForthValue index = new_value(body, FORTH_I64, token);
+    emit("for (long long __tf_v%u = 0; __tf_v%u < __tf_v%u; ++__tf_v%u)\n"
+         "printf(\"%%c\", (int)(unsigned char)__tf_p%u[__tf_v%u]);\n",
+         index.id, index.id, count.id, index.id, address.id, index.id);
+}
+
+static void emit_type(ForthBody *body, ForthToken token) {
+    require_hosted(token);
+    ForthStack *stack = &body->stack;
+    ForthValue count = pop(stack, token);
+    if (count.type == FORTH_CSTR) {
+        emit("printf(\"%%s\", __tf_v%u);\n", count.id);
+        return;
+    }
+    expect_type(count, FORTH_I64, token);
+    ForthValue address = pop_type(stack, FORTH_CADDR, token);
+    emit("if (__tf_v%u < 0 || __tf_v%u > __tf_n%u) abort();\n",
+         count.id, count.id, address.id);
+    emit_bytes(body, token, address, count);
+}
+
+static void emit_quoted(ForthBody *body, ForthToken token) {
+    bool print = *token.text.ptr == '.';
+    if (print) require_hosted(token);
+    ForthValue address = new_value(body, FORTH_CADDR, token);
+    ForthValue count = new_value(body, FORTH_I64, token);
+    emit("const char *__tf_p%u = \"", address.id);
+    for (size_t i = 0; i < token.quoted.len; i++) {
+        unsigned char c = (unsigned char)token.quoted.ptr[i];
+        if (c >= ' ' && c < 127 && c != '\\' && c != '?' && c != '"') emit("%c", c);
+        else emit("\\%03o", (unsigned)c);
+    }
+    emit("\";\nlong long __tf_n%u = %zuLL;\nlong long __tf_v%u = __tf_n%u;\n",
+         address.id, token.quoted.len, count.id, address.id);
+    if (print) {
+        emit_bytes(body, token, address, count);
+    } else {
+        push(&body->stack, address, token);
+        push(&body->stack, count, token);
+    }
+}
+
 static void emit_atom(ForthBody *body, ForthToken token) {
     ForthStack *stack = &body->stack;
+    if (token.quoted.ptr) {
+        emit_quoted(body, token);
+        return;
+    }
     if (*token.text.ptr == '"') {
         ForthValue value = new_value(body, FORTH_CSTR, token);
         emit("const char *__tf_v%u = %.*s;\n", value.id, CF_STR_FMT(token.text));
@@ -630,14 +694,19 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_FALSE:
         emit_literal(body, token, FORTH_BOOL, primitive == FORTH_TRUE);
         break;
-    case FORTH_PRINT_INT:
-    case FORTH_TYPE: {
+    case FORTH_PRINT_INT: {
         require_hosted(token);
-        bool integer = primitive == FORTH_PRINT_INT;
-        ForthValue value = pop_type(stack, integer ? FORTH_I64 : FORTH_CSTR, token);
-        emit("printf(\"%s\", __tf_v%u);\n", integer ? "%lld\\n" : "%s", value.id);
+        ForthValue value = pop_type(stack, FORTH_I64, token);
+        emit("printf(\"%%lld\\n\", __tf_v%u);\n", value.id);
         break;
     }
+    case FORTH_TYPE:
+        emit_type(body, token);
+        break;
+    case FORTH_CR:
+        require_hosted(token);
+        emit("printf(\"\\n\");\n");
+        break;
     case FORTH_NARROW:
     case FORTH_WIDEN:
         emit_conversion(body, token, primitive == FORTH_NARROW);
@@ -759,22 +828,25 @@ static void emit_parameter_guards(const ForthWord *word) {
         if (type == FORTH_CSTR) {
             require_hosted(word->name);
             emit("if (!__tf_v%u) abort();\n", i);
-        } else if (is_slice(type)) {
+        } else if (has_extent(type)) {
             require_hosted(word->name);
-            emit_slice_length_guard(i);
+            if (is_slice(type)) emit_slice_length_guard(i);
+            else emit("if (__tf_n%u < 0) abort();\n", i);
             emit("unsigned long long __tf_start%u = (unsigned long long)__tf_p%u;\n", i, i);
-            emit("unsigned long long __tf_bytes%u = (unsigned long long)__tf_n%u * sizeof(long long);\n", i, i);
-            emit("if ((!__tf_start%u && __tf_bytes%u) || (__tf_start%u & (_Alignof(long long) - 1U)) ||"
-                 " __tf_bytes%u > (~0ULL - __tf_start%u)) abort();\n", i, i, i, i, i);
+            emit("unsigned long long __tf_bytes%u = (unsigned long long)__tf_n%u%s;\n",
+                 i, i, is_slice(type) ? " * sizeof(long long)" : "");
+            if (is_slice(type)) emit("if (__tf_start%u & (_Alignof(long long) - 1U)) abort();\n", i);
+            emit("if ((!__tf_start%u && __tf_bytes%u) || __tf_bytes%u > (~0ULL - __tf_start%u)) abort();\n",
+                 i, i, i, i);
             emit("unsigned long long __tf_end%u = __tf_start%u + __tf_bytes%u;\n", i, i, i);
         }
     }
     /* Shared views can overlap. If either argument owns its buffer, the
      * described ranges must be disjoint and nonnull base addresses distinct. */
     for (unsigned i = 0; i < word->input_count; i++) {
-        if (!is_slice(word->inputs[i])) continue;
+        if (!has_extent(word->inputs[i])) continue;
         for (unsigned j = i + 1; j < word->input_count; j++) {
-            if (!is_slice(word->inputs[j]) ||
+            if (!has_extent(word->inputs[j]) ||
                 (word->inputs[i] != FORTH_OWNED_SLICE && word->inputs[j] != FORTH_OWNED_SLICE)) continue;
             emit("if (__tf_start%u && __tf_start%u && (__tf_start%u == __tf_start%u ||"
                  " (__tf_bytes%u && __tf_bytes%u && __tf_start%u < __tf_end%u && __tf_start%u < __tf_end%u)))"
@@ -789,7 +861,7 @@ static void emit_word(const ForthWord *word) {
         ForthType type = word->inputs[i];
         unsigned owner = type == FORTH_OWNED_SLICE ? i + 1 : 0;
         push(&body.stack, (ForthValue){type, i, owner}, word->name);
-        body.locals += is_slice(type) ? 5 : 1; /* A slice also needs three guard locals. */
+        body.locals += has_extent(type) ? 5 : 1; /* A bounded address also needs three guard locals. */
     }
     signature(word);
     emit(" {\n");

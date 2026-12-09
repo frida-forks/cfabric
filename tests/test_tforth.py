@@ -27,6 +27,7 @@ EXAMPLE_OUTPUTS = {
     "gcd.tforth": "gcd(1071, 462) = 21\n",
     "ownership.tforth": "Updated slice value = 42\n",
     "string_compare.tforth": "compare(alpha, beta) = -1\n",
+    "strings.tforth": "Hello from memory!\n",
     "sum.tforth": "sum([10, 12, 20]) = 42\n",
     "wrapping_counter.tforth": "Counter after INT64_MAX = -9223372036854775808\n",
 }
@@ -78,6 +79,14 @@ def test_cli():
         run("--lang=tforth", "-e", r': main ( -- i64 ) "(100%); \"quote\" \\ slash\t" type '
             '-2147483648 i64>i32 i32>i64 . 0 ;',
             stdout='(100%); "quote" \\ slash\t-2147483648\n', no_opt=no_opt)
+        run("--lang=tforth", "-e", r': main ( -- i64 ) true if S"  café;\n)" else s" no" then '
+            'type s" "type s" prefix" drop 3 type ."  done" cr 0 ;',
+            stdout=" café;\\n)pre done\n", no_opt=no_opt)
+        run("--lang=tforth", "-e", ': main ( -- i64 ) s" end of line\n type 0 ;',
+            stdout="end of line", no_opt=no_opt)
+        for count in ("-1", "4"):
+            run("--lang=tforth", "-e", f': main ( -- i64 ) s" abc" drop {count} type 0 ;',
+                expected=-signal.SIGABRT, no_opt=no_opt)
         for body in ("0 slice-new 0 slice@ swap drop", "1 slice-new -1 slice@ swap drop",
                      "1 slice-new 1 42 slice! drop 0", "-1 slice-new drop 0",
                      "1152921504606846976 slice-new drop 0"):
@@ -126,6 +135,8 @@ def test_cli():
         (": main ( -- i64 ) true if 0 ;", "expected 'then'"),
         (': main ( -- i64 ) "unclosed', "unterminated string literal"),
         (r': main ( -- i64 ) "NUL\0" type 0 ;', "unsupported string escape"),
+        (': main ( -- i64 ) s" abc" drop drop 0 type 0 ;', "stack underflow at 'type'"),
+        (': main ( -- i64 ) "abc" 3 type 0 ;', "expects c-addr, got cstr"),
         ('extern puts ( cstr -- i32 ) ; : main ( -- i64 ) 1 puts drop 0 ;', "expects cstr, got i64"),
         ("extern consume ( owned-slice -- ) ; : main ( -- i64 ) 0 ;", "cannot take slice arguments"),
         ("extern strdup ( cstr -- cstr ) ; : main ( -- i64 ) 0 ;", "results must be i32, i64 or bool"),
@@ -259,6 +270,12 @@ def test_abi_guards():
             : inspect_text ( cstr -- i64 )
                 mark_entered drop 0
             ;
+            : print_bytes ( c-addr i64 -- i64 )
+                mark_entered type 0
+            ;
+            : consume_with_bytes ( owned-slice c-addr -- i64 )
+                mark_entered drop drop 0
+            ;
         """)
         caller = root / "caller.c"
         caller.write_text(r"""
@@ -271,11 +288,14 @@ def test_abi_guards():
             extern long long consume_two(long long *, long long, long long *, long long);
             extern long long share(const long long *, long long, const long long *, long long);
             extern long long inspect_text(const char *);
+            extern long long print_bytes(const char *, long long, long long);
+            extern long long consume_with_bytes(long long *, long long, const char *, long long);
 
             void mark_entered(void) { fputs("entered\n", stderr); }
 
             int main(int argc, char **argv) {
                 long long data[2] = {0, 0};
+                const char text[] = {'a', 0, 'b'};
                 switch (argv[1][0]) {
                 case 'n': return inspect(0, 1);
                 case 'l': return inspect(data, -1);
@@ -285,23 +305,30 @@ def test_abi_guards():
                 case 'a': return consume(data, 2, data + 1, 1);
                 case 'd': return consume_two(data, 0, data, 0);
                 case 's': return inspect_text(0);
+                case 'b': return print_bytes(text, 3, 3);
+                case 'p': return print_bytes(0, 1, 0);
+                case 'q': return print_bytes(text, -1, 0);
+                case 'o': return consume_with_bytes(data, 2, (const char *)data + 1, 1);
                 default:
                     return inspect(0, 0) || inspect(data, 2) != 2 || share(data, 2, data + 1, 1) ||
-                           consume(calloc(2, sizeof(long long)), 2, data, 2) || inspect_text("ok");
+                           consume(calloc(2, sizeof(long long)), 2, data, 2) || inspect_text("ok") ||
+                           print_bytes(0, 0, 0);
                 }
             }
         """)
         for no_opt in (False, True):
             args = ("--link", caller, words, "--")
             run(*args, "valid", error="entered", no_opt=no_opt)
-            for mode in "nlmewads":
+            run(*args, "bytes", stdout="a\0b", no_opt=no_opt)
+            for mode in "nlmewadspqo":
                 result = run(*args, mode, expected=-signal.SIGABRT, no_opt=no_opt)
                 assert "entered" not in result.stderr, result
             if platform.machine() in ("arm64", "aarch64"):
                 binary = root / "guards"
                 run("-o", binary, caller, words, no_opt=no_opt)
                 run("valid", program=binary, error="entered")
-                for mode in "nlmewads":
+                run("bytes", program=binary, stdout="a\0b")
+                for mode in "nlmewadspqo":
                     result = run(mode, program=binary, expected=-signal.SIGABRT)
                     assert "entered" not in result.stderr, result
 

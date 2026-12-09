@@ -28,6 +28,7 @@ Each example prints its result and exits with status zero when its checks pass.
 | [ownership.tforth](../examples/tforth/ownership.tforth) | Borrowing, mutating after the borrow ends, and transferring ownership. |
 | [c_interop.tforth](../examples/tforth/c_interop.tforth) | Calling C's `puts` and `abs`. |
 | [string_compare.tforth](../examples/tforth/string_compare.tforth) | Passing two C strings to `strcmp` and interpreting the result. |
+| [strings.tforth](../examples/tforth/strings.tforth) | Passing a Forth string's address and length to a word that prints it. |
 | [wrapping_counter.tforth](../examples/tforth/wrapping_counter.tforth) | Using explicit wrapping arithmetic at the signed integer boundary. |
 
 ## Words and control flow
@@ -35,8 +36,9 @@ Each example prints its result and exits with status zero when its checks pass.
 A word definition has the form `: name ( inputs -- result ) body ;`. The
 rightmost input is on top of the stack. A word can take up to 16 inputs and
 return one scalar (`i32`, `i64`, or `bool`) or leave the output side empty.
-Inputs also accept `cstr`, `slice`, and `owned-slice`. Define names as lowercase
-C identifiers starting with a letter. Calls and built-in words are case-insensitive.
+Inputs also accept `cstr`, `c-addr`, `slice`, and `owned-slice`. Define names as
+lowercase C identifiers starting with a letter. Calls and built-in words are
+case-insensitive.
 Definitions can call later definitions and can recurse.
 
 `if` consumes a `bool`. Both sides of `if ... else ... then` must produce the
@@ -56,12 +58,28 @@ or on `INT64_MIN` with a divisor of `-1`. Use `wrap+`, `wrap-`, or `wrap*` for
 explicit arithmetic modulo 2⁶⁴. Boolean words are `and`, `or`, and `not`. Stack words are
 `dup`, `over`, `swap`, `rot`, `-rot`, `2swap`, and `drop`.
 
-Double-quoted literals push `cstr` values. They support `\n`, `\r`, `\t`,
-`\\`, and `\"`. `type ( cstr -- )` prints text and `. ( i64 -- )` prints
-a decimal integer followed by a newline. `i32>i64` widens a signed integer.
+`. ( i64 -- )` prints a decimal integer followed by a newline.
+`i32>i64` widens a signed integer.
 `i64>i32` checks the range and traps on overflow. Checked arithmetic and
 narrowing use CFabric's existing integer lowering on ARM64, x86-64, RV64, and
 WebAssembly. Targets without integer traps reject these checked words.
+
+## Strings
+
+Inside a word definition, `S" Hello"` pushes a read-only `c-addr` and an
+`i64` byte count. The literal starts after the first delimiter following
+`S"` and ends at the closing quote or the end of the line. Backslashes are
+literal bytes. The address carries the backing storage's size for bounds
+checks. `TYPE ( c-addr i64 -- )` writes exactly the requested number of
+bytes and aborts if the count is negative or exceeds the available size.
+`." Hello"` prints a literal directly and `CR` prints a newline.
+[Forth Core S"](https://forth-standard.org/standard/core/Sq) ·
+[Forth Core TYPE](https://forth-standard.org/standard/core/TYPE) ·
+[Forth Core ."](https://forth-standard.org/standard/core/Dotq)
+
+Bare double-quoted literals such as `"Hello"` push `cstr` for C interop.
+They support `\n`, `\r`, `\t`, `\\`, and `\"`. TForth also accepts
+`TYPE ( cstr -- )` to print a NUL-terminated string.
 
 ## Slices and ownership
 
@@ -122,9 +140,14 @@ An `owned-slice` parameter uses `long long *` and the same count. C callers
 must supply a valid, initialized array for the duration of the call. A null
 pointer can represent an empty slice. Entry guards reject negative or
 oversized lengths, null pointers for nonempty slices, misaligned addresses,
-and ranges whose end wraps. Two shared views can overlap. A range that
-overlaps an owned argument, or shares its nonnull base address, aborts before
-the word runs. `cstr` entries also reject null.
+and ranges whose end wraps. A `c-addr` parameter expands to `const char *`
+followed by a `long long` byte extent. For example, `( c-addr i64 -- )`
+takes three C parameters, with the requested byte count last. The extent
+must be nonnegative and may be zero with a null pointer. The bytes must
+be readable for the duration of the call and the address range must not
+wrap. Two shared views can overlap. A range that overlaps an owned
+argument, or shares its nonnull base address, aborts before the word runs.
+`cstr` entries also reject null.
 
 C callers must establish the actual allocation extent, lifetime, and aliases
 outside the argument list. Ownership transfers require a uniquely owned,

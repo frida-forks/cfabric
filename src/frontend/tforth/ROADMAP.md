@@ -6,17 +6,85 @@ TForth checks declared stack effects and ownership before lowering to C.
 It prevents copying an `owned-slice` and rejects writes, drops, and transfers
 while any shared view of the owner is live. Each normal path must consume or
 transfer its owners. Slice allocation and indexing have runtime guards.
+Compiled `S"` pushes a bounded, read-only character address and a byte count.
+`TYPE` accepts that pair, `."` prints a literal, and `CR` starts a new line.
 [Typed Forth guide](../../../docs/tforth.md#slices-and-ownership) ·
-[Frontend](forth.c)
+[String example](../../../examples/tforth/strings.tforth) · [Frontend](forth.c)
 
-## 1. Make the C boundary explicit
+## 1. Make common Core definitions portable
 
-Native entry guards check slice descriptor shape and overlapping argument
-ranges. C callers still establish allocation extent, lifetime, allocator
+Use Forth 2012 Core as the first compatibility target. TForth currently
+implements a typed subset with extensions such as checked arithmetic,
+ownership, and C imports. Track coverage word by word before claiming
+conformance or adding whole optional word sets.
+[Core glossary](https://forth-standard.org/standard/core) ·
+[Compliance and labeling](https://forth-standard.org/standard/label)
+
+| Area | TForth today | Forth 2012 baseline |
+| --- | --- | --- |
+| Definitions | Required typed stack effect, lowercase C identifier names, forward calls, and recursion by name | Stack-effect comments are optional. The dictionary resolves Forth names, and `RECURSE` calls the current definition. [Colon definitions](https://forth-standard.org/standard/core/Colon) · [RECURSE](https://forth-standard.org/standard/core/RECURSE) |
+| Flags and logic | Distinct `bool` with logical `and`, `or`, and `not`. `if` and `while` require `bool`. | A standard true flag has all bits set, `IF` branches on zero, and `AND` and `OR` operate bitwise on cells. [Flags and cells](https://forth-standard.org/standard/usage) · [IF](https://forth-standard.org/standard/core/IF) · [AND](https://forth-standard.org/standard/core/AND) |
+| Numbers and output | Signed decimal literals and one decimal line per `.` | Input supports `BASE`, radix prefixes, and character literals. Free-field `.` uses `BASE` and a trailing space. [Numeric input and output](https://forth-standard.org/standard/usage) |
+| Program entry | A compiled `main ( -- i64 )` and top-level definitions | The text interpreter executes words in interpretation state as it reads them. [Text interpreter](https://forth-standard.org/standard/usage) |
+
+- [ ] Add `1+`, `1-`, `0=`, `0<`, `2DUP`, `2DROP`, `2OVER`,
+  `EMIT`, and `SPACE`. Apply the existing ownership check to each copied
+  stack item.
+- [ ] Add `BEGIN ... UNTIL`, `DO ... LOOP`, `I`, `LEAVE`, and `EXIT`.
+  Check data stack effects and live loans on every loop and exit edge.
+  Follow with Core Extensions `?DO`, `AGAIN`, `CASE`, `NIP`, and `TUCK`.
+- [ ] Add `RECURSE` and decouple dictionary names such as `print-string`
+  and `empty?` from generated C symbols. Define how standard word lookup
+  and inferred effects can coexist with explicit typed signatures and
+  forward calls.
+- [ ] Specify migration for cell flags, bitwise operators, number
+  conversion, and `.`. Test standard behavior alongside the existing
+  typed boolean and output behavior before changing shared spellings.
+- [ ] Port relevant Annex F cases for each supported word. Run them
+  with optimization enabled and disabled, and run shared examples on
+  a reference Forth implementation. [Forth 2012 test suite](https://forth-standard.org/standard/testsuite)
+
+## 2. Add checked Forth storage and interpreted input
+
+- [ ] Add `C@` and `CHAR+` for bounded character storage, and `CHARS`
+  for converting character counts to address units. Check the remaining
+  extent after address arithmetic. Add
+  `C!` for writable storage once exclusive access is tracked.
+  [Core character access](https://forth-standard.org/standard/core/CFetch) ·
+  [CHAR+](https://forth-standard.org/standard/core/CHARPlus)
+- [ ] Add `CONSTANT`, `VARIABLE`, `@`, `!`, `2@`, and `2!` with
+  typed, aligned cells and checked initialization. A variable reserves one
+  cell. A stored string pair needs two cells and backing bytes that stay
+  valid for the lifetime of the stored address.
+  [VARIABLE](https://forth-standard.org/standard/core/VARIABLE) ·
+  [2@](https://forth-standard.org/standard/core/TwoFetch) ·
+  [2!](https://forth-standard.org/standard/core/TwoStore)
+- [ ] Add a checked top-level interpreter over the same compiler and verifier,
+  then expose it in the REPL. Keep its data stack across input lines and
+  publish new definitions and stack changes after successful checking. Keep
+  existing execution tokens tied to their definitions after redefinition.
+- [ ] Add interpretation semantics for `S"` after the interpreter can
+  track how long transient input buffers live. Core defines compiled `S"`
+  and `."`. The optional File-Access word set defines interpreted `S"`.
+  Treat escaped `S\"` as a Core Extension and use `C"` for the standard
+  counted-string representation.
+  [Core S"](https://forth-standard.org/standard/core/Sq) ·
+  [File-Access S"](https://forth-standard.org/standard/file/Sq) ·
+  [Escaped literals](https://forth-standard.org/standard/core/Seq) ·
+  [Counted literals](https://forth-standard.org/standard/core/Cq)
+- [ ] Build on checked data space for `CREATE ... DOES>`. Explore
+  `POSTPONE` after the compiler can represent execution and compilation
+  semantics separately.
+  [DOES>](https://forth-standard.org/standard/core/DOES) ·
+  [POSTPONE](https://forth-standard.org/standard/core/POSTPONE)
+
+## 3. Make the C boundary explicit
+
+Native entry guards check slice and character address extents and overlapping
+argument ranges. C callers still establish allocation extent, lifetime, allocator
 compatibility, and aliasing outside the argument list. A TForth `extern`
 declaration also trusts the resolved symbol to match its stated ABI and
-preserve the lifetime of passed values. [C interop contract](../../../docs/tforth.md#calling-c) ·
-[Entry guards](forth.c#L756)
+preserve the lifetime of passed values. [C interop contract](../../../docs/tforth.md#calling-c)
 
 - [ ] Add a safe compilation mode with host-approved, typed imports. Keep
   raw C calls and exports behind explicit unsafe interfaces.
@@ -26,12 +94,12 @@ preserve the lifetime of passed values. [C interop contract](../../../docs/tfort
 - [ ] Test import signature mismatches and invalid handles alongside the
   existing descriptor guard tests.
 
-## 2. Carry ownership and lifetimes through stack effects
+## 4. Carry ownership and lifetimes through stack effects
 
 Words accept owner and shared slice inputs. Outputs are limited to an empty
 stack effect or a single scalar. Returning an allocation from a factory, an
 owner alongside a result, or a view tied to an input requires richer output
-effects. [Stack-effect parser](forth.c#L255) · [Call lowering](forth.c#L405)
+effects.
 
 - [ ] Support multiple outputs and owned results in internal TForth calls.
   Verify that each returned owner transfers once and that owners absent from
@@ -41,12 +109,11 @@ effects. [Stack-effect parser](forth.c#L255) · [Call lowering](forth.c#L405)
   call site. Reject a result that borrows storage local to the callee.
   [Lifetime signatures](https://doc.rust-lang.org/reference/lifetime-elision.html)
 
-## 3. Track ownership across control flow
+## 5. Track ownership across control flow
 
 Joins currently require equal owner IDs slot by slot. This rejects an `if`
 whose arms each allocate an owner and a loop that drops and replaces its
 loop-carried owner. Both patterns can preserve unique ownership.
-[Join and loop checking](forth.c#L671)
 
 - [ ] Track transfers on each incoming edge and check ownership and loan
   state at joins. A selected view must remain tied to its possible owners.
@@ -58,11 +125,10 @@ loop-carried owner. Both patterns can preserve unique ownership.
   shared and exclusive slice types.
   [Checked IR types](../../ir/checked.h) · [Verifier](../../ir/checked.c#L892)
 
-## 4. Add exclusive views and reborrowing
+## 6. Add exclusive views and reborrowing
 
 Shared borrows cover whole slices and live while any view copy remains on the
 stack. A helper that wants to write through a slice currently takes ownership.
-[Slice operations](forth.c#L526)
 
 - [ ] Add a noncopyable exclusive view for mutation through a borrow. Block
   conflicting owner and alias access while the view is live.
@@ -73,15 +139,25 @@ stack. A helper that wants to write through a slice currently takes ownership.
   copies, calls, and control flow once the verifier tracks those uses.
   [Inferred lifetimes](../../../docs/rfc/safetyplan.md#saf-010)
 
-## 5. Extend typed stack composition
+## 7. Extend typed stack composition
 
 - [ ] Add generic stack effects and element-typed slices. Give generic `dup`
   a `Copy` constraint to preserve the ownership rule for user-defined types.
-- [ ] Add typed execution tokens or quotations with declared stack effects.
+- [ ] Add typed locals and destructuring. Moving an owner out of a local
+  marks it unavailable. Add `>R`, `R>`, and `R@` with a separate typed
+  return stack checked at calls, joins, and exits.
+  [Forth locals](https://forth-standard.org/standard/locals) ·
+  [Forth return stack](https://forth-standard.org/standard/usage)
+- [ ] Give `EXECUTE` an execution token carrying the word's stack effect.
   Use stack row variables for combinators that operate on values underneath
-  their immediate arguments. [Stack effect row variables](https://docs.factorcode.org/content/article-effects-variables.html)
+  their immediate arguments. Add quotations, `curry`, and `compose`.
+  Capturing an owner moves it into the closure, and capturing a borrow
+  bounds the closure's lifetime. A reusable combinator such as `each`
+  requires a quotation that can legally run more than once.
+  [Forth EXECUTE](https://forth-standard.org/standard/core/EXECUTE) ·
+  [Stack effect row variables](https://docs.factorcode.org/content/article-effects-variables.html)
 
-## 6. Add records, variants, and typed collections
+## 8. Add records, variants, and typed collections
 
 - [ ] Add records and tagged variants with exhaustive matching. Start with
   whole-value moves and drop owned fields of the active variant. Extend to
@@ -103,13 +179,14 @@ stack. A helper that wants to write through a slice currently takes ownership.
   [tyForth object model](https://github.com/rthelen/tyForth#readme) ·
   [Lua values and tables](https://www.lua.org/manual/5.4/manual.html#2.1)
 
-## 7. Make length-delimited strings first class
+## 9. Build text and byte libraries on checked storage
 
-Forth's `TYPE` takes an address and length. tyForth describes a string
-object with a buffer and length. TForth can expose a length-delimited
-value whose backing storage and lifetime are checked.
+Build on the bounded address and length used by `S"` and `TYPE`. Add
+`/STRING`, `COMPARE`, and `SEARCH` as focused additions from the optional
+String word set. Typed UTF-8 views and owned strings can build on those
+byte operations and carry lifetimes through stack effects.
 [Forth TYPE](https://forth-standard.org/standard/core/TYPE) ·
-[tyForth strings](https://github.com/rthelen/tyForth#readme)
+[Forth String word set](https://forth-standard.org/standard/string)
 
 - [ ] Introduce borrowed `bytes<'a>` for arbitrary octets, `str<'a>` for
   validated UTF-8, and an owned growable `string`. Each view carries a byte
@@ -132,7 +209,7 @@ value whose backing storage and lifetime are checked.
   allocates room for the terminator. Export length-aware foreign adapters
   for APIs that take pointer and length.
 
-## 8. Add modules and separately checked interfaces
+## 10. Add modules and separately checked interfaces
 
 Use Forth wordlists as the model for named dictionaries and Factor
 vocabularies as the model for explicit file-local imports.
@@ -142,8 +219,6 @@ vocabularies as the model for explicit file-local imports.
 - [ ] Start with named modules, private definitions, explicit exports, and
   qualified or selective imports. Let two modules define the same word.
   Diagnose ambiguous unqualified calls and show the candidate modules.
-  Allow idiomatic names such as `empty?` and `push!` by mangling internal
-  symbols independently of C export names.
 - [ ] Resolve imports from declared source roots and check the dependency
   graph before compiling bodies. Start with acyclic imports and collect
   declarations within each module to preserve local forward calls and
@@ -157,7 +232,7 @@ vocabularies as the model for explicit file-local imports.
   `text`, `collections`, `io`, and `json`. Give I/O words typed stream or
   file handles and propagate read, write, and close errors through `Result`.
 
-## 9. Use JSON as a standard-library milestone
+## 11. Use JSON as a standard-library milestone
 
 - [ ] Build an owned document parser over length-delimited bytes. It should
   return a recoverable error with a byte offset and error kind. Parse full
@@ -194,40 +269,14 @@ json-root   ( &'doc JsonDoc -- JsonRef<'doc> )
 json-get    ( JsonRef<'doc> str<'key> -- Result<Option<JsonRef<'doc>>, JsonTypeError> )
 ```
 
-## 10. Adopt Forth idioms with checked stack effects
-
-- [ ] Add typed locals and destructuring for words that need more than a
-  few stack values. Moving an owner out of a local marks it unavailable.
-  Typed temporaries can lower to locals. If `>r`, `r>`, and `r@` are added,
-  track a separate typed stack and verify it at calls, joins, and exits.
-  [Forth locals](https://forth-standard.org/standard/locals)
-- [ ] Add `?do ... loop`, `begin ... until`, `leave`, and early `exit`.
-  Verify the stack and active loans on each edge. Add `case` for scalar
-  dispatch and exhaustive dispatch for tagged variants. Expose useful
-  stack words such as `nip`, `tuck`, and `2dup` with the same copy rules as
-  `dup`. [Forth core glossary](https://forth-standard.org/standard/core)
-- [ ] Give `execute` an execution token carrying the word's stack effect.
-  Add quotations, `curry`, and `compose`. Capturing an owner moves it into the
-  closure, and capturing a borrow bounds the closure's lifetime. Require
-  reusable combinators such as `each` to receive a quotation that can
-  legally run more than once.
-  [Forth EXECUTE](https://forth-standard.org/standard/core/EXECUTE) ·
-  [Factor combinator effects](https://docs.factorcode.org/content/article-inference-combinators.html)
-- [ ] Add typed constants and initialized cells as building blocks for
-  defining words inspired by `CREATE ... DOES>`. Give generated words
-  declared effects and typed storage. Explore `POSTPONE`-style
-  metaprogramming through checked compile-time definitions that generate
-  code the same stack checker verifies.
-  [Forth DOES>](https://forth-standard.org/standard/core/DOES) ·
-  [Forth POSTPONE](https://forth-standard.org/standard/core/POSTPONE)
-- [ ] Build a REPL over the same compiler and verifier. Show the data stack's
-  values and types, word signatures, documentation, and module provenance.
-  Publish new definitions and stack changes only after successful
-  compilation. Keep existing execution tokens tied to their definitions
-  when a word is redefined.
-  [Factor stack effect tools](https://docs.factorcode.org/content/article-tools.inference.html)
-
 ## Acceptance tests
+
+Use `strings.tforth` as the initial example shared with a reference Forth.
+Cover empty strings, embedded NUL in byte buffers, and checked `TYPE` counts.
+The next Core milestone should run a `DO ... LOOP` using `I` and `LEAVE`,
+a recursive definition using `RECURSE`, and a reader for a stored character
+address and length. Add rejection cases for out-of-bounds character access,
+uninitialized cells, and a stored address that outlives its backing memory.
 
 The first ownership milestone should cover a word returning a fresh owner,
 a branch selecting an owner, a loop replacing an owner, and a helper returning
@@ -258,8 +307,7 @@ borrowed parsing APIs. Give each layer focused tests as well.
   with the wrong stack effect, and a closure that outlives a captured view.
   Verify early exits and error propagation drop owned values once.
 
-`make test-tforth` passed on ARM64 during the review, including the native
-ABI guards and WebAssembly arithmetic. The branch and loop rejections
-reproduced with optimization enabled and disabled. Expand runtime coverage
-to x86-64 and RV64 as those hosts or runners become available.
+Run `make test-tforth` for native output, ABI guards, and WebAssembly
+arithmetic coverage. Expand runtime coverage across hosted targets,
+including RV64 as runners become available.
 [TForth regression suite](../../../tests/test_tforth.py)

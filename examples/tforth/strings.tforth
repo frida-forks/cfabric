@@ -1,0 +1,9 @@
+( S" pushes the address and length of a string literal. )
+: print_string ( c-addr i64 -- )
+    TYPE CR
+;
+
+: main ( -- i64 )
+    S" Hello from memory!" print_string
+    0
+;
