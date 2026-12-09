@@ -376,6 +376,8 @@ supports 64-bit register templates with named or numbered operands and the
 `orr`, `eor`, `lsl`, `lsr`, `asr`, `udiv`, and `sdiv`. The built-in
 assembler also supports empty compiler barriers, `nop`, breakpoints,
 and common fence and hint instructions on the native instruction sets.
+CFabric also accepts standalone `.s` files. See [Assembly](docs/assembly.md)
+for the instruction list, file syntax, and supported output modes.
 
 ```sh
 ./cfabric -c -fPIC library.c -o library.o
@@ -473,7 +475,7 @@ qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/c/cos_kernel_
 - **Declaration semantics**: tentative definitions (`int g; int g = 3;`, file-scope `static` objects and arrays completed later) resolve to a single object; duplicate definitions, conflicting types or linkage, function/object kind clashes, and duplicate locals, parameters, struct/union members, struct/union tags or enumerators are diagnosed instead of silently choosing one declaration. Struct/union tags, typedefs and enumerators are block-scoped: an inner declaration shadows the outer one and the outer binding is restored at block exit; tags in parameter lists stay inside the prototype/function. C11 `_Static_assert` / `static_assert` is evaluated at file, block and struct scope.
 - **Automatic `addr_taken` Escape Analysis**: Scalar locals never having `&x` taken live purely in pinned Flip-Flop registers (`x19`–`x28` / `d8`–`d15` on ARM64; `rbx`/`r12`–`r15` / `r8`–`r10` / leaf `xmm4`–`xmm11` on x86-64; `s1`, `s2`–`s11` / `fs0`–`fs11` on RV64); `&local`, local arrays, and structs/unions live in aligned stack-frame memory.
 - **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification, `##` token pasting and C99 `__VA_ARGS__` / `## __VA_ARGS__`), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<float.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<time.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
-- **Out of Scope (v1)**: Host `/usr/include` header parsing, variable-length arrays (VLAs), `_Complex`, and general C inline assembly (the fixed Game Boy/ARM64 assembly hooks are internal). `setjmp`/`longjmp` is *not* out of scope: `<setjmp.h>` is virtualised and round-tripping through nested frames is covered by `tests/test_hosted.py`.
+- **Out of Scope (v1)**: Host `/usr/include` header parsing, variable-length arrays (VLAs), `_Complex`, and C inline assembly beyond the [supported subset](docs/assembly.md#c-inline-assembly). The virtual `<setjmp.h>` supports `setjmp`/`longjmp` across nested frames, as covered by `tests/test_hosted.py`.
 
 ---
 

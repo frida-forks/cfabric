@@ -798,6 +798,75 @@ def test_inline_assembler(td):
     return True
 
 
+def test_standalone_assembler(td):
+    probes = [
+        ("arm64", "mov w0, #42; add x0, x0, x1 // comment\nbrk #0xf0\ndmb ish; ret",
+         ["52800540", "8b010000", "d4201e00", "d5033bbf", "d65f03c0"]),
+        ("x64", "pause; lfence # comment\nint3; ret", ["f3 90 0f ae e8 cc c3"]),
+        ("rv64", "nop; fence; ebreak; ret", ["00000013", "0ff0000f", "00100073", "00008067"]),
+    ]
+    for arch, assembly, encodings in probes:
+        source = os.path.join(td, arch + ".s")
+        with open(source, "w") as f:
+            f.write(".text\n.globl probe\nprobe: " + assembly)
+        result = run([CF, f"--arch={arch}", "--emit-only", "--disasm", source])
+        bitstream = " ".join(re.findall(r"^  [0-9a-f]+: (.+)$", result.stderr, re.MULTILINE))
+        if result.returncode or any(bits not in bitstream for bits in encodings):
+            print(f"  [FAIL] standalone assembler for {arch}: {result.stderr!r}")
+            return False
+
+    source = os.path.join(td, "x64.s")
+    without_assembler = {**os.environ, "PATH": ""}
+    result = subprocess.run([CF, "--target=x86_64-windows", "-c", source], cwd=td,
+                            capture_output=True, text=True, timeout=120, env=without_assembler)
+    if result.returncode:
+        print(f"  [FAIL] standalone COFF output: {result.stderr}")
+        return False
+    with open(os.path.join(td, "x64.obj"), "rb") as f:
+        if f.read(2) != b"\x64\x86":
+            print("  [FAIL] standalone object has the wrong COFF machine type")
+            return False
+
+    invalid = os.path.join(td, "unsupported.s")
+    with open(invalid, "w") as f:
+        f.write(".text\nadd x0, sp, x1\n")
+    result = run([CF, "--arch=arm64", "--emit-only", invalid])
+    if result.returncode == 0 or f"{invalid}:2: unsupported assembly" not in result.stderr:
+        print(f"  [FAIL] standalone assembler diagnostic: {result.stderr!r}")
+        return False
+
+    if os.uname().machine in ("aarch64", "arm64") and sys.platform in ("darwin", "linux"):
+        asm = os.path.join(td, "sum.s")
+        c = os.path.join(td, "call_sum.c")
+        obj = os.path.join(td, "sum.o")
+        exe = os.path.join(td, "call_sum")
+        with open(c, "w") as f:
+            f.write("extern long long sum_pair(long long, long long);\n"
+                    "int main(void) { return sum_pair(17, 25) != 42; }\n")
+        with open(asm, "w") as f:
+            f.write(".global sum_pair\nsum_pair: add x0, x0, x1; ret\n")
+        result = run([CF, "--link", c, asm])
+        if result.returncode:
+            print(f"  [FAIL] JIT linking C and assembly: {result.returncode} {result.stderr}")
+            return False
+        if sys.platform == "darwin":
+            with open(asm, "w") as f:
+                f.write(".global _sum_pair\n_sum_pair: add x0, x0, x1; ret\n")
+        result = subprocess.run([CF, "-c", asm, "-o", obj], cwd=td, capture_output=True,
+                                text=True, timeout=120, env=without_assembler)
+        if result.returncode:
+            print(f"  [FAIL] standalone ARM64 object with empty PATH: {result.stderr}")
+            return False
+        for command in ([CF, c, obj, "-o", exe], [exe], [CF, c, asm, "-o", exe], [exe]):
+            result = run(command, cwd=td)
+            if result.returncode:
+                print(f"  [FAIL] native linking C and assembly: {result.returncode} {result.stderr}")
+                return False
+
+    print("  [PASS] standalone assembly encodes native instructions and links with C")
+    return True
+
+
 def test_pipelined_lexer(td):
     if sys.platform not in ("darwin", "linux") or os.uname().machine not in ("arm64", "aarch64"):
         return True
@@ -1176,6 +1245,8 @@ def main():
         if not test_native_wide_calls(td):
             fails += 1
         if not test_inline_assembler(td):
+            fails += 1
+        if not test_standalone_assembler(td):
             fails += 1
         if not test_pipelined_lexer(td):
             fails += 1

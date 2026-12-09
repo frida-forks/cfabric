@@ -1,7 +1,7 @@
 /* ============================================================================
  * CFabric — Dual-ISA (ARM64 & x86-64) CLI Driver, Netlist/Disasm Dumper & Stats
  * Usage:
- *   ./cfabric [options] <file.c> [prog_args...]
+ *   ./cfabric [options] <file.c|file.s> [prog_args...]
  *   ./cfabric [options] -e "<c_code>"
  * Options:
  *   --arch=arm64|x64  Select target ISA (defaults to host ISA)
@@ -100,7 +100,7 @@ static void dump_disasm(void) {
 static void print_usage(void) {
     fprintf(stderr,
         "CFabric — Quad-target (ARM64, x86-64, RISC-V 64 & wasm32) C99 Compiler & Micro-JIT\n"
-        "Usage: cfabric [options] <file.c> [prog_args...]\n"
+        "Usage: cfabric [options] <file.c|file.s> [prog_args...]\n"
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
@@ -117,7 +117,7 @@ static void print_usage(void) {
         "  --gpu-persistent-dump   Emit the persistent kernel form (testing)\n"
         "  --gpu-auto-loop         Rewrite simple counted loops as per-thread GPU work\n"
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
-        "  --lang=<name>          Select frontend (default: detect from extension)\n"
+        "  --lang=<name>          Select frontend (auto by extension, asm for assembly)\n"
         "  --pkg <name>           Resolve compiler and linker flags from a .pc package\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
@@ -130,7 +130,7 @@ static void print_usage(void) {
         "  --checked              Verify the restricted C subset before emitting code\n"
         "  --overflow-checks      Check C integer arithmetic and conversions\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
-        "  --link a.c b.c ...     Compile each file separately and link them (native or Windows x64)\n"
+        "  --link a.c b.s ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
@@ -239,7 +239,7 @@ static void configure_packages(void) {
  * executable", which hides the actual mistake. */
 static bool prog_arg_is_input_file(const char *arg) {
     return is_link_artifact(arg) || source_suffix(arg, ".c") || source_suffix(arg, ".i") ||
-           source_suffix(arg, ".vala");
+           source_suffix(arg, ".vala") || source_suffix(arg, ".s");
 }
 
 static void die_trailing_args(int argc, char **argv, int start) {
@@ -253,6 +253,7 @@ static void die_trailing_args(int argc, char **argv, int start) {
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
     bool vala_source = false, c_source = false, ts_source = false, typed_forth_source = false;
+    bool asm_source = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -280,6 +281,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
             if (!binary) {
                 vala_source |= source_suffix(arg, ".vala");
                 c_source |= source_suffix(arg, ".c") || source_suffix(arg, ".i");
+                asm_source |= source_suffix(arg, ".s");
                 ts_source |= CF_FRONTEND_TS && source_suffix(arg, ".ts");
                 typed_forth_source |= CF_FRONTEND_TYPED_FORTH && cf_frontend_detect(arg) == CF_LANG_TYPED_FORTH;
             }
@@ -288,13 +290,19 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     }
     return first_artifact || link_flag ||
            (output && (artifact || (vala_source && c_source) ||
-                       ((jobs || ts_source || typed_forth_source) && files > 1)));
+                       ((jobs || ts_source || typed_forth_source || asm_source) && files > 1)));
 }
 
 static enum {
     OS_SEL_HOST, OS_SEL_LINUX, OS_SEL_MACOS,
     OS_SEL_FREEBSD, OS_SEL_NETBSD, OS_SEL_OPENBSD, OS_SEL_ANDROID, OS_SEL_IOS
 } g_os_sel = OS_SEL_HOST;
+
+static bool same_file(const char *input, const char *output) {
+    struct stat src, dst;
+    return stat(input, &src) == 0 && stat(output, &dst) == 0 &&
+           src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
+}
 
 #ifdef CF_HOSTED_ARM64
 static bool uses_macho_objects(void) {
@@ -320,12 +328,6 @@ static int run_cc(char *const args[], const char *action) {
         return 1;
     }
     return wait_for_tool(pid, action);
-}
-
-static bool same_file(const char *input, const char *output) {
-    struct stat src, dst;
-    return stat(input, &src) == 0 && stat(output, &dst) == 0 &&
-           src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
 }
 
 #ifdef __APPLE__
@@ -634,10 +636,13 @@ static int link_hosted(char *const base[], const char *dir) {
 }
 
 static int write_hosted(const char *input, const char *output, bool object) {
-    if (!object && (g_cf.main_core_id < 0 || strcmp(g_cf.cores[g_cf.main_core_id].name, "main") != 0)) {
+    if (!object) {
         g_cf.main_core_id = -1;
         for (uint32_t i = 0; i < g_cf.core_count; i++) {
-            if (g_cf.cores[i].is_defined && strcmp(g_cf.cores[i].name, "main") == 0) {
+            const IPCore *core = &g_cf.cores[i];
+            const char *entry = core->is_asm && uses_macho_objects() ? "_main" : "main";
+            if (core->is_asm && (core->is_static || core->jit_offset >= g_cf.jit_len)) continue;
+            if (core->is_defined && strcmp(core->name, entry) == 0) {
                 g_cf.main_core_id = (int32_t)i;
                 break;
             }
@@ -856,7 +861,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
         CfLanguage language = input_language(inputs[i]);
         if (!c_source && language != CF_LANG_VALA && language != CF_LANG_TS &&
-            language != CF_LANG_FAB && language != CF_LANG_TYPED_FORTH)
+            language != CF_LANG_FAB && language != CF_LANG_TYPED_FORTH && language != CF_LANG_ASM)
             continue;
         if (language == CF_LANG_VALA) {
             vala_paths[vala_count++] = inputs[i];
@@ -1586,9 +1591,7 @@ int main(int argc, char **argv) {
     if ((g_cf.cli_flags & CLI_PIC) && !(g_cf.cli_flags & CLI_HOSTED)) cf_die(0, "-fPIC requires -c or executable output");
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     const char *hosted_mode = object ? "-c" : "--exe";
-#ifdef CF_HOSTED_ARM64
     char default_object[PATH_MAX];
-#endif
     if (g_cf.cli_flags & CLI_HOSTED) {
         if ((g_cf.cli_flags & CLI_HOSTED) == CLI_HOSTED) cf_die(0, "-c and --exe are mutually exclusive");
         if (special_output) cf_die(0, "%s cannot be combined with --wasm, --verilog or --bare-metal", hosted_mode);
@@ -1596,7 +1599,6 @@ int main(int argc, char **argv) {
             if (g_cf.target_arch != ARCH_X64) cf_die(0, "Windows support currently targets x86-64 only");
             die_trailing_args(argc, argv, prog_arg_start);
             if (!out_path && input_arg && object) {
-                char default_object[PATH_MAX];
                 const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
                 const char *slash = strrchr(source_name, '/');
                 const char *name = slash ? slash + 1 : source_name;
@@ -1665,7 +1667,7 @@ int main(int argc, char **argv) {
                         prog_arg_start < argc ? prog_arg_start : argc, out_path);
     }
     if (!input_arg) {
-        if (object) cf_die(0, "-c requires a C input");
+        if (object) cf_die(0, "-c requires an input file");
         print_usage();
         return 1;
     }
@@ -1728,6 +1730,8 @@ int main(int argc, char **argv) {
 
     if (g_cf.target_os == CF_OS_WINDOWS && (g_cf.cli_flags & CLI_HOSTED)) {
         if (g_cf.cli_flags & CLI_EMIT_ONLY) return 0;
+        if (lang == CF_LANG_ASM && !(g_cf.cli_flags & CLI_INLINE_CODE) && same_file(input_arg, out_path))
+            cf_die(0, "output '%s' is the input source file", out_path);
         int rc = object ? cf_coff_x64_write(out_path) : cf_pe_x64_write(out_path, false);
         if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))
             fprintf(stderr, "[CFabric Windows x64 %s] compile=%.1f us | code=%u B | out=%s\n",

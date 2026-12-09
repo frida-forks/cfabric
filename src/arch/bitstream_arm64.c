@@ -9,6 +9,7 @@
  * ============================================================================ */
 
 #include "cfabric_ir.h"
+#include "frontend/assembly.h"
 #include "util.h"
 
 #include <stdlib.h>
@@ -3114,16 +3115,11 @@ static void emit_one_core_arm64(IPCore *core) {
             emit32((uint32_t)n->imm);
             break;
         case OP_ARM64_ASM_REG: {
-            uint32_t bits = (uint32_t)n->imm;
             uint32_t lhs = load_int_op(n->in0, 8);
-            if (n->in1 == WIRE_NONE) {
-                bits |= lhs << 16;
-            } else {
-                uint32_t rhs = load_int_op(n->in1, 16);
-                bits |= (rhs << 16) | (lhs << 5);
-            }
+            bool unary = n->in1 == WIRE_NONE;
+            uint32_t rhs = unary ? 0 : load_int_op(n->in1, 16);
             uint32_t rd = dst_int_reg(n, 8);
-            emit32(bits | rd);
+            emit32(cf_arm64_asm_regs((uint32_t)n->imm, unary, rd, lhs, rhs));
             store_int_dst(n, rd);
             break;
         }

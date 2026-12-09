@@ -709,6 +709,7 @@ typedef struct {
                                 * survive a bare branch back to body_offset, so
                                 * the emitters give this core a real frame. */
     uint8_t  is_static;
+    bool     is_asm;           /* A standalone assembly label uses its literal object symbol name. */
     bool     has_checked_memory;
     bool     checked_scalar_inline; /* Eligible for scalar-only inlining in a checked caller. */
     bool     checked_thread_worker;

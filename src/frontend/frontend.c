@@ -46,6 +46,7 @@ static const Language languages[] = {
     [CF_LANG_V]       = {"microv",      {".v"}, {"v", "vlang"}},
     [CF_LANG_TS]      = {"ts",         {".ts"}, {"typescript"}},
     [CF_LANG_TYPED_FORTH] = {"tforth", {".tforth", ".forth"}, {"typed-forth"}},
+    [CF_LANG_ASM]     = {"asm",        {".s"}, {"assembly"}},
 };
 
 #define LANGUAGE_COUNT (sizeof(languages) / sizeof(*languages))
@@ -78,7 +79,7 @@ void cf_frontend_help_topics(void) {
 
 bool cf_frontend_enabled(CfLanguage language) {
     switch (language) {
-    case CF_LANG_AUTO: return true;
+    case CF_LANG_AUTO: case CF_LANG_ASM: return true;
     case CF_LANG_C: return CF_FRONTEND_C;
     case CF_LANG_FAB: return CF_FRONTEND_FAB;
     case CF_LANG_VALA: return CF_FRONTEND_VALA;
@@ -136,6 +137,7 @@ void cf_frontend_compile(CfLanguage language, const char *source, const char *pa
     if (!cf_frontend_enabled(language))
         cf_die(0, "frontend '%s' was disabled at build time", cf_frontend_name(language));
     switch (language) {
+    case CF_LANG_ASM: cf_assemble(source, path); return;
 #if CF_FRONTEND_C
     case CF_LANG_C: cf_compile_pipeline(source); return;
 #endif

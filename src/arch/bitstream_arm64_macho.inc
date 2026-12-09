@@ -413,7 +413,7 @@ bool cf_arm64_write_macho(FILE *out) {
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         const IPCore *core = &g_cf.cores[i];
         if (core->is_defined && !core->is_static)
-            macho_define(&obj, ARM_ASM_PREFIX, core->name, M_TEXT, core->jit_offset,
+            macho_define(&obj, core->is_asm ? "" : ARM_ASM_PREFIX, core->name, M_TEXT, core->jit_offset,
                          true, core->weak, core->visibility);
     }
     bool ok = write_object_globals(&obj, &macho_global_writer);

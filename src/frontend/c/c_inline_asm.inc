@@ -1,27 +1,11 @@
 /* Inline assembly is parsed here and encoded by the target emitter. */
+#include "assembly.h"
+
 typedef struct {
     CfStr name;
     LVal target;
     uint16_t wire;
 } AsmRegister;
-
-static bool asm_space(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
-}
-
-static void asm_skip_space(CfStr *text) {
-    while (text->len && asm_space(*text->ptr)) {
-        text->ptr++;
-        text->len--;
-    }
-}
-
-static bool asm_take(CfStr *text, CfStr prefix) {
-    if (text->len < prefix.len || memcmp(text->ptr, prefix.ptr, prefix.len)) return false;
-    text->ptr += prefix.len;
-    text->len -= prefix.len;
-    return true;
-}
 
 static CfStr asm_statement(CfStr *text) {
     while (text->len) {
@@ -31,55 +15,10 @@ static CfStr asm_statement(CfStr *text) {
         size_t skip = length + (length < text->len);
         text->ptr += skip;
         text->len -= skip;
-        asm_skip_space(&statement);
-        while (statement.len && asm_space(statement.ptr[statement.len - 1])) statement.len--;
+        statement = asm_trim(statement);
         if (statement.len) return statement;
     }
     return CF_STR_LIT("");
-}
-
-static CfStr asm_mnemonic(CfStr *statement) {
-    size_t length = 0;
-    while (length < statement->len && !asm_space(statement->ptr[length])) length++;
-    CfStr mnemonic = cf_str(statement->ptr, length);
-    statement->ptr += length;
-    statement->len -= length;
-    asm_skip_space(statement);
-    return mnemonic;
-}
-
-typedef struct {
-    CfStr mnemonic;
-    uint32_t bits;  /* destination and source registers are filled by code generation */
-    bool unary;
-} Arm64AsmOp;
-
-static const Arm64AsmOp *arm64_asm_op(CfStr mnemonic) {
-    static const Arm64AsmOp ops[] = {
-        { CF_STR_INIT("mov"), 0xAA0003E0u, true },
-        { CF_STR_INIT("mvn"), 0xAA2003E0u, true },
-        { CF_STR_INIT("neg"), 0xCB0003E0u, true },
-        { CF_STR_INIT("add"), 0x8B000000u, false },
-        { CF_STR_INIT("sub"), 0xCB000000u, false },
-        { CF_STR_INIT("mul"), 0x9B007C00u, false },
-        { CF_STR_INIT("smulh"), 0x9B407C00u, false },
-        { CF_STR_INIT("umulh"), 0x9BC07C00u, false },
-        { CF_STR_INIT("and"), 0x8A000000u, false },
-        { CF_STR_INIT("orr"), 0xAA000000u, false },
-        { CF_STR_INIT("eor"), 0xCA000000u, false },
-        { CF_STR_INIT("lsl"), 0x9AC02000u, false },
-        { CF_STR_INIT("lsr"), 0x9AC02400u, false },
-        { CF_STR_INIT("asr"), 0x9AC02800u, false },
-        { CF_STR_INIT("udiv"), 0x9AC00800u, false },
-        { CF_STR_INIT("sdiv"), 0x9AC00C00u, false },
-    };
-    for (size_t i = 0; i < sizeof(ops) / sizeof(*ops); i++)
-        if (cf_str_eq(mnemonic, ops[i].mnemonic)) return &ops[i];
-    return NULL;
-}
-
-static bool asm_digit(CfStr text) {
-    return text.len && *text.ptr >= '0' && *text.ptr <= '9';
 }
 
 static AsmRegister *asm_register(CfStr *text, AsmRegister *regs, unsigned count) {
@@ -135,7 +74,12 @@ static void asm_emit_barrier(uint16_t input) {
     emit_node(OP_COMPILER_BARRIER, 0, 0, input, WIRE_NONE, WIRE_NONE, 0);
 }
 
-static bool asm_fixed_instruction(CfStr mnemonic, CfStr operands);
+static bool asm_fixed_instruction(CfStr mnemonic, CfStr operands) {
+    AsmInsn insn = cf_asm_fixed(g_cf.target_arch, mnemonic, operands);
+    if (!insn.size) return false;
+    emit_node(OP_ASM_FIXED, 0, insn.size, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)insn.bits);
+    return true;
+}
 
 static void synth_arm64_asm_registers(CfStr text, bool is_volatile) {
     size_t text_offset = (size_t)(text.ptr - g_cf.str_pool);
@@ -192,7 +136,7 @@ static void synth_arm64_asm_registers(CfStr text, bool is_volatile) {
     text.ptr = g_cf.str_pool + text_offset;
     for (CfStr instruction = asm_statement(&text); instruction.len; instruction = asm_statement(&text)) {
         CfStr mnemonic = asm_mnemonic(&instruction);
-        const Arm64AsmOp *op = arm64_asm_op(mnemonic);
+        const Arm64AsmOp *op = cf_arm64_asm_op(mnemonic);
         if (!op) {
             if (!asm_fixed_instruction(mnemonic, instruction))
                 cf_die((int)cur_line(), "unsupported ARM64 assembly instruction '%.*s'", CF_STR_FMT(mnemonic));
@@ -222,72 +166,6 @@ static void synth_arm64_asm_registers(CfStr text, bool is_volatile) {
         else emit_mem_store(reg->target, reg->wire);
     }
     if (memory_clobber) asm_emit_barrier(WIRE_NONE);
-}
-
-static bool asm_fixed_instruction(CfStr mnemonic, CfStr operands) {
-    if (g_cf.target_arch == ARCH_ARM64 && cf_str_eq(mnemonic, CF_STR_LIT("brk"))) {
-        asm_take(&operands, CF_STR_LIT("#"));
-        asm_skip_space(&operands);
-        if (!asm_digit(operands)) return false;
-        char *end;
-        unsigned long value = strtoul(operands.ptr, &end, 0);
-        if (end != operands.ptr + operands.len || value > UINT16_MAX) return false;
-        emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)value);
-        return true;
-    }
-    if (g_cf.target_arch == ARCH_ARM64 &&
-        (cf_str_eq(mnemonic, CF_STR_LIT("dmb")) || cf_str_eq(mnemonic, CF_STR_LIT("dsb")))) {
-        static const CfStr domains[16] = {
-            [1] = CF_STR_INIT("oshld"), [2] = CF_STR_INIT("oshst"), [3] = CF_STR_INIT("osh"),
-            [5] = CF_STR_INIT("nshld"), [6] = CF_STR_INIT("nshst"), [7] = CF_STR_INIT("nsh"),
-            [9] = CF_STR_INIT("ishld"), [10] = CF_STR_INIT("ishst"), [11] = CF_STR_INIT("ish"),
-            [13] = CF_STR_INIT("ld"), [14] = CF_STR_INIT("st"), [15] = CF_STR_INIT("sy"),
-        };
-        for (unsigned i = 1; i < 16; i++) {
-            if (operands.len && cf_str_eq(operands, domains[i])) {
-                uint32_t code = cf_str_eq(mnemonic, CF_STR_LIT("dmb")) ? 0xD50330BFu : 0xD503309Fu;
-                emit_node(OP_ASM_FIXED, 0, 4, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)(code | (i << 8)));
-                return true;
-            }
-        }
-        return false;
-    }
-    if (g_cf.target_arch == ARCH_ARM64 && cf_str_eq(mnemonic, CF_STR_LIT("isb")) &&
-        (!operands.len || cf_str_eq(operands, CF_STR_LIT("sy")))) {
-        emit_node(OP_ASM_FIXED, 0, 4, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)0xD5033FDFu);
-        return true;
-    }
-    if (operands.len) return false;
-    if ((g_cf.target_arch == ARCH_X64 && cf_str_eq(mnemonic, CF_STR_LIT("int3"))) ||
-        (g_cf.target_arch == ARCH_RV64 && cf_str_eq(mnemonic, CF_STR_LIT("ebreak")))) {
-        emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
-        return true;
-    }
-    static const struct {
-        CfStr mnemonic;
-        uint32_t bits;
-        uint8_t arch, size;
-    } ops[] = {
-        { CF_STR_INIT("nop"), 0xD503201Fu, ARCH_ARM64, 4 },
-        { CF_STR_INIT("yield"), 0xD503203Fu, ARCH_ARM64, 4 },
-        { CF_STR_INIT("wfe"), 0xD503205Fu, ARCH_ARM64, 4 },
-        { CF_STR_INIT("wfi"), 0xD503207Fu, ARCH_ARM64, 4 },
-        { CF_STR_INIT("sev"), 0xD503209Fu, ARCH_ARM64, 4 },
-        { CF_STR_INIT("sevl"), 0xD50320BFu, ARCH_ARM64, 4 },
-        { CF_STR_INIT("nop"), 0x90u, ARCH_X64, 1 },
-        { CF_STR_INIT("pause"), 0x90F3u, ARCH_X64, 2 },
-        { CF_STR_INIT("lfence"), 0xE8AE0Fu, ARCH_X64, 3 },
-        { CF_STR_INIT("mfence"), 0xF0AE0Fu, ARCH_X64, 3 },
-        { CF_STR_INIT("sfence"), 0xF8AE0Fu, ARCH_X64, 3 },
-        { CF_STR_INIT("nop"), 0x00000013u, ARCH_RV64, 4 },
-        { CF_STR_INIT("fence"), 0x0FF0000Fu, ARCH_RV64, 4 },
-    };
-    for (size_t i = 0; i < sizeof(ops) / sizeof(*ops); i++) {
-        if (ops[i].arch != g_cf.target_arch || !cf_str_eq(mnemonic, ops[i].mnemonic)) continue;
-        emit_node(OP_ASM_FIXED, 0, ops[i].size, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)ops[i].bits);
-        return true;
-    }
-    return false;
 }
 
 static void synth_fixed_asm(CfStr text) {
@@ -335,7 +213,7 @@ static void synth_inline_asm(void) {
         CfStr remaining = text;
         for (CfStr instruction = asm_statement(&remaining); instruction.len;
              instruction = asm_statement(&remaining)) {
-            if (arm64_asm_op(asm_mnemonic(&instruction))) {
+            if (cf_arm64_asm_op(asm_mnemonic(&instruction))) {
                 has_registers = true;
                 break;
             }

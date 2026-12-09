@@ -34,7 +34,8 @@ typedef enum {
     CF_LANG_MOJO,
     CF_LANG_V,
     CF_LANG_TS,
-    CF_LANG_TYPED_FORTH
+    CF_LANG_TYPED_FORTH,
+    CF_LANG_ASM
 } CfLanguage;
 
 CfLanguage cf_frontend_detect(const char *path);
@@ -46,6 +47,7 @@ bool cf_frontend_option_has_arg(const char *arg);
 CfFrontendOption cf_frontend_option(int argc, char **argv, int *index);
 void cf_frontend_help_topics(void);
 void cf_frontend_compile(CfLanguage language, const char *source, const char *path);
+void cf_assemble(const char *source, const char *path);
 int cf_link_sources(CfLanguage language, const char *const *paths, int n,
                     const char *const *inc_dirs, int n_inc,
                     const char *const *defs, int n_defs, int emit_only);
