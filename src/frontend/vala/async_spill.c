@@ -1,10 +1,16 @@
 #include "vala.h"
-#include <stdlib.h>
 
 typedef struct {
     uint32_t first, end, jump;
     bool falls_through, suspends;
 } ResumeBlock;
+
+static Node *s_nodes;
+static uint16_t *s_map;
+static uint32_t *s_indices;
+static ResumeBlock *s_blocks;
+static uint64_t *s_liveness;
+static size_t s_node_capacity, s_map_capacity, s_index_capacity, s_block_capacity, s_live_capacity;
 
 static bool branches(uint8_t op) {
     return op == OP_JMP || op == OP_BRZ || op == OP_BRNZ;
@@ -29,9 +35,10 @@ static bool is_live(const uint64_t *bits, uint32_t index) {
 static ResumeBlock *resume_blocks(VParser *p, const Node *nodes, uint32_t first, uint32_t count,
                                   uint32_t *total) {
     const VAsyncState *state = p->async;
-    ResumeBlock *blocks = calloc(count, sizeof(*blocks));
-    uint32_t *labels = calloc(g_cf.label_count, sizeof(*labels));
-    if (!blocks || !labels) cf_die(vala_line(p), "Vala: cannot allocate async liveness blocks");
+    s_blocks = vala_reserve_scratch(s_blocks, &s_block_capacity, count, sizeof(*s_blocks));
+    ResumeBlock *blocks = s_blocks;
+    uint32_t *labels = s_indices;
+    memset(labels, 0, (size_t)g_cf.label_count * sizeof(*labels));
 
     size_t point = 0;
     for (uint32_t i = 0, start = 0; i < count; i++) {
@@ -51,7 +58,6 @@ static ResumeBlock *resume_blocks(VParser *p, const Node *nodes, uint32_t first,
         const Node *last = &nodes[blocks[i].end - 1];
         if (branches(last->op)) blocks[i].jump = labels[last->imm];
     }
-    free(labels);
     return blocks;
 }
 
@@ -68,13 +74,16 @@ static void live_through_block(uint64_t *live, const Node *nodes, const ResumeBl
     }
 }
 
-static void find_persistent_values(VParser *p, const Node *nodes, uint32_t first, uint32_t count,
-                                   uint64_t *persistent, size_t words) {
+static const uint64_t *find_persistent_values(VParser *p, const Node *nodes, uint32_t first,
+                                              uint32_t count, size_t words) {
     uint32_t total = 0;
     ResumeBlock *blocks = resume_blocks(p, nodes, first, count, &total);
-    uint64_t *live = calloc((size_t)total * words, sizeof(*live));
-    uint64_t *next = calloc(words, sizeof(*next));
-    if (!live || !next) cf_die(vala_line(p), "Vala: cannot allocate async liveness sets");
+    size_t entries = ((size_t)total + 2) * words;
+    s_liveness = vala_reserve_scratch(s_liveness, &s_live_capacity, entries, sizeof(*s_liveness));
+    uint64_t *live = s_liveness;
+    uint64_t *next = live + (size_t)total * words;
+    uint64_t *persistent = next + words;
+    memset(live, 0, entries * sizeof(*live));
 
     bool changed;
     do {
@@ -97,9 +106,7 @@ static void find_persistent_values(VParser *p, const Node *nodes, uint32_t first
     for (uint32_t i = 0; i < total; i++)
         if (blocks[i].suspends && blocks[i].falls_through)
             for (size_t w = 0; w < words; w++) persistent[w] |= live[(i + 1) * words + w];
-    free(next);
-    free(live);
-    free(blocks);
+    return persistent;
 }
 
 static uint32_t frame_storage(VParser *p, uint32_t size, uint32_t alignment) {
@@ -146,17 +153,21 @@ void vala_preserve_async_values(VParser *p) {
     IPCore *core = p->core;
     /* Values from the prologue are recomputed by each call to the resume function. */
     uint32_t first = state->body_start, count = g_cf.node_count - first;
-    size_t words = (count + core->num_locals + 63) / 64;
-    Node *nodes = malloc(count * sizeof(*nodes));
-    uint16_t *map = malloc(count * sizeof(*map));
-    uint32_t *slots = calloc(count + core->num_locals, sizeof(*slots));
-    uint64_t *persistent = calloc(words, sizeof(*persistent));
-    if (!nodes || !map || !slots || !persistent) cf_die(vala_line(p), "Vala: cannot allocate async spill storage");
+    uint32_t slot_count = count + core->num_locals;
+    size_t words = (slot_count + 63) / 64;
+    size_t index_count = slot_count > g_cf.label_count ? slot_count : g_cf.label_count;
+    s_nodes = vala_reserve_scratch(s_nodes, &s_node_capacity, count, sizeof(*s_nodes));
+    s_map = vala_reserve_scratch(s_map, &s_map_capacity, count, sizeof(*s_map));
+    s_indices = vala_reserve_scratch(s_indices, &s_index_capacity, index_count, sizeof(*s_indices));
+    Node *nodes = s_nodes;
+    uint16_t *map = s_map;
     memcpy(nodes, g_cf.nodes + first, count * sizeof(*nodes));
-    find_persistent_values(p, nodes, first, count, persistent, words);
-    for (uint32_t i = 0; i < count + core->num_locals; i++)
+    const uint64_t *persistent = find_persistent_values(p, nodes, first, count, words);
+    /* The liveness blocks now carry their successors, so reuse the label index. */
+    uint32_t *slots = s_indices;
+    memset(slots, 0, (size_t)slot_count * sizeof(*slots));
+    for (uint32_t i = 0; i < slot_count; i++)
         if (is_live(persistent, i)) slots[i] = frame_storage(p, 8, 8);
-    free(persistent);
 
     uint32_t scratch = core->local_mem_bytes ? frame_storage(p, core->local_mem_bytes, 16) : 0;
     core->local_mem_bytes = 0;
@@ -200,7 +211,4 @@ void vala_preserve_async_values(VParser *p) {
     }
     for (size_t i = 0; i < state->count; i++)
         state->points[i].suspend = map[state->points[i].suspend - first];
-    free(slots);
-    free(map);
-    free(nodes);
 }
