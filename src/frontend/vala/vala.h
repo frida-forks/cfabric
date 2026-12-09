@@ -322,7 +322,7 @@ typedef struct {
 } VImport;
 
 typedef struct {
-    uint16_t record, init_core;
+    uint16_t record, init_core, generic;
 } VInterface;
 
 enum VAssignmentKind {
@@ -564,6 +564,7 @@ VType vala_type(VParser *p, bool required);
 VType vala_instantiate(VParser *p, uint16_t record, const VType *arguments);
 VType vala_parent_type(VParser *p, VType type);
 VType vala_class_view(VParser *p, VType type, uint16_t owner);
+VType vala_interface_type(VParser *p, VType receiver, const VInterface *entry);
 VType vala_generic_view(VParser *p, VType type, VType receiver);
 VType vala_generic_argument(VParser *p, VType type, unsigned index);
 bool vala_generic_argument_supported(VParser *p, VType type);
@@ -817,6 +818,7 @@ void vala_prepare_native_slots(VParser *p);
 uint32_t vala_native_slot(VParser *p, const VFunction *function);
 const VFunction *vala_dispatch_origin(VParser *p, const VFunction *function);
 const VFunction *vala_virtual_signature(VParser *p, const VFunction *function);
+uint16_t vala_prepare_erased_bridge(VParser *p, uint16_t signature, uint16_t implementation);
 uint16_t vala_native_base_target(VParser *p, const VFunction *method);
 uint16_t vala_class_table(VParser *p, uint16_t record);
 uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t receiver);

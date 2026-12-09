@@ -1,6 +1,7 @@
 #include "vala.h"
 
 static bool same_signature_type(VParser *p, VType actual, VType base, VType receiver) {
+    actual = vala_generic_view(p, actual, receiver);
     VType expected = vala_generic_view(p, base, receiver);
     if (base.base == V_TYPE_PARAMETER) {
         if (!vala_generic_argument_supported(p, expected)) return false;
@@ -56,21 +57,25 @@ const VFunction *vala_virtual_signature(VParser *p, const VFunction *function) {
     return origin != function && uses_erased_slot(p, origin) ? origin : function;
 }
 
-static void prepare_override_thunk(VParser *p, VFunction *method) {
-    const VFunction *origin = vala_virtual_signature(p, method);
-    if (method->abstract || origin == method) return;
-    const IPCore *slot = &g_cf.cores[origin->core], *body = &g_cf.cores[method->core];
+uint16_t vala_prepare_erased_bridge(VParser *p, uint16_t signature, uint16_t implementation) {
+    const IPCore *slot = &g_cf.cores[signature], *body = &g_cf.cores[implementation];
     bool bridge = slot->ret_type.ptr_depth && !body->ret_type.ptr_depth;
     for (unsigned i = 0; i < body->num_params; i++)
         bridge |= g_cf.param_types[slot->param_offset + i].ptr_depth &&
                   !g_cf.param_types[body->param_offset + i].ptr_depth;
-    if (!bridge) return;
-    uint16_t id = vala_native_core(p, "generic_override", slot->num_params);
+    if (!bridge) return 0;
+    uint16_t id = vala_native_core(p, "generic_bridge", slot->num_params);
     IPCore *thunk = &g_cf.cores[id];
     thunk->ret_type = slot->ret_type;
     memcpy(g_cf.param_types + thunk->param_offset, g_cf.param_types + slot->param_offset,
            slot->num_params * sizeof(*g_cf.param_types));
-    method->override_thunk = id + 1;
+    return id + 1;
+}
+
+static void prepare_override_thunk(VParser *p, VFunction *method) {
+    const VFunction *origin = vala_virtual_signature(p, method);
+    if (!method->abstract && origin != method)
+        method->override_thunk = vala_prepare_erased_bridge(p, origin->core, method->core);
 }
 
 static const VFunction *virtual_implementation(VParser *p, uint16_t record, uint16_t slot) {
@@ -142,7 +147,7 @@ const VFunction *vala_interface_implementation(VParser *p, uint16_t id, const VF
     } else if (impl->private || impl->protected) {
         return method;
     }
-    if (!same_signature(p, impl, method, VT(TY_VOID)))
+    if (!same_signature(p, impl, method, vala_formal_type(p, owner)))
         cf_die(vala_line(p), "Vala: incompatible implementation of '%.*s'", CF_STR_FMT(method->name));
     check_native_override(p, method);
     return impl->virtual_slot ? virtual_implementation(p, id, impl->virtual_slot) : impl;
@@ -167,20 +172,23 @@ static VFunction *overridden_interface_method(VParser *p, uint16_t id, const VFu
 
 static void check_interfaces(VParser *p, uint16_t id) {
     const VRecord *record = &p->unit->records[id];
+    VType receiver = vala_formal_type(p, id);
     for (uint16_t i = 0; i < record->interface_count; i++) {
-        uint16_t iface_id = p->unit->interfaces[record->first_interface + i].record;
-        const VRecord *iface = &p->unit->records[iface_id];
+        const VInterface *entry = &p->unit->interfaces[record->first_interface + i];
+        const VRecord *iface = &p->unit->records[entry->record];
+        VType iface_type = vala_interface_type(p, receiver, entry);
         if (record->gobject != iface->gobject || record->fundamental != iface->fundamental)
             cf_die(vala_line(p), "Vala: the interface requires a compatible class prerequisite");
         uint16_t parent = iface->parent;
-        if (parent != V_NO_RECORD && !vala_record_is_a(p, record->parent, parent))
+        if (parent != V_NO_RECORD &&
+            !vala_is_subtype(p, vala_parent_type(p, receiver), vala_parent_type(p, iface_type)))
             cf_die(vala_line(p), "Vala: '%.*s' requires base class '%.*s'",
                    CF_STR_FMT(iface->name), CF_STR_FMT(p->unit->records[parent].name));
         for (uint16_t j = 0; j < iface->interface_count; j++) {
-            uint16_t requirement = p->unit->interfaces[iface->first_interface + j].record;
-            if (!vala_record_is_a(p, id, requirement))
+            const VInterface *requirement = &p->unit->interfaces[iface->first_interface + j];
+            if (!vala_is_subtype(p, receiver, vala_interface_type(p, iface_type, requirement)))
                 cf_die(vala_line(p), "Vala: '%.*s' requires interface '%.*s'",
-                       CF_STR_FMT(iface->name), CF_STR_FMT(p->unit->records[requirement].name));
+                       CF_STR_FMT(iface->name), CF_STR_FMT(p->unit->records[requirement->record].name));
         }
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
@@ -226,6 +234,8 @@ static void resolve_class(VParser *p, uint16_t id) {
         if (record->interface && p->unit->records[iface].gobject) record->gobject = true;
         if (record->interface && p->unit->records[iface].fundamental) record->fundamental = true;
     }
+    if (record->interface && record->type_param_count && !record->gobject)
+        cf_die(vala_line(p), "Vala: a generic interface requires a GObject prerequisite");
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *method = &p->unit->functions[i];
         if (method->record != id) continue;

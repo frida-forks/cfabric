@@ -66,9 +66,27 @@ VType vala_parent_type(VParser *p, VType type) {
     return substitute(p, record->parent_type, type, false);
 }
 
+VType vala_interface_type(VParser *p, VType receiver, const VInterface *entry) {
+    VType type = vala_record_type(p, entry->record);
+    type.generic = entry->generic;
+    return type.generic ? substitute(p, type, receiver, false) : type;
+}
+
 VType vala_class_view(VParser *p, VType type, uint16_t owner) {
     while (vala_is_class(p, type)) {
         if (type.base == TY_STRUCT_BASE + owner) return type;
+        const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+        if (owner != V_NO_RECORD && p->unit->records[owner].interface) {
+            for (unsigned i = 0; i < record->interface_count; i++) {
+                const VInterface *entry = &p->unit->interfaces[record->first_interface + i];
+                if (entry->record == owner) return vala_interface_type(p, type, entry);
+            }
+            if (record->interface) for (unsigned i = 0; i < record->interface_count; i++) {
+                const VInterface *entry = &p->unit->interfaces[record->first_interface + i];
+                VType view = vala_class_view(p, vala_interface_type(p, type, entry), owner);
+                if (view.base != TY_VOID) return view;
+            }
+        }
         type = vala_parent_type(p, type);
     }
     return VT(TY_VOID);

@@ -1852,7 +1852,8 @@ static void define_record_base(VParser *p, uint16_t id) {
                     cf_die(vala_line(p), "Vala: duplicate interface '%.*s'", CF_STR_FMT(parent->name));
             p->unit->interfaces = vala_grow(p->unit->interfaces, &p->unit->interface_capacity,
                 sizeof(*p->unit->interfaces), p->unit->interface_count + 1);
-            p->unit->interfaces[p->unit->interface_count++] = (VInterface){.record = parent_id};
+            p->unit->interfaces[p->unit->interface_count++] =
+                (VInterface){.record = parent_id, .generic = base.generic};
             record->interface_count++;
         } else {
             if (record->parent != V_NO_RECORD)
@@ -1889,8 +1890,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     CfStr type_params[V_MAX_GENERIC_PARAMS];
     uint8_t type_param_count = 0;
     if (vala_take(p, '<')) {
-        if (!class_type || attr.compact || (mods & MOD_EXTERN))
-            cf_die(vala_line(p), "Vala: generic declarations require a GObject class");
+        if ((!class_type && !interface) || attr.compact || (mods & MOD_EXTERN))
+            cf_die(vala_line(p), "Vala: generic declarations require a GObject class or interface");
         type_param_count = type_parameter_names(p, type_params);
     }
     uint16_t enclosing = p->record;

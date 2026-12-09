@@ -670,7 +670,24 @@ static uint16_t interface_thunk(VParser *p, const VFunction *implementation, boo
     return *id - 1;
 }
 
+static void emit_erased_bridge(VParser *p, uint16_t bridge, uint16_t implementation);
+
 static void emit_interface_init(VParser *p, uint16_t record, const VInterface *entry) {
+    const VRecord *iface = &p->unit->records[entry->record];
+    uint16_t bridges[MAX_CORES];
+    if (iface->type_param_count) {
+        memset(bridges, 0, g_cf.core_count * sizeof(*bridges));
+        for (uint16_t i = 0; i < p->unit->function_count; i++) {
+            const VFunction *fn = &p->unit->functions[i];
+            if (fn->record != entry->record || !fn->virtual_slot || fn->async) continue;
+            const VFunction *impl = vala_interface_implementation(p, record, fn);
+            if (impl == fn) continue;
+            uint16_t target = impl->virtual_slot ? interface_thunk(p, impl, false) : impl->core;
+            uint16_t bridge = vala_prepare_erased_bridge(p, fn->core, target);
+            if (bridge) emit_erased_bridge(p, bridge - 1, target);
+            bridges[fn->core] = bridge;
+        }
+    }
     IPCore *core = begin_helper(p, entry->init_core);
     uint16_t table = vala_read_parameter(p, VP(TY_VOID));
     (void)vala_slot(p, VP(TY_VOID));
@@ -680,6 +697,8 @@ static void emit_interface_init(VParser *p, uint16_t record, const VInterface *e
         const VFunction *impl = vala_interface_implementation(p, record, fn);
         if (impl == fn) continue;
         uint16_t target = impl->virtual_slot ? interface_thunk(p, impl, false) : impl->core;
+        if (iface->type_param_count && fn->virtual_slot && bridges[fn->core])
+            target = bridges[fn->core] - 1;
         int32_t offset = fn->native_virtual ? (int32_t)vala_native_slot(p, fn) : interface_slot(fn->virtual_slot);
         vala_store_pointer(p, table, offset, vala_core_pointer(p, target));
         if (fn->async) {
@@ -700,9 +719,9 @@ static uint16_t adapt_slot_value(VParser *p, uint16_t value, VType from, VType t
     return value;
 }
 
-static void emit_override_thunk(VParser *p, const VFunction *method) {
-    IPCore *core = begin_helper(p, method->override_thunk - 1);
-    const IPCore *body = &g_cf.cores[method->core];
+static void emit_erased_bridge(VParser *p, uint16_t bridge, uint16_t implementation) {
+    IPCore *core = begin_helper(p, bridge);
+    const IPCore *body = &g_cf.cores[implementation];
     VExpr args[MAX_CALL_ARGS];
     for (unsigned i = 0; i < body->num_params; i++) {
         VType from = lowered_type(g_cf.param_types[core->param_offset + i]);
@@ -711,7 +730,7 @@ static void emit_override_thunk(VParser *p, const VFunction *method) {
         args[i] = vala_value(to, adapt_slot_value(p, value, from, to));
     }
     VType body_result = lowered_type(body->ret_type);
-    uint16_t result = vala_call_abi(p, OP_CORE_CALL, method->core, body_result,
+    uint16_t result = vala_call_abi(p, OP_CORE_CALL, implementation, body_result,
                                    args, body->num_params, body->num_params);
     end_helper(p, core, vala_types_equal(body_result, VT(TY_VOID)) ? V_NONE : result);
 }
@@ -971,7 +990,7 @@ void vala_emit_gtypes(VParser *p) {
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *method = &p->unit->functions[i];
-        if (method->override_thunk) emit_override_thunk(p, method);
+        if (method->override_thunk) emit_erased_bridge(p, method->override_thunk - 1, method->core);
         if (method->interface_thunk) emit_interface_thunk(p, method, false);
         if (method->async_finish_thunk) emit_interface_thunk(p, method, true);
     }

@@ -5589,6 +5589,78 @@ def test_generic_overrides(directory, hosted):
         assert run(valac, "-C", "-d", directory, bad).returncode != 0
 
 
+def test_generic_interfaces(directory, hosted):
+    source = fixture(directory, "generic_interfaces.vala", """
+        interface Reader<T> : Object {
+            public abstract T read ();
+            public abstract T roundtrip (T value);
+        }
+        interface FilteredReader<T> : Reader<T> {}
+        class TextReader : Object, Reader<string> {
+            public string read () { return "hello"; }
+            public string roundtrip (string value) { return value; }
+        }
+        class ForwardReader<U> : Object, Reader<U> {
+            private U value;
+            public ForwardReader (U value) { this.value = value; }
+            public U read () { return value; }
+            public U roundtrip (U value) { return value; }
+        }
+        class NumberReader : Object, Reader<int>, FilteredReader<int> {
+            public int read () { return 42; }
+            public int roundtrip (int value) { return value + 1; }
+        }
+        class TrackedItem : Object {
+            public static int destroyed;
+            ~TrackedItem () { destroyed++; }
+        }
+        Reader<TrackedItem> make () {
+            return new ForwardReader<TrackedItem> (new TrackedItem ());
+        }
+        void main () {
+            Reader<string> text = new TextReader ();
+            Reader<int> forwarded = new ForwardReader<int> (42);
+            FilteredReader<int> filtered = new NumberReader ();
+            Reader<int> numbers = filtered;
+            assert (text.read () == "hello");
+            assert (text.roundtrip ("world") == "world");
+            assert (forwarded.read () == 42);
+            assert (filtered.read () == 42);
+            assert (numbers.roundtrip (-43) == -42);
+            assert (typeof (Reader<int>) == typeof (Reader<string>));
+            {
+                var reader = make ();
+                var item = reader.read ();
+                assert (item == reader.roundtrip (item) && TrackedItem.destroyed == 0);
+            }
+            assert (TrackedItem.destroyed == 1);
+        }
+    """)
+    expect(run(CFABRIC, source))
+    if hosted:
+        executable = directory / "generic_interfaces"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable))
+    valac = shutil.which("valac")
+    if valac:
+        reference = directory / "generic_interfaces_reference"
+        expect(run(valac, "--disable-warnings", "-o", reference, source, cwd=directory))
+        expect(run(reference))
+    bad = fixture(directory, "generic_interface_mismatch.vala", """
+        interface Reader<T> : Object {
+            public abstract T read ();
+        }
+        class TextReader : Object, Reader<int> {
+            public string read () { return "wrong"; }
+        }
+        void main () {}
+    """)
+    result = run(CFABRIC, bad)
+    assert result.returncode == 1 and "incompatible implementation" in result.stderr, result
+    if valac:
+        assert run(valac, "-C", "-d", directory, bad).returncode != 0
+
+
 def test_public_generic_classes(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -8291,6 +8363,7 @@ def main():
         test_generic_classes(directory, hosted)
         test_generic_inheritance(directory, hosted)
         test_generic_overrides(directory, hosted)
+        test_generic_interfaces(directory, hosted)
         test_public_generic_classes(directory, hosted)
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)
