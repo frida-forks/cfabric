@@ -145,6 +145,28 @@ copy checks as `DUP`. [Forth 2OVER](https://forth-standard.org/standard/core/Two
 narrowing use CFabric's existing integer lowering on ARM64, x86-64, RV64, and
 WebAssembly. Targets without integer traps reject these checked words.
 
+## Constants and variables
+
+`CONSTANT` defines a word that pushes a scalar literal. `VARIABLE` defines
+a word that pushes a typed cell reference. Variables default to `i64` and
+can also be declared as `i32` or `bool`. Each cell starts at zero or `false`.
+
+```forth
+42 CONSTANT answer
+VARIABLE counter
+VARIABLE ready bool
+
+answer counter !
+true ready !
+ready @ IF counter @ . THEN
+```
+
+`@` reads the referenced cell and `!` stores a value of its exact type.
+A cell reference can be copied and rearranged on the stack. The compiler
+limits access to the declared cell. Storage belongs to the source unit
+and persists across calls in the program instance.
+Hosts must synchronize concurrent calls that access the same mutable cell.
+
 ## Strings
 
 `S" Hello"` pushes a read-only `c-addr` and an

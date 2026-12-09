@@ -31,16 +31,29 @@ typedef enum {
     FORTH_CSTR,
     FORTH_CADDR,
     FORTH_SLICE,
-    FORTH_OWNED_SLICE
+    FORTH_OWNED_SLICE,
+    FORTH_CELL_I32,
+    FORTH_CELL_I64,
+    FORTH_CELL_BOOL
 } ForthType;
+
+typedef enum {
+    FORTH_NO_DECLARATION,
+    FORTH_DEFINITION,
+    FORTH_EXTERNAL,
+    FORTH_CONSTANT,
+    FORTH_VARIABLE
+} ForthWordKind;
 
 typedef struct {
     ForthToken name;
+    const char *declaration_start;
     ForthLexer body, after_declaration;
     ForthType inputs[FORTH_MAX_INPUTS];
     unsigned input_count;
     ForthType result;
-    bool is_extern;
+    ForthWordKind kind;
+    int64_t literal;
 } ForthWord;
 
 typedef struct {
@@ -76,6 +89,7 @@ typedef struct {
     const ForthWord *word;
     ForthDoLoop *do_loop;
     unsigned next_value, locals, next_label;
+    unsigned next_declaration;
     ForthStack stack;
     ForthLocal bindings[FORTH_MAX_INPUTS];
     unsigned binding_count;
@@ -91,7 +105,7 @@ typedef enum {
     FORTH_INC, FORTH_DEC, FORTH_ZERO_EQ, FORTH_ZERO_LT,
     FORTH_TRUE, FORTH_FALSE,
     FORTH_PRINT_INT, FORTH_TYPE, FORTH_CR, FORTH_EMIT, FORTH_SPACE, FORTH_NARROW, FORTH_WIDEN,
-    FORTH_CHAR_GET, FORTH_CHAR_NEXT, FORTH_CHARS,
+    FORTH_CHAR_GET, FORTH_CHAR_NEXT, FORTH_CHARS, FORTH_FETCH, FORTH_STORE,
     FORTH_WRAP_ADD, FORTH_WRAP_SUB, FORTH_WRAP_MUL,
     FORTH_NEW, FORTH_BORROW, FORTH_LEN, FORTH_GET, FORTH_SET,
     FORTH_INVERT, FORTH_RECURSE, FORTH_TO,
@@ -112,6 +126,7 @@ static const char *const primitive_names[] = {
     [FORTH_PRINT_INT] = ".", [FORTH_TYPE] = "type", [FORTH_CR] = "cr",
     [FORTH_EMIT] = "emit", [FORTH_SPACE] = "space",
     [FORTH_CHAR_GET] = "c@", [FORTH_CHAR_NEXT] = "char+", [FORTH_CHARS] = "chars",
+    [FORTH_FETCH] = "@", [FORTH_STORE] = "!",
     [FORTH_NARROW] = "i64>i32", [FORTH_WIDEN] = "i32>i64",
     [FORTH_WRAP_ADD] = "wrap+", [FORTH_WRAP_SUB] = "wrap-", [FORTH_WRAP_MUL] = "wrap*",
     [FORTH_NEW] = "slice-new", [FORTH_BORROW] = "borrow", [FORTH_LEN] = "slice-len",
@@ -123,6 +138,7 @@ static const char *const type_names[] = {
     [FORTH_VOID] = "void", [FORTH_I32] = "i32", [FORTH_I64] = "i64", [FORTH_BOOL] = "bool",
     [FORTH_CSTR] = "cstr", [FORTH_CADDR] = "c-addr",
     [FORTH_SLICE] = "slice", [FORTH_OWNED_SLICE] = "owned-slice",
+    [FORTH_CELL_I32] = "i32 cell", [FORTH_CELL_I64] = "i64 cell", [FORTH_CELL_BOOL] = "bool cell",
 };
 
 /* Frontend calls are serialized. Keep the output buffer reachable across
@@ -215,10 +231,6 @@ static bool is_token(ForthToken token, const char *name) {
     return same_name(token.text, cf_str_cstr(name));
 }
 
-static bool starts_declaration(ForthToken token) {
-    return is_token(token, ":") || is_token(token, "extern");
-}
-
 static ForthToken expect_token(ForthLexer *lexer, const char *name) {
     ForthToken token = next_token(lexer);
     if (!is_token(token, name))
@@ -263,6 +275,7 @@ static bool name_is_reserved(ForthToken token) {
     static const char *const reserved[] = {
         "if", "else", "then", "begin", "while", "repeat", "until", "again", "exit",
         "do", "?do", "loop", "leave", "case", "of", "endof", "endcase",
+        "constant", "variable",
         "i32", "i64", "bool", "cstr", "slice", "abort", "calloc", "free", "printf",
         "size_t", "ptrdiff_t", "wchar_t", "max_align_t", "intptr_t", "uintptr_t",
         "int8_t", "int16_t", "int32_t", "int64_t", "intmax_t",
@@ -314,21 +327,68 @@ static ForthType parse_type(ForthToken token) {
     cf_die(token.line, "tforth: expected i32, i64, bool, cstr, c-addr, slice or owned-slice in the stack effect");
 }
 
+static bool integer_literal(ForthToken token, int64_t *result);
+
+static ForthWordKind declaration_kind(ForthToken token, ForthLexer *lexer) {
+    if (is_token(token, ":")) return FORTH_DEFINITION;
+    if (is_token(token, "extern")) return FORTH_EXTERNAL;
+    if (is_token(token, "variable")) return FORTH_VARIABLE;
+    if (is_token(token, "constant"))
+        cf_die(token.line, "tforth: CONSTANT requires a preceding scalar literal");
+    ForthLexer next = *lexer;
+    if (!is_token(next_code_token(&next), "constant")) return FORTH_NO_DECLARATION;
+    *lexer = next;
+    return FORTH_CONSTANT;
+}
+
+static void read_storage(ForthWord *word, ForthToken token, ForthLexer *lexer) {
+    if (is_token(word->name, "main"))
+        cf_die(word->name.line, "tforth: main requires a word definition");
+    if (word->kind == FORTH_CONSTANT) {
+        if (is_token(token, "true") || is_token(token, "false")) {
+            word->result = FORTH_BOOL;
+            word->literal = is_token(token, "true");
+        } else {
+            word->result = FORTH_I64;
+            if (!integer_literal(token, &word->literal))
+                cf_die(token.line, "tforth: CONSTANT requires a preceding scalar literal");
+        }
+    } else {
+        word->result = FORTH_I64;
+        ForthLexer next = *lexer;
+        ForthToken type = next_code_token(&next);
+        for (ForthType scalar = FORTH_I32; scalar <= FORTH_BOOL; scalar++) {
+            if (is_token(type, type_names[scalar])) {
+                word->result = scalar;
+                *lexer = next;
+                break;
+            }
+        }
+    }
+}
+
 static bool read_words(const char *source) {
     ForthLexer lexer = {source, 1};
     bool has_definition = false;
     int script_line = 0;
     for (ForthToken token = next_code_token(&lexer); token.text.len; token = next_code_token(&lexer)) {
-        if (!starts_declaration(token)) {
+        ForthWordKind kind = declaration_kind(token, &lexer);
+        if (kind == FORTH_NO_DECLARATION) {
             if (!script_line) script_line = token.line;
             continue;
         }
-        bool is_extern = is_token(token, "extern");
         if (forth_word_count == MAX_CORES) cf_die(token.line, "tforth: too many words");
         ForthToken name = next_token(&lexer);
         check_name(name);
         ForthWord *word = &forth_words[forth_word_count++];
-        *word = (ForthWord){.name = name, .is_extern = is_extern};
+        *word = (ForthWord){.name = name, .kind = kind, .declaration_start = token.text.ptr};
+        if (kind == FORTH_CONSTANT || kind == FORTH_VARIABLE) {
+            read_storage(word, token, &lexer);
+            word->after_declaration = lexer;
+            has_definition = true;
+            continue;
+        }
+        bool is_extern = kind == FORTH_EXTERNAL;
         expect_token(&lexer, "(");
         token = next_token(&lexer);
         while (!is_token(token, "--")) {
@@ -359,7 +419,7 @@ static bool read_words(const char *source) {
             word->body = lexer;
             do {
                 token = next_code_token(&lexer);
-                if (!token.text.len || starts_declaration(token))
+                if (!token.text.len || is_token(token, ":") || is_token(token, "extern"))
                     cf_die(token.line, "tforth: expected ';' after '%.*s'", CF_STR_FMT(name.text));
             } while (!is_token(token, ";"));
         }
@@ -380,6 +440,7 @@ static const char *value_ctype(ForthType type) {
         [FORTH_BOOL] = "_Bool", [FORTH_CSTR] = "const char *",
         [FORTH_CADDR] = "const char *", [FORTH_SLICE] = "const long long *",
         [FORTH_OWNED_SLICE] = "long long *",
+        [FORTH_CELL_I32] = "int *", [FORTH_CELL_I64] = "long long *", [FORTH_CELL_BOOL] = "_Bool *",
     };
     return types[type];
 }
@@ -519,7 +580,7 @@ static void require_checked_arithmetic(ForthToken token) {
 static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) {
     if (is_token(word->name, "main"))
         cf_die(token.line, "tforth: main is an entry word and cannot be called");
-    if (word->is_extern) require_hosted(token);
+    if (word->kind == FORTH_EXTERNAL) require_hosted(token);
     ForthValue args[FORTH_MAX_INPUTS];
     for (unsigned i = 0; i < word->input_count; i++) {
         ForthValue value = peek(&body->stack, word->input_count - 1 - i, token);
@@ -584,6 +645,36 @@ static void emit_literal(ForthBody *body, ForthToken token, ForthType type, int6
     if (literal == INT64_MIN) emit("(-9223372036854775807LL - 1LL);\n");
     else emit("%" PRId64 "LL;\n", literal);
     push(&body->stack, value, token);
+}
+
+static void emit_word_use(ForthBody *body, const ForthWord *word, ForthToken token) {
+    if (word->kind == FORTH_CONSTANT) {
+        emit_literal(body, token, word->result, word->literal);
+    } else if (word->kind == FORTH_VARIABLE) {
+        ForthType type = FORTH_CELL_I32 + (word->result - FORTH_I32);
+        ForthValue address = new_value(body, type, token);
+        emit("%s __tf_v%u = &__tf_storage%u;\n", value_ctype(type), address.id,
+             (unsigned)(word - forth_words));
+        push(&body->stack, address, token);
+    } else {
+        emit_call(body, word, token);
+    }
+}
+
+static void emit_cell_access(ForthBody *body, ForthToken token, bool store) {
+    ForthValue address = pop(&body->stack, token);
+    if (address.type < FORTH_CELL_I32 || address.type > FORTH_CELL_BOOL)
+        cf_die(token.line, "tforth: '%.*s' expects a variable cell, got %s",
+               CF_STR_FMT(token.text), type_names[address.type]);
+    ForthType type = FORTH_I32 + (address.type - FORTH_CELL_I32);
+    if (store) {
+        ForthValue value = pop_type(&body->stack, type, token);
+        emit("*__tf_v%u = __tf_v%u;\n", address.id, value.id);
+    } else {
+        ForthValue value = new_value(body, type, token);
+        emit("%s __tf_v%u = *__tf_v%u;\n", value_ctype(type), value.id, address.id);
+        push(&body->stack, value, token);
+    }
 }
 
 static void emit_conversion(ForthBody *body, ForthToken token, bool narrow) {
@@ -924,6 +1015,10 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_CHARS:
         expect_type(peek(stack, 0, token), FORTH_I64, token);
         break;
+    case FORTH_FETCH:
+    case FORTH_STORE:
+        emit_cell_access(body, token, primitive == FORTH_STORE);
+        break;
     case FORTH_ADD:
         if (peek(stack, 0, token).type == FORTH_CADDR)
             emit_address_add(body, token, true);
@@ -984,7 +1079,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_USER_WORD: {
         const ForthWord *word = find_word(token);
         int64_t literal;
-        if (word) emit_call(body, word, token);
+        if (word) emit_word_use(body, word, token);
         else if (is_token(token, "i")) emit_loop_index(body, token);
         else if (integer_literal(token, &literal)) emit_literal(body, token, FORTH_I64, literal);
         else cf_die(token.line, "tforth: unknown word '%.*s'", CF_STR_FMT(token.text));
@@ -1220,6 +1315,11 @@ static void emit_case(ForthBody *body, ForthToken token, unsigned depth) {
     }
 }
 
+static bool at_script_declaration(const ForthBody *body, ForthToken token) {
+    return !body->word && body->next_declaration < forth_word_count &&
+           token.text.ptr == forth_words[body->next_declaration].declaration_start;
+}
+
 static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
     for (;;) {
         ForthToken token = next_code_token(&body->lexer);
@@ -1227,7 +1327,7 @@ static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
             is_token(token, "then") || is_token(token, "while") || is_token(token, "repeat") ||
             is_token(token, "until") || is_token(token, "again") || is_token(token, "loop") ||
             is_token(token, "of") || is_token(token, "endof") || is_token(token, "endcase") ||
-            (!body->word && starts_declaration(token)))
+            at_script_declaration(body, token))
             return token;
         bool branch = is_token(token, "if"), begin = is_token(token, "begin");
         bool do_loop = is_token(token, "do"), conditional_do = is_token(token, "?do");
@@ -1304,8 +1404,8 @@ static void emit_script(const char *source) {
     ForthBody body = {.lexer = {source, 1}, .reachable = true};
     emit("int main(void) {\n");
     ForthToken end = emit_sequence(&body, 0);
-    for (unsigned i = 0; i < forth_word_count && starts_declaration(end); i++) {
-        body.lexer = forth_words[i].after_declaration;
+    while (at_script_declaration(&body, end)) {
+        body.lexer = forth_words[body.next_declaration++].after_declaration;
         end = emit_sequence(&body, 0);
     }
     if (end.text.len)
@@ -1324,12 +1424,17 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
          "extern void abort(void);\nextern void *calloc(size_t, size_t);\nextern void free(void *);\n"
          "extern int printf(const char *, ...);\n");
     for (unsigned i = 0; i < forth_word_count; i++) {
-        if (forth_words[i].is_extern) emit("extern ");
-        signature(&forth_words[i]);
-        emit(";\n");
+        const ForthWord *word = &forth_words[i];
+        if (word->kind == FORTH_VARIABLE) {
+            emit("static %s __tf_storage%u;\n", value_ctype(word->result), i);
+        } else if (word->kind != FORTH_CONSTANT) {
+            if (word->kind == FORTH_EXTERNAL) emit("extern ");
+            signature(word);
+            emit(";\n");
+        }
     }
     for (unsigned i = 0; i < forth_word_count; i++) {
-        if (!forth_words[i].is_extern) emit_word(&forth_words[i]);
+        if (forth_words[i].kind == FORTH_DEFINITION) emit_word(&forth_words[i]);
     }
     if (has_script) emit_script(source);
     g_cf.diagnostic_file = previous_file;

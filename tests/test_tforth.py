@@ -95,6 +95,14 @@ def test_cli():
          "true false xor true true xor not and if 42 . then", "160\n250\n90\n-1\n42\n"),
         ("true bool>flag . false bool>flag . 42 flag>bool -1 flag>bool and "
          "0 flag>bool not and if 42 . then", "-1\n0\n42\n"),
+        ("42 constant answer variable n variable small i32 variable ready bool "
+         "n @ . answer n ! n @ . answer i64>i32 small ! small @ i32>i64 . "
+         "true ready ! ready @ if 1 . then", "0\n42\n42\n1\n"),
+        (": bump ( -- i64 ) counter dup @ 1+ swap ! counter @ ; "
+         "variable counter bump . bump .", "1\n2\n"),
+        ("variable a variable b 42 true if a else b then ! a @ . b @ .", "42\n0\n"),
+        ("42 : helper ( -- ) ; 7 constant n n + . true constant enabled "
+         "enabled if 'Y' emit then", "49\nY"),
         ("41 1+ . -1 1- . 0 0= -1 0< and 1 0< not and 1 0= not and if 42 . then",
          "42\n-2\n42\n"),
         ("65 emit space 195 emit 169 emit 0 emit cr", "A é\0\n"),
@@ -192,6 +200,12 @@ def test_cli():
         ("1 bool>flag", "expects bool, got i64"),
         ("true flag>bool", "expects i64, got bool"),
         ("1 not", "'not' expects bool, got i64"),
+        ("123 @", "'@' expects a variable cell, got i64"),
+        ("1 S\" abc\" drop !", "'!' expects a variable cell, got c-addr"),
+        ("variable flag bool 1 flag !", "'!' expects bool, got i64"),
+        ("variable x 42 constant x", "duplicate word 'x'"),
+        ("42 constant main", "main requires a word definition"),
+        ("1 2 + constant total", "CONSTANT requires a preceding scalar literal"),
         ("true emit", "expects i64, got bool"),
         ("i", "'i' requires an enclosing DO or ?DO"),
         ("leave", "'leave' requires an enclosing DO or ?DO"),
@@ -416,6 +430,8 @@ def test_native_output():
             run("--gc-functions", "-o", binary, *STDLIB_INPUTS, no_opt=True)
             run(program=binary, stdout=STDLIB_OUTPUT)
         for no_opt in (False, True):
+            run("--lang=tforth", "-o", binary, "-e", "variable n 42 n ! n @ .", no_opt=no_opt)
+            run(program=binary, stdout="42\n")
             run("--lang=tforth", "-o", binary, "-e", "2 0 do 65 i + emit loop space 41 1+ .",
                 no_opt=no_opt)
             run(program=binary, stdout="AB 42\n")

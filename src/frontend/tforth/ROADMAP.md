@@ -54,10 +54,9 @@ conformance or adding whole optional word sets.
   [Core character access](https://forth-standard.org/standard/core/CFetch) ·
   [CHAR+](https://forth-standard.org/standard/core/CHARPlus)
 - [ ] Add `C!` for writable storage once exclusive access is tracked.
-- [ ] Add `CONSTANT`, `VARIABLE`, `@`, `!`, `2@`, and `2!` with
-  typed, aligned cells and checked initialization. A variable reserves one
-  cell. A stored string pair needs two cells and backing bytes that stay
-  valid for the lifetime of the stored address.
+- [x] Add `CONSTANT`, `VARIABLE`, `@`, and `!` with typed, initialized cells.
+- [ ] Add `2@` and `2!` for two-cell storage. Storing a borrowed string
+  pair requires backing bytes that outlive the stored address.
   [VARIABLE](https://forth-standard.org/standard/core/VARIABLE) ·
   [2@](https://forth-standard.org/standard/core/TwoFetch) ·
   [2!](https://forth-standard.org/standard/core/TwoStore)
