@@ -1,0 +1,12 @@
+( Advance a counter modulo 2^64, displayed as a signed i64. )
+: next_count ( i64 -- i64 )
+    1 wrap+
+;
+
+: main ( -- i64 )
+    "Counter after INT64_MAX = " type
+    9223372036854775807 next_count dup . -9223372036854775808 =
+    -1 next_count 0 = and
+    41 next_count 42 = and
+    if 0 else 1 then
+;

@@ -1,0 +1,22 @@
+( Return the nth Fibonacci number for n in 0..92. )
+: fibonacci ( i64 -- i64 )
+    dup 0 > if
+        1 - 0 1 rot
+        ( Stack carries previous current remaining. )
+        begin dup 0 > while
+            1 - -rot swap over + rot
+        repeat
+        drop swap drop
+    else
+        drop 0
+    then
+;
+
+: main ( -- i64 )
+    "fib(10) = " type
+    10 fibonacci dup . 55 =
+    0 fibonacci 0 = and
+    1 fibonacci 1 = and
+    92 fibonacci 7540113804746346429 = and
+    if 0 else 1 then
+;

@@ -21,10 +21,14 @@ Each example prints its result and exits with status zero when its checks pass.
 | Example | Demonstrates |
 | --- | --- |
 | [factorial.tforth](../examples/tforth/factorial.tforth) | Recursive calls and conditional returns. |
+| [fibonacci.tforth](../examples/tforth/fibonacci.tforth) | Carrying two sequence values and a counter through a loop. |
 | [gcd.tforth](../examples/tforth/gcd.tforth) | Euclid's algorithm with a loop and remainder. |
 | [sum.tforth](../examples/tforth/sum.tforth) | Reading a borrowed slice in a loop. |
+| [first_negative.tforth](../examples/tforth/first_negative.tforth) | Searching a borrowed slice and mutating its owner after both views are consumed. |
 | [ownership.tforth](../examples/tforth/ownership.tforth) | Borrowing, mutating after the borrow ends, and transferring ownership. |
 | [c_interop.tforth](../examples/tforth/c_interop.tforth) | Calling C's `puts` and `abs`. |
+| [string_compare.tforth](../examples/tforth/string_compare.tforth) | Passing two C strings to `strcmp` and interpreting the result. |
+| [wrapping_counter.tforth](../examples/tforth/wrapping_counter.tforth) | Using explicit wrapping arithmetic at the signed integer boundary. |
 
 ## Words and control flow
 

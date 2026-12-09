@@ -1,0 +1,30 @@
+( Return the first negative element's index, or -1 if none exists. )
+: first_negative ( slice -- i64 )
+    0
+    begin
+        ( Stack carries view index. Check the bound before reading. )
+        over slice-len swap drop over swap <
+        if
+            over over slice@ swap drop 0 >=
+        else
+            false
+        then
+    while
+        1 +
+    repeat
+    over slice-len swap drop over swap <
+    if swap drop else drop drop -1 then
+;
+
+: main ( -- i64 )
+    4 slice-new 0 8 slice! 1 5 slice! 2 -3 slice! 3 12 slice!
+    borrow dup
+    "First negative index = " type
+    first_negative dup . 2 =
+    swap first_negative 2 = and
+    ( Both copies of the view have now been consumed. )
+    swap 2 7 slice!
+    borrow first_negative swap drop -1 = and
+    0 slice-new borrow first_negative swap drop -1 = and
+    if 0 else 1 then
+;

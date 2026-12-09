@@ -22,9 +22,13 @@ SUM_EXAMPLE = EXAMPLES / "sum.tforth"
 EXAMPLE_OUTPUTS = {
     "c_interop.tforth": "Calling C functions\nabs(-42) = 42\n",
     "factorial.tforth": "5! = 120\n",
+    "fibonacci.tforth": "fib(10) = 55\n",
+    "first_negative.tforth": "First negative index = 2\n",
     "gcd.tforth": "gcd(1071, 462) = 21\n",
     "ownership.tforth": "Updated slice value = 42\n",
+    "string_compare.tforth": "compare(alpha, beta) = -1\n",
     "sum.tforth": "sum([10, 12, 20]) = 42\n",
+    "wrapping_counter.tforth": "Counter after INT64_MAX = -9223372036854775808\n",
 }
 I64 = ctypes.c_longlong
 
