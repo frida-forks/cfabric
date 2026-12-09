@@ -230,13 +230,21 @@ typedef struct {
 
 enum { V_GENERIC_TYPE, V_GENERIC_COPY, V_GENERIC_DESTROY, V_GENERIC_WORDS };
 
+enum VNativeCallback {
+    V_NATIVE_CALLBACK_RETAINED,
+    V_NATIVE_CALLBACK_ONCE,
+    V_NATIVE_CALLBACK_BORROWED_CLOSURE,
+    V_NATIVE_CALLBACK_BORROWED_FUNCTION,
+    V_NATIVE_CALLBACK_COUNT,
+};
+
 typedef struct {
     CfStr name, space, c_name;
     VType result;
     uint32_t params, errors, error_count;
     uint8_t count, access;
     uint16_t enclosing, local_function;
-    uint16_t native_callback[2], native_import;
+    uint16_t native_callback[V_NATIVE_CALLBACK_COUNT], native_import;
     uint8_t target_index;
     enum VCallbackScope scope;
     bool no_target, binding_source;
@@ -288,6 +296,7 @@ typedef struct {
 typedef struct {
     VType type;
     uint16_t core;
+    uint8_t offset;
 } VBoxCleanup;
 
 typedef struct {
@@ -644,12 +653,15 @@ bool vala_owns_storage(VParser *p, VType type);
 /* The tag identifies a heap adapter without dereferencing an unowned target
  * whose original Vala closure may already have been freed. */
 enum { V_CONTEXT_PAYLOAD = 16, V_CONTEXT_BORROWED = 1 };
+/* A delegate closure owns one immutable entry point followed by its captures. */
+enum { V_CLOSURE_ENTRY = V_CONTEXT_PAYLOAD, V_CLOSURE_PAYLOAD = 24 };
 VExpr vala_box_place(VType type, uint16_t address);
 VExpr vala_box(VParser *p, VType type);
 void vala_box_retain(VParser *p, uint16_t pointer);
 void vala_box_release(VParser *p, uint16_t pointer);
 uint16_t vala_untag_context(VParser *p, uint16_t context);
 uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy);
+uint16_t vala_closure_context(VParser *p, uint32_t size, uint16_t destroy, uint16_t entry);
 uint16_t vala_context_destroy(VParser *p);
 void vala_emit_delegates(VParser *p);
 uint16_t vala_signal_method(VParser *p, VNativeSignal signal, const VSignalReference *reference);

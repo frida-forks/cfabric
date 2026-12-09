@@ -90,7 +90,9 @@ appears in [Remaining work](#remaining-work).
 - [x] **Delegates, boxes, and managed structs.** Source delegates support
   named functions, bound methods, and shared lambda captures. Calls to native
   APIs support targetless, borrowed, retained, and one-shot callbacks, as
-  well as stateful delegates passed by `ref` or `out`. Both profiles support
+  well as stateful delegates passed by `ref` or `out`. Native GObject
+  virtual calls and overrides support owned and borrowed delegate results.
+  Both profiles support
   nullable scalar and supported struct boxes. Structs can own strings,
   objects, delegates, and boxes, with copy and cleanup on assignment and
   supported `ref` and `out` calls.
@@ -158,7 +160,7 @@ appears in [Remaining work](#remaining-work).
 | Arrays and ownership | Extend array ownership to elements without a retain operation where supported. Compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
-| Native delegates and aggregate ABI | Support borrowed delegate results in native virtual overrides and exported delegate `ref` and `out` parameters. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Extend public variadic signatures to types that require ABI adaptation. |
+| Native delegates and aggregate ABI | Support exported borrowed delegate results and delegate `ref` and `out` parameters. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Extend public variadic signatures to types that require ABI adaptation. |
 | Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
 | VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, external fields, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |
 | Library exports | Extend C headers, VAPIs, and GIR to structs, interfaces, signals, async methods, and class-bound methods and properties. Cover more delegate signatures and export returned arrays whose elements need native ABI conversion or managed ownership. Cover more parent types, native subclassing, and virtual override declarations in generated headers. |

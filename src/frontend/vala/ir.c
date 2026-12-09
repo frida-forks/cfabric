@@ -880,6 +880,8 @@ bool vala_raw_callback(const VParser *p, VType type) {
            cf_str_eq(delegate->name, CF_STR_LIT("Callback"));
 }
 
+static VExpr box_context(VParser *p, VType type, uint16_t entry);
+
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver) {
     vala_require_runtime(p);
     const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
@@ -935,9 +937,10 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr 
                 .base_receiver = receiver.base_receiver,
             };
         }
-        VExpr context = vala_box(p, stored);
+        uint16_t entry = vala_core_pointer(p, core);
+        VExpr context = box_context(p, stored, entry);
         vala_assign(p, context, receiver, true);
-        VExpr value = vala_value(type, vala_core_pointer(p, core));
+        VExpr value = vala_value(type, entry);
         value.length = context.wire;
         value.owned_reference = true;
         return value;
@@ -2084,30 +2087,45 @@ uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy) {
     return address;
 }
 
+uint16_t vala_closure_context(VParser *p, uint32_t size, uint16_t destroy, uint16_t entry) {
+    uint16_t address = vala_context_new(p, size + V_CLOSURE_PAYLOAD - V_CONTEXT_PAYLOAD, destroy);
+    if (entry != V_NONE) vala_store_pointer(p, address, V_CLOSURE_ENTRY, entry);
+    return address;
+}
+
 VExpr vala_box_place(VType type, uint16_t address) {
     return (VExpr){.type = type, .place = V_MEMORY, .offset = V_CONTEXT_PAYLOAD, .boxed = true,
                    .managed_string = vala_owns_string(type), .managed_array = type.array && !type.unowned,
                    .inline_array_length = type.array != 0, .length = V_NONE, .wire = address};
 }
 
-VExpr vala_box(VParser *p, VType type) {
+static VExpr box_context(VParser *p, VType type, uint16_t entry) {
+    uint8_t offset = entry == V_NONE ? V_CONTEXT_PAYLOAD : V_CLOSURE_PAYLOAD;
     uint16_t destroy = V_NONE;
     if (vala_owns_field(p, type)) {
         VUnit *u = p->unit;
         size_t i = 0;
         while (i < u->box_cleanup_count &&
-               (!vala_types_equal(u->box_cleanups[i].type, type) || u->box_cleanups[i].type.unowned != type.unowned))
+               (u->box_cleanups[i].offset != offset || !vala_types_equal(u->box_cleanups[i].type, type) ||
+                u->box_cleanups[i].type.unowned != type.unowned))
             i++;
         if (i == u->box_cleanup_count) {
             u->box_cleanups = vala_grow(u->box_cleanups, &u->box_cleanup_capacity,
                                        sizeof(*u->box_cleanups), i + 1);
-            u->box_cleanups[i] = (VBoxCleanup){type, vala_native_core(p, "box_cleanup", 1)};
+            u->box_cleanups[i] = (VBoxCleanup){type, vala_native_core(p, "box_cleanup", 1), offset};
             u->box_cleanup_count++;
         }
         destroy = u->box_cleanups[i].core;
     }
-    return vala_box_place(type, vala_context_new(p, vala_field_size(p, type), destroy));
+    uint32_t size = vala_field_size(p, type);
+    uint16_t address = entry == V_NONE ? vala_context_new(p, size, destroy)
+                                      : vala_closure_context(p, size, destroy, entry);
+    VExpr value = vala_box_place(type, address);
+    value.offset = offset;
+    return value;
 }
+
+VExpr vala_box(VParser *p, VType type) { return box_context(p, type, V_NONE); }
 
 static uint16_t change_context_count(VParser *p, uint16_t pointer, int delta) {
     if (g_cf.target_arch == ARCH_ARM64 && !(g_cf.cli_flags & CLI_VERILOG)) {

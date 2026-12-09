@@ -81,6 +81,12 @@ gint native_virtual_call_source(NativeCallbackSource *self, gint offset) {
     return result;
 }
 
+gint native_virtual_call_peek(NativeCallbackSource *self) {
+    gpointer target = self;
+    NativeSlotTransform callback = native_callback_source_peek(self, &target);
+    return callback ? callback(20, target, 2.0) : target == NULL ? -1 : -2;
+}
+
 gint native_virtual_call_factory(NativeCallbackFactory *self, gint offset) {
     NativeCallbackFactoryInterface *iface =
         G_TYPE_INSTANCE_GET_INTERFACE(self, native_callback_factory_get_type(), NativeCallbackFactoryInterface);
@@ -90,6 +96,14 @@ gint native_virtual_call_factory(NativeCallbackFactory *self, gint offset) {
     gint result = callback ? callback(20, target, 2.0) : -1;
     if (destroy) destroy(target);
     return result;
+}
+
+gint native_virtual_call_view(NativeCallbackFactory *self) {
+    NativeCallbackFactoryInterface *iface =
+        G_TYPE_INSTANCE_GET_INTERFACE(self, native_callback_factory_get_type(), NativeCallbackFactoryInterface);
+    gpointer target = NULL;
+    NativeSlotTransform callback = iface->view(self, &target);
+    return callback ? callback(20, target, 2.0) : -1;
 }
 
 gint native_virtual_released(void) {

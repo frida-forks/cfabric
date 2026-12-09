@@ -17,12 +17,18 @@ namespace NativeVirtual {
     public interface CallbackFactory : GLib.Object {
         [NoWrapper]
         public abstract Transform? build (int offset);
+        [NoWrapper]
+        public abstract unowned Transform? view ();
     }
 
     [CCode (cname = "native_virtual_call_source")]
     public int call_source (CallbackSource source, int offset);
+    [CCode (cname = "native_virtual_call_peek")]
+    public int call_peek (CallbackSource source);
     [CCode (cname = "native_virtual_call_factory")]
     public int call_factory (CallbackFactory factory, int offset);
+    [CCode (cname = "native_virtual_call_view")]
+    public int call_view (CallbackFactory factory);
     [CCode (cname = "native_virtual_released")]
     public int released ();
 }

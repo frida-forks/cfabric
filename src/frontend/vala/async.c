@@ -345,9 +345,9 @@ static void emit_source_callback(VParser *p, const VFunction *fn) {
     IPCore *core = p->core = &g_cf.cores[fn->async_continue];
     core->start_node = g_cf.node_count;
     uint16_t data = vala_read_parameter(p, VP(TY_VOID));
-    VExpr task = pointer(vala_load_pointer(p, data, V_CONTEXT_PAYLOAD));
+    VExpr task = pointer(vala_load_pointer(p, data, V_CLOSURE_PAYLOAD));
     VType ticket_type = VT(TY_U32);
-    uint16_t ticket = vala_rvalue(p, frame_value(ticket_type, data, V_CONTEXT_PAYLOAD + cf_ptr_size())).wire;
+    uint16_t ticket = vala_rvalue(p, frame_value(ticket_type, data, V_CLOSURE_PAYLOAD + cf_ptr_size())).wire;
     VExpr waiting = frame_value(ticket_type, task_frame(p, task.wire).wire, ASYNC_WAITING);
     uint16_t match = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, ticket,
                                vala_rvalue(p, waiting).wire, V_NONE, 0);
@@ -442,7 +442,7 @@ void vala_emit_async_callback(VParser *p) {
         IPCore *core = p->core = &g_cf.cores[p->unit->async_source_destroy];
         core->start_node = g_cf.node_count;
         uint16_t data = vala_read_parameter(p, VP(TY_VOID));
-        VExpr task = pointer(vala_load_pointer(p, data, V_CONTEXT_PAYLOAD));
+        VExpr task = pointer(vala_load_pointer(p, data, V_CLOSURE_PAYLOAD));
         native(p, "g_object_unref", VT(TY_VOID), &task, 1);
         vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
         core->end_node = g_cf.node_count;
@@ -533,9 +533,10 @@ static uint16_t async_source_context(VParser *p) {
     if (u->async_source_destroy == V_NONE)
         u->async_source_destroy = vala_native_core(p, "async_source_destroy", 1);
     VExpr task = native(p, "g_object_ref", VP(TY_VOID), (VExpr[]){pointer(p->async->task)}, 1);
-    uint16_t data = vala_context_new(p, cf_ptr_size() + 4, u->async_source_destroy);
-    vala_store_pointer(p, data, V_CONTEXT_PAYLOAD, task.wire);
-    vala_assign(p, frame_value(VT(TY_U32), data, V_CONTEXT_PAYLOAD + cf_ptr_size()), next_source_ticket(p), true);
+    uint16_t entry = vala_core_pointer(p, fn->async_continue);
+    uint16_t data = vala_closure_context(p, cf_ptr_size() + 4, u->async_source_destroy, entry);
+    vala_store_pointer(p, data, V_CLOSURE_PAYLOAD, task.wire);
+    vala_assign(p, frame_value(VT(TY_U32), data, V_CLOSURE_PAYLOAD + cf_ptr_size()), next_source_ticket(p), true);
     return data;
 }
 

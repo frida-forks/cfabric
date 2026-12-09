@@ -39,14 +39,17 @@ static void write_callback_references(VParser *p, const VDelegate *delegate, con
     }
 }
 
+static uint16_t native_callback_pointer(VParser *p, VDelegate *delegate, enum VNativeCallback kind) {
+    if (!delegate->native_callback[kind]) {
+        uint8_t count = delegate->count + 1 + (delegate->error_count != 0);
+        delegate->native_callback[kind] = vala_native_core(p, "native_callback", count) + 1;
+    }
+    return vala_core_pointer(p, delegate->native_callback[kind] - 1);
+}
+
 uint16_t vala_native_callback(VParser *p, VExpr value, enum VCallbackScope scope, VExpr *args) {
     VUnit *u = p->unit;
     VDelegate *delegate = &u->delegates[value.type.base - V_DELEGATE_BASE];
-    bool once = scope == V_CALLBACK_ONCE;
-    if (!delegate->native_callback[once]) {
-        uint8_t count = delegate->count + 1 + (delegate->error_count != 0);
-        delegate->native_callback[once] = vala_native_core(p, "native_callback", count) + 1;
-    }
     if (u->native_callback_cleanup == V_NONE)
         u->native_callback_cleanup = vala_native_core(p, "native_callback_cleanup", 1);
 
@@ -62,7 +65,8 @@ uint16_t vala_native_callback(VParser *p, VExpr value, enum VCallbackScope scope
     vala_assign(p, data, pointer(context), true);
     vala_branch(p, OP_LABEL, V_NONE, done);
     data = vala_rvalue(p, data);
-    uint16_t callback = vala_core_pointer(p, delegate->native_callback[once] - 1);
+    uint16_t callback = native_callback_pointer(p, delegate,
+        scope == V_CALLBACK_ONCE ? V_NATIVE_CALLBACK_ONCE : V_NATIVE_CALLBACK_RETAINED);
     args[0] = pointer(vala_node(p, OP_MUX, FLAG_PURE, 0, callback, zero, data.wire, 0));
     args[1] = data;
     if (scope == V_CALLBACK_NOTIFIED) {
@@ -72,7 +76,40 @@ uint16_t vala_native_callback(VParser *p, VExpr value, enum VCallbackScope scope
     return scope == V_CALLBACK_CALL ? data.wire : V_NONE;
 }
 
+static uint16_t export_borrowed_delegate(VParser *p, VExpr value, uint16_t target) {
+    VDelegate *delegate = &p->unit->delegates[value.type.base - V_DELEGATE_BASE];
+    VType ptr = VP(TY_VOID);
+    VExpr callback = {.type = ptr, .place = V_SLOT, .wire = vala_slot(p, ptr)};
+    VExpr data = {.type = ptr, .place = V_SLOT, .wire = vala_slot(p, ptr)};
+    uint16_t nil = vala_int(p, 0);
+    uint16_t context = value.length == V_NONE ? nil : value.length;
+    vala_assign(p, callback, pointer(nil), true);
+    vala_assign(p, data, pointer(nil), true);
+    uint32_t done = cf_new_label(vala_line(p)), local = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, value.wire, done);
+    uint16_t tag = vala_op(p, OP_AND, context, vala_int(p, V_CONTEXT_BORROWED));
+    vala_branch(p, OP_BRZ, tag, local);
+    /* Forward the native callback and target before releasing the import adapter. */
+    uint16_t adapter = vala_untag_context(p, context);
+    vala_assign(p, callback, pointer(vala_load_pointer(p, adapter, V_CLOSURE_PAYLOAD)), true);
+    vala_assign(p, data, pointer(vala_load_pointer(p, adapter, V_CLOSURE_PAYLOAD + cf_ptr_size())), true);
+    vala_branch(p, OP_JMP, V_NONE, done);
+    vala_branch(p, OP_LABEL, V_NONE, local);
+    uint16_t closure = native_callback_pointer(p, delegate, V_NATIVE_CALLBACK_BORROWED_CLOSURE);
+    uint16_t function = native_callback_pointer(p, delegate, V_NATIVE_CALLBACK_BORROWED_FUNCTION);
+    vala_assign(p, callback, pointer(vala_node(p, OP_MUX, FLAG_PURE, 0, closure, function, context, 0)), true);
+    vala_assign(p, data, pointer(vala_node(p, OP_MUX, FLAG_PURE, 0, context, value.wire, context, 0)), true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    uint32_t skip = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, target, skip);
+    vala_store_pointer(p, target, 0, vala_rvalue(p, data).wire);
+    vala_branch(p, OP_LABEL, V_NONE, skip);
+    vala_discard(p, value);
+    return vala_rvalue(p, callback).wire;
+}
+
 uint16_t vala_export_native_delegate(VParser *p, VExpr value, uint16_t target, uint16_t destroy) {
+    if (value.type.unowned) return export_borrowed_delegate(p, value, target);
     VExpr parts[3];
     vala_native_callback(p, value, V_CALLBACK_NOTIFIED, parts);
     vala_store_pointer(p, target, 0, parts[1].wire);
@@ -142,9 +179,9 @@ VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage) {
     vala_assign(p, context, pointer(nil), true);
     uint32_t empty = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, fn, empty);
-    if (!type.unowned && delegate->native_callback[0]) {
+    if (!type.unowned && delegate->native_callback[V_NATIVE_CALLBACK_RETAINED]) {
         uint32_t foreign = cf_new_label(vala_line(p));
-        uint16_t thunk = vala_core_pointer(p, delegate->native_callback[0] - 1);
+        uint16_t thunk = vala_core_pointer(p, delegate->native_callback[V_NATIVE_CALLBACK_RETAINED] - 1);
         uint16_t release = vala_core_pointer(p, vala_context_destroy(p));
         uint16_t same_thunk = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, thunk, fn, V_NONE, 0);
         uint16_t same_release = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, release, destroy, V_NONE, 0);
@@ -162,12 +199,13 @@ VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage) {
         delegate->native_import = vala_native_core(p, "imported_callback", delegate->count + 1 + throws) + 1;
     if (!type.unowned && u->native_import_cleanup == V_NONE)
         u->native_import_cleanup = vala_native_core(p, "native_import_cleanup", 1);
-    uint16_t address = vala_context_new(p, (type.unowned ? 2 : 3) * word,
-                                       type.unowned ? V_NONE : u->native_import_cleanup);
-    vala_store_pointer(p, address, V_CONTEXT_PAYLOAD, fn);
-    vala_store_pointer(p, address, V_CONTEXT_PAYLOAD + word, data);
-    if (!type.unowned) vala_store_pointer(p, address, V_CONTEXT_PAYLOAD + 2 * word, destroy);
-    vala_assign(p, callee, pointer(vala_core_pointer(p, delegate->native_import - 1)), true);
+    uint16_t entry = vala_core_pointer(p, delegate->native_import - 1);
+    uint16_t address = vala_closure_context(p, (type.unowned ? 2 : 3) * word,
+                                           type.unowned ? V_NONE : u->native_import_cleanup, entry);
+    vala_store_pointer(p, address, V_CLOSURE_PAYLOAD, fn);
+    vala_store_pointer(p, address, V_CLOSURE_PAYLOAD + word, data);
+    if (!type.unowned) vala_store_pointer(p, address, V_CLOSURE_PAYLOAD + 2 * word, destroy);
+    vala_assign(p, callee, pointer(entry), true);
     if (type.unowned)
         address = vala_op(p, OP_OR, address, vala_int(p, V_CONTEXT_BORROWED));
     vala_assign(p, context, pointer(address), true);
@@ -182,7 +220,7 @@ VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage) {
     return value;
 }
 
-static void emit_native_callback(VParser *p, VType type, uint16_t core, bool once) {
+static void emit_native_callback(VParser *p, VType type, uint16_t core, enum VNativeCallback kind) {
     const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
     IPCore *native = begin_core(p, core);
     native->ret_type = vala_abi_type(native_callback_type(delegate->result));
@@ -207,7 +245,8 @@ static void emit_native_callback(VParser *p, VType type, uint16_t core, bool onc
         g_cf.param_types[native->param_offset + delegate->count + 1] = vala_abi_type(type);
         error = vala_value(type, vala_read_parameter(p, type));
     }
-    if (!once) vala_box_retain(p, context);
+    bool has_context = kind != V_NATIVE_CALLBACK_BORROWED_FUNCTION;
+    if (has_context && kind != V_NATIVE_CALLBACK_ONCE) vala_box_retain(p, context);
     for (uint8_t i = 0; i < delegate->count; i++) {
         const VParam *param = &p->unit->params[delegate->params + i];
         if (vala_native_bool_reference(param)) {
@@ -217,10 +256,16 @@ static void emit_native_callback(VParser *p, VType type, uint16_t core, bool onc
             args[i] = vala_convert(p, args[i], param->type, true);
         }
     }
-    VExpr callee = vala_rvalue(p, vala_box_place(type, context));
+    VExpr callee = vala_value(type, context);
+    if (kind == V_NATIVE_CALLBACK_BORROWED_CLOSURE) {
+        callee.wire = vala_load_pointer(p, context, V_CLOSURE_ENTRY);
+        callee.length = context;
+    } else if (has_context) {
+        callee = vala_rvalue(p, vala_box_place(type, context));
+    }
     uint16_t result = vala_invoke_delegate(p, callee, args, delegate->count, error);
     write_callback_references(p, delegate, args, references, error.wire, true);
-    vala_box_release(p, context);
+    if (has_context) vala_box_release(p, context);
     end_core(p, vala_value(delegate->result, result));
 }
 
@@ -246,7 +291,7 @@ static void emit_native_import(VParser *p, const VDelegate *delegate) {
     }
     for (uint8_t i = 0; i <= delegate->count; i++) {
         if (i == delegate->target_index) {
-            args[i] = pointer(vala_load_pointer(p, context, V_CONTEXT_PAYLOAD + cf_ptr_size()));
+            args[i] = pointer(vala_load_pointer(p, context, V_CLOSURE_PAYLOAD + cf_ptr_size()));
             continue;
         }
         uint8_t index = i - (i > delegate->target_index);
@@ -258,7 +303,7 @@ static void emit_native_import(VParser *p, const VDelegate *delegate) {
             args[i] = vala_convert(p, args[i], native_callback_type(args[i].type), true);
         }
     }
-    uint16_t fn = vala_load_pointer(p, context, V_CONTEXT_PAYLOAD);
+    uint16_t fn = vala_load_pointer(p, context, V_CLOSURE_PAYLOAD);
     VType result = native_callback_type(delegate->result);
     uint16_t wire = vala_call_abi(p, OP_CALL_IND, fn, result, args, count, count);
     write_callback_references(p, delegate, args, references, error, false);
@@ -287,7 +332,9 @@ static void emit_bound_delegate(VParser *p, const VBoundDelegate *bound) {
         g_cf.param_types[core->param_offset + delegate->count + 1] = vala_abi_type(error);
         p->error_out = vala_read_parameter(p, error);
     }
-    VExpr receiver = vala_rvalue(p, vala_box_place(bound->receiver, context));
+    VExpr storage = vala_box_place(bound->receiver, context);
+    storage.offset = V_CLOSURE_PAYLOAD;
+    VExpr receiver = vala_rvalue(p, storage);
     receiver.base_receiver = bound->base_receiver;
     VExpr value = vala_call_function(p, &p->unit->functions[bound->method], receiver, args, delegate->count);
     end_core(p, value);
@@ -381,6 +428,7 @@ void vala_emit_delegates(VParser *p) {
         VBoxCleanup box = u->box_cleanups[i];
         begin_core(p, box.core);
         VExpr value = vala_box_place(box.type, vala_read_parameter(p, VP(TY_VOID)));
+        value.offset = box.offset;
         value.owned_reference = true;
         vala_discard(p, value);
         end_core(p, empty);
@@ -410,15 +458,15 @@ void vala_emit_delegates(VParser *p) {
     if (u->native_import_cleanup != V_NONE) {
         begin_core(p, u->native_import_cleanup);
         uint16_t context = vala_read_parameter(p, VP(TY_VOID));
-        uint16_t data = vala_load_pointer(p, context, V_CONTEXT_PAYLOAD + cf_ptr_size());
-        uint16_t destroy = vala_load_pointer(p, context, V_CONTEXT_PAYLOAD + 2 * cf_ptr_size());
+        uint16_t data = vala_load_pointer(p, context, V_CLOSURE_PAYLOAD + cf_ptr_size());
+        uint16_t destroy = vala_load_pointer(p, context, V_CLOSURE_PAYLOAD + 2 * cf_ptr_size());
         release_native_data(p, destroy, data);
         end_core(p, empty);
     }
     for (uint16_t i = 0; i < u->delegate_count; i++) {
         if (u->delegates[i].native_import) emit_native_import(p, &u->delegates[i]);
-        for (uint8_t once = 0; once < 2; once++)
-            if (u->delegates[i].native_callback[once])
-                emit_native_callback(p, VT(V_DELEGATE_BASE + i), u->delegates[i].native_callback[once] - 1, once);
+        for (enum VNativeCallback kind = 0; kind < V_NATIVE_CALLBACK_COUNT; kind++)
+            if (u->delegates[i].native_callback[kind])
+                emit_native_callback(p, VT(V_DELEGATE_BASE + i), u->delegates[i].native_callback[kind] - 1, kind);
     }
 }

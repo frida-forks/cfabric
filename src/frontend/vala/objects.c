@@ -27,8 +27,6 @@ static bool same_signature(VParser *p, const VFunction *method, const VFunction 
 static void check_native_override(VParser *p, const VFunction *base) {
     if (!base->native_virtual) return;
     bool delegate_result = vala_delegate_has_target(p, base->result);
-    if (delegate_result && base->result.unowned)
-        cf_die(vala_line(p), "Vala: native virtual implementations returning borrowed delegates are unsupported");
     for (uint8_t i = 0; i < base->count; i++) {
         const VParam *param = &p->unit->params[base->params + i];
         if (vala_delegate_has_target(p, param->type) || param->native_delegate_ref)

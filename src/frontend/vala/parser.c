@@ -4222,7 +4222,7 @@ static uint16_t capture_closure(VParser *p, VFunction *fn, bool no_target, uint3
             if (!binding->value.boxed)
                 cf_die(vala_line(p), "Vala: closure capture requires a local with shareable storage");
             capture.boxed = true;
-            capture.offset = V_CONTEXT_PAYLOAD + boxes++ * cf_ptr_size();
+            capture.offset = V_CLOSURE_PAYLOAD + boxes++ * cf_ptr_size();
         }
         u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
         u->captures[u->capture_count++] = capture;
@@ -4235,7 +4235,7 @@ static uint16_t capture_closure(VParser *p, VFunction *fn, bool no_target, uint3
         VExpr storage = box_async_callback(p);
         continuation_box = storage.wire;
         VCapture resume = {.name = async_capture_name, .type = storage.type, .boxed = true,
-                           .offset = V_CONTEXT_PAYLOAD + boxes++ * cf_ptr_size()};
+                           .offset = V_CLOSURE_PAYLOAD + boxes++ * cf_ptr_size()};
         u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
         u->captures[u->capture_count++] = resume;
     } else {
@@ -4247,7 +4247,7 @@ static uint16_t capture_closure(VParser *p, VFunction *fn, bool no_target, uint3
         if (no_target || !vala_is_class(p, self_type))
             cf_die(vala_line(p), "Vala: capturing the receiver requires a stateful class delegate");
         VCapture self = {.name = CF_STR_LIT("this"), .type = self_type, .boxed = true,
-                         .offset = V_CONTEXT_PAYLOAD + boxes++ * cf_ptr_size()};
+                         .offset = V_CLOSURE_PAYLOAD + boxes++ * cf_ptr_size()};
         u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
         u->captures[u->capture_count++] = self;
         VExpr storage = vala_box(p, self_type);
@@ -4261,7 +4261,7 @@ static uint16_t capture_closure(VParser *p, VFunction *fn, bool no_target, uint3
                                        sizeof(*u->closure_cleanups), u->closure_cleanup_count + 1);
         u->closure_cleanups[u->closure_cleanup_count++] =
             (VClosureCleanup){first, (uint32_t)u->capture_count, destroy};
-        context = vala_context_new(p, boxes * cf_ptr_size(), destroy);
+        context = vala_closure_context(p, boxes * cf_ptr_size(), destroy, V_NONE);
         for (size_t i = first; i < u->capture_count; i++) {
             VCapture capture = u->captures[i];
             if (!capture.boxed) continue;
@@ -4315,6 +4315,7 @@ static void declare_local_function(VParser *p, CfStr name, VType result, bool is
         .target_index = fn->count, .enclosing = V_NO_RECORD, .no_target = is_static,
     };
     VExpr value = vala_value(type, vala_core_pointer(p, fn->core));
+    if (context != V_NONE) vala_store_pointer(p, context, V_CLOSURE_ENTRY, value.wire);
     value.length = context;
     value.owned_reference = fn->closure_context;
     bool boxed = captured_local(p, name);
@@ -4393,7 +4394,8 @@ VExpr vala_lambda(VParser *p, VType type) {
         g_cf.param_types[native->param_offset + native->num_params - 1] = (CType){.base = TY_VOID, .ptr_depth = 2};
     fn.core = core;
     u->functions[u->function_count++] = fn;
-    VExpr value = vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, core));
+    VExpr value = vala_value(type, vala_core_pointer(p, core));
+    if (context != V_NONE) vala_store_pointer(p, context, V_CLOSURE_ENTRY, value.wire);
     value.length = context;
     value.owned_reference = fn.closure_context;
     return value;

@@ -23,6 +23,7 @@ struct _NativeCallbackSourceClass {
 struct _NativeCallbackFactoryInterface {
     GTypeInterface parent_iface;
     NativeSlotTransform (*build)(NativeCallbackFactory *, gint, gpointer *, GDestroyNotify *);
+    NativeSlotTransform (*view)(NativeCallbackFactory *, gpointer *);
 };
 
 GType native_callback_source_get_type(void);
@@ -34,7 +35,9 @@ NativeCallbackSource *native_callback_source_construct(GType);
 NativeSlotTransform native_callback_source_make(NativeCallbackSource *, gpointer *, gint, GDestroyNotify *, GError **);
 NativeSlotTransform native_callback_source_peek(NativeCallbackSource *, gpointer *);
 gint native_virtual_call_source(NativeCallbackSource *, gint offset);
+gint native_virtual_call_peek(NativeCallbackSource *);
 gint native_virtual_call_factory(NativeCallbackFactory *, gint offset);
+gint native_virtual_call_view(NativeCallbackFactory *);
 gint native_virtual_released(void);
 
 #endif

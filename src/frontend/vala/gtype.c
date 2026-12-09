@@ -802,7 +802,7 @@ static void emit_native_delegate_bridge(VParser *p, VNativeDelegateBridge bridge
     }
     if (method->receiver_last) body_args[1] = native_args[at++];
     uint16_t target = native_args[at++].wire;
-    uint16_t destroy = native_args[at++].wire;
+    uint16_t destroy = method->result.unowned ? V_NONE : native_args[at++].wire;
     if (body->num_params > count && method->error_count) body_args[count++] = native_args[at];
     if (body->num_params != count)
         cf_die(vala_line(p), "Vala: inconsistent native virtual delegate implementation");
@@ -810,6 +810,7 @@ static void emit_native_delegate_bridge(VParser *p, VNativeDelegateBridge bridge
     VExpr value = vala_value(method->result, callback);
     value.length = vala_load_pointer(p, storage, 0);
     value.owned_reference = true;
+    value.borrowed_delegate_ref = method->result.unowned;
     end_helper(p, core, vala_export_native_delegate(p, value, target, destroy));
 }
 
