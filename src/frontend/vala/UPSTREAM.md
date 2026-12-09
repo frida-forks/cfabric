@@ -1,5 +1,47 @@
 # Vala upstream compiler findings
 
+## Overrides lose inherited delegate result positions
+
+Reproduced with `valac 0.56.19` on macOS ARM64. Save as
+`delegate-override.vala`.
+
+```vala
+delegate int Transform (int number);
+
+class BaseCounter : Object {
+    [CCode (delegate_target_pos = 0.1, destroy_notify_pos = 1.5)]
+    public virtual Transform? make (int offset) {
+        return (number) => number + offset;
+    }
+}
+
+class ChildCounter : BaseCounter {
+    public override Transform? make (int offset) {
+        return (number) => number + 2 * offset;
+    }
+}
+
+int main () {
+    BaseCounter counter = new ChildCounter ();
+    Transform? transform = counter.make (1);
+    return transform == null || transform (40) != 42 ? 1 : 0;
+}
+```
+
+```sh
+valac -C delegate-override.vala
+valac -o delegate-override delegate-override.vala
+./delegate-override
+```
+
+In the generated C, the GObject slot takes `self, result_target, offset,
+result_target_destroy_notify`. The override takes `self, offset,
+result_target, result_target_destroy_notify`. Its class initializer casts
+the override to the slot's function pointer type. A call through the slot
+passes an integer where the override expects a writable pointer. Repeating
+the `CCode` positions on the override works around the mismatch. The
+unmodified program segfaults on macOS ARM64.
+
 ## `va_list.arg<T>()` emits invalid C for types subject to argument promotion
 
 Reproduced with `valac 0.56.19` and Apple Clang on macOS ARM64. This entry
