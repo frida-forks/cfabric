@@ -2666,9 +2666,6 @@ static bool inline_into_core(uint32_t caller_id) {
                 reserved < INLINE_BUF_CAP && g_cf.node_count + reserved < MAX_NODES) {
                 did_inline = true;
                 caller->has_contract_checks |= cal->has_contract_checks;
-                /* The netlist is about to change, so cached call-site counts
-                 * are no longer trustworthy; the next query rebuilds them. */
-                invalidate_callsite_counts();
 
                 /* 1. Map callee locals (reusing caller slots & substituting const params!) */
                 uint16_t slot_map[MAX_LOCALS];
@@ -2865,6 +2862,8 @@ static bool inline_into_core(uint32_t caller_id) {
     g_cf.node_count    = base + out_cnt;
     caller->start_node = base;
     caller->end_node   = base + out_cnt;
+    /* Call-site counts stay valid while the caller is rebuilt in scratch storage. */
+    invalidate_callsite_counts();
     return true;
 }
 
