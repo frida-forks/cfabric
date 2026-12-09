@@ -177,7 +177,7 @@ typedef struct {
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor, native_generic_property;
     bool class_block, class_method;
-    bool native_virtual, native_required, native_slot_needed, native_array_terminated;
+    bool native_virtual, native_required, native_slot_needed, native_array_terminated, native_record_bridge;
     bool binding_override;
     bool async, public_api, main_block, native_owned_string, destroys_receiver;
     enum VSentinel variadic_sentinel;
@@ -791,8 +791,8 @@ VExpr vala_native_property(VParser *p, const VFunction *function, VExpr receiver
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 void vala_reset_header_bridges(void);
-int vala_header_extern(VParser *p, const char *name, CfStr header, CType result, const CType *types,
-                       uint8_t count, bool variadic);
+int vala_header_extern(VParser *p, VFunction *fn, const char *name, CfStr header, CType result,
+                       const CType *types, const uint16_t *value_records, uint8_t record_result);
 const VBinding *vala_binding(CfStr path, bool posix);
 bool vala_posix_constant(CfStr name, int64_t *value);
 const char *vala_native_struct_name(CfStr space, CfStr name);

@@ -497,8 +497,12 @@ offsets. A supported ordinary struct parameter passes a pointer to a copy
 of its fields. A native function returning such a struct takes a pointer
 to zero-initialized result storage after the regular parameters. Compatible
 managed fields such as strings keep their Vala ownership in the result.
-Bindings that require C macros, register-passed aggregates, or generic ABI
-lowering need further support.
+For C functions that pass or return plain-data structs by value, mark the
+binding type with `[SimpleType]` and give its C name and header in
+`[CCode]`. Select the function's header with `--vala-c-header` in a hosted
+build. CFabric reads the field layout from the header and uses the host C
+compiler to lower the call's aggregate ABI.
+Bindings that require C macros or generic ABI lowering need further support.
 
 With `--pkg gio-2.0` in the GObject profile, `async` functions and GObject
 methods can start with `.begin()` and retrieve the result or error in a

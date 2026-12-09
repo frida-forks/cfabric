@@ -1052,16 +1052,28 @@ static const VFunction *native_interface_wrapper(VParser *p, const VFunction *me
     return NULL;
 }
 
-static bool native_record_fields(VParser *p, VType type) {
+static bool native_record_fields(VParser *p, VType type, bool trivial) {
     const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
-    if (record->simple_type || record->native_weakref) return false;
+    if (record->native_weakref || (trivial && !record->native_c_layout)) return false;
     for (uint32_t i = 0; i < record->field_count; i++) {
         VType field = p->unit->fields[record->first_field + i].type;
         if (field.array || field.boxed_value || vala_is_delegate(field) || field.base == V_TYPE_PARAMETER ||
             (!vala_posix_profile() && vala_types_equal(field, VT(TY_BOOL)))) return false;
-        if (vala_is_struct(p, field) && !native_record_fields(p, field)) return false;
+        if (trivial) {
+            field.unowned = false;
+            if (vala_owns_field(p, field)) return false;
+        }
+        if (vala_is_struct(p, field) && !native_record_fields(p, field, trivial)) return false;
     }
     return true;
+}
+
+static void check_native_record(VParser *p, const VFunction *function, VType type) {
+    bool simple = p->unit->records[type.base - TY_STRUCT_BASE].simple_type;
+    if (simple && !function->native_record_bridge)
+        cf_die(vala_line(p), "Vala: a native struct passed by value requires its --vala-c-header bridge");
+    if (!native_record_fields(p, type, simple))
+        cf_die(vala_line(p), "Vala: unsupported native record layout");
 }
 
 static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver,
@@ -1163,8 +1175,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         result.temporary_record = true;
         result.wire = vala_stack(p, vala_size(p, result.type), vala_align(p, result.type));
         if (native_record_result) {
-            if (!native_record_fields(p, result.type))
-                cf_die(vala_line(p), "Vala: unsupported native record result ABI");
+            check_native_record(p, function, result.type);
             vala_copy(p, result.wire, V_NONE, vala_size(p, result.type), vala_align(p, result.type));
             result.owned_reference = vala_owns_storage(p, result.type);
         } else {
@@ -1198,8 +1209,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
         if (function->external && param->mode == V_IN && vala_is_struct(p, type)) {
-            if (!native_record_fields(p, type))
-                cf_die(vala_line(p), "Vala: unsupported native record parameter ABI");
+            check_native_record(p, function, type);
             uint32_t size = vala_size(p, type), align = vala_align(p, type);
             uint16_t copy = vala_stack(p, size, align);
             /* The native callee borrows the fields of the caller's value copy. */

@@ -15,6 +15,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
 | `native_delegate_results.vala` and `native_delegate_results.c` | C callback factories, returned user data and destroy notifications, and a Vala callback returned through C | `native delegate results: 42` |
 | `native_record_values.vala` and `native_record_values.c` | A record input across a C ABI, caller-allocated record results, and managed string fields | `native record values: 42 after` |
+| `native_struct_values.vala` and `native_values.c` | C structs passed and returned by value, including packed records and floating-point aggregates | `native struct values: 42` |
 | `exported_delegates.vala` and its C and Vala clients | Shared-library delegate parameters and results, callback ownership, and propagation of a native `GError` | `exported delegates: 42` |
 | `managed_structs.vala` | A struct with a capturing delegate and boxed value, struct copying, and `ref` and `out` parameters | `40 42` |
 | `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |
@@ -76,6 +77,12 @@ cc $(pkg-config --cflags glib-2.0) -c examples/c/vala/native_record_values.c \
     -o /tmp/cfabric-vala-record-values examples/vala/native_record_values.vala \
     /tmp/cfabric-vala-record-values.o
 /tmp/cfabric-vala-record-values
+
+cc -c examples/c/vala/native_values.c -o /tmp/cfabric-vala-struct-values.o
+./cfabric --profile=posix --vala-c-header=native_values.h -I examples/c/vala \
+    --pkg native-values-demo --vapidir examples/vala -o /tmp/cfabric-vala-struct-values \
+    examples/vala/native_struct_values.vala /tmp/cfabric-vala-struct-values.o
+/tmp/cfabric-vala-struct-values
 ```
 
 Build a shared library and run both delegate clients on hosted macOS. The

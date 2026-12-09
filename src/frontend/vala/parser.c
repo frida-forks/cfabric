@@ -810,6 +810,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     CType types[MAX_CALL_ARGS];
     VParam params[MAX_CALL_ARGS];
     double positions[MAX_CALL_ARGS] = {0};
+    uint16_t value_records[MAX_CALL_ARGS] = {0};
+    uint8_t value_result = UINT8_MAX;
     uint8_t abi_count = 0;
     if (!external && (record_result || delegate_result))
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
@@ -940,6 +942,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 }
             positions[abi_count] = position;
             const VParam *parameter = &params[fn->count - 1];
+            if (external && !native_virtual && mode == V_IN && vala_is_struct(p, type) &&
+                p->unit->records[type.base - TY_STRUCT_BASE].simple_type)
+                value_records[abi_count] = type.base - TY_STRUCT_BASE + 1;
             types[abi_count++] = vala_abi_type(external && vala_native_bool_reference(parameter) ? VP(TY_I32) : type);
             if (!length_first)
                 for (unsigned i = 0; i < lengths; i++) {
@@ -1001,6 +1006,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     if (external && record_result) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         positions[abi_count] = -3;
+        if (p->unit->records[result.base - TY_STRUCT_BASE].simple_type) {
+            value_result = abi_count;
+            value_records[abi_count] = result.base - TY_STRUCT_BASE + 1;
+        }
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
     } else if (external && delegate_result) {
         if (abi_count + 2 > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
@@ -1037,10 +1046,12 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         else {
             vala_native_parameter_order(fn, types, positions, abi_count);
             CfStr header = attr.c_header.len ? attr.c_header : p->native_header;
+            bool record_bridge = value_result != UINT8_MAX;
+            for (uint8_t i = 0; i < abi_count; i++) record_bridge |= value_records[i] != 0;
             if (attr.no_wrapper) fn->core = V_NONE;
-            else if (!p->binding_source && vala_cli.c_header_count)
-                fn->core = vala_header_extern(p, symbol, header, vala_abi_type(abi_result), types,
-                                              abi_count, fn->variadic);
+            else if (vala_cli.c_header_count && (!p->binding_source || record_bridge))
+                fn->core = vala_header_extern(p, fn, symbol, header, vala_abi_type(abi_result), types,
+                                              value_records, value_result);
             else fn->core = vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
         }
         fn->body = fn->body_end = p->pos;
@@ -2262,6 +2273,24 @@ static void mark_lock_fields(VParser *p) {
         const VField *field = &p->unit->fields[i];
         if (!field->initializer) continue;
         mark_locks(p, field->record, field->initializer, field->initializer_end);
+    }
+}
+
+static void prepare_native_value_fields(VParser *p, VRecord *record) {
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VType type = p->unit->fields[record->first_field + i].type;
+        type.unowned = false;
+        if (vala_is_struct(p, type)) {
+            VRecord *field = &p->unit->records[type.base - TY_STRUCT_BASE];
+            if (field->native_c_layout) continue;
+            if (field->defined || !field->c_name.len)
+                cf_die(vala_line(p), "Vala: a nested native value struct needs a C type and layout");
+            field->native_c_layout = true;
+            if (!field->c_header.len) field->c_header = record->c_header;
+            prepare_native_value_fields(p, field);
+        } else if (vala_owns_field(p, type)) {
+            cf_die(vala_line(p), "Vala: native structs passed by value require plain-data fields");
+        }
     }
 }
 
@@ -4852,6 +4881,10 @@ static void compile_sources(const char *source, const char *path, const char *co
         }
     }
     mark_lock_fields(&p);
+    for (uint16_t i = 0; i < unit.record_count; i++) {
+        VRecord *record = &unit.records[i];
+        if (record->simple_type && record->native_c_layout) prepare_native_value_fields(&p, record);
+    }
     for (uint16_t i = 0; i < unit.record_count; i++) layout(&p, &unit.records[i]);
     vala_resolve_dispatch(&p);
     vala_prepare_native_slots(&p);

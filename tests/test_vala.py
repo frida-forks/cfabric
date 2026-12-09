@@ -4278,6 +4278,34 @@ def test_native_record_values(directory, hosted):
         expect(run(reference), output)
 
 
+def test_native_struct_values(directory):
+    if sys.platform not in ("darwin", "linux") or platform.machine().lower() not in (
+            "arm64", "aarch64", "x86_64", "amd64", "riscv64"):
+        return
+    examples = ROOT / "examples"
+    headers = examples / "c/vala"
+    bindings = examples / "vala"
+    source = bindings / "native_struct_values.vala"
+    bridge = headers / "native_values.c"
+    output = "native struct values: 42\n"
+    object_file = directory / "native_struct_values_bridge.o"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    args = (CFABRIC, "--profile=posix", "--pkg", "native-values-demo", "--vapidir", bindings)
+    without_bridge = run(*args, "--emit-only", source)
+    expect(without_bridge, code=1)
+    assert "a native struct passed by value requires its --vala-c-header bridge" in without_bridge.stderr
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        executable = directory / "native_struct_values"
+        expect(run(*args, "--vala-c-header=native_values.h", "-I", headers, "-o", executable,
+                   source, object_file, env={**os.environ, **options}))
+        expect(run(executable), output)
+    if shutil.which("valac"):
+        reference = directory / "native_struct_values_reference"
+        expect(run("valac", "--disable-warnings", "--profile=posix", "--pkg", "native-values-demo",
+                   "--vapidir", bindings, "-X", "-I" + str(headers), "-d", directory, "-o", reference, source, bridge))
+        expect(run(reference), output)
+
+
 def test_managed_aggregates(directory, hosted):
     source = fixture(directory, "managed_aggregates.vala", """
         delegate int Mapper (int n);
@@ -8751,6 +8779,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_native_delegate_results(directory, hosted)
         test_native_record_values(directory, hosted)
+        test_native_struct_values(directory)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
         test_unowned_foreach(directory, hosted)

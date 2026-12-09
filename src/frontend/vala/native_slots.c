@@ -14,11 +14,20 @@ extern char **environ;
 typedef struct {
     const char *header;
     char name[CF_IDENT_SIZE];
+    size_t first_value;
     uint16_t external;
+    uint8_t value_count, result_argument;
 } VHeaderBridge;
+
+typedef struct {
+    char name[CF_IDENT_SIZE];
+    uint8_t argument;
+} VHeaderValue;
 
 static VHeaderBridge *header_bridges;
 static size_t header_bridge_count, header_bridge_capacity;
+static VHeaderValue *header_values;
+static size_t header_value_count, header_value_capacity;
 
 static const unsigned char marker[] = {
     0x43, 0x46, 0x56, 0x41, 0x4c, 0x41, 0x9b, 0xf2,
@@ -32,6 +41,12 @@ static bool identifier(CfStr name) {
         if (c != '_' && !isalpha(c) && !(i && isdigit(c))) return false;
     }
     return true;
+}
+
+static bool c_record_name(CfStr type) {
+    if (type.len > 7 && !memcmp(type.ptr, "struct ", 7))
+        type = cf_str(type.ptr + 7, type.len - 7);
+    return identifier(type);
 }
 
 static bool headers(FILE *file, CfStr list) {
@@ -112,6 +127,7 @@ static bool compile_native_c(const char *source, const char *object, bool bridge
     size_t n = 0;
     args[n++] = "cc";
     if (bridge) args[n++] = "-O2";
+    if (bridge && (g_cf.cli_flags & CLI_PIC)) args[n++] = "-fPIC";
     args[n++] = "-x";
     args[n++] = "c";
     args[n++] = "-c";
@@ -125,7 +141,7 @@ static bool compile_native_c(const char *source, const char *object, bool bridge
     }
     char defines[sizeof(g_cf.cli_defs_name) / sizeof(*g_cf.cli_defs_name)]
                 [sizeof(*g_cf.cli_defs_name) + sizeof(*g_cf.cli_defs_val) + 4];
-    if (bridge) for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
+    for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
         snprintf(defines[i], sizeof(defines[i]), "-D%s=%s", g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
         args[n++] = defines[i];
     }
@@ -137,6 +153,7 @@ static bool compile_native_c(const char *source, const char *object, bool bridge
 
 void vala_reset_header_bridges(void) {
     header_bridge_count = 0;
+    header_value_count = 0;
 }
 
 bool vala_has_header_bridges(void) {
@@ -153,8 +170,8 @@ static const char *bridge_type(CType type) {
     return type.base < sizeof(scalar) / sizeof(*scalar) ? scalar[type.base] : NULL;
 }
 
-int vala_header_extern(VParser *p, const char *name, CfStr header, CType result, const CType *types,
-                       uint8_t count, bool variadic) {
+int vala_header_extern(VParser *p, VFunction *fn, const char *name, CfStr header, CType result,
+                       const CType *types, const uint16_t *value_records, uint8_t record_result) {
     const char *requested = NULL;
     for (unsigned i = 0; i < vala_cli.c_header_count; i++) {
         if (cf_str_eq(header, cf_str_cstr(vala_cli.c_headers[i]))) {
@@ -162,8 +179,11 @@ int vala_header_extern(VParser *p, const char *name, CfStr header, CType result,
             break;
         }
     }
-    if (!requested) return vala_extern(p, name, result, types, count, variadic);
-    if (!identifier(cf_str_cstr(name)) || variadic || !bridge_type(result))
+    uint8_t count = fn->abi_count;
+    if (!requested) return vala_extern(p, name, result, types, count, fn->variadic);
+    if (!(g_cf.cli_flags & CLI_HOSTED) || g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS)
+        cf_die(vala_line(p), "Vala: C header bridges require native hosted output");
+    if (!identifier(cf_str_cstr(name)) || fn->variadic || !bridge_type(result))
         cf_die(vala_line(p), "Vala: unsupported native header signature for '%s'", name);
     for (uint8_t i = 0; i < count; i++) {
         if (!bridge_type(types[i]))
@@ -174,21 +194,98 @@ int vala_header_extern(VParser *p, const char *name, CfStr header, CType result,
     if (length < 0 || (size_t)length >= sizeof(symbol))
         cf_die(vala_line(p), "Vala: native header symbol is too long");
     int id = vala_extern(p, symbol, result, types, count, false);
-    for (size_t i = 0; i < header_bridge_count; i++)
-        if (header_bridges[i].external == id) return id;
-    header_bridges = vala_grow(header_bridges, &header_bridge_capacity,
-                               sizeof(*header_bridges), header_bridge_count + 1);
-    VHeaderBridge *bridge = &header_bridges[header_bridge_count++];
-    bridge->header = requested;
-    strcpy(bridge->name, name);
-    bridge->external = id;
+    VHeaderBridge *bridge = NULL;
+    for (size_t i = 0; i < header_bridge_count; i++) {
+        if (header_bridges[i].external != id) continue;
+        bridge = &header_bridges[i];
+        break;
+    }
+    bool reuse = bridge != NULL;
+    if (!reuse) {
+        header_bridges = vala_grow(header_bridges, &header_bridge_capacity,
+                                   sizeof(*header_bridges), header_bridge_count + 1);
+        bridge = &header_bridges[header_bridge_count++];
+        *bridge = (VHeaderBridge){.header = requested, .external = (uint16_t)id,
+                                 .first_value = header_value_count, .result_argument = UINT8_MAX};
+        strcpy(bridge->name, name);
+    }
+    uint8_t values = 0, output = UINT8_MAX;
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t argument = fn->abi_order[i];
+        if (!value_records[argument]) continue;
+        VRecord *record = &p->unit->records[value_records[argument] - 1];
+        if (record->c_name.len >= CF_IDENT_SIZE || !c_record_name(record->c_name))
+            cf_die(vala_line(p), "Vala: a native struct passed by value needs a C type name");
+        if (!record->c_header.len) record->c_header = header;
+        record->native_c_layout = true;
+        if (argument == record_result) output = i;
+        if (reuse) {
+            if (values >= bridge->value_count)
+                cf_die(vala_line(p), "Vala: conflicting native record ABI for '%s'", name);
+            const VHeaderValue *value = &header_values[bridge->first_value + values];
+            if (value->argument != i || !cf_str_eq(cf_str_cstr(value->name), record->c_name))
+                cf_die(vala_line(p), "Vala: conflicting native record ABI for '%s'", name);
+        } else {
+            header_values = vala_grow(header_values, &header_value_capacity,
+                                     sizeof(*header_values), header_value_count + 1);
+            VHeaderValue *value = &header_values[header_value_count++];
+            value->argument = i;
+            cf_str_terminate(value->name, record->c_name);
+        }
+        values++;
+    }
+    if (reuse && (values != bridge->value_count || output != bridge->result_argument))
+        cf_die(vala_line(p), "Vala: conflicting native record ABI for '%s'", name);
+    bridge->value_count = values;
+    bridge->result_argument = output;
+    fn->native_record_bridge = values != 0;
     return id;
+}
+
+static void write_header_bridge(FILE *file, const VHeaderBridge *bridge) {
+    const ExternFn *external = &g_cf.externs[bridge->external];
+    const char *result = bridge_type(external->ret_type);
+    fprintf(file, "\n__attribute__((weak, visibility(\"hidden\")))\n%s %s(",
+            result, external->name);
+    if (!external->num_params) fputs("void", file);
+    for (uint8_t i = 0; i < external->num_params; i++)
+        fprintf(file, "%s%s a%u", i ? ", " : "", bridge_type(g_cf.param_types[external->param_offset + i]), i);
+    fputs(") {\n", file);
+
+    const char *output_type = NULL;
+    bool by_value[MAX_CALL_ARGS] = {0};
+    for (uint8_t i = 0; i < bridge->value_count; i++) {
+        const VHeaderValue *value = &header_values[bridge->first_value + i];
+        uint8_t arg = value->argument;
+        if (arg == bridge->result_argument) {
+            output_type = value->name;
+        } else {
+            by_value[arg] = true;
+            fprintf(file, "    %s v%u;\n    memcpy(&v%u, a%u, sizeof(v%u));\n",
+                    value->name, arg, arg, arg, arg);
+        }
+    }
+    fputs("    ", file);
+    if (output_type) fprintf(file, "%s result = ", output_type);
+    else if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
+        fprintf(file, "return (%s)", result);
+    fprintf(file, "%s(", bridge->name);
+    bool first = true;
+    for (uint8_t i = 0; i < external->num_params; i++) {
+        if (i == bridge->result_argument) continue;
+        fprintf(file, "%s%c%u", first ? "" : ", ", by_value[i] ? 'v' : 'a', i);
+        first = false;
+    }
+    fputs(");\n", file);
+    if (output_type)
+        fprintf(file, "    memcpy(a%u, &result, sizeof(result));\n", bridge->result_argument);
+    fputs("}\n", file);
 }
 
 bool vala_compile_header_bridges(const char *source, const char *object) {
     FILE *file = fopen(source, "w");
     if (!file) return false;
-    bool ok = fputs("#include <stdint.h>\n", file) != EOF;
+    bool ok = fputs("#include <stdint.h>\n#include <string.h>\n", file) != EOF;
     for (unsigned i = 0; ok && i < vala_cli.c_header_count; i++) {
         const char *header = vala_cli.c_headers[i];
         for (size_t j = 0; j < header_bridge_count; j++) {
@@ -198,20 +295,8 @@ bool vala_compile_header_bridges(const char *source, const char *object) {
         }
     }
     for (size_t i = 0; ok && i < header_bridge_count; i++) {
-        const VHeaderBridge *bridge = &header_bridges[i];
-        const ExternFn *external = &g_cf.externs[bridge->external];
-        const char *result = bridge_type(external->ret_type);
-        fprintf(file, "\n__attribute__((weak, visibility(\"hidden\")))\n%s %s(",
-                result, external->name);
-        if (!external->num_params) fputs("void", file);
-        for (uint8_t j = 0; j < external->num_params; j++)
-            fprintf(file, "%s%s a%u", j ? ", " : "", bridge_type(g_cf.param_types[external->param_offset + j]), j);
-        fputs(") {\n    ", file);
-        if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
-            fprintf(file, "return (%s)", result);
-        fprintf(file, "%s(", bridge->name);
-        for (uint8_t j = 0; j < external->num_params; j++) fprintf(file, "%sa%u", j ? ", " : "", j);
-        ok = fputs(");\n}\n", file) != EOF && !ferror(file);
+        write_header_bridge(file, &header_bridges[i]);
+        ok = !ferror(file);
     }
     if (fclose(file) != 0) ok = false;
     return ok && compile_native_c(source, object, true);
@@ -314,10 +399,7 @@ static bool write_record_layout(FILE *file, void *data) {
     const RecordProbe *probe = data;
     const VRecord *record = probe->record;
     CfStr type = record->c_name;
-    CfStr identifier_name = type;
-    if (type.len > 7 && !memcmp(type.ptr, "struct ", 7))
-        identifier_name = cf_str(type.ptr + 7, type.len - 7);
-    if (!identifier(identifier_name) ||
+    if (!c_record_name(type) ||
         fputs("#include <stddef.h>\n", file) == EOF || !headers(file, record->c_header) ||
         fputs("#define CF_U32(x) ((x)&255), (((x)>>8)&255), (((x)>>16)&255), (((x)>>24)&255)\n", file) == EOF ||
         !start_probe_array(file)) return false;

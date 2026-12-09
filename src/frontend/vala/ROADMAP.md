@@ -128,7 +128,9 @@ appears in [Remaining work](#remaining-work).
   or zero terminators. Counted results support `array_length_pos` and
   common signed, unsigned, and pointer-sized length types. Ordinary native
   record parameters use a copy of the value, and record results use
-  caller-allocated storage. The record fixture covers a managed string
+  caller-allocated storage. `[SimpleType]` records passed by value use a
+  hosted C header bridge, with fixtures for packed, floating-point, and
+  larger records. The ordinary record fixture covers a managed string
   field and the trailing error argument. Fixtures
   implement `GLib.Initable` and override a GTK class
   vfunc using an offset derived from installed headers.
