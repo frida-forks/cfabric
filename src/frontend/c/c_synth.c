@@ -2185,10 +2185,11 @@ static int strongest_failure_order(int success) {
 
 static CType atomic_builtin_type(CType pointer, uint32_t line) {
     CType type = cf_deref_type(pointer);
-    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_METAL) ||
+    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
+         g_cf.target_arch != ARCH_METAL) ||
         (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
         (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
-        cf_die((int)line, "atomic builtins require an integer or pointer object on ARM64 or Metal");
+        cf_die((int)line, "atomic builtins require an integer or pointer object on ARM64, x86-64 or Metal");
     if (g_cf.target_arch == ARCH_METAL && cf_mem_width(type_to_mem_kind(type)) != 4)
         cf_die((int)line, "GPU/Metal requires a 32-bit atomic object");
     type.atomic_level = 0;
@@ -2197,7 +2198,7 @@ static CType atomic_builtin_type(CType pointer, uint32_t line) {
 
 static void check_atomic_alignment(uint16_t address, CType type) {
     unsigned width = cf_mem_width(type_to_mem_kind(type));
-    if (g_cf.target_arch != ARCH_ARM64 || width == 1) return;
+    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) || width == 1) return;
     uint16_t misaligned = emit_node(OP_AND, FLAG_PURE, 0, address,
                                     emit_const_int(width - 1), WIRE_NONE, 0);
     emit_trap_guard(misaligned, "misaligned atomic address");
@@ -2358,9 +2359,9 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     if (cf_str_eq(name, CF_STR_LIT("__atomic_add_fetch")))
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD_FETCH, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_thread_fence"))) {
-        if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_METAL) ||
-            (g_cf.cli_flags & CLI_VERILOG))
-            cf_die((int)line, "atomic thread fence requires ARM64 or Metal");
+        if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
+             g_cf.target_arch != ARCH_METAL) || (g_cf.cli_flags & CLI_VERILOG))
+            cf_die((int)line, "atomic thread fence requires ARM64, x86-64 or Metal");
         int order = synth_atomic_order(OP_ATOMIC_FENCE, line, ATOMIC_SEQ_CST);
         expect_tok(TOK_RPAREN, "')' after atomic thread fence");
         if (order != ATOMIC_RELAXED)

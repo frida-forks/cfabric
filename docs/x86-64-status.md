@@ -16,6 +16,11 @@ available natively on this host (see below).
   `R_X86_64_PLT32` for preemptible calls. `-no-pie` remains the default for
   `--exe`; pass `-pie` explicitly to get a PIE (`-fPIC` makes calls
   interposable).
+- **Atomics**: `__atomic_*` / C11 atomics on 1/2/4/8-byte integer and pointer
+  objects, including fetch-add, fetch-and/or/xor, exchange, compare-exchange
+  (success and failure) and thread fences, lowered to `lock xadd`,
+  `lock cmpxchg`, `xchg` and `mfence/lfence/sfence`. Covered by
+  `tests/programs/42_atomics.c`.
 - **Windows x64 cross-target** (PE32+/COFF), unchanged.
 - **Compile speed**: 0.55 ms pipeline geomean over 46 programs, 2.3x faster
   than TinyCC and 31x faster than GCC `-O2` on this host (see
@@ -28,7 +33,6 @@ Each of these is a substantial cross-cutting feature, not a local fix.
 | Gap | Where | Why it is large |
 | :--- | :--- | :--- |
 | Variadic function *definitions* (`va_start`/`va_arg`) | `src/frontend/c/c_synth.c`, `src/arch/bitstream_x64.c` (`OP_VA_BASE`) | The frontend has no SysV `va_list` lowering at all (it is ARM64-only), and the prologue must spill the argument registers to a register-save area. |
-| Atomics (`__atomic_*`, C11) | `src/frontend/c/c_synth.c`, `src/arch/bitstream_x64.c` | Needs operand staging to fixed registers without clobbering live inputs, plus `lock xadd/cmpxchg/xchg`, per-width prefixes and a cmpxchg retry loop. |
 | `alloca` | `src/arch/bitstream_x64.c`, frame layout | Dynamic `rsp` invalidates the fixed frame teardown and any `rsp`-relative call staging. |
 | Thread-local storage | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | Needs `fs:` addressing and ELF TLS relocations (`R_X86_64_TLSGD`/`TPOFF`). |
 | 128-bit `long double` | `src/ir/cfabric_ir.h`, `src/frontend/c/c_decl.c` | x86-64 currently maps it to F64; the quad ABI is ARM64-only. |

@@ -871,6 +871,154 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     }
 }
 
+/* --- Atomics -------------------------------------------------------------
+ * PnR never hands rax/rcx/rdx to wires (see the X64 pools), so they are safe
+ * scratch here: rcx holds the object address, rdx the value, rax the
+ * cmpxchg accumulator.  Width comes from the node's MemKind. */
+static void x64_atom_mem(uint8_t mk, int reg, int base, bool lock,
+                         uint8_t op0, int op1) {
+    uint32_t w = cf_mem_width(mk);
+    if (lock) eb(0xF0);
+    if (w == 2) eb(0x66);
+    rex(w == 8, reg, 0, base);
+    eb(op0);
+    if (op1 >= 0) eb((uint8_t)op1);
+    modrm_mem(reg, base, -1, 0, 0);
+}
+
+static void x64_stage(uint16_t w, int target) {
+    int r = load_xint(w, target);
+    if (r != target) x_mov_rr(target, r);
+}
+
+static void x64_patch_rel8(uint32_t at, uint32_t target) {
+    g_cf.jit_buf[at] = (uint8_t)(int8_t)((int32_t)target - (int32_t)(at + 1));
+}
+
+static void x64_mov_rdx_rax(uint8_t mk) {
+    uint32_t w = cf_mem_width(mk);
+    if (w == 2) eb(0x66);
+    rex(w == 8, X_RDX, 0, X_RAX);
+    eb(w == 1 ? 0x8A : 0x8B);       /* mov rdx, rax (reg = destination) */
+    modrm_rr(X_RDX, X_RAX);
+}
+
+/* Canonicalise an atomic result in `reg` the way a typed MEM_LD would:
+ * sign/zero-extend sub-word and 32-bit values so the upper bits are not stale. */
+static void x64_extend_result(uint8_t mk, int reg) {
+    switch (mk) {
+    case MEM_U8:  rex(false, reg, 0, reg); eb(0x0F); eb(0xB6); modrm_rr(reg, reg); break;
+    case MEM_I8:  rex(false, reg, 0, reg); eb(0x0F); eb(0xBE); modrm_rr(reg, reg); break;
+    case MEM_U16: rex(false, reg, 0, reg); eb(0x0F); eb(0xB7); modrm_rr(reg, reg); break;
+    case MEM_I16: rex(false, reg, 0, reg); eb(0x0F); eb(0xBF); modrm_rr(reg, reg); break;
+    case MEM_U32: rex(false, reg, 0, reg); eb(0x89); modrm_rr(reg, reg); break;
+    case MEM_I32: rex(true,  reg, 0, reg); eb(0x63); modrm_rr(reg, reg); break;
+    default: break;   /* 64-bit needs nothing */
+    }
+}
+
+static void x64_alu_rdx_rsp(uint8_t mk, uint8_t op32, uint8_t op8) {
+    uint32_t w = cf_mem_width(mk);
+    if (w == 2) eb(0x66);
+    rex(w == 8, X_RDX, 0, X_RSP);
+    eb(w == 1 ? op8 : op32);
+    modrm_mem(X_RDX, X_RSP, -1, 0, 0);
+}
+
+static void emit_x64_atomic(const Node *n) {
+    uint8_t mk = (uint8_t)n->aux;
+    int order = n->imm & ((1 << ATOMIC_ORDER_BITS) - 1);
+
+    if (n->op == OP_ATOMIC_FENCE) {
+        if (order >= ATOMIC_SEQ_CST || order == ATOMIC_ACQ_REL) { eb(0x0F); eb(0xAE); eb(0xF0); }
+        else if (order == ATOMIC_ACQUIRE || order == ATOMIC_CONSUME) { eb(0x0F); eb(0xAE); eb(0xE8); }
+        else if (order == ATOMIC_RELEASE) { eb(0x0F); eb(0xAE); eb(0xF8); }
+        return;   /* relaxed fence is a compiler barrier only */
+    }
+    if (n->op == OP_ATOMIC_LD) {
+        x64_stage(n->in0, X_RCX);
+        int rd = dst_xint(n, X_RAX);
+        x64_atom_mem(mk, rd, X_RCX, false, 0x8B, -1);
+        x64_extend_result(mk, rd);
+        store_xint(n, rd);
+        return;
+    }
+    if (n->op == OP_ATOMIC_ST) {
+        x64_stage(n->in0, X_RCX);
+        int v = load_xint(n->in1, X_RDX);
+        x64_atom_mem(mk, v, X_RCX, false, 0x89, -1);
+        if (order == ATOMIC_SEQ_CST) { eb(0x0F); eb(0xAE); eb(0xF0); }
+        return;
+    }
+    if (n->op == OP_ATOMIC_ADD) {
+        x64_stage(n->in0, X_RCX);
+        x64_stage(n->in1, X_RDX);
+        x64_atom_mem(mk, X_RDX, X_RCX, true, 0x0F, 0xC1);   /* lock xadd */
+        x64_extend_result(mk, X_RDX);
+        int rd = dst_xint(n, X_RDX);
+        if (rd != X_RDX) x_mov_rr(rd, X_RDX);
+        store_xint(n, rd);
+        return;
+    }
+    if (n->op == OP_ATOMIC_CAS) {
+        x64_stage(n->in0, X_RCX);
+        x64_stage(n->in1, X_RDX);
+        x64_atom_mem(mk, X_RAX, X_RDX, false, 0x8B, -1);     /* mov expected, [rdx] */
+        eb(0x52);                                            /* push rdx (keep ptr) */
+        int d = load_xint(n->in2, X_RDX);
+        x64_atom_mem(mk, d, X_RCX, true, 0x0F, 0xB1);         /* lock cmpxchg */
+        eb(0x5A);                                            /* pop rdx: keeps flags */
+        eb(0x75); uint32_t jf = s_off; eb(0x00);              /* jne fail */
+        eb(0xB8); e32(1);                                    /* mov eax, 1 */
+        eb(0xEB); uint32_t jd = s_off; eb(0x00);              /* jmp done */
+        uint32_t fail = s_off;
+        x64_atom_mem(mk, X_RAX, X_RDX, false, 0x89, -1);      /* *expected = actual */
+        eb(0x31); eb(0xC0);                                   /* xor eax, eax */
+        uint32_t done = s_off;
+        x64_patch_rel8(jf, fail);
+        x64_patch_rel8(jd, done);
+        int rd = dst_xint(n, X_RAX);
+        if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+        store_xint(n, rd);
+        return;
+    }
+
+    /* OP_ATOMIC_RMW */
+    unsigned operation = (unsigned)n->imm >> ATOMIC_ORDER_BITS;
+    x64_stage(n->in0, X_RCX);
+    if (operation == ATOMIC_RMW_EXCHANGE) {
+        x64_stage(n->in1, X_RDX);
+        x64_atom_mem(mk, X_RDX, X_RCX, false, 0x87, -1);      /* xchg [rcx], rdx */
+        x64_extend_result(mk, X_RDX);
+        int rd = dst_xint(n, X_RDX);
+        if (rd != X_RDX) x_mov_rr(rd, X_RDX);
+        store_xint(n, rd);
+        return;
+    }
+    uint8_t op32, op8;
+    if (operation == ATOMIC_RMW_AND)      { op32 = 0x23; op8 = 0x22; }
+    else if (operation == ATOMIC_RMW_OR)  { op32 = 0x0B; op8 = 0x0A; }
+    else if (operation == ATOMIC_RMW_XOR) { op32 = 0x33; op8 = 0x32; }
+    else cf_die(0, "x86-64 backend: unsupported atomic RMW operation %u", operation);
+
+    /* Retry loop.  The value lives on the stack so rcx (base) and rax
+     * (expected) stay live across the cmpxchg. */
+    x64_stage(n->in1, X_RDX);
+    eb(0x52);                                                /* push rdx (value) */
+    x64_atom_mem(mk, X_RAX, X_RCX, false, 0x8B, -1);          /* mov rax, [rcx] */
+    uint32_t loop = s_off;
+    x64_mov_rdx_rax(mk);                                     /* mov rdx, rax */
+    x64_alu_rdx_rsp(mk, op32, op8);                          /* op rdx, [rsp] */
+    x64_atom_mem(mk, X_RDX, X_RCX, true, 0x0F, 0xB1);        /* lock cmpxchg */
+    eb(0x75); uint32_t jn = s_off;
+    eb((uint8_t)(int8_t)((int32_t)loop - (int32_t)(jn + 1)));/* jne loop */
+    eb(0x48); eb(0x83); eb(0xC4); eb(0x08);                  /* add rsp, 8 */
+    x64_extend_result(mk, X_RAX);
+    int rd = dst_xint(n, X_RAX);
+    if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+    store_xint(n, rd);
+}
+
 static void emit_one_core_x64(IPCore *core) {
     core->jit_offset = s_off;
 
@@ -2319,6 +2467,11 @@ static void emit_one_core_x64(IPCore *core) {
             x_mov_ri64(X_RDX, 0xB004);
             eb(0x66); eb(0xEF);
             eb(0xFA); eb(0xF4); /* cli; hlt */
+            break;
+        case OP_ATOMIC_FENCE:
+        case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD:
+        case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
+            emit_x64_atomic(n);
             break;
         default:
             /* See the equivalent arm in bitstream_arm64.c: an unhandled node silently
