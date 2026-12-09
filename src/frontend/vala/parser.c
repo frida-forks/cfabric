@@ -3013,6 +3013,7 @@ static void emit_contracts(VParser *p, uint32_t start, const VExpr *result, bool
             p->function->guard_count++;
         }
         uint32_t passed = cf_new_label(token->line);
+        p->core->has_contract_checks = true;
         vala_branch(p, OP_BRNZ, wire, passed);
         report_contract_failure(p, token, precondition);
         if (precondition) vala_failed_precondition(p);

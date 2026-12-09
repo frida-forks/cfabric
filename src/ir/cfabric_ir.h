@@ -719,6 +719,7 @@ typedef struct {
     bool     is_asm;           /* A standalone assembly label uses its literal object symbol name. */
     bool     has_checked_memory;
     bool     has_volatile_memory;
+    bool     has_contract_checks;
     bool     checked_scalar_inline; /* Eligible for scalar-only inlining in a checked caller. */
     bool     checked_thread_worker;
     bool     checked_borrow_result;

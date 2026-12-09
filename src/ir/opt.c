@@ -2665,6 +2665,7 @@ static bool inline_into_core(uint32_t caller_id) {
             if (reg_ok && size_ok && caller->num_locals + new_slots_total <= MAX_LOCALS &&
                 reserved < INLINE_BUF_CAP && g_cf.node_count + reserved < MAX_NODES) {
                 did_inline = true;
+                caller->has_contract_checks |= cal->has_contract_checks;
                 /* The netlist is about to change, so cached call-site counts
                  * are no longer trustworthy; the next query rebuilds them. */
                 invalidate_callsite_counts();
@@ -3023,6 +3024,264 @@ static void pass_null_checks(const IPCore *core, bool has_result_contracts) {
             g_cf.stat_const_fold++;
         } else if (branch && !on_nonzero && slot != WIRE_NONE) {
             known_slot = slot;
+        }
+    }
+}
+
+typedef struct {
+    int64_t lo, hi;
+} IntRange;
+
+typedef struct {
+    IntRange slots[MAX_LOCALS];
+    uint64_t known[PNR_WORDS];
+    uint32_t first_read;
+} IntRangeState;
+
+typedef struct {
+    uint32_t branch;
+    IntRangeState state;
+} IntRangeEdge;
+
+typedef struct {
+    uint16_t left, right;
+    int64_t immediate;
+    uint8_t cc;
+} IntTest;
+
+static const IntRange full_range = {INT64_MIN, INT64_MAX};
+
+static void set_slot_range(IntRangeState *state, uint16_t slot, IntRange range) {
+    uint64_t bit = UINT64_C(1) << (slot % 64);
+    state->slots[slot] = range;
+    if (range.lo <= range.hi && (range.lo != INT64_MIN || range.hi != INT64_MAX))
+        state->known[slot / 64] |= bit;
+    else
+        state->known[slot / 64] &= ~bit;
+}
+
+static uint16_t range_slot(const IntRangeState *state, const uint32_t *writes, uint16_t wire) {
+    if (wire == WIRE_NONE || wire < state->first_read) return WIRE_NONE;
+    const Node *n = &g_cf.nodes[wire];
+    if (n->op != OP_FFLOP_RD || (uint32_t)n->imm >= MAX_LOCALS || writes[n->imm] > wire)
+        return WIRE_NONE;
+    return (uint16_t)n->imm;
+}
+
+static IntRange integer_range(const IntRangeState *state, const uint32_t *writes,
+                              uint16_t wire, unsigned *budget) {
+    wire = resolve_copy(wire);
+    if (wire == WIRE_NONE || !*budget) return full_range;
+    --*budget;
+    const Node *n = &g_cf.nodes[wire];
+    if (n->flags & FLAG_FLOAT) return full_range;
+    uint16_t slot = range_slot(state, writes, wire);
+    if (slot != WIRE_NONE && (state->known[slot / 64] & (UINT64_C(1) << (slot % 64))))
+        return state->slots[slot];
+    if (n->op == OP_CONST) {
+        int64_t value = g_cf.consts[n->imm];
+        return (IntRange){value, value};
+    }
+
+    IntRange limit;
+    switch (n->op) {
+    case OP_SXTB: limit = (IntRange){INT8_MIN, INT8_MAX}; break;
+    case OP_UXTB: limit = (IntRange){0, UINT8_MAX}; break;
+    case OP_SXTH: limit = (IntRange){INT16_MIN, INT16_MAX}; break;
+    case OP_UXTH: limit = (IntRange){0, UINT16_MAX}; break;
+    case OP_SXTW: limit = (IntRange){INT32_MIN, INT32_MAX}; break;
+    case OP_UXTW: limit = (IntRange){0, UINT32_MAX}; break;
+    case OP_ADD: case OP_ADD_IMM: case OP_SUB: case OP_SUB_IMM: case OP_SDIV:
+        limit = full_range;
+        break;
+    default: return full_range;
+    }
+    IntRange left = integer_range(state, writes, n->in0, budget);
+    if (n->op == OP_SDIV) {
+        int64_t divisor;
+        if (is_int_const(resolve_copy(n->in1), &divisor) && divisor > 0)
+            return (IntRange){left.lo / divisor, left.hi / divisor};
+    } else if (n->op == OP_ADD || n->op == OP_ADD_IMM || n->op == OP_SUB || n->op == OP_SUB_IMM) {
+        IntRange right = n->in1 == WIRE_NONE ? (IntRange){n->imm, n->imm} :
+            integer_range(state, writes, n->in1, budget);
+        IntRange result;
+        if (n->op == OP_ADD || n->op == OP_ADD_IMM) {
+            if (!__builtin_add_overflow(left.lo, right.lo, &result.lo) &&
+                !__builtin_add_overflow(left.hi, right.hi, &result.hi)) return result;
+        } else if (!__builtin_sub_overflow(left.lo, right.hi, &result.lo) &&
+                   !__builtin_sub_overflow(left.hi, right.lo, &result.hi)) return result;
+    } else if (left.lo >= limit.lo && left.hi <= limit.hi) {
+        return left;
+    }
+    return limit;
+}
+
+static IntTest integer_branch(const Node *n) {
+    IntTest test = {.left = resolve_copy(n->in0), .right = WIRE_NONE};
+    switch (n->op) {
+    case OP_BR_CMP:
+        test.cc = n->aux;
+        test.right = resolve_copy(n->in1);
+        break;
+    case OP_BR_CMP_IMM:
+        test.cc = n->aux;
+        test.immediate = n->next;
+        break;
+    case OP_BRZ: case OP_BRNZ: {
+        test.cc = n->op == OP_BRZ ? CC_EQ : CC_NE;
+        if (test.left == WIRE_NONE) break;
+        const Node *cmp = &g_cf.nodes[test.left];
+        if (cmp->op == OP_CMP || cmp->op == OP_CMP_IMM) {
+            test.cc = n->op == OP_BRZ ? invert_cc(cmp->aux) : cmp->aux;
+            test.left = resolve_copy(cmp->in0);
+            test.right = resolve_copy(cmp->in1);
+            test.immediate = cmp->imm;
+        }
+        break;
+    }
+    default: test.left = WIRE_NONE; break;
+    }
+    return test;
+}
+
+static bool prove_integer_test(uint8_t cc, IntRange left, IntRange right, bool *taken) {
+    if (cc == CC_EQ || cc == CC_NE) {
+        if (left.lo == left.hi && right.lo == right.hi)
+            *taken = eval_cmp(cc, left.lo, right.lo);
+        else if (left.hi < right.lo || right.hi < left.lo)
+            *taken = cc == CC_NE;
+        else
+            return false;
+        return true;
+    }
+    if (cc >= CC_LO && ((left.lo < 0 && left.hi >= 0) || (right.lo < 0 && right.hi >= 0)))
+        return false;
+    bool a = eval_cmp(cc, left.lo, right.hi), b = eval_cmp(cc, left.hi, right.lo);
+    if (a != b) return false;
+    *taken = a;
+    return true;
+}
+
+static void refine_integer_test(IntRangeState *state, uint16_t slot, uint8_t cc,
+                                IntRange range, IntRange bound) {
+    if (slot == WIRE_NONE || bound.lo != bound.hi) return;
+    int64_t value = bound.lo;
+    if (cc >= CC_LO) {
+        /* Signed and unsigned ordering agree within either half of the domain. */
+        if (value >= 0 ? range.lo < 0 : range.hi >= 0) return;
+        cc -= CC_LO - CC_LT;
+    }
+    switch (cc) {
+    case CC_EQ: range = bound; break;
+    case CC_NE:
+        if (range.lo == value && value < INT64_MAX) range.lo++;
+        if (range.hi == value && value > INT64_MIN) range.hi--;
+        break;
+    case CC_LT: case CC_LE:
+        if (cc == CC_LT && value > INT64_MIN) value--;
+        if (value < range.hi) range.hi = value;
+        break;
+    case CC_GT: case CC_GE:
+        if (cc == CC_GT && value < INT64_MAX) value++;
+        if (value > range.lo) range.lo = value;
+        break;
+    default: return;
+    }
+    set_slot_range(state, slot, range);
+}
+
+/* Preserve the current path's slot ranges through branches with a single
+ * forward predecessor. At joins and loop headers, start with unknown slots.
+ * A read that predates a join or a write cannot use the slot's current range. */
+static void pass_contract_ranges(const IPCore *core) {
+    if (!core->has_contract_checks || core->label_addresses || core->has_tail_call || cf_ptr_size() != 8) return;
+    uint32_t start = core->start_node, end = core->end_node;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_LABEL) {
+            s_opt_lbl_uses[n->imm] = 0;
+            s_opt_lbl_pos[n->imm] = i;
+        }
+        if (n->op == OP_SWITCH_TBL || n->op == OP_JMP_IND || n->op == OP_CORE_TAIL) return;
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
+        uint32_t *pred = &s_opt_lbl_uses[n->imm];
+        *pred = *pred ? UINT32_MAX : i + 1;
+    }
+
+    uint32_t writes[MAX_LOCALS] = {0};
+    IntRangeState state = {.first_read = start};
+    IntRangeEdge edges[DOM_SNAP_MAX] = {0};
+    bool fallthrough = true;
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_LABEL) {
+            uint32_t pred = s_opt_lbl_uses[n->imm];
+            if (!pred) continue;
+            memset(state.known, 0, sizeof(state.known));
+            state.first_read = i + 1;
+            for (size_t j = 0; j < DOM_SNAP_MAX; j++) {
+                if (edges[j].branch != pred) continue;
+                if (!fallthrough && pred <= i) state = edges[j].state;
+                edges[j].branch = 0;
+                break;
+            }
+            fallthrough = true;
+        } else if (fallthrough && n->op == OP_FFLOP_WR && (uint32_t)n->imm < MAX_LOCALS) {
+            unsigned budget = 32;
+            IntRange range = integer_range(&state, writes, n->in0, &budget);
+            set_slot_range(&state, (uint16_t)n->imm, range);
+            writes[n->imm] = i;
+        } else if (fallthrough && is_opt_branch(n->op)) {
+            IntTest test = integer_branch(n);
+            IntRange left = full_range, right = full_range;
+            uint16_t slot = WIRE_NONE;
+            if (test.left != WIRE_NONE && !(g_cf.nodes[test.left].flags & FLAG_FLOAT) &&
+                (test.right == WIRE_NONE || !(g_cf.nodes[test.right].flags & FLAG_FLOAT))) {
+                unsigned budget = 32;
+                left = integer_range(&state, writes, test.left, &budget);
+                right = test.right == WIRE_NONE ? (IntRange){test.immediate, test.immediate} :
+                    integer_range(&state, writes, test.right, &budget);
+                slot = range_slot(&state, writes, test.left);
+                uint16_t other_slot = range_slot(&state, writes, test.right);
+                if (slot == WIRE_NONE && other_slot != WIRE_NONE && left.lo == left.hi) {
+                    static const uint8_t swapped[] = {CC_EQ, CC_NE, CC_GT, CC_GE, CC_LT, CC_LE,
+                                                      CC_HI, CC_HS, CC_LO, CC_LS};
+                    IntRange constant = left;
+                    left = right;
+                    right = constant;
+                    slot = other_slot;
+                    other_slot = WIRE_NONE;
+                    test.cc = swapped[test.cc];
+                }
+                bool taken;
+                bool same_value = test.left == test.right || (slot != WIRE_NONE && slot == other_slot);
+                if (same_value || prove_integer_test(test.cc, left, right, &taken)) {
+                    if (same_value) taken = eval_cmp(test.cc, 0, 0);
+                    n->op = taken ? OP_JMP : OP_NOP;
+                    n->in0 = n->in1 = n->in2 = WIRE_NONE;
+                    n->aux = 0;
+                    if (!taken) n->flags |= FLAG_DEAD;
+                    g_cf.stat_const_fold++;
+                    if (!taken) continue;
+                }
+            }
+            if (s_opt_lbl_uses[n->imm] == i + 1 && s_opt_lbl_pos[n->imm] > i) {
+                for (size_t j = 0; j < DOM_SNAP_MAX; j++) {
+                    if (edges[j].branch) continue;
+                    edges[j] = (IntRangeEdge){.branch = i + 1, .state = state};
+                    refine_integer_test(&edges[j].state, slot, test.cc, left, right);
+                    break;
+                }
+            }
+            if (n->op == OP_JMP) fallthrough = false;
+            else refine_integer_test(&state, slot, invert_cc(test.cc), left, right);
+        } else if (n->op == OP_RET) {
+            fallthrough = false;
         }
     }
 }
@@ -7749,7 +8008,7 @@ void cf_opt_netlist(void) {
      * faster the next one simply becomes the hot spot, and guessing which one
      * wastes more time than these four counters cost. */
     enum { P_CAS, P_SROA, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
-           P_INLINE, P_LICM, P_PEEL, P_HOIST, P_OUTLINE, P_CFG, P_NULL, P_COUNT };
+           P_INLINE, P_LICM, P_PEEL, P_HOIST, P_OUTLINE, P_CFG, P_NULL, P_RANGE, P_COUNT };
     static int64_t pass_ns[P_COUNT];
     static const char *pass_names[P_COUNT];
     static int trace = -1;
@@ -7771,6 +8030,7 @@ void cf_opt_netlist(void) {
     OPT_NAME(P_HOIST, "hoist_globals");
     OPT_NAME(P_OUTLINE, "outline_cold"); OPT_NAME(P_CFG, "cfg_peephole");
     OPT_NAME(P_NULL, "null_checks");
+    OPT_NAME(P_RANGE, "contract_ranges");
 
     cf_opt_validate_parallel();
     cf_opt_validate_unrolled();
@@ -7821,6 +8081,7 @@ void cf_opt_netlist(void) {
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
             continue;
         }
+        OPT_PASS(P_RANGE, pass_contract_ranges(core));
         bool tailed = false;
         OPT_PASS(P_TAIL, tailed = pass_tail_accum_loop(c));
         if (tailed) {
@@ -7868,6 +8129,7 @@ void cf_opt_netlist(void) {
                 if (sroa_ch) {
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 }
+                OPT_PASS(P_RANGE, pass_contract_ranges(core));
                 for (int it = 0; it < 4; it++) {
                     bool conv = false;
                     OPT_PASS(P_CFG, pass_cfg_peephole(core));

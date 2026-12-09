@@ -8927,6 +8927,50 @@ def main():
         proven = result.stderr.split("=== IP Core: constant_check (", 1)[1].split("=== IP Core:", 1)[0]
         assert "BR" not in proven and "EXTERN_CALL" not in proven, proven
 
+        contract_ranges = fixture(directory, "contract_ranges.vala", """
+            int effects;
+            bool record (bool answer) { effects++; return answer; }
+            int half (int n) requires (n >= 0) ensures (result >= 0) { return n / 2; }
+            int narrow (int n) requires (n > 0) requires (n >= 0) ensures (result >= 0) { return n; }
+            int bounded (int n) requires (n >= 0) requires (n < 99) ensures (result > 0) { return n + 1; }
+            uint bounded_unsigned (uint n) requires (99U > n) ensures (result > 0U) { return n + 1U; }
+            int identity (int n) ensures (result == n) { return n; }
+            int branch (int n) ensures (result >= 0) { if (n >= 0) return n; return 0; }
+            inline int checked_half (int n) requires (n >= 0) ensures (result >= 0) { return n / 2; }
+            int proven_call (int n) { if (n >= 0) return checked_half (n); return checked_half (12); }
+            int overflowing (int n) requires (n >= 0) ensures (result > 0) { return n + 1; }
+            int changed (int n, bool reset)
+                requires (n > 0)
+                ensures (result > 0)
+                ensures (result >= 0)
+            {
+                if (reset) n = -2;
+                return n;
+            }
+            int observed (int n) requires (n > 0) ensures (record (result > 0)) { return n; }
+            int main () {
+                if (half (-1) != 0 || overflowing (int.MAX) != int.MIN || changed (1, true) != -2)
+                    return 1;
+                if (observed (1) != 1 || effects != 1 || bounded_unsigned (5U) != 6U || identity (9) != 9)
+                    return 2;
+                return narrow (10) + bounded (15) + branch (4) + proven_call (24);
+            }
+        """)
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            checked = run(*posix_cli, contract_ranges, env={**os.environ, **options})
+            expect(checked, code=42)
+            for diagnostic in ("half: precondition failed: n >= 0",
+                               "overflowing: postcondition failed: result > 0",
+                               "changed: postcondition failed: result > 0",
+                               "changed: postcondition failed: result >= 0"):
+                assert checked.stderr.count(diagnostic) == 1, checked.stderr
+        emitted = run(*posix_cli, "--netlist", contract_ranges)
+        expect(emitted, code=42)
+        for name, runtime_checks in (("half", 1), ("narrow", 1), ("bounded", 2), ("bounded_unsigned", 1),
+                                     ("identity", 0), ("branch", 0), ("proven_call", 0)):
+            core = emitted.stderr.split("=== IP Core: " + name + " (", 1)[1].split("=== IP Core:", 1)[0]
+            assert core.count("extern=write") == runtime_checks, core
+
         wasm = directory / "program.wasm"
         expect(run(*posix_cli, "--wasm", "-o", wasm, optimized))
         if shutil.which("node"):

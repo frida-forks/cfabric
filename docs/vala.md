@@ -245,8 +245,10 @@ in a non-void function. Failure reports a warning and preserves the return
 value.
 
 The frontend warns about provable violations in simple constant expressions
-and direct calls. Proven checks can be removed, and the shared optimizer can
-reuse a successful non-null precondition inside the method.
+and direct calls. The optimizer removes checks it can prove, including integer
+checks implied by a successful precondition or an earlier branch. Inlined
+calls can also use ranges known at the call site. Checks that can fail still
+report a diagnostic, and contract expressions retain their side effects.
 Constructors can declare both clauses. A failed class constructor
 precondition returns null before instance allocation. Postconditions can read
 the constructed instance through `this`. Virtual and abstract declarations
