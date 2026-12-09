@@ -36,6 +36,13 @@ All notable changes to CFabric are recorded here. The format follows
   `__SIZEOF_LONG_DOUBLE__` is 16. Covered by
   `tests/programs/45_long_double.c` and the native interop test in
   `tests/test_tooling.py`.
+- **x86-64 ELF object TLS** (`src/arch/object.c`, `src/arch/bitstream_x64.c`).
+  `_Thread_local` definitions now emit `.tdata`/`.tbss` sections with
+  `STT_TLS` symbols, and accesses use initial-exec relocations
+  (`@gottpoff` plus `%fs:0`) for both defined and imported TLS. This makes
+  thread-local storage work in `-c` objects, `--exe` executables and
+  `-shared`/`-fPIC` libraries, isolated per thread. Covered by
+  `test_x64_object_tls` in `tests/test_tooling.py`.
 - **`--overflow-checks`: runtime signed-integer overflow traps
   (`src/frontend/c/c_synth.c`, `src/arch/bitstream_wasm.c`)**. Signed `int` and
   `long long` `+`, `-`, `*`, `/`, `%`, unary `-`, `++`/`--` and compound

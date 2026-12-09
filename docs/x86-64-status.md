@@ -18,10 +18,12 @@ available natively on this host (see below).
   data object with a function-pointer initializer currently references the
   pointer at the wrong offset (observed: `fn` stored at `0x4010` but loaded
   at `buffer + 1000`). Tracked as a separate object-layout bug.
-- **TLS in the JIT**: `_Thread_local` definitions (data arena) and extern TLS
-  such as `errno` (`dlsym` for the running thread). This is single-thread
-  semantics: there is no per-thread TLS block, and ELF object TLS is not
-  implemented.
+- **TLS**: `_Thread_local` works in the JIT (data arena for definitions,
+  `dlsym` for externs such as `errno`) and in hosted ELF objects, which emit
+  `.tdata`/`.tbss` sections and initial-exec (`@gottpoff`) relocations.
+  Covered by `test_x64_object_tls` in `tests/test_tooling.py` (cross-TU
+  executable and shared library, isolated per pthread). The JIT is still
+  single-thread semantics: it has no per-thread TLS block.
 - **`alloca` / `__builtin_alloca`**: dynamic stack allocation with calls
   afterwards; register staging is `rbp`-relative, so a lowered `rsp` cannot
   corrupt it. Covered by `tests/programs/44_alloca.c`.
@@ -53,7 +55,7 @@ Each of these is a substantial cross-cutting feature, not a local fix.
 
 | Gap | Where | Why it is large |
 | :--- | :--- | :--- |
-| Thread-local storage (object output, multi-thread) | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | The JIT path shares one data arena; real per-thread storage needs a TLS block at runtime, and ELF objects need `.tdata/.tbss` plus `R_X86_64_TLSGD`/`TPOFF` relocations. |
+| Thread-local storage in the JIT (multi-thread) | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | The JIT path shares one data arena; real per-thread storage needs a TLS block at runtime. Hosted ELF objects already emit `.tdata`/`.tbss` with initial-exec relocations. |
 | Object-IR batching / parallel object pipeline | `src/ir/codegen.c`, `src/arch/bitstream_arm64_parallel.inc` | The batch pipeline is hard-wired to ARM64, which is why the large generated object test (`tests/test_tooling.py`) stays ARM64-only. A single huge generated function also exceeds the 16-bit wire space (`MAX_NODES`). |
 
 ## Runtime performance

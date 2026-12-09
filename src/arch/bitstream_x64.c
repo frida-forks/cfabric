@@ -2249,12 +2249,29 @@ static void emit_one_core_x64(IPCore *core) {
             break;
         }
         case OP_TLS_ADDR: {
-            /* JIT only: a defined thread-local lives in the data arena and an
-             * extern one is resolved with dlsym for the running thread.  ELF
-             * objects need real TLS relocations and a .tdata/.tbss section. */
-            if (x64_native_object())
-                cf_die(0, "x86-64 native object TLS is not implemented yet");
             int rd = dst_xint(n, X_RAX);
+            if (x64_native_object()) {
+                /* ELF object: initial-exec TLS.  object.c expands the
+                 * reference to `movq sym@gottpoff(%rip), rd`; adding %fs:0
+                 * then yields the address of this thread's instance. */
+                cf_object_add_ref(s_off,
+                                  n->aux ? CF_OBJ_TLS_EXTERN : CF_OBJ_TLS_GLOBAL,
+                                  (uint32_t)n->imm, (unsigned)rd);
+                rex(true, rd, 0, 0);
+                eb(0x8B);                       /* mov rd, [rip + disp32] */
+                eb(0x05u | ((rd & 7) << 3));
+                e32(0);
+                eb(0x64);                       /* %fs segment override */
+                rex(true, rd, 0, 0);
+                eb(0x03);                       /* add rd, r/m64 */
+                eb(0x04u | ((rd & 7) << 3));     /* SIB follows */
+                eb(0x25);                       /* no base/index, disp32 */
+                e32(0);
+                store_xint(n, rd);
+                break;
+            }
+            /* JIT: a defined thread-local lives in the shared data arena and
+             * an extern one is resolved with dlsym for the running thread. */
             if (n->aux) {
                 x_mov_extern(rd, &g_cf.externs[n->imm]);
             } else {

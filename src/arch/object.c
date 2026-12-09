@@ -161,7 +161,7 @@ static void extern_name(const ObjectAsm *obj, const ExternFn *symbol, char name[
 }
 
 static void symbol_definition(const ObjectAsm *obj, const char *name, bool local,
-                              bool weak, unsigned visibility, bool function) {
+                              bool weak, unsigned visibility, bool function, bool tls) {
     FILE *out = obj->out;
     if (!local) {
         fprintf(out, "\t.globl \"%s\"\n", name);
@@ -175,7 +175,9 @@ static void symbol_definition(const ObjectAsm *obj, const char *name, bool local
             }
         }
     }
-    if (!obj->macho) fprintf(out, "\t.type \"%s\",@%s\n", name, function ? "function" : "object");
+    if (!obj->macho)
+        fprintf(out, "\t.type \"%s\",@%s\n", name,
+                function ? "function" : tls ? "tls_object" : "object");
     fprintf(out, "\"%s\":\n", name);
 }
 
@@ -199,7 +201,7 @@ static void asm_address(const ObjectAsm *obj, const ObjectRef *ref) {
     };
     char name[CF_IDENT_SIZE + 2];
     uint32_t addend = 0;
-    bool got = false;
+    bool got = false, tls = false;
     switch (ref->kind) {
     case CF_OBJ_CORE:
         core_name(obj, ref->target, name);
@@ -221,9 +223,21 @@ static void asm_address(const ObjectAsm *obj, const ObjectRef *ref) {
         extern_name(obj, &g_cf.externs[ref->target], name);
         got = true;
         break;
+    case CF_OBJ_TLS_GLOBAL:
+        global_name(obj, &g_cf.globals[ref->target], name);
+        tls = true;
+        break;
+    case CF_OBJ_TLS_EXTERN:
+        extern_name(obj, &g_cf.externs[ref->target], name);
+        tls = true;
+        break;
     }
     FILE *out = obj->out;
-    if (obj->risc_v) {
+    if (tls) {
+        /* Initial-exec TLS: load the thread-pointer offset from the GOT and
+         * add it to the thread pointer (%fs:0) emitted by the backend. */
+        fprintf(out, "\tmovq \"%s\"@gottpoff(%%rip), %s\n", name, x64_registers[ref->reg]);
+    } else if (obj->risc_v) {
         /* The two instructions must remain eight bytes even with RVC enabled. */
         fprintf(out, ".Lcf_hi_%u:\n", ref->offset);
         fprintf(out, "\tauipc x%u, %%%s(\"%s\"+%u)\n", ref->reg,
@@ -254,9 +268,18 @@ static void asm_global_begin(void *ctx, const GlobalVar *var, bool initialized) 
     FILE *out = obj->out;
     unsigned id = (unsigned)(var - g_cf.globals);
     unsigned align = var->alignment ? var->alignment : cf_type_align(var->type);
-    if (var->thread_local) cf_die(0, "TLS is unsupported in this native object backend");
+    bool tls = var->thread_local;
+    if (tls && obj->macho) cf_die(0, "TLS is unsupported in this native Mach-O object backend");
     if (obj->macho) fputs("\t.data\n", out);
-    else {
+    else if (tls) {
+        const char *section = initialized ? ".tdata" : ".tbss";
+        if (obj->split)
+            fprintf(out, "\t.section %s.cf.%u,\"awT\",@%s\n",
+                    section, id, initialized ? "progbits" : "nobits");
+        else
+            fprintf(out, "\t.section %s,\"awT\",@%s\n",
+                    section, initialized ? "progbits" : "nobits");
+    } else {
         const char *section = initialized ? ".data" : ".bss";
         if (obj->split)
             fprintf(out, "\t.section %s.cf.%u,\"aw\",@%s\n",
@@ -267,8 +290,8 @@ static void asm_global_begin(void *ctx, const GlobalVar *var, bool initialized) 
     fprintf(out, "\t.balign %u\n", align);
     char name[CF_IDENT_SIZE + 2];
     global_name(obj, var, name);
-    if (!obj->macho) fprintf(out, ".Lcf_data_%u:\n", id);
-    symbol_definition(obj, name, var->is_static, var->weak, var->visibility, false);
+    if (!obj->macho && !tls) fprintf(out, ".Lcf_data_%u:\n", id);
+    symbol_definition(obj, name, var->is_static, var->weak, var->visibility, false, tls);
     if (!obj->macho) fprintf(out, "\t.size \"%s\",%u\n", name, var->byte_size);
 }
 
@@ -344,7 +367,7 @@ bool cf_object_write_asm(FILE *out, bool macho) {
                 if (core->jit_offset != off) continue;
                 char name[CF_IDENT_SIZE + 2];
                 core_name(&obj, i, name);
-                symbol_definition(&obj, name, core->is_static, false, VIS_DEFAULT, true);
+                symbol_definition(&obj, name, core->is_static, false, VIS_DEFAULT, true, false);
             }
             if (off < g_cf.jit_len) asm_bytes(out, g_cf.jit_buf + off, 1);
         }
@@ -362,7 +385,7 @@ bool cf_object_write_asm(FILE *out, bool macho) {
             if (obj.split && !macho)
                 fprintf(out, "\t.section .text.cf.%u,\"ax\",@progbits\n", id);
             fprintf(out, "\t.balign %u\n", obj.risc_v ? 8u : (g_cf.cli_flags & CLI_DENSITY ? 4u : 16u));
-            symbol_definition(&obj, name, core->is_static, core->weak, core->visibility, true);
+            symbol_definition(&obj, name, core->is_static, core->weak, core->visibility, true, false);
             asm_text(&obj, core->jit_offset, end, &next_ref);
             if (!macho) fprintf(out, "\t.size \"%s\",.-\"%s\"\n", name, name);
         }

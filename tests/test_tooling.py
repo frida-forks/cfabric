@@ -1289,6 +1289,107 @@ def test_x64_tls(td):
     return True
 
 
+def test_x64_object_tls(td):
+    """x86-64 ELF objects: per-thread TLS across TUs and in a shared library."""
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        print("  [SKIP] x86-64 object TLS test requires Linux x86-64")
+        return True
+    sources = {
+        "tls_definition.c": """
+            _Thread_local int slot = 6;
+            static _Thread_local int local = 3;
+            int get_local(void) { return local; }
+            void set_local(int v) { local = v; }
+        """,
+        "tls_access.c": """
+            extern _Thread_local int slot;
+            int get_local(void);
+            void set_local(int);
+            int step(void) { return ++slot; }
+            int local_roundtrip(void) {
+                int old = get_local();
+                set_local(old + 10);
+                return get_local();
+            }
+        """,
+        "tls_main.c": """
+            #include <pthread.h>
+            #include <stdio.h>
+            int step(void);
+            int local_roundtrip(void);
+            static void *worker(void *unused) {
+                (void)unused;
+                return step() == 7 && local_roundtrip() == 13 ? 0 : (void *)1;
+            }
+            int main(void) {
+                pthread_t thread;
+                void *result;
+                printf("%d %d\\n", step(), local_roundtrip());
+                if (pthread_create(&thread, 0, worker, 0) ||
+                    pthread_join(thread, &result) || result) return 1;
+                printf("%d %d\\n", step(), local_roundtrip());
+                return 0;
+            }
+        """,
+        "tls_lib.c": """
+            _Thread_local int lib_slot = 11;
+            int bump(void) { return ++lib_slot; }
+            int *slot_addr(void) { return &lib_slot; }
+        """,
+        "tls_host.c": """
+            #include <pthread.h>
+            #include <stdio.h>
+            extern _Thread_local int lib_slot;
+            int bump(void);
+            int *slot_addr(void);
+            static void *worker(void *unused) {
+                (void)unused;
+                return bump() == 12 ? 0 : (void *)1;
+            }
+            int main(void) {
+                pthread_t thread;
+                void *result;
+                int first = bump();
+                printf("%d %d\\n", first, *slot_addr());
+                if (pthread_create(&thread, 0, worker, 0) ||
+                    pthread_join(thread, &result) || result) return 1;
+                printf("%d\\n", bump());
+                return 0;
+            }
+        """,
+    }
+    for path, body in sources.items():
+        with open(os.path.join(td, path), "w") as f:
+            f.write(body)
+    for mode in ("-O0", "-O2"):
+        for cmd, expected in (
+            ([CF, "-std=c23", mode, "-c", "-o", "tls_definition.o", "tls_definition.c"], None),
+            ([CF, mode, "-c", "-o", "tls_access.o", "tls_access.c"], None),
+            (["cc", "tls_main.c", "tls_definition.o", "tls_access.o", "-pthread",
+              "-o", "tls_object_test"], None),
+            (["./tls_object_test"], "7 13\n8 23\n"),
+        ):
+            r = run(cmd, cwd=td)
+            if r.returncode or (expected is not None and r.stdout != expected):
+                print(f"  [FAIL] x86-64 object TLS {mode} {cmd}: "
+                      f"{r.returncode} {r.stdout!r} {r.stderr!r}")
+                return False
+    for cmd, expected in (
+        ([CF, "-fPIC", "-c", "-o", "tls_lib.o", "tls_lib.c"], None),
+        ([CF, "-shared", "-o", "libtls.so", "tls_lib.o"], None),
+        (["cc", "tls_host.c", "-L.", "-ltls", "-Wl,-rpath,$ORIGIN", "-pthread",
+          "-o", "tls_shared_test"], None),
+        (["./tls_shared_test"], "12 12\n13\n"),
+    ):
+        r = run(cmd, cwd=td)
+        if r.returncode or (expected is not None and r.stdout != expected):
+            print(f"  [FAIL] x86-64 shared TLS {cmd}: "
+                  f"{r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+    print("  [PASS] x86-64 ELF object TLS across TUs and in a shared library")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -1305,6 +1406,8 @@ def main():
         if not test_native_pic_x64(td):
             fails += 1
         if not test_x64_tls(td):
+            fails += 1
+        if not test_x64_object_tls(td):
             fails += 1
         if not test_macho_object(td):
             fails += 1
