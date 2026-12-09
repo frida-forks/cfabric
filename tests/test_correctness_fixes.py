@@ -183,6 +183,27 @@ def differential_cases():
         }
     """
 
+    out["preprocessor_integer_conditions"] = r"""
+        #include <stdio.h>
+        #if -1 < 1U || (1 ? -1 : 0U) < 0 || (0 ? 1U : -1) < 0
+        #error unsigned comparison or conditional conversion failed
+        #endif
+        #if (~0ULL >> 63) != 1 || (0xFFFFFFFFFFFFFFFF >> 63) != 1 || (-1 >> 1U) != -1
+        #error shift signedness must come from the left operand
+        #endif
+        #if ((0ULL - 1) / 3) != 0x5555555555555555ULL || (-7 / 3) != -2 || (-7 % 3) != -1
+        #error integer division or remainder is incorrect
+        #endif
+        #if 0 && (1 / 0)
+        #error && failed to short-circuit
+        #elif (1 || (1 / 0)) && (1 ? 1 : (1 / 0)) && '\x64' == 'd' && ((0U || 1U) - 2) < 0
+        #define CONDITION_RESULT 42
+        #else
+        #error conditional evaluation failed
+        #endif
+        int main(void) { printf("%d\n", CONDITION_RESULT); return 0; }
+    """
+
     out["count_leading_zeros"] = """
         int main(void) {
             for (int i = 0; i < 32; i++) {

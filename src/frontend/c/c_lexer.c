@@ -34,6 +34,7 @@
 
 #define MAX_MACRO_PARAMS 127
 #define MAX_MACRO_EXP_DEPTH 512
+#define MAX_PP_EXPR_DEPTH 512
 #define MAX_INC_DEPTH 128
 
 /* Zero-malloc mode (the default): preprocessor text lives in one static arena
@@ -424,6 +425,7 @@ static const char *pp_number_end(const char *p, const char *end) {
     p = digit + 1;
     while (p < end) {
         if (is_ident_char(*p) || *p == '.') p++;
+        else if (*p == '\'' && g_cf.c_std >= 23 && p + 1 < end && is_ident_char(p[1])) p++;
         else if ((*p == '+' || *p == '-') && strchr("eEpP", p[-1])) p++;
         else break;
     }
@@ -432,6 +434,15 @@ static const char *pp_number_end(const char *p, const char *end) {
 
 static bool is_pp_space(char c) {
     return c == ' ' || c == '\t';
+}
+
+static bool is_pp_expr_space(char c) {
+    return is_pp_space(c) || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static const char *pp_expr_skip_space(const char *p, const char *end) {
+    while (p < end && is_pp_expr_space(*p)) p++;
+    return p;
 }
 
 static void append_macro_chunk(PpBuffer *out, CfStr text, bool separate) {
@@ -717,150 +728,243 @@ static void expand_line_with_macros(CfStr line) {
     }
 }
 
-/* Full ISO C99 #if / #elif constant-expression evaluator */
-static const char *s_pe;
-static void pe_skip(void) { while (*s_pe == ' ' || *s_pe == '\t' || *s_pe == '\r') s_pe++; }
-static int64_t pe_expr(void);
+/* Preprocessor arithmetic uses the intmax_t and uintmax_t domains. */
+typedef struct {
+    uint64_t bits;
+    bool is_unsigned;
+} PpInt;
 
-static int64_t pe_primary(void) {
-    pe_skip();
-    if (*s_pe == '(') {
-        s_pe++;
-        int64_t v = pe_expr();
-        pe_skip();
-        if (*s_pe == ')') s_pe++;
-        return v;
-    }
-    if (*s_pe == '\'') {
-        s_pe++;
-        int64_t v = 0;
-        if (*s_pe == '\\') {
-            s_pe++;
-            if (*s_pe == 'n') v = '\n';
-            else if (*s_pe == 't') v = '\t';
-            else if (*s_pe == '0') v = 0;
-            else v = (unsigned char)*s_pe;
-            if (*s_pe) s_pe++;
-        } else if (*s_pe) {
-            v = (unsigned char)*s_pe++;
+typedef struct {
+    const char *pos, *end;
+} PpExpr;
+
+typedef enum {
+    PP_MUL, PP_DIV, PP_MOD, PP_ADD, PP_SUB, PP_AND, PP_XOR, PP_OR,
+    PP_SHL, PP_SHR, PP_LT, PP_LE, PP_GT, PP_GE, PP_EQ, PP_NE, PP_LAND, PP_LOR
+} PpOp;
+
+typedef struct {
+    PpOp op;
+    unsigned prec, width;
+} PpBinary;
+
+static unsigned hex_digit(unsigned char c);
+static int parse_escape(const char **pp, uint32_t line);
+static PpInt pe_cond(PpExpr *expr, unsigned depth, bool evaluate);
+
+static bool pe_take(PpExpr *expr, char c) {
+    expr->pos = pp_expr_skip_space(expr->pos, expr->end);
+    if (expr->pos == expr->end || *expr->pos != c) return false;
+    expr->pos++;
+    return true;
+}
+
+static PpInt pe_integer(PpExpr *expr) {
+    const char *p = expr->pos, *end = expr->end;
+    unsigned base = 10;
+    if (*p == '0') {
+        base = 8;
+        if (end - p > 1) {
+            char prefix = p[1] | 32;
+            if (prefix == 'x' || prefix == 'b') {
+                base = prefix == 'x' ? 16 : 2;
+                p += 2;
+            }
         }
-        if (*s_pe == '\'') s_pe++;
-        return v;
     }
-    if (isdigit((unsigned char)*s_pe)) {
-        char *endp = NULL;
-        int64_t v = (int64_t)strtoull(s_pe, &endp, 0);
-        s_pe = endp;
-        while (*s_pe == 'u' || *s_pe == 'U' || *s_pe == 'l' || *s_pe == 'L') s_pe++;
-        return v;
+    const char *digits = p;
+    uint64_t value = 0;
+    while (p < end) {
+        unsigned digit = hex_digit((unsigned char)*p);
+        if (digit >= base) break;
+        if (value > UINT64_MAX / 16 && value > (UINT64_MAX - digit) / base)
+            cf_die(s_source_line, "integer too large in preprocessor expression");
+        value = value * base + digit;
+        p++;
+        if (end - p > 1 && *p == '\'' && g_cf.c_std >= 23 && hex_digit((unsigned char)p[1]) < base)
+            p++;
     }
-    if (is_ident_start(*s_pe)) {
-        while (is_ident_char(*s_pe)) s_pe++;
-        return 0; /* C99 §6.10.1: undefined identifiers in #if evaluate to 0 */
+    if (p == digits) cf_die(s_source_line, "expected digits in preprocessor integer");
+    bool uns = p < end && (*p | 32) == 'u';
+    if (uns) p++;
+    if (p < end && (*p | 32) == 'l') {
+        char suffix = *p++;
+        if (p < end && *p == suffix) p++;
     }
-    return 0;
+    if (!uns && p < end && (*p | 32) == 'u') {
+        uns = true;
+        p++;
+    }
+    if (p < end && (is_ident_char(*p) || *p == '.' ||
+                    ((*p == '+' || *p == '-') && strchr("eEpP", p[-1]))))
+        cf_die(s_source_line, "invalid preprocessor integer");
+    expr->pos = p;
+    return (PpInt){value, uns || value > INT64_MAX};
 }
-static int64_t pe_unary(void) {
-    pe_skip();
-    if (*s_pe == '!') { s_pe++; return !pe_unary(); }
-    if (*s_pe == '~') { s_pe++; return ~pe_unary(); }
-    if (*s_pe == '-') { s_pe++; return -pe_unary(); }
-    if (*s_pe == '+') { s_pe++; return +pe_unary(); }
-    return pe_primary();
+
+static PpInt pe_primary(PpExpr *expr, unsigned depth, bool evaluate) {
+    const char *p = expr->pos, *end = expr->end;
+    if (p < end) {
+        if (*p >= '0' && *p <= '9') return pe_integer(expr);
+        if (*p == '(') {
+            expr->pos++;
+            PpInt value = pe_cond(expr, depth + 1, evaluate);
+            if (!pe_take(expr, ')')) cf_die(s_source_line, "expected ')' in preprocessor expression");
+            return value;
+        }
+        if (*p == '\'') {
+            const char *next = skip_quoted(p, end);
+            if (next - p < 3 || next[-1] != '\'')
+                cf_die(s_source_line, "unterminated character constant in preprocessor expression");
+            p++;
+            int value;
+            if (*p == '\\') {
+                p++;
+                value = parse_escape(&p, (uint32_t)s_source_line);
+            } else {
+                value = (unsigned char)*p++;
+            }
+            if (p != next - 1) cf_die(s_source_line, "invalid character constant in preprocessor expression");
+            expr->pos = next;
+            return (PpInt){(uint64_t)value, false};
+        }
+        if (is_ident_start(*p)) {
+            const char *start = p;
+            do { p++; } while (p < end && is_ident_char(*p));
+            expr->pos = p;
+            CfStr name = cf_str_between(start, p);
+            /* After macro expansion, remaining identifiers are zero except C23 true. */
+            return (PpInt){g_cf.c_std >= 23 && cf_str_eq(name, CF_STR_LIT("true")), false};
+        }
+    }
+    cf_die(s_source_line, "expected operand in preprocessor expression");
+    return (PpInt){0};
 }
-static int64_t pe_mul(void) {
-    int64_t v = pe_unary();
+
+static PpInt pe_unary(PpExpr *expr, unsigned depth, bool evaluate) {
+    const char *start = pp_expr_skip_space(expr->pos, expr->end);
+    const char *p = start;
+    while (p < expr->end) {
+        char op = *p;
+        if (op != '!' && op != '~' && op != '-' && op != '+') break;
+        if ((op == '+' || op == '-') && expr->end - p > 1 && p[1] == op)
+            cf_die(s_source_line, "invalid increment or decrement in preprocessor expression");
+        p = pp_expr_skip_space(p + 1, expr->end);
+    }
+    expr->pos = p;
+    PpInt value = pe_primary(expr, depth, evaluate);
+    while (p > start) {
+        switch (*--p) {
+        case '!': value = (PpInt){!value.bits, false}; break;
+        case '~': value.bits = ~value.bits; break;
+        case '-': value.bits = -value.bits; break;
+        }
+    }
+    return value;
+}
+
+static inline PpBinary pe_operator(const char *p, const char *end) {
+    if (p == end) return (PpBinary){0};
+    char c = *p;
+    switch (c) {
+    case '*': return (PpBinary){PP_MUL, 10, 1};
+    case '/': return (PpBinary){PP_DIV, 10, 1};
+    case '%': return (PpBinary){PP_MOD, 10, 1};
+    case '+': case '-':
+        if (end - p > 1 && p[1] == c) break;
+        return (PpBinary){c == '+' ? PP_ADD : PP_SUB, 9, 1};
+    case '<': case '>': {
+        char next = end - p > 1 ? p[1] : 0;
+        if (next == c) return (PpBinary){c == '<' ? PP_SHL : PP_SHR, 8, 2};
+        if (next == '=') return (PpBinary){c == '<' ? PP_LE : PP_GE, 7, 2};
+        return (PpBinary){c == '<' ? PP_LT : PP_GT, 7, 1};
+    }
+    case '=': case '!':
+        if (end - p > 1 && p[1] == '=') return (PpBinary){c == '=' ? PP_EQ : PP_NE, 6, 2};
+        break;
+    case '&':
+        if (end - p > 1 && p[1] == '&') return (PpBinary){PP_LAND, 2, 2};
+        return (PpBinary){PP_AND, 5, 1};
+    case '^': return (PpBinary){PP_XOR, 4, 1};
+    case '|':
+        if (end - p > 1 && p[1] == '|') return (PpBinary){PP_LOR, 1, 2};
+        return (PpBinary){PP_OR, 3, 1};
+    }
+    return (PpBinary){0};
+}
+
+static PpInt pe_binary(PpOp op, PpInt left, PpInt right, bool evaluate) {
+    uint64_t a = left.bits, b = right.bits;
+    bool uns = left.is_unsigned || right.is_unsigned;
+    PpInt result = {0, op < PP_SHL ? uns : op <= PP_SHR && left.is_unsigned};
+    if (!evaluate) return result;
+    switch (op) {
+    case PP_MUL: result.bits = a * b; break;
+    case PP_DIV: case PP_MOD:
+        if (!b) cf_die(s_source_line, "division by zero in preprocessor expression");
+        /* Guard the one signed division that cannot be represented. */
+        if (!uns && a == (uint64_t)INT64_MIN && b == UINT64_MAX)
+            result.bits = op == PP_DIV ? a : 0;
+        else if (op == PP_DIV)
+            result.bits = uns ? a / b : (uint64_t)((int64_t)a / (int64_t)b);
+        else
+            result.bits = uns ? a % b : (uint64_t)((int64_t)a % (int64_t)b);
+        break;
+    case PP_ADD: result.bits = a + b; break;
+    case PP_SUB: result.bits = a - b; break;
+    case PP_AND: result.bits = a & b; break;
+    case PP_XOR: result.bits = a ^ b; break;
+    case PP_OR:  result.bits = a | b; break;
+    case PP_SHL: case PP_SHR:
+        if (b >= 64) cf_die(s_source_line, "shift count out of range in preprocessor expression");
+        if (op == PP_SHL) result.bits = a << b;
+        else result.bits = left.is_unsigned ? a >> b : (uint64_t)((int64_t)a >> b);
+        break;
+    case PP_LT: result.bits = uns ? a < b : (int64_t)a < (int64_t)b; break;
+    case PP_LE: result.bits = uns ? a <= b : (int64_t)a <= (int64_t)b; break;
+    case PP_GT: result.bits = uns ? a > b : (int64_t)a > (int64_t)b; break;
+    case PP_GE: result.bits = uns ? a >= b : (int64_t)a >= (int64_t)b; break;
+    case PP_EQ: result.bits = a == b; break;
+    case PP_NE: result.bits = a != b; break;
+    case PP_LAND: result.bits = a && b; break;
+    case PP_LOR: result.bits = a || b; break;
+    }
+    return result;
+}
+
+static PpInt pe_prec(PpExpr *expr, unsigned min_prec, unsigned depth, bool evaluate) {
+    PpInt left = pe_unary(expr, depth, evaluate);
     for (;;) {
-        pe_skip();
-        if (*s_pe == '*')      { s_pe++; v *= pe_unary(); }
-        else if (*s_pe == '/') { s_pe++; int64_t r = pe_unary(); v = r ? (v / r) : 0; }
-        else if (*s_pe == '%') { s_pe++; int64_t r = pe_unary(); v = r ? (v % r) : 0; }
-        else break;
+        expr->pos = pp_expr_skip_space(expr->pos, expr->end);
+        PpBinary op = pe_operator(expr->pos, expr->end);
+        if (op.prec < min_prec) return left;
+        expr->pos += op.width;
+        bool eval_right = evaluate && (op.op != PP_LAND || left.bits) && (op.op != PP_LOR || !left.bits);
+        PpInt right = pe_prec(expr, op.prec + 1, depth, eval_right);
+        left = pe_binary(op.op, left, right, evaluate);
     }
-    return v;
 }
-static int64_t pe_add(void) {
-    int64_t v = pe_mul();
-    for (;;) {
-        pe_skip();
-        if (*s_pe == '+')      { s_pe++; v += pe_mul(); }
-        else if (*s_pe == '-') { s_pe++; v -= pe_mul(); }
-        else break;
-    }
-    return v;
+
+static PpInt pe_cond(PpExpr *expr, unsigned depth, bool evaluate) {
+    if (depth == MAX_PP_EXPR_DEPTH) cf_die(s_source_line, "preprocessor expression is too deeply nested");
+    PpInt condition = pe_prec(expr, 1, depth, evaluate);
+    if (!pe_take(expr, '?')) return condition;
+    PpInt yes = pe_cond(expr, depth + 1, evaluate && condition.bits != 0);
+    if (!pe_take(expr, ':')) cf_die(s_source_line, "expected ':' in preprocessor expression");
+    PpInt no = pe_cond(expr, depth + 1, evaluate && condition.bits == 0);
+    return (PpInt){condition.bits ? yes.bits : no.bits, yes.is_unsigned || no.is_unsigned};
 }
-static int64_t pe_shift(void) {
-    int64_t v = pe_add();
-    for (;;) {
-        pe_skip();
-        if (s_pe[0] == '<' && s_pe[1] == '<')      { s_pe += 2; v <<= pe_add(); }
-        else if (s_pe[0] == '>' && s_pe[1] == '>') { s_pe += 2; v >>= pe_add(); }
-        else break;
-    }
-    return v;
-}
-static int64_t pe_rel(void) {
-    int64_t v = pe_shift();
-    for (;;) {
-        pe_skip();
-        if (s_pe[0] == '<' && s_pe[1] == '=')      { s_pe += 2; v = (v <= pe_shift()); }
-        else if (s_pe[0] == '>' && s_pe[1] == '=') { s_pe += 2; v = (v >= pe_shift()); }
-        else if (s_pe[0] == '<' && s_pe[1] != '<') { s_pe += 1; v = (v <  pe_shift()); }
-        else if (s_pe[0] == '>' && s_pe[1] != '>') { s_pe += 1; v = (v >  pe_shift()); }
-        else break;
-    }
-    return v;
-}
-static int64_t pe_eq(void) {
-    int64_t v = pe_rel();
-    for (;;) {
-        pe_skip();
-        if (s_pe[0] == '=' && s_pe[1] == '=')      { s_pe += 2; v = (v == pe_rel()); }
-        else if (s_pe[0] == '!' && s_pe[1] == '=') { s_pe += 2; v = (v != pe_rel()); }
-        else break;
-    }
-    return v;
-}
-static int64_t pe_band(void) {
-    int64_t v = pe_eq();
-    for (;;) { pe_skip(); if (s_pe[0] == '&' && s_pe[1] != '&') { s_pe++; v &= pe_eq(); } else break; }
-    return v;
-}
-static int64_t pe_bxor(void) {
-    int64_t v = pe_band();
-    for (;;) { pe_skip(); if (*s_pe == '^') { s_pe++; v ^= pe_band(); } else break; }
-    return v;
-}
-static int64_t pe_bor(void) {
-    int64_t v = pe_bxor();
-    for (;;) { pe_skip(); if (s_pe[0] == '|' && s_pe[1] != '|') { s_pe++; v |= pe_bxor(); } else break; }
-    return v;
-}
-static int64_t pe_land(void) {
-    int64_t v = pe_bor();
-    for (;;) { pe_skip(); if (s_pe[0] == '&' && s_pe[1] == '&') { s_pe += 2; int64_t r = pe_bor(); v = (v && r); } else break; }
-    return v;
-}
-static int64_t pe_lor(void) {
-    int64_t v = pe_land();
-    for (;;) { pe_skip(); if (s_pe[0] == '|' && s_pe[1] == '|') { s_pe += 2; int64_t r = pe_land(); v = (v || r); } else break; }
-    return v;
-}
-static int64_t pe_expr(void) {
-    int64_t c = pe_lor();
-    pe_skip();
-    if (*s_pe == '?') {
-        s_pe++;
-        int64_t tv = pe_expr();
-        pe_skip();
-        if (*s_pe == ':') s_pe++;
-        int64_t fv = pe_expr();
-        return c ? tv : fv;
-    }
-    return c;
+
+static bool pe_evaluate(CfStr condition) {
+    PpExpr expr = {condition.ptr, condition.ptr + condition.len};
+    PpInt value = pe_cond(&expr, 0, true);
+    if (expr.pos != expr.end) cf_die(s_source_line, "unexpected token in preprocessor expression");
+    return value.bits != 0;
 }
 
 static bool eval_pp_if_cond(CfStr condition) {
+    if (condition.len == 1 && condition.ptr[0] >= '0' && condition.ptr[0] <= '9')
+        return condition.ptr[0] != '0';
     const char *p = condition.ptr;
     const char *end = p + condition.len;
     const char *segment = p;
@@ -890,10 +994,7 @@ static bool eval_pp_if_cond(CfStr condition) {
     }
     exp->len = 0;
     expand_to_buf(condition, 0, exp, NULL, NULL, false);
-    pp_reserve(exp, 1);
-    exp->data[exp->len] = '\0';
-    s_pe = exp->data;
-    return pe_expr() != 0;
+    return pe_evaluate(exp->len ? cf_str(exp->data, exp->len) : CF_STR_LIT(""));
 }
 
 /* The dependency scan uses the same include lookup and conditional state as
