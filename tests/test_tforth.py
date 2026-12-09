@@ -88,6 +88,12 @@ def test_cli():
          "head swap drop ; : head ( slice -- i64 ) 0 slice@ swap drop ;", 0),
     )
     output_cases = (
+        ("0 10 0 do i + 3 +loop . 0 0 10 do i + -3 +loop . "
+         "3 0 do 1 0 do j . loop loop", "18\n22\n0\n1\n2\n"),
+        ("-9223372036854775807 9223372036854775807 do i . 2 +loop "
+         ": break_two ( -- i64 ) 4 0 do 4 0 do i j + unloop unloop exit loop loop 42 ; "
+         "break_two .", "9223372036854775807\n0\n"),
+        ("2 0 do 5 0 do unloop i . leave loop loop", "0\n"),
         ("5 negate . -7 abs . 3 8 min . 3 8 max . -17 5 /mod . . "
          "1 63 lshift . -1 63 rshift . 0 -1 u< if 42 . then -1 u.",
          "-5\n7\n3\n8\n-3\n-2\n-9223372036854775808\n1\n42\n18446744073709551615\n"),
@@ -238,6 +244,11 @@ def test_cli():
     run("--overflow-checks", "--lang=tforth", "-e", ": main ( -- i64 ) 1 1 - ;")
 
     rejected = (
+        ("unloop", "requires an enclosing DO or ?DO"),
+        ("2 0 do j drop loop", "J requires two enclosing counted loops"),
+        ("2 0 do unloop loop", "counted loop removed by UNLOOP"),
+        ("2 0 do true if unloop then loop", "counted-loop state differs at 'then'"),
+        ("2 0 do true +loop", "expects i64, got bool"),
         ("1 64 lshift", "shift count out of range"),
         ("1 -1 rshift", "shift count out of range"),
         ("1 slice-new tuck", "stack underflow"),

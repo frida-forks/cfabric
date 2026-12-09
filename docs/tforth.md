@@ -104,6 +104,13 @@ copies the innermost counted loop's current index, and `LEAVE` exits that
 loop immediately. [Forth DO](https://forth-standard.org/standard/core/DO) ·
 [Forth ?DO](https://forth-standard.org/standard/core/qDO)
 
+`+LOOP` takes a signed step and ends when the index crosses the boundary
+between the limit minus one and the limit in the direction of the step.
+It uses the same modulo-2⁶⁴ index arithmetic as `LOOP`. `J` copies the
+next outer counted-loop index. `UNLOOP` removes the innermost loop state.
+Continuing to that loop's closing word after `UNLOOP` is a compile error.
+[Forth +LOOP](https://forth-standard.org/standard/core/PlusLOOP)
+
 `CASE` accepts an `i64`, `i32`, or `bool` selector. Each `OF` compares a
 value of the same type with the selector. A match consumes both values,
 runs the arm, and skips to the end at `ENDOF`. Otherwise the selector

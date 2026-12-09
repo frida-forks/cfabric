@@ -36,6 +36,7 @@ conformance or adding whole optional word sets.
 - [x] Add `BEGIN ... UNTIL`, `BEGIN ... AGAIN`, `DO ... LOOP`, `?DO`, `I`,
   `LEAVE`, and `CASE ... OF ... ENDOF ... ENDCASE`. Check data stack
   effects and live loans on back-edges and at joins.
+- [x] Add `+LOOP`, `J`, and `UNLOOP` with checked counted-loop state at merges.
 - [x] Add `NIP`, `TUCK`, `DEPTH`, `PICK`, `ROLL`, and compile-time `?DUP`.
   Dynamic indexed access requires a homogeneous stack of copyable values.
 - [ ] Decouple dictionary names such as `print-string`
