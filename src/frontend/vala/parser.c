@@ -745,8 +745,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                      (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
     bool delegate_result = vala_delegate_has_target(p, result);
-    if (external && delegate_result && (native_virtual || (mods & MOD_ASYNC)))
-        cf_die(vala_line(p), "Vala: a native delegate result with a target requires a nonvirtual synchronous result");
+    if (external && delegate_result && (mods & MOD_ASYNC))
+        cf_die(vala_line(p), "Vala: a native delegate result with a target requires a synchronous method");
     if (attr.instance_pos_set && attr.instance_pos != 0 && attr.instance_pos != -1)
         cf_die(vala_line(p), "Vala: method instance_pos must be 0 or -1");
     if (ctor && record->is_class) result = VT(TY_STRUCT_BASE + p->record);
@@ -1062,6 +1062,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         if (fn->async) vala_define_async(p, fn, types, positions, abi_count, symbol, attr.finish_name);
         else {
             vala_native_parameter_order(fn, types, positions, abi_count);
+            if (native_virtual && delegate_result) {
+                fn->native_delegate_params = cf_reserve_param_types(abi_count);
+                memcpy(g_cf.param_types + fn->native_delegate_params, types, abi_count * sizeof(*types));
+            }
             CfStr header = attr.c_header.len ? attr.c_header : p->native_header;
             bool record_bridge = value_result != UINT8_MAX;
             for (uint8_t i = 0; i < abi_count; i++) record_bridge |= value_records[i] != 0;
@@ -4866,6 +4870,7 @@ static void compile_sources(const char *source, const char *path, const char *co
     unit.closure_count = unit.capture_count = 0;
     unit.bound_delegate_count = unit.signal_method_count = unit.box_cleanup_count = unit.closure_cleanup_count = 0;
     unit.native_callback_cleanup = unit.native_import_cleanup = V_NONE;
+    unit.native_delegate_bridge_count = 0;
     unit.native_signal_count = 0;
     unit.async_callback = unit.async_delegate = unit.async_source_destroy = V_NONE;
     unit.thread_pool_worker = V_NONE;

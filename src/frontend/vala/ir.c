@@ -1109,7 +1109,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         /* Vala exposes some interface implementations as wrapper-less class slots. */
         const VFunction *wrapper = native_interface_wrapper(p, origin);
         if (wrapper) function = wrapper;
-        else if (p->unit->records[origin->record].interface)
+        else if (p->unit->records[origin->record].interface && !vala_delegate_has_target(p, origin->result))
             cf_die(vala_line(p), "Vala: native interface method has no direct C wrapper");
     }
     if (function->abstract && function->record != V_NO_RECORD &&
@@ -1161,8 +1161,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         cf_die(vala_line(p), "Vala: native pointer update requires an owning variable");
     const VFunction *dispatch = receiver.base_receiver ? function : vala_dispatch_origin(p, function);
     bool native_dispatch = !receiver.base_receiver && dispatch->native_virtual;
+    bool delegate_result = vala_delegate_has_target(p, function->result);
+    bool native_delegate_dispatch = native_dispatch && delegate_result;
     const VFunction *signature = (function->virtual_slot || native_dispatch) && !receiver.base_receiver ?
                                  vala_virtual_signature(p, function) : function;
+    if (native_delegate_dispatch) signature = dispatch;
+    bool native_call = function->external || native_delegate_dispatch;
+    bool receiver_last = native_delegate_dispatch ? signature->receiver_last : function->receiver_last;
+    const VFunction *parameter_owner = native_delegate_dispatch ? signature : function;
     bool throws = function->error_count || dispatch->error_count;
     for (uint32_t i = 0; i < dispatch->error_count; i++)
         vala_check_error_effect(p, p->unit->error_specs[dispatch->errors + i]);
@@ -1191,8 +1197,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint8_t used = 0;
     bool indirect = vala_is_struct(p, function->result);
     bool native_record_result = indirect && function->external;
-    bool delegate_result = vala_delegate_has_target(p, function->result);
-    bool native_delegate_result = delegate_result && function->external;
+    bool native_delegate_result = delegate_result && native_call;
     uint16_t native_result = V_NONE;
     VExpr result = vala_value(function->result, V_NONE);
     if (indirect) {
@@ -1210,7 +1215,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         lowered[used++] = vala_value(VP(TY_VOID), result.length);
     }
     VType receiver_type = vala_is_enum(receiver.type) ? receiver.type : VP(TY_VOID);
-    if (function->receiver && !function->receiver_last) {
+    if (function->receiver && !receiver_last) {
         uint16_t wire = vala_rvalue(p, receiver).wire;
         if (function->class_method && !receiver.class_receiver)
             wire = vala_load_pointer(p, wire, 0);
@@ -1222,7 +1227,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         used += words;
     }
     for (uint8_t i = 0; i < function->count; i++) {
-        const VParam *param = &p->unit->params[function->params + i];
+        const VParam *param = &p->unit->params[parameter_owner->params + i];
         const VParam *abi = &p->unit->params[signature->params + i];
         VType type = vala_generic_view(p, param->type, receiver.type);
         if (param->mode == V_OUT && !type.array && args[i].type.base == V_NULL) {
@@ -1238,7 +1243,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             if (cf_ir_uses_arm_va_record())
                 arg.wire = cf_ir_va_copy(p->core, V_NONE, arg.wire, vala_line(p));
         }
-        if (function->external && param->mode == V_IN && vala_is_struct(p, type)) {
+        if (native_call && param->mode == V_IN && vala_is_struct(p, type)) {
             check_native_record(p, function, type);
             uint32_t size = vala_size(p, type), align = vala_align(p, type);
             uint16_t copy = vala_stack(p, size, align);
@@ -1268,7 +1273,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             for (unsigned j = 0; j < type.array; j++)
                 arg.lengths[j] = vala_array_length_address(p, outputs[i], j);
         }
-        if (function->external && vala_native_bool_reference(param)) {
+        if (native_call && vala_native_bool_reference(param)) {
             bool_references[i] = vala_bridge_bool_reference(p, arg.wire, param->mode, true);
             arg = vala_value(VP(TY_I32), bool_references[i]);
         }
@@ -1286,7 +1291,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (param->native_closure) {
             lowered[used++] = vala_native_closure(p, arg);
         } else if (vala_delegate_has_target(p, type)) {
-            if (function->external) {
+            if (native_call) {
                 uint16_t release = vala_native_callback(p, arg, param->callback_scope, lowered + used);
                 if (release != V_NONE) callbacks[callback_count++] = release;
                 used += 2 + (param->callback_scope == V_CALLBACK_NOTIFIED);
@@ -1303,7 +1308,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             for (unsigned j = 0; j < type.array; j++)
                 lowered[used++] = lengths[j];
     }
-    if (function->receiver && function->receiver_last)
+    if (function->receiver && receiver_last)
         lowered[used++] = vala_value(receiver_type, vala_rvalue(p, receiver).wire);
     VType length_type = VT(function->native_array_length ? function->native_array_length : TY_I32);
     if (!function->native_array_terminated && !function->native_array_size) {
@@ -1334,6 +1339,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         lowered[used++] = error;
     }
     uint8_t fixed = used;
+    if (native_delegate_result && signature->abi_count != fixed)
+        cf_die(vala_line(p), "Vala: inconsistent native delegate result signature");
     if (signature->external && signature->abi_count == fixed) {
         VExpr original[MAX_CALL_ARGS];
         memcpy(original, lowered, fixed * sizeof(*lowered));
@@ -1376,7 +1383,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (dispatch->core == V_NONE) {
             uint16_t klass = vala_load_pointer(p, vala_rvalue(p, receiver).wire, 0);
             op = OP_CALL_IND;
-            target = vala_load_pointer(p, klass, (int32_t)vala_native_slot(p, dispatch));
+            target = p->unit->records[dispatch->record].interface ?
+                vala_native_interface_target(p, dispatch, klass) :
+                vala_load_pointer(p, klass, (int32_t)vala_native_slot(p, dispatch));
         } else {
             op = OP_EXTERN_CALL;
             target = dispatch->core;
@@ -1404,8 +1413,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     for (uint8_t i = 0; i < terminated_count; i++) vala_discard(p, terminated_arrays[i]);
     for (uint8_t i = 0; i < function->count; i++) {
         if (omitted_out[i]) continue;
-        const VParam *param = &p->unit->params[function->params + i];
-        if (function->external && vala_native_bool_reference(param)) {
+        const VParam *param = &p->unit->params[parameter_owner->params + i];
+        if (native_call && vala_native_bool_reference(param)) {
             uint16_t destination = param->mode == V_OUT ? outputs[i].wire : args[i].wire;
             vala_write_bool_reference(p, destination, bool_references[i], false);
         }
@@ -1429,8 +1438,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         vala_check_call_error(p, error_address, receiver, args, count, outputs, count);
         p->temporaries = returned.parent;
     }
-    if (function->external) for (uint8_t i = 0; i < function->count; i++) {
-        const VParam *param = &p->unit->params[function->params + i];
+    if (native_call) for (uint8_t i = 0; i < function->count; i++) {
+        const VParam *param = &p->unit->params[parameter_owner->params + i];
         if (!param->type.array || param->mode == V_IN) continue;
         VType value_type = param->type;
         value_type.stars--;

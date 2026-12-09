@@ -345,12 +345,7 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
                              vala_call_function(p, fn, receiver, args, fn->count);
     vala_write_array_lengths(p, result, lengths);
     if (delegate_result) {
-        VExpr parts[3];
-        vala_native_callback(p, result, V_CALLBACK_NOTIFIED, parts);
-        vala_store_pointer(p, p->result, 0, parts[1].wire);
-        vala_store_pointer(p, result_destroy, 0, parts[2].wire);
-        vala_discard(p, result);
-        result = parts[0];
+        result = vala_value(VP(TY_VOID), vala_export_native_delegate(p, result, p->result, result_destroy));
     }
     vala_node(p, OP_RET, vala_flags(result.type), 0, result.wire, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;

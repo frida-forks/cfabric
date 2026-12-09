@@ -4280,6 +4280,37 @@ def test_valac_borrowed_delegate_library(directory):
     expect(run(executable), "borrowed delegate library: 42\n")
 
 
+def test_native_virtual_delegates(directory):
+    pkg_config = shutil.which("pkg-config")
+    if sys.platform not in ("darwin", "linux") or platform.machine().lower() not in (
+            "arm64", "aarch64", "x86_64", "amd64"):
+        return
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    examples = ROOT / "examples"
+    headers = examples / "c/vala"
+    bindings = examples / "vala"
+    source = bindings / "native_virtual_delegates.vala"
+    bridge = headers / "native_virtual_delegates.c"
+    output = "native virtual delegates: 42\n"
+    object_file = directory / "native_virtual_delegates.o"
+    flags = shlex.split(run(pkg_config, "--cflags", "gobject-2.0").stdout)
+    expect(run("cc", "-c", "-o", object_file, bridge, *flags))
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        executable = directory / "native_virtual_delegates"
+        expect(run(CFABRIC, "--pkg", "gobject-2.0", "--pkg", "native-virtual-delegate-demo",
+                   "--vapidir", bindings, "-I", headers, "-o", executable,
+                   source, object_file, env={**os.environ, **options}))
+        expect(run(executable), output)
+    valac = shutil.which("valac")
+    if valac:
+        reference = directory / "native_virtual_delegates_reference"
+        expect(run(valac, "--disable-warnings", "-X", "-w", "-D", "VALAC_WORKAROUND",
+                   "--pkg", "native-virtual-delegate-demo", "--vapidir", bindings,
+                   "-X", "-I" + str(headers), "-d", directory, "-o", reference, source, bridge))
+        expect(run(reference), output)
+
+
 def test_native_record_values(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "glib-2.0").returncode:
@@ -8896,6 +8927,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_native_delegate_results(directory)
         test_valac_borrowed_delegate_library(directory)
+        test_native_virtual_delegates(directory)
         test_native_record_values(directory, hosted)
         test_native_struct_values(directory)
         test_native_variadic_methods(directory)

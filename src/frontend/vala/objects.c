@@ -26,13 +26,21 @@ static bool same_signature(VParser *p, const VFunction *method, const VFunction 
 
 static void check_native_override(VParser *p, const VFunction *base) {
     if (!base->native_virtual) return;
+    bool delegate_result = vala_delegate_has_target(p, base->result);
+    if (delegate_result && base->result.unowned)
+        cf_die(vala_line(p), "Vala: native virtual implementations returning borrowed delegates are unsupported");
     for (uint8_t i = 0; i < base->count; i++) {
         const VParam *param = &p->unit->params[base->params + i];
         if (vala_delegate_has_target(p, param->type) || param->native_delegate_ref)
             cf_die(vala_line(p), "Vala: native virtual implementations with callback parameters are unsupported");
         if (vala_native_bool_reference(param))
             cf_die(vala_line(p), "Vala: native virtual implementations with ref or out bool are unsupported");
+        if (delegate_result && (param->type.base == V_TYPE_PARAMETER || param->no_length ||
+                                param->native_terminated_array ||
+                                (param->native_length_base && param->native_length_base != TY_I32)))
+            cf_die(vala_line(p), "Vala: unsupported parameter ABI for a native virtual delegate result");
     }
+    if (delegate_result) return;
     for (uint8_t i = 0; i < base->abi_count; i++)
         if (base->abi_order[i] != i)
             cf_die(vala_line(p), "Vala: native virtual implementations with reordered parameters are unsupported");

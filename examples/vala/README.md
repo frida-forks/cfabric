@@ -14,6 +14,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `glib_callbacks.vala` | Bound methods and capturing lambdas passed to GLib idle sources | `42` |
 | `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
 | `native_delegate_results.vala` and `native_delegate_results.c` | Owned and borrowed C callback results, target lifetime, and a Vala callback returned through C | `native delegate results: 42` |
+| `native_virtual_delegates.vala` and `native_virtual_delegates.c` | C and Vala virtual dispatch, reordered delegate result outputs, and a wrapperless native interface | `native virtual delegates: 42` |
 | `borrowed_delegate_library.vala` and `borrowed_delegate_client.vala` | A `valac` library with generated GObject bindings and an inherited method returning a borrowed delegate | `borrowed delegate library: 42` |
 | `native_record_values.vala` and `native_record_values.c` | A record input across a C ABI, caller-allocated record results, and managed string fields | `native record values: 42 after` |
 | `native_struct_values.vala` and `native_values.c` | C structs passed and returned by value, including packed records and floating-point aggregates | `native struct values: 42` |
@@ -73,6 +74,13 @@ cc -c examples/c/vala/native_delegate_results.c -o /tmp/cfabric-vala-delegate-re
     -o /tmp/cfabric-vala-delegate-results examples/vala/native_delegate_results.vala \
     /tmp/cfabric-vala-delegate-results.o
 /tmp/cfabric-vala-delegate-results
+
+cc $(pkg-config --cflags gobject-2.0) -c examples/c/vala/native_virtual_delegates.c \
+    -o /tmp/cfabric-vala-virtual-delegates.o
+./cfabric --pkg gobject-2.0 --pkg native-virtual-delegate-demo --vapidir examples/vala \
+    -I examples/c/vala -o /tmp/cfabric-vala-virtual-delegates \
+    examples/vala/native_virtual_delegates.vala /tmp/cfabric-vala-virtual-delegates.o
+/tmp/cfabric-vala-virtual-delegates
 
 cc $(pkg-config --cflags glib-2.0) -c examples/c/vala/native_record_values.c \
     -o /tmp/cfabric-vala-record-values.o

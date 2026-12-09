@@ -164,7 +164,7 @@ typedef struct {
     uint32_t errors, error_count;
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
-    uint32_t native_offset;
+    uint32_t native_offset, native_delegate_params;
     CfStr native_member, native_header, export_name, async_owner, dbus_name;
     const char *native_array_size;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
@@ -302,6 +302,10 @@ typedef struct {
 } VBoundDelegate;
 
 typedef struct {
+    uint16_t method, implementation, core;
+} VNativeDelegateBridge;
+
+typedef struct {
     VNativeSignal signal;
     uint16_t method, core;
     bool base_receiver, sender_argument;
@@ -416,6 +420,8 @@ typedef struct {
     size_t closure_cleanup_count, closure_cleanup_capacity;
     VBoundDelegate *bound_delegates;
     size_t bound_delegate_count, bound_delegate_capacity;
+    VNativeDelegateBridge *native_delegate_bridges;
+    size_t native_delegate_bridge_count, native_delegate_bridge_capacity;
     VSignalMethod *signal_methods;
     size_t signal_method_count, signal_method_capacity;
     uint16_t native_callback_cleanup, native_import_cleanup, native_closure_cleanup;
@@ -652,6 +658,7 @@ VExpr vala_native_closure(VParser *p, VExpr delegate);
 uint16_t vala_native_delegate_reference(VParser *p, VType type, uint16_t destination,
                                        enum VParamMode mode, VExpr *args);
 VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage);
+uint16_t vala_export_native_delegate(VParser *p, VExpr value, uint16_t target, uint16_t destroy);
 bool vala_native_bool_reference(const VParam *param);
 uint16_t vala_bridge_bool_reference(VParser *p, uint16_t address, enum VParamMode mode, bool to_native);
 void vala_write_bool_reference(VParser *p, uint16_t destination, uint16_t source, bool to_native);

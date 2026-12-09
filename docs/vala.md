@@ -471,6 +471,9 @@ user data and destroy notification. Use `delegate_target_pos` and
 An `unowned` delegate result uses the callback return and a single
 user-data output. The native owner decides how long the callback and its
 data remain valid, including when Vala stores or forwards the delegate.
+Imported GObject virtual methods can return owned or borrowed delegates.
+Vala overrides and implementations of native interface virtual methods
+can return owned delegates, including through a wrapperless interface slot.
 Generated library headers, VAPIs, and GIR describe supported public delegates.
 A native caller passes the callback and its data to a borrowed parameter,
 and also passes a destroy notification to an `owned` parameter. An owned

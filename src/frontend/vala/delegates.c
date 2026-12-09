@@ -72,6 +72,15 @@ uint16_t vala_native_callback(VParser *p, VExpr value, enum VCallbackScope scope
     return scope == V_CALLBACK_CALL ? data.wire : V_NONE;
 }
 
+uint16_t vala_export_native_delegate(VParser *p, VExpr value, uint16_t target, uint16_t destroy) {
+    VExpr parts[3];
+    vala_native_callback(p, value, V_CALLBACK_NOTIFIED, parts);
+    vala_store_pointer(p, target, 0, parts[1].wire);
+    vala_store_pointer(p, destroy, 0, parts[2].wire);
+    vala_discard(p, value);
+    return parts[0].wire;
+}
+
 VExpr vala_native_closure(VParser *p, VExpr delegate) {
     VUnit *u = p->unit;
     if (!u->native_closure_cleanup)
