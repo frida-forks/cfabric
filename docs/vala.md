@@ -437,6 +437,11 @@ Delegates support named functions, bound class methods, and lambdas with
 expression or block bodies. Closures share captured local variables and
 keep their state alive when the delegate is returned or copied.
 
+A function declared inside a block is available after its declaration.
+It can capture and update enclosing locals, use the enclosing instance, and
+be assigned to a compatible delegate. A `static` local function has no
+runtime captures.
+
 Use `[CCode (has_target = false)]` for a native function pointer. Other
 delegate arguments pass a function pointer and user data. An `owned`
 delegate argument to an extern or VAPI function also passes a destroy

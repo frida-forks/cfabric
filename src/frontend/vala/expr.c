@@ -2450,6 +2450,8 @@ static VExpr invoke_delegate(VParser *p, VExpr value) {
     track_temporary(p, &temporary, &value);
     uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count, VT(TY_VOID));
     p->temporaries = temporary.parent;
+    if (delegate->local_function)
+        return vala_call_function(p, &p->unit->functions[delegate->local_function - 1], value, args, count);
     return vala_call_delegate(p, value, args, count);
 }
 

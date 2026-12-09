@@ -8345,6 +8345,62 @@ def test_hex_escapes(directory):
     assert result.returncode == 1 and "hex escape sequence out of range" in result.stderr, result
 
 
+def test_local_functions(directory, hosted):
+    source = fixture(directory, "local_functions.vala", """
+        delegate int Reader (int n);
+        int global_read () { return 1; }
+        class LocalCounter {
+            int seed = 12;
+            public int run () {
+                int current = seed;
+                static int twice (int n) { return n * 2; }
+                int add (int n = 2) { current += n; return twice (current); }
+                int step (int n) {
+                    int nested () { return add (n); }
+                    return nested ();
+                }
+                if (add () != 28) return 1;
+                Reader callback = step;
+                if (callback (3) != 34) return 2;
+                var alias = add;
+                if (alias () != 38) return 3;
+                int sum (int[] values, out int total) {
+                    total = values[0] + values[1] + seed;
+                    return total;
+                }
+                int[] values = { 2, 3 };
+                int total;
+                if (sum (values, out total) != 17 || total != 17) return 4;
+                int global_read () { return 7; }
+                if (global_read () != 7) return 5;
+                step = (n) => current + n;
+                return step (23);
+            }
+        }
+        int main () {
+            var counter = new LocalCounter ();
+            return counter.run ();
+        }
+    """)
+    for profile in ("gobject", "posix"):
+        command = (CFABRIC, "--profile=" + profile)
+        expect(run(*command, source), code=42)
+        expect(run(*command, source, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
+        if hosted:
+            executable = directory / ("local_functions_" + profile)
+            expect(run(*command, "-o", executable, source))
+            expect(run(executable), code=42)
+
+    for body, diagnostic in (
+        ("return later (); int later () { return 42; }", "unknown function 'later'"),
+        ("{ int inner () { return 42; } } return inner ();", "unknown function 'inner'"),
+        ("int n = 42; static int inner () { return n; } return inner ();", "cannot capture 'n'"),
+    ):
+        result = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "int main () { " + body + " }")
+        expect(result, code=1)
+        assert diagnostic in result.stderr, result.stderr
+
+
 def test_extern_contracts(directory, hosted):
     source = fixture(directory, "extern_contracts.vala", """
         [CCode (cname = "abs", cheader_filename = "stdlib.h")]
@@ -8421,6 +8477,7 @@ def main():
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
         test_custom_indexing(directory, hosted)
+        test_local_functions(directory, hosted)
         test_extern_contracts(directory, hosted)
         test_posix_realpath(directory, hosted)
         test_posix_stat(directory, hosted)

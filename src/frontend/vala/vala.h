@@ -172,7 +172,7 @@ typedef struct {
     uint8_t abi_count, abi_order[MAX_CALL_ARGS], native_array_length, async_outputs;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
-    bool parameter_default;
+    bool parameter_default, local_function;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor, native_generic_property;
     bool class_block, class_method;
@@ -230,7 +230,7 @@ typedef struct {
     VType result;
     uint32_t params, errors, error_count;
     uint8_t count, access;
-    uint16_t enclosing;
+    uint16_t enclosing, local_function;
     uint16_t native_callback[2], native_import;
     uint8_t target_index;
     enum VCallbackScope scope;

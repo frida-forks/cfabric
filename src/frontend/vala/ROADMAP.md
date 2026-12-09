@@ -148,7 +148,7 @@ appears in [Remaining work](#remaining-work).
 
 | Area | Work needed for parity |
 | --- | --- |
-| Source syntax and declarations | Add local functions. Cover remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
+| Source syntax and declarations | Cover remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
 | Generic types | Add generic methods, inferred type arguments, imported generic interfaces, subclassing of imported generic classes, and support for boxed arguments and compound signatures involving type parameters. Compare generic property overrides and expand use of instantiated generic types in imported declarations. |
 | Arrays and ownership | Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |

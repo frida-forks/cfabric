@@ -341,6 +341,10 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         value.type = type;
         return value;
     }
+    if (vala_is_delegate(from) && vala_is_delegate(type)) {
+        uint16_t function = p->unit->delegates[from.base - V_DELEGATE_BASE].local_function;
+        if (function) return vala_delegate_function(p, &p->unit->functions[function - 1], type, value);
+    }
     if (explicit_cast && vala_raw_callback(p, type) && vala_is_delegate(from) &&
         !vala_delegate_has_target(p, from))
         return vala_value(type, value.wire);
@@ -861,7 +865,7 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr 
     if (!vala_can_call(p, function))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
     if (vala_raw_callback(p, type)) {
-        if (function->receiver || function->entry || function->async || function->error_count ||
+        if (function->receiver || function->closure_context || function->entry || function->async || function->error_count ||
             function->core == V_NONE)
             cf_die(vala_line(p), "Vala: GLib.Callback requires a static function with a native address");
         return vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, function->external,
@@ -876,6 +880,12 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr 
         if (actual->mode != expected->mode || !vala_types_equal(actual->type, expected->type) ||
             actual->type.unowned != expected->type.unowned || actual->owned_value != expected->owned_value)
             cf_die(vala_line(p), "Vala: function does not match the delegate signature");
+    }
+    if (function->local_function) {
+        if (delegate->no_target && vala_delegate_has_target(p, receiver.type))
+            cf_die(vala_line(p), "Vala: non-static local function requires a stateful delegate");
+        receiver.type = type;
+        return receiver;
     }
     if (function->receiver) {
         if (delegate->no_target || receiver.wire == V_NONE || !vala_is_class(p, receiver.type))
@@ -916,10 +926,8 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr 
                                      V_NONE, V_NONE, V_NONE, function->core));
 }
 
-uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *lowered, uint8_t count, VExpr error) {
-    const VDelegate *delegate = &p->unit->delegates[callee.type.base - V_DELEGATE_BASE];
-    VType result = delegate->result;
-    bool throws = delegate->error_count != 0;
+static uint16_t invoke_delegate_abi(VParser *p, VExpr callee, VType result, VExpr *lowered,
+                                    uint8_t count, VExpr error, bool throws) {
     uint8_t direct_count = count + throws;
     if (throws) lowered[count] = error;
     uint16_t wire;
@@ -944,6 +952,11 @@ uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *lowered, uint8_t 
         wire = returns ? read_slot(p, result, slot) : V_NONE;
     }
     return wire;
+}
+
+uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *lowered, uint8_t count, VExpr error) {
+    const VDelegate *delegate = &p->unit->delegates[callee.type.base - V_DELEGATE_BASE];
+    return invoke_delegate_abi(p, callee, delegate->result, lowered, count, error, delegate->error_count != 0);
 }
 
 VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
@@ -1232,7 +1245,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             lowered[used++] = vala_value(VP(length_type.base), address);
         }
     }
-    if (used + count - function->count + throws + (function->variadic_sentinel != V_SENTINEL_NONE) > MAX_CALL_ARGS)
+    if (used + count - function->count + throws + (function->local_function && receiver.length != V_NONE) +
+        (function->variadic_sentinel != V_SENTINEL_NONE) > MAX_CALL_ARGS)
         cf_die(vala_line(p), "Vala: too many call arguments");
     uint16_t error_address = V_NONE;
     if (throws) {
@@ -1304,7 +1318,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     } else if (function->abstract) {
         cf_die(vala_line(p), "Vala: cannot call an abstract base method");
     }
-    uint16_t wire = vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
+    uint16_t wire = function->local_function ?
+        invoke_delegate_abi(p, receiver, abi_result, lowered, used, (VExpr){0}, false) :
+        vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
     for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
     for (uint8_t i = 0; i < terminated_count; i++) vala_discard(p, terminated_arrays[i]);
     for (uint8_t i = 0; i < function->count; i++) {
@@ -1406,7 +1422,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         result.type.unowned = false;
         if (vala_owns_storage(p, result.type)) result = vala_own(p, result);
     }
-    if (function->receiver) vala_discard(p, receiver);
+    if (function->receiver || function->local_function) vala_discard(p, receiver);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     return result;
 }
