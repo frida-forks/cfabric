@@ -98,6 +98,26 @@ int probe(int x) {{
         assert main_address and worker_address and main_address != worker_address
         print("  [PASS] JIT code resolves errno on the calling thread")
 
+    if platform.machine() in ("x86_64", "amd64"):
+        # Each compilation unit gets its own per-thread TLS block, so units
+        # that reuse the same source-level name do not alias each other.
+        slot_fn = ctypes.CFUNCTYPE(ctypes.c_void_p)
+        bump_fn = ctypes.CFUNCTYPE(ctypes.c_int)
+        addresses = {}
+        for name, initial in (("a", 1), ("b", 100)):
+            source = (f"_Thread_local int slot = {initial};"
+                      f"int *{name}_slot(void) {{ return &slot; }}"
+                      f"int {name}_bump(void) {{ return ++slot; }}").encode()
+            assert lib.cf_compile(source) == 0, lib.cf_last_error().decode()
+            addresses[name] = (lib.cf_get_fn(f"{name}_slot".encode()),
+                               lib.cf_get_fn(f"{name}_bump".encode()))
+            assert all(addresses[name])
+        a_slot, a_bump = slot_fn(addresses["a"][0]), bump_fn(addresses["a"][1])
+        b_slot, b_bump = slot_fn(addresses["b"][0]), bump_fn(addresses["b"][1])
+        assert a_slot() != b_slot()
+        assert (a_bump(), b_bump(), a_bump()) == (2, 101, 3)
+        print("  [PASS] per-unit JIT TLS blocks do not alias across compilations")
+
     # 1. Zero-copy f64 SAXPY + dot product (direct C-ABI pointers!)
     src = b"""
     #include <stdint.h>

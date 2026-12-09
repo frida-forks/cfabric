@@ -1106,6 +1106,13 @@ uint32_t cf_jit_capacity(void);
 /* --- Separate compilation / link mode (CLI_LINK) --- */
 void     cf_link_begin(void);
 uint8_t *cf_jit_data_ptr(void);
+/* Address of a defined thread-local global in the calling thread's private
+ * JIT TLS block, initialising that block on first use.  `unit` is the data
+ * arena of the compilation unit the global belongs to, `offset`/`size` its
+ * range inside that unit. */
+uint8_t *cf_jit_tls_addr(uint8_t *unit, uint32_t offset, uint32_t size);
+/* Drop per-thread TLS blocks when a compilation unit's data is discarded. */
+void cf_jit_tls_invalidate(void);
 const char *cf_jit_strings_ptr(void);
 void     cf_discard_jit_unit_data(void);
 void     cf_link_end(void);

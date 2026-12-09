@@ -2270,14 +2270,23 @@ static void emit_one_core_x64(IPCore *core) {
                 store_xint(n, rd);
                 break;
             }
-            /* JIT: a defined thread-local lives in the shared data arena and
-             * an extern one is resolved with dlsym for the running thread. */
+            /* JIT: an extern thread-local is resolved with dlsym for the
+             * running thread; a defined one comes from the calling thread's
+             * private TLS block (bare metal keeps the shared arena). */
             if (n->aux) {
                 x_mov_extern(rd, &g_cf.externs[n->imm]);
-            } else {
+            } else if (is_bm) {
                 uint64_t base = (uint64_t)(uintptr_t)cf_jit_data_ptr();
                 uint32_t off = (n->imm < g_cf.global_count) ? g_cf.globals[n->imm].data_off : 0u;
                 x_mov_ri64(rd, base + off);
+            } else {
+                const GlobalVar *var = &g_cf.globals[n->imm];
+                x_mov_ri64(X_RDI, (uint64_t)(uintptr_t)cf_jit_data_ptr());
+                x_mov_ri64(X_RSI, (uint64_t)var->data_off);
+                x_mov_ri64(X_RDX, (uint64_t)var->byte_size);
+                x_mov_ri64(X_RAX, (uint64_t)(uintptr_t)cf_jit_tls_addr);
+                rex(false, 0, 0, X_RAX); eb(0xFF); modrm_rr(2, X_RAX); /* call rax */
+                if (rd != X_RAX) x_mov_rr(rd, X_RAX);
             }
             store_xint(n, rd);
             break;

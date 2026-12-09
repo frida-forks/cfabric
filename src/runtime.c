@@ -37,6 +37,70 @@ static mach_timebase_info_data_t g_timebase;
 /* Master static compiler state in .bss */
 CFState g_cf;
 
+/* --- JIT thread-local storage -------------------------------------------
+ * The JIT data arena is shared by every thread, so a defined _Thread_local
+ * needs a private copy per thread.  Each thread keeps one block per
+ * compilation unit (keyed by that unit's data arena), allocated lazily on
+ * first access; the tail is copied from the shared arena, which always holds
+ * the initial image because JIT TLS accesses never write it. */
+typedef struct JitTlsBlock {
+    struct JitTlsBlock *next;
+    uint8_t *unit;
+    uint8_t *block;
+    uint32_t size, generation;
+} JitTlsBlock;
+
+static _Thread_local JitTlsBlock *s_jit_tls_blocks;
+static pthread_key_t s_jit_tls_key;
+static pthread_once_t s_jit_tls_once = PTHREAD_ONCE_INIT;
+static uint32_t s_jit_tls_generation;
+
+void cf_jit_tls_invalidate(void) { s_jit_tls_generation++; }
+
+static void jit_tls_release(void *value) {
+    JitTlsBlock *entry = value;
+    while (entry) {
+        JitTlsBlock *next = entry->next;
+        free(entry->block);
+        free(entry);
+        entry = next;
+    }
+}
+
+static void jit_tls_key_init(void) {
+    pthread_key_create(&s_jit_tls_key, jit_tls_release);
+}
+
+uint8_t *cf_jit_tls_addr(uint8_t *unit, uint32_t offset, uint32_t size) {
+    pthread_once(&s_jit_tls_once, jit_tls_key_init);
+    JitTlsBlock *entry = s_jit_tls_blocks;
+    while (entry && entry->unit != unit) entry = entry->next;
+    if (entry && entry->generation != s_jit_tls_generation) {
+        free(entry->block);
+        entry->block = NULL;
+        entry->size = 0;
+        entry->generation = s_jit_tls_generation;
+    }
+    if (!entry) {
+        entry = calloc(1, sizeof(*entry));
+        if (!entry) cf_die(0, "cannot allocate thread-local data");
+        entry->unit = unit;
+        entry->generation = s_jit_tls_generation;
+        entry->next = s_jit_tls_blocks;
+        s_jit_tls_blocks = entry;
+        pthread_setspecific(s_jit_tls_key, entry);
+    }
+    uint32_t need = offset + size;
+    if (need > entry->size) {
+        uint8_t *block = realloc(entry->block, need);
+        if (!block) cf_die(0, "cannot allocate thread-local data");
+        memcpy(block + entry->size, unit + entry->size, need - entry->size);
+        entry->block = block;
+        entry->size = need;
+    }
+    return entry->block + offset;
+}
+
 void cf_grow_core_slots(IPCore *core) {
     if (core->slot_capacity == MAX_LOCALS) cf_die(0, "Flip-Flop slot overflow");
     uint16_t capacity = core->slot_capacity ? core->slot_capacity * 2 : 16;

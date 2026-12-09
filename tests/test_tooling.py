@@ -1285,7 +1285,30 @@ def test_x64_tls(td):
     if r.returncode or r.stdout != "8 8\n":
         print(f"  [FAIL] x86-64 TLS: {r.returncode} {r.stdout!r} {r.stderr!r}")
         return False
-    print("  [PASS] x86-64 JIT TLS (defined thread-local and extern errno)")
+    src = os.path.join(td, "tls_threads.c")
+    with open(src, "w") as f:
+        f.write(
+            "#include <pthread.h>\n#include <stdio.h>\n"
+            "static _Thread_local int t = 5;\n"
+            "static void *worker(void *arg) {\n"
+            "    long id = (long)arg;\n"
+            "    if (t != 5) return (void *)1;\n"
+            "    for (int i = 0; i < 10000; i++) t += (int)id;\n"
+            "    return t == 5 + 10000 * (int)id ? 0 : (void *)1;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    pthread_t th[4];\n"
+            "    int bad = 0;\n"
+            "    for (long i = 0; i < 4; i++) pthread_create(&th[i], 0, worker, (void *)(i + 1));\n"
+            "    for (int i = 0; i < 4; i++) { void *r; pthread_join(th[i], &r); if (r) bad++; }\n"
+            "    printf(\"%d %d\\n\", bad, t);\n"
+            "    return bad != 0;\n"
+            "}\n")
+    r = run([CF, src], cwd=td)
+    if r.returncode or r.stdout != "0 5\n":
+        print(f"  [FAIL] x86-64 pthread TLS: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        return False
+    print("  [PASS] x86-64 JIT TLS (defined thread-local, extern errno, per-thread isolation)")
     return True
 
 

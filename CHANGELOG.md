@@ -43,6 +43,13 @@ All notable changes to CFabric are recorded here. The format follows
   thread-local storage work in `-c` objects, `--exe` executables and
   `-shared`/`-fPIC` libraries, isolated per thread. Covered by
   `test_x64_object_tls` in `tests/test_tooling.py`.
+- **x86-64 JIT per-thread TLS** (`src/runtime.c`,
+  `src/arch/bitstream_x64.c`). Defined `_Thread_local` globals now live in a
+  private per-thread block in JIT mode (one block per compilation unit,
+  allocated lazily on first access and registered with a pthread key) instead
+  of the shared data arena, so threads and units no longer share thread-local
+  state. Covered by the pthread isolation check in `test_x64_tls` and the
+  multi-unit check in `tests/test_libcfabric.py`.
 - **`--overflow-checks`: runtime signed-integer overflow traps
   (`src/frontend/c/c_synth.c`, `src/arch/bitstream_wasm.c`)**. Signed `int` and
   `long long` `+`, `-`, `*`, `/`, `%`, unary `-`, `++`/`--` and compound
