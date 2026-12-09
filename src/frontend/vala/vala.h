@@ -436,7 +436,7 @@ typedef struct {
     bool subscript_owner, subscript_key_owner;
     bool stack_array, managed_array, inline_array_length, fixed_array_lengths, persistent_field;
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
-    bool erased_storage;
+    bool erased_storage, temporary_receiver;
 } VExpr;
 
 typedef struct {

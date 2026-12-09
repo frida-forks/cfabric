@@ -5375,6 +5375,7 @@ def test_generic_classes(directory, hosted):
             construct { construction_type = typeof (T); }
             public ValueBox (T value) { this.value = value; }
             public T read () { T result = value; return result; }
+            public unowned T peek () { return value; }
             public void write (T value) { this.value = value; }
             public Type item_type () { return construction_type; }
             public ValueBox<T> duplicate () { return new ValueBox<T> (value); }
@@ -5389,6 +5390,8 @@ def test_generic_classes(directory, hosted):
             text.write ("goodbye");
             assert (text.read () == "goodbye");
             assert (text.item_type () == typeof (string));
+            string saved = new ValueBox<string> ("borrowed").peek ();
+            assert (saved == "borrowed");
             ValueBox<ValueBox<string>> nested = new ValueBox<ValueBox<string>> (text.duplicate ());
             assert (nested.read ().read () == "goodbye");
             assert ((32 >> 2) == 8);

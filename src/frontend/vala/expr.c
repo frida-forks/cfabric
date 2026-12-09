@@ -204,8 +204,12 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
     bool moves_receiver = function->destroys_receiver && !vala_can_retain_class(p, receiver.type);
     if (function->receiver && !function->modifies_receiver && !moves_receiver &&
-        !(receiver.place == V_VALUE && receiver.wire == p->self))
+        !(receiver.place == V_VALUE && receiver.wire == p->self)) {
+        receiver = vala_rvalue(p, receiver);
+        bool temporary = receiver.owned_reference;
         receiver = hold_reference(p, receiver);
+        receiver.temporary_receiver = temporary;
+    }
     VExpr args[MAX_CALL_ARGS];
     VTemporary temporary;
     track_temporary(p, &temporary, &receiver);
@@ -1350,7 +1354,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_is_struct(p, value.type) && !vala_is_struct(p, type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
         value = vala_rvalue(p, value);
-        if (field->getter && (vala_types_equal(value.type, VT(V_STRING)) ||
+        if (field->getter && (value.type.base == V_TYPE_PARAMETER ||
+                             vala_types_equal(value.type, VT(V_STRING)) ||
                              (vala_is_class(p, value.type) && vala_can_retain_class(p, value.type))))
             value.type.unowned = false;
         if (value.type.array || vala_is_struct(p, value.type) || vala_owns_storage(p, value.type))

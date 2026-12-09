@@ -1395,6 +1395,11 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                              ((!dispatch->external || dispatch->error_count || function->native_owned_string ||
                                function->result.base == V_TYPE_PARAMETER) &&
                               vala_owns_string(result.type));
+    if (receiver.temporary_receiver && function->result.base == V_TYPE_PARAMETER && result.type.unowned) {
+        /* Secure the borrowed result while the temporary instance is alive. */
+        result.type.unowned = false;
+        if (vala_owns_storage(p, result.type)) result = vala_own(p, result);
+    }
     if (function->receiver) vala_discard(p, receiver);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     return result;
