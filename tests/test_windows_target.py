@@ -82,6 +82,44 @@ def run_wine(exe, expected):
     return True
 
 
+def check_gc(td):
+    a = os.path.join(td, "gc_a.c")
+    b = os.path.join(td, "gc_b.c")
+    with open(a, "w") as f:
+        f.write("""
+            #include <stdio.h>
+            int answer(int x);
+            int main(void) { printf("%d\\n", answer(41)); return 0; }
+        """)
+    with open(b, "w") as f:
+        f.write("""
+            #include <math.h>
+            double unused_callback(double x) { return cos(x); }
+            double (*unused_pointer)(double) = unused_callback;
+            static __attribute__((noinline)) int add_one(int x) { return x + 1; }
+            static int (*callback)(int) = add_one;
+            static __attribute__((noinline)) int forward(int x) { return callback(x); }
+            int answer(int x) { return forward(x); }
+        """)
+    target = [CFABRIC, "--target=x86_64-windows", "--gc-functions"]
+    obj = os.path.join(td, "gc.obj")
+    result = run([*target, "-c", "-o", obj, b], env=COMPILE_ENV)
+    assert result.returncode == 0, result.stderr
+    result = run([LLVM_READOBJ, "--symbols", "--relocations", obj])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("Selection: NoDuplicates") >= 5, result.stdout
+    assert "IMAGE_REL_AMD64_REL32" in result.stdout, result.stdout
+
+    exe = os.path.join(td, "gc.exe")
+    for inputs in ((a, b), (b, a)):
+        result = run([*target, "--exe", "-o", exe, *inputs], env=COMPILE_ENV)
+        assert result.returncode == 0, result.stderr
+        result = run([LLVM_READOBJ, "--coff-imports", exe])
+        assert result.returncode == 0 and "cos" not in result.stdout, result.stdout
+        ran = run_wine(exe, "42\n")
+    return ran
+
+
 def main():
     if not os.path.exists(CFABRIC):
         print("SKIP: cfabric is not built")
@@ -214,6 +252,14 @@ def main():
     except Exception as e:
         failures += 1
         print(f"  [FAIL] multi_tu_link: {e}")
+
+    try:
+        ran = check_gc(td)
+        executed += 1 if ran else 0
+        print("  [PASS] function collection" + ("" if ran else " (structure only)"))
+    except Exception as e:
+        failures += 1
+        print(f"  [FAIL] function collection: {e}")
 
     print(f"\nWindows x64 target: {executed} program(s) executed under Wine")
     if failures:

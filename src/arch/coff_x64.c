@@ -1,12 +1,4 @@
-/* ============================================================================
- * CFabric — Windows x64 COFF relocatable object writer
- *
- * Produces the object form used by `-c` for --target=x86_64-windows.  Code is
- * emitted by the x86-64 backend with its Windows ABI; this file turns the
- * recorded absolute-address fixups into ADDR64 relocations and lays out the
- * three conventional sections plus a COFF symbol/relocation/string table.
- * Cross-TU linking is left to lld-link/clang, which supplies the UCRT.
- * ============================================================================ */
+/* Windows x64 COFF relocatable objects. */
 #include "cfabric_ir.h"
 #include "util.h"
 
@@ -14,32 +6,45 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define COFF_RELOC_ADDR64 0x0001u
-#define COFF_MAX_RELOCS   (MAX_NODES + MAX_GLOBALS)
+enum {
+    COFF_TEXT, COFF_RDATA, COFF_DATA, COFF_BASE_SECTIONS
+};
+
+enum {
+    COFF_ADDR64 = 0x0001, COFF_REL32 = 0x0004,
+    COFF_COMDAT = 0x00001000, COFF_RELOC_OVERFLOW = 0x01000000
+};
 
 typedef struct {
-    char     name[CF_IDENT_SIZE];
-    uint32_t value;
-    int16_t  section;      /* 1-based; 0 = undefined */
-    uint16_t type;
-    uint8_t  storage;
-    uint8_t  aux;
+    char name[CF_IDENT_SIZE];
+    uint32_t value, index;
+    uint16_t section, type;
+    uint8_t storage, aux;
 } CoffSym;
 
 typedef struct {
-    uint32_t offset;
-    uint32_t symbol;
+    uint32_t offset, symbol;
     uint16_t type;
 } CoffReloc;
 
 typedef struct {
-    uint32_t virtual_address;
-    uint32_t size_of_raw_data;
-    uint32_t pointer_to_raw_data;
-    uint32_t pointer_to_relocations;
-    uint16_t number_of_relocations;
-    uint32_t characteristics;
+    const char *name;
+    uint8_t *data;
+    uint32_t size, characteristics, symbol;
+    uint32_t raw_offset, reloc_offset;
+    CoffReloc *relocs;
+    uint32_t reloc_count, reloc_capacity;
 } CoffSection;
+
+typedef struct {
+    uint32_t offset, size, section;
+} CoffRange;
+
+typedef struct {
+    CoffSection *sections;
+    CoffSym *symbols;
+    uint32_t section_count, symbol_count, symbol_entries, symbol_capacity;
+} CoffObject;
 
 static uint8_t *s_string_table;
 static size_t   s_string_len, s_string_cap;
@@ -97,284 +102,347 @@ static void write_symbol_name(uint8_t *entry, const char *name) {
     }
 }
 
-static uint32_t add_symbol(CoffSym *syms, uint32_t *count, const char *name,
-                           uint32_t value, int16_t section, uint16_t type,
-                           uint8_t storage) {
-    if (*count >= 8192) cf_die(0, "too many COFF symbols");
-    CoffSym *s = &syms[(*count)++];
-    snprintf(s->name, sizeof(s->name), "%s", name);
-    s->value = value;
-    s->section = section;
-    s->type = type;
-    s->storage = storage;
-    s->aux = 0;
-    return *count - 1;
+static uint32_t add_symbol(CoffObject *obj, const char *name, uint32_t value,
+                           uint16_t section, uint16_t type, uint8_t storage, uint8_t aux) {
+    if (obj->symbol_count == obj->symbol_capacity) {
+        uint32_t capacity = obj->symbol_capacity ? obj->symbol_capacity * 2u : 64u;
+        CoffSym *symbols = realloc(obj->symbols, (size_t)capacity * sizeof(*symbols));
+        if (!symbols) cf_die(0, "cannot allocate COFF symbols");
+        obj->symbols = symbols;
+        obj->symbol_capacity = capacity;
+    }
+    uint32_t id = obj->symbol_count++;
+    CoffSym *symbol = &obj->symbols[id];
+    *symbol = (CoffSym){.value = value, .index = obj->symbol_entries, .section = section,
+                        .type = type, .storage = storage, .aux = aux};
+    snprintf(symbol->name, sizeof(symbol->name), "%s", name);
+    obj->symbol_entries += 1u + aux;
+    return id;
 }
 
-static int find_symbol(const CoffSym *syms, uint32_t count, const char *name) {
-    for (uint32_t i = 0; i < count; i++)
-        if (syms[i].section == 0 && !strcmp(syms[i].name, name)) return (int)i;
-    return -1;
+static uint32_t add_section(CoffObject *obj, const char *name, uint8_t *data,
+                            uint32_t size, uint32_t characteristics) {
+    if (obj->section_count == INT16_MAX)
+        cf_die(0, "too many COFF sections");
+    uint32_t id = obj->section_count++;
+    CoffSection *section = &obj->sections[id];
+    *section = (CoffSection){.name = name, .data = data, .size = size,
+                             .characteristics = characteristics};
+    section->symbol = add_symbol(obj, name, 0, (uint16_t)(id + 1), 0, 3, 1);
+    return id;
 }
 
-static uint32_t extern_symbol(CoffSym *syms, uint32_t *count, const char *name) {
-    int i = find_symbol(syms, *count, name);
-    if (i >= 0) return (uint32_t)i;
-    return add_symbol(syms, count, name, 0, 0, 0, 2);
+static uint32_t extern_symbol(CoffObject *obj, uint32_t *symbols, uint32_t id) {
+    if (symbols[id] == UINT32_MAX)
+        symbols[id] = add_symbol(obj, g_cf.externs[id].name, 0, 0, 0, 2, 0);
+    return symbols[id];
+}
+
+static void add_reloc(CoffObject *obj, uint32_t section, uint32_t offset,
+                      uint32_t target, uint16_t type) {
+    CoffSection *out = &obj->sections[section];
+    if (out->reloc_count == out->reloc_capacity) {
+        uint32_t capacity = out->reloc_capacity ? out->reloc_capacity * 2u : 4u;
+        CoffReloc *relocs = realloc(out->relocs, (size_t)capacity * sizeof(*relocs));
+        if (!relocs) cf_die(0, "cannot allocate COFF relocations");
+        out->relocs = relocs;
+        out->reloc_capacity = capacity;
+    }
+    out->relocs[out->reloc_count++] = (CoffReloc){offset, target, type};
+}
+
+static int compare_ranges(const void *left, const void *right) {
+    uint32_t a = ((const CoffRange *)left)->offset, b = ((const CoffRange *)right)->offset;
+    return (a > b) - (a < b);
+}
+
+static uint32_t section_at(const CoffRange *ranges, uint32_t count,
+                           uint32_t *offset, uint32_t fallback) {
+    uint32_t low = 0, high = count;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        if (ranges[middle].offset <= *offset) low = middle + 1;
+        else high = middle;
+    }
+    if (low && *offset - ranges[low - 1].offset < ranges[low - 1].size) {
+        *offset -= ranges[low - 1].offset;
+        return ranges[low - 1].section;
+    }
+    return fallback;
+}
+
+static uint32_t coff_alignment(uint32_t align) {
+    unsigned code = 1;
+    while (align > 1) {
+        align >>= 1;
+        code++;
+    }
+    if (code > 14) cf_die(0, "COFF section alignment exceeds 8192 bytes");
+    return (uint32_t)code << 20;
+}
+
+static void write_reloc(FILE *out, uint32_t offset, uint32_t symbol, uint16_t type) {
+    uint8_t bytes[10];
+    put32(bytes, offset);
+    put32(bytes + 4, symbol);
+    put16(bytes + 8, type);
+    fwrite(bytes, 1, sizeof(bytes), out);
+}
+
+static void write_object(CoffObject *obj, const char *path) {
+    uint32_t offset = 20u + obj->section_count * 40u;
+    for (uint32_t i = 0; i < obj->section_count; i++) {
+        CoffSection *section = &obj->sections[i];
+        if (!section->size) continue;
+        section->raw_offset = offset;
+        offset += align_up(section->size, 4);
+    }
+    for (uint32_t i = 0; i < obj->section_count; i++) {
+        CoffSection *section = &obj->sections[i];
+        if (!section->reloc_count) continue;
+        section->reloc_offset = offset;
+        offset += section->reloc_count * 10u;
+        if (section->reloc_count > UINT16_MAX) {
+            section->characteristics |= COFF_RELOC_OVERFLOW;
+            offset += 10;
+        }
+    }
+    uint32_t symbol_offset = align_up(offset, 4);
+    FILE *out = fopen(path, "wb");
+    if (!out) cf_die(0, "cannot create '%s'", path);
+    uint8_t header[20] = {0};
+    put16(header, 0x8664);
+    put16(header + 2, (uint16_t)obj->section_count);
+    put32(header + 8, symbol_offset);
+    put32(header + 12, obj->symbol_entries);
+    fwrite(header, 1, sizeof(header), out);
+    for (uint32_t i = 0; i < obj->section_count; i++) {
+        const CoffSection *section = &obj->sections[i];
+        uint8_t bytes[40] = {0};
+        memcpy(bytes, section->name, strlen(section->name));
+        put32(bytes + 16, section->size);
+        put32(bytes + 20, section->raw_offset);
+        put32(bytes + 24, section->reloc_offset);
+        put16(bytes + 32, section->reloc_count > UINT16_MAX ? UINT16_MAX : (uint16_t)section->reloc_count);
+        put32(bytes + 36, section->characteristics);
+        fwrite(bytes, 1, sizeof(bytes), out);
+    }
+    for (uint32_t i = 0; i < obj->section_count; i++) {
+        const CoffSection *section = &obj->sections[i];
+        if (!section->size) continue;
+        fwrite(section->data, 1, section->size, out);
+        cf_write_zeros(out, align_up(section->size, 4) - section->size);
+    }
+    for (uint32_t i = 0; i < obj->section_count; i++) {
+        const CoffSection *section = &obj->sections[i];
+        if (section->characteristics & COFF_RELOC_OVERFLOW)
+            write_reloc(out, section->reloc_count + 1, 0, 0);
+        for (uint32_t j = 0; j < section->reloc_count; j++) {
+            const CoffReloc *reloc = &section->relocs[j];
+            write_reloc(out, reloc->offset, obj->symbols[reloc->symbol].index, reloc->type);
+        }
+    }
+    cf_write_zeros(out, symbol_offset - offset);
+    for (uint32_t i = 0; i < obj->symbol_count; i++) {
+        const CoffSym *sym = &obj->symbols[i];
+        uint8_t bytes[18] = {0};
+        write_symbol_name(bytes, sym->name);
+        put32(bytes + 8, sym->value);
+        put16(bytes + 12, sym->section);
+        put16(bytes + 14, sym->type);
+        bytes[16] = sym->storage;
+        bytes[17] = sym->aux;
+        fwrite(bytes, 1, sizeof(bytes), out);
+        if (sym->aux) {
+            const CoffSection *section = &obj->sections[sym->section - 1];
+            memset(bytes, 0, sizeof(bytes));
+            put32(bytes, section->size);
+            put16(bytes + 4, section->reloc_count > UINT16_MAX ? UINT16_MAX : (uint16_t)section->reloc_count);
+            put16(bytes + 12, sym->section);
+            if (section->characteristics & COFF_COMDAT) bytes[14] = 1; /* NoDuplicates */
+            fwrite(bytes, 1, sizeof(bytes), out);
+        }
+    }
+    uint8_t string_size[4];
+    put32(string_size, (uint32_t)s_string_len + 4u);
+    fwrite(string_size, 1, sizeof(string_size), out);
+    if (s_string_len) fwrite(s_string_table, 1, s_string_len, out);
+    bool ok = !ferror(out);
+    if (fclose(out) || !ok) cf_die(0, "cannot finish '%s'", path);
 }
 
 int cf_coff_x64_write(const char *path) {
     string_table_reset();
-
-    uint32_t text_size = g_cf.jit_len;
-    uint32_t rdata_size = g_cf.str_used;
-    uint32_t data_size = g_cf.data_used;
-
-    uint8_t *text = calloc(1, text_size ? text_size : 1);
-    uint8_t *rdata = calloc(1, rdata_size ? rdata_size : 1);
-    uint8_t *data = calloc(1, data_size ? data_size : 1);
-    CoffReloc *text_reloc = calloc(COFF_MAX_RELOCS, sizeof(*text_reloc));
-    CoffReloc *data_reloc = calloc(COFF_MAX_RELOCS, sizeof(*data_reloc));
-    CoffSym *syms = calloc(8192, sizeof(*syms));
-    if (!text || !rdata || !data || !text_reloc || !data_reloc || !syms)
-        cf_die(0, "cannot allocate COFF buffers");
+    bool split = (g_cf.cli_flags & CLI_GC_FUNCTIONS) && g_cf.core_count &&
+                 !g_cf.cores[0].is_asm;
+    uint32_t text_size = g_cf.jit_len, data_size = g_cf.data_used;
+    uint8_t *text = malloc(text_size ? text_size : 1);
+    uint8_t *data = malloc(data_size ? data_size : 1);
+    CoffObject obj = {0};
+    size_t capacity = COFF_BASE_SECTIONS + (split ? (size_t)g_cf.core_count + g_cf.global_count : 0);
+    obj.sections = calloc(capacity, sizeof(*obj.sections));
+    if (!text || !data || !obj.sections) cf_die(0, "cannot allocate COFF sections");
     if (text_size) memcpy(text, g_cf.jit_buf, text_size);
-    if (rdata_size) memcpy(rdata, g_cf.str_pool, rdata_size);
     if (data_size) memcpy(data, g_cf.data_arena, data_size);
+    const uint32_t code_flags = 0x60000020u, data_flags = 0xc0000040u;
+    uint32_t code_align = coff_alignment(g_cf.cli_flags & CLI_DENSITY ? 4u : 16u);
+    add_section(&obj, ".text", text, text_size, code_flags | code_align);
+    add_section(&obj, ".rdata", (uint8_t *)g_cf.str_pool, g_cf.str_used, 0x40000040u);
+    add_section(&obj, ".data", data, split ? 0u : data_size, data_flags);
 
-    uint32_t sym_count = 0;
-    /* Indices 0, 1 and 2 are the section symbols; long-name offsets are added
-     * lazily to the string table while symbols are written. */
-    add_symbol(syms, &sym_count, ".text", 0, 1, 0, 3);  syms[0].aux = 1;
-    add_symbol(syms, &sym_count, ".rdata", 0, 2, 0, 3); syms[1].aux = 1;
-    add_symbol(syms, &sym_count, ".data", 0, 3, 0, 3);  syms[2].aux = 1;
-
-    /* Public cores and globals so an external linker can resolve main() and
-     * cross-TU data.  Static objects get a private name. */
-    char local[CF_IDENT_SIZE];
-    for (uint32_t c = 0; c < g_cf.core_count; c++) {
-        if (!g_cf.cores[c].is_defined) continue;
-        const char *name = g_cf.cores[c].name;
-        if (g_cf.cores[c].is_static) {
-            snprintf(local, sizeof(local), "__cf_s_%u", c);
-            name = local;
+    CoffRange *code = calloc(g_cf.core_count + 1u, sizeof(*code));
+    CoffRange *globals = calloc(g_cf.global_count + 1u, sizeof(*globals));
+    uint32_t *core_symbols = calloc(g_cf.core_count + 1u, sizeof(*core_symbols));
+    uint32_t *global_sections = calloc(g_cf.global_count + 1u, sizeof(*global_sections));
+    uint32_t *externs = malloc((g_cf.extern_count + 1u) * sizeof(*externs));
+    if (!code || !globals || !core_symbols || !global_sections || !externs)
+        cf_die(0, "cannot allocate COFF section indexes");
+    memset(externs, 0xff, (g_cf.extern_count + 1u) * sizeof(*externs));
+    uint32_t code_count = 0, global_count = 0;
+    uint32_t *defined = calloc(g_cf.core_count + 1u, sizeof(*defined));
+    if (!defined) cf_die(0, "cannot allocate COFF function index");
+    uint32_t ndefined = 0;
+    for (uint32_t id = 0; id < g_cf.core_count; id++)
+        if (g_cf.cores[id].is_defined) defined[ndefined++] = id;
+    if (split && ndefined) obj.sections[COFF_TEXT].size = g_cf.cores[defined[0]].jit_offset;
+    for (uint32_t i = 0; i < ndefined; i++) {
+        uint32_t id = defined[i];
+        const IPCore *core = &g_cf.cores[id];
+        uint32_t section = COFF_TEXT, offset = core->jit_offset;
+        if (split) {
+            uint32_t end = i + 1 < ndefined ? g_cf.cores[defined[i + 1]].jit_offset : text_size;
+            section = add_section(&obj, ".text", text + offset, end - offset,
+                                  code_flags | code_align | COFF_COMDAT);
+            code[code_count++] = (CoffRange){offset, end - offset, section};
+            offset = 0;
         }
-        add_symbol(syms, &sym_count, name, g_cf.cores[c].jit_offset, 1, 0x20,
-                   g_cf.cores[c].is_static ? 3 : 2);
+        char local[32];
+        snprintf(local, sizeof(local), "__cf_s_%u", id);
+        core_symbols[id] = add_symbol(&obj, core->is_static ? local : core->name, offset,
+                                      (uint16_t)(section + 1), 0x20, core->is_static ? 3 : 2, 0);
     }
-    for (uint32_t g = 0; g < g_cf.global_count; g++) {
-        const GlobalVar *gv = &g_cf.globals[g];
-        if (gv->replacement) continue;
-        const char *name = gv->name;
-        if (gv->is_static) {
-            snprintf(local, sizeof(local), "__cf_g_%u", g);
-            name = local;
+    free(defined);
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        const GlobalVar *var = &g_cf.globals[i];
+        if (var->replacement) continue;
+        uint32_t section = COFF_DATA, offset = var->data_off;
+        if (split && var->byte_size) {
+            uint32_t align = var->alignment ? var->alignment : cf_type_align(var->type);
+            section = add_section(&obj, ".data", data + offset, var->byte_size,
+                                  data_flags | coff_alignment(align) | COFF_COMDAT);
+            globals[global_count++] = (CoffRange){offset, var->byte_size, section};
+            offset = 0;
         }
-        add_symbol(syms, &sym_count, name, gv->data_off, 3, 0,
-                   gv->is_static ? 3 : 2);
+        char local[32];
+        snprintf(local, sizeof(local), "__cf_g_%u", i);
+        global_sections[i] = section;
+        add_symbol(&obj, var->is_static ? local : var->name, offset,
+                   (uint16_t)(section + 1), 0, var->is_static ? 3 : 2, 0);
     }
-
-    uint32_t text_reloc_count = 0;
-    uint32_t fix_count = cf_x64_fixup_count();
-    for (uint32_t i = 0; i < fix_count; i++) {
+    qsort(globals, global_count, sizeof(*globals), compare_ranges);
+    /* Unowned bytes can be referenced by compiler-generated data offsets.
+     * Keep the original data section when the ranges do not cover a reference. */
+    for (uint32_t i = 0; i < cf_x64_fixup_count(); i++) {
         uint32_t off, kind, target;
         cf_x64_fixup_get(i, &off, &kind, &target);
-        uint32_t sym = 0;
-        uint32_t addend = 0;
+        uint32_t source = section_at(code, code_count, &off, COFF_TEXT);
+        uint32_t symbol;
+        uint64_t addend = 0;
         switch (kind) {
-        case CF_X64_FIX_ABS_DATA:
-            sym = 2; addend = target;   /* .data + offset */
+        case CF_X64_FIX_CORE_REL32:
+            if (!split || obj.symbols[core_symbols[target]].section == source + 1) continue;
+            memset(obj.sections[source].data + off, 0, 4);
+            add_reloc(&obj, source, off, core_symbols[target], COFF_REL32);
+            continue;
+        case CF_X64_FIX_CORE_ABS64:
+            symbol = core_symbols[target];
             break;
+        case CF_X64_FIX_ABS_DATA: {
+            uint32_t section = section_at(globals, global_count, &target, COFF_DATA);
+            if (section == COFF_DATA) obj.sections[COFF_DATA].size = data_size;
+            symbol = obj.sections[section].symbol;
+            addend = target;
+            break;
+        }
         case CF_X64_FIX_ABS_STRING:
-            sym = 1; addend = target;   /* .rdata + offset */
+            symbol = obj.sections[COFF_RDATA].symbol;
+            addend = target;
             break;
         case CF_X64_FIX_ABS_EXTERN:
             if (target >= g_cf.extern_count) continue;
-            sym = extern_symbol(syms, &sym_count, g_cf.externs[target].name);
-            break;
-        case CF_X64_FIX_CORE_ABS64:
-            sym = 0;
-            addend = (target < g_cf.core_count) ? g_cf.cores[target].jit_offset : 0;
+            symbol = extern_symbol(&obj, externs, target);
             break;
         default:
-            continue;   /* relative branch/fixups are resolved within .text */
+            continue;
         }
-        /* COFF relocations cannot encode an addend directly.  The usual
-         * convention for section-relative references is a relocation against
-         * the section symbol with the addend stored at the relocated site. */
-        uint64_t value = addend;
-        memcpy(text + off, &value, 8);
-        text_reloc[text_reloc_count++] = (CoffReloc){off, sym, COFF_RELOC_ADDR64};
+        memcpy(obj.sections[source].data + off, &addend, sizeof(addend));
+        add_reloc(&obj, source, off, symbol, COFF_ADDR64);
     }
 
-    uint32_t data_reloc_count = 0;
-    uint32_t init_count = 0;
-    const GlobalInit *inits = cf_global_initializers(&init_count);
-    for (uint32_t i = 0; i < init_count; i++) {
-        const GlobalInit *init = &inits[i];
-        uint32_t width = cf_mem_width(init->mem_kind);
-        if (init->data_off + width > data_size) continue;
+    for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
+        const GlobalInit *init = &g_cf.global_inits[i];
+        uint32_t off = init->data_off, width = cf_mem_width(init->mem_kind);
+        if (off > data_size || width > data_size - off) continue;
+        uint32_t section = section_at(globals, global_count, &off, COFF_DATA);
+        if (section == COFF_DATA) obj.sections[COFF_DATA].size = data_size;
+        uint8_t *site = data + init->data_off;
         if (init->sym_kind == INIT_VALUE) {
-            for (uint32_t b = 0; b < width; b++)
-                data[init->data_off + b] = (uint8_t)((uint64_t)init->val >> (b * 8));
+            for (uint32_t b = 0; b < width; b++) site[b] = (uint8_t)((uint64_t)init->val >> (b * 8));
             continue;
         }
         if (init->sym_kind == INIT_MASKED_BYTE) {
-            uint8_t *byte = &data[init->data_off];
-            *byte = (uint8_t)((*byte & ~init->sym_id) | init->val);
+            *site = (uint8_t)((*site & ~init->sym_id) | init->val);
             continue;
         }
         if (width != 8) continue;
-        if (init->data_off + 8 > data_size) continue;
-        uint32_t sym = 0;
+        uint32_t symbol;
         uint64_t addend = (uint64_t)init->val;
         switch (init->sym_kind) {
         case INIT_CORE:
-            sym = 0;
-            addend += (init->sym_id < g_cf.core_count) ? g_cf.cores[init->sym_id].jit_offset : 0;
+            symbol = core_symbols[init->sym_id];
             break;
-        case INIT_GLOBAL:
-            sym = 2;
-            if (init->sym_id < g_cf.global_count)
-                addend += g_cf.globals[init->sym_id].data_off;
+        case INIT_GLOBAL: {
+            const GlobalVar *target = &g_cf.globals[init->sym_id];
+            uint32_t target_section = global_sections[init->sym_id];
+            if (target_section == COFF_DATA) {
+                obj.sections[COFF_DATA].size = data_size;
+                addend += target->data_off;
+            }
+            symbol = obj.sections[target_section].symbol;
             break;
+        }
         case INIT_EXTERN:
             if (init->sym_id >= g_cf.extern_count) continue;
-            sym = extern_symbol(syms, &sym_count, g_cf.externs[init->sym_id].name);
+            symbol = extern_symbol(&obj, externs, init->sym_id);
             break;
         case INIT_STRING:
-            sym = 1;
+            symbol = obj.sections[COFF_RDATA].symbol;
             break;
-        case INIT_LABEL:
-            sym = 0;
-            addend += cf_x64_label_offset(init->sym_id);
+        case INIT_LABEL: {
+            uint32_t label = cf_x64_label_offset(init->sym_id);
+            uint32_t target = section_at(code, code_count, &label, COFF_TEXT);
+            symbol = obj.sections[target].symbol;
+            addend += label;
             break;
+        }
         default:
             continue;
         }
-        memset(data + init->data_off, 0, 8);
-        memcpy(data + init->data_off, &addend, 8);
-        data_reloc[data_reloc_count++] = (CoffReloc){init->data_off, sym, COFF_RELOC_ADDR64};
+        memcpy(site, &addend, sizeof(addend));
+        add_reloc(&obj, section, off, symbol, COFF_ADDR64);
     }
 
-    uint32_t text_pad = align_up(text_size, 4);
-    uint32_t rdata_pad = align_up(rdata_size, 4);
-    uint32_t data_pad = align_up(data_size, 4);
-    uint32_t text_reloc_off = 20u + 3u * 40u + text_pad + rdata_pad + data_pad;
-    uint32_t text_reloc_bytes = text_reloc_count * 10u;
-    uint32_t data_reloc_off = text_reloc_off + text_reloc_bytes;
-    uint32_t data_reloc_bytes = data_reloc_count * 10u;
-    uint32_t symbol_off = align_up(data_reloc_off + data_reloc_bytes, 4);
-    if (getenv("CF_COFF_TRACE"))
-        fprintf(stderr, "[coff] text=%u rdata=%u data=%u trel=%u drel=%u sym=%u\n",
-                text_size, rdata_size, data_size, text_reloc_count, data_reloc_count, symbol_off);
-
-    /* Section symbol aux records become part of the symbol count. */
-    uint32_t symbol_entries = sym_count + 3u;
-    uint8_t *symbuf = calloc(symbol_entries, 18);
-    if (!symbuf) cf_die(0, "cannot allocate COFF symbols");
-    uint32_t spos = 0;
-    for (uint32_t i = 0; i < sym_count; i++) {
-        uint8_t *e = symbuf + spos;
-        spos += 18;
-        write_symbol_name(e, syms[i].name);
-        put32(e + 8, syms[i].value);
-        put16(e + 12, (uint16_t)syms[i].section);
-        put16(e + 14, syms[i].type);
-        e[16] = syms[i].storage;
-        e[17] = syms[i].aux;
-        if (syms[i].aux) {
-            uint8_t *a = symbuf + spos;
-            spos += 18;
-            uint32_t size = i == 0 ? text_size : i == 1 ? rdata_size : data_size;
-            uint32_t nrel = i == 0 ? text_reloc_count : i == 2 ? data_reloc_count : 0;
-            put32(a, size);
-            put16(a + 4, (uint16_t)nrel);
-        }
-    }
-    uint32_t string_bytes = s_string_len + 4u;
-
-    FILE *f = fopen(path, "wb");
-    if (!f) cf_die(0, "cannot create '%s'", path);
-
-    uint8_t hdr[20];
-    memset(hdr, 0, sizeof(hdr));
-    put16(hdr + 0, 0x8664);             /* IMAGE_FILE_MACHINE_AMD64 */
-    put16(hdr + 2, 3);                  /* NumberOfSections */
-    put32(hdr + 8, symbol_off);         /* PointerToSymbolTable */
-    put32(hdr + 12, symbol_entries);    /* NumberOfSymbols */
-    put16(hdr + 16, 0);                 /* SizeOfOptionalHeader */
-    put16(hdr + 18, 0);                 /* Characteristics */
-    if (fwrite(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) cf_die(0, "short write to '%s'", path);
-
-    uint32_t raw_off = 20u + 3u * 40u;
-    CoffSection sec[3] = {
-        {0, text_size, raw_off, text_reloc_count ? text_reloc_off : 0,
-         (uint16_t)text_reloc_count, 0x60000020u},
-        {0, rdata_size, raw_off + text_pad, 0, 0, 0x40000040u},
-        {0, data_size, raw_off + text_pad + rdata_pad,
-         data_reloc_count ? data_reloc_off : 0,
-         (uint16_t)data_reloc_count, 0xC0000040u},
-    };
-    const char *names[3] = {".text", ".rdata", ".data"};
-    for (int s = 0; s < 3; s++) {
-        uint8_t sh[40];
-        memset(sh, 0, sizeof(sh));
-        size_t nl = strlen(names[s]);
-        memcpy(sh, names[s], nl > 8 ? 8 : nl);
-        put32(sh + 16, sec[s].size_of_raw_data);
-        put32(sh + 20, sec[s].pointer_to_raw_data);
-        put32(sh + 24, sec[s].pointer_to_relocations);
-        put16(sh + 32, sec[s].number_of_relocations);
-        put32(sh + 36, sec[s].characteristics);
-        if (fwrite(sh, 1, sizeof(sh), f) != sizeof(sh)) cf_die(0, "short write to '%s'", path);
-    }
-    if (text_size && fwrite(text, 1, text_size, f) != text_size) cf_die(0, "short write to '%s'", path);
-    cf_write_zeros(f, text_pad - text_size);
-    if (rdata_size && fwrite(rdata, 1, rdata_size, f) != rdata_size) cf_die(0, "short write to '%s'", path);
-    cf_write_zeros(f, rdata_pad - rdata_size);
-    if (data_size && fwrite(data, 1, data_size, f) != data_size) cf_die(0, "short write to '%s'", path);
-    cf_write_zeros(f, data_pad - data_size);
-
-    for (uint32_t i = 0; i < text_reloc_count; i++) {
-        uint8_t r[10];
-        uint32_t sym = text_reloc[i].symbol;
-        put32(r, text_reloc[i].offset);
-        put32(r + 4, sym < 3 ? sym * 2u : sym + 3u);
-        put16(r + 8, text_reloc[i].type);
-        fwrite(r, 1, sizeof(r), f);
-    }
-    for (uint32_t i = 0; i < data_reloc_count; i++) {
-        uint8_t r[10];
-        uint32_t sym = data_reloc[i].symbol;
-        put32(r, data_reloc[i].offset);
-        put32(r + 4, sym < 3 ? sym * 2u : sym + 3u);
-        put16(r + 8, data_reloc[i].type);
-        /* .data relocations live in the section header, not after .text. */
-        fwrite(r, 1, sizeof(r), f);
-    }
-    (void)data_reloc_off;
-
-    /* Symbol table.  Section symbols first, each followed by one aux record. */
-    long pos = ftell(f);
-    if (pos >= 0 && (uint64_t)pos < symbol_off)
-        cf_write_zeros(f, symbol_off - (uint64_t)pos);
-    if (symbol_entries && fwrite(symbuf, 18, symbol_entries, f) != symbol_entries)
-        cf_die(0, "short write to '%s'", path);
-
-    uint8_t st[4];
-    put32(st, string_bytes);
-    fwrite(st, 1, sizeof(st), f);
-    if (s_string_len) fwrite(s_string_table, 1, s_string_len, f);
-    if (fclose(f) != 0) cf_die(0, "cannot finish '%s'", path);
-
-    free(text);
-    free(rdata);
+    write_object(&obj, path);
+    for (uint32_t i = 0; i < obj.section_count; i++) free(obj.sections[i].relocs);
+    free(obj.symbols);
+    free(obj.sections);
+    free(externs);
+    free(global_sections);
+    free(core_symbols);
+    free(globals);
+    free(code);
     free(data);
-    free(text_reloc);
-    free(data_reloc);
-    free(syms);
-    free(symbuf);
+    free(text);
     string_table_reset();
     return 0;
 }

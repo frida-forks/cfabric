@@ -286,7 +286,7 @@ static void x_mov_ri64(int dst, uint64_t val) {
 
 static void x_mov_extern(int dst, ExternFn *ef) {
     if (cf_target_windows() && !(g_cf.cli_flags & CLI_BARE_METAL)) {
-        if (ef->is_var && !cf_link_active() && !cf_link_lookup(ef->name))
+        if (ef->is_var && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_link_active())
             cf_die(0, "Windows image: extern data symbol '%s' is not supported yet", ef->name);
         x_mov_fixup64(dst, XFIX_ABS_EXTERN, (uint32_t)(ef - g_cf.externs));
         snprintf(s_fixups[s_fix_cnt - 1].extern_name,
@@ -2280,12 +2280,31 @@ void cf_bitstream_emit_x64(void) {
     s_win64       = cf_target_windows();
     memset(s_lbl_seen, 0, sizeof(s_lbl_seen));
 
+    bool split = s_win64 && (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
+                            (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS);
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!g_cf.cores[c].is_defined) continue;
         /* Align each function entry to 16 bytes; 4 is enough for --density. */
         unsigned fentry = (g_cf.cli_flags & CLI_DENSITY) ? 4u : 16u;
         while (s_off & (fentry - 1u)) eb(0x90);
+        uint32_t first_fixup = s_fix_cnt;
         emit_one_core_x64(&g_cf.cores[c]);
+        if (split && s_fp_pool_cnt) {
+            while (s_off & 7u) eb(0x90);
+            uint32_t base = s_off, next = first_fixup;
+            for (uint32_t k = 0; k < s_fp_pool_cnt; k++) e64(s_fp_pool[k]);
+            for (uint32_t k = first_fixup; k < s_fix_cnt; k++) {
+                X64Fixup *fixup = &s_fixups[k];
+                if (fixup->kind == XFIX_FP_POOL32) {
+                    uint32_t disp = base + fixup->target_id * 8u - (fixup->patch_off + 4u);
+                    memcpy(g_cf.jit_buf + fixup->patch_off, &disp, 4);
+                } else {
+                    s_fixups[next++] = *fixup;
+                }
+            }
+            s_fix_cnt = next;
+            s_fp_pool_cnt = 0;
+        }
     }
 
     /* Emit 8-byte aligned read-only FP constant pool right after executable code */
