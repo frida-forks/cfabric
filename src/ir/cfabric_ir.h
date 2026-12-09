@@ -1276,7 +1276,13 @@ enum CfX64FixKind {
     CF_X64_FIX_FP_POOL32,
     CF_X64_FIX_ABS_DATA,
     CF_X64_FIX_ABS_STRING,
-    CF_X64_FIX_ABS_EXTERN
+    CF_X64_FIX_ABS_EXTERN,
+    CF_X64_FIX_PC_DATA,
+    CF_X64_FIX_PC_STRING,
+    CF_X64_FIX_GOT_GLOBAL,
+    CF_X64_FIX_GOT_CORE,
+    CF_X64_FIX_GOT_EXTERN,
+    CF_X64_FIX_PLT_CORE
 };
 uint32_t cf_x64_fixup_count(void);
 uint32_t cf_x64_label_offset(uint32_t id);

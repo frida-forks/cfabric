@@ -279,6 +279,46 @@ def test_native_object(td):
     return True
 
 
+def test_native_pic_x64(td):
+    """x86-64 ELF PIC: shared library with GOT/PLT and symbol interposition."""
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        print("  [SKIP] x86-64 PIC shared-library test requires Linux x86-64")
+        return True
+    with open(os.path.join(td, "piclib.c"), "w") as f:
+        f.write(
+            "int exported = 9;\n"
+            "static int hidden = 4;\n"
+            "int public_fn(int x) { return x + hidden; }\n"
+            "int drive(int n) { return public_fn(n) + exported; }\n")
+    with open(os.path.join(td, "pichost.c"), "w") as f:
+        f.write(
+            "#include <stdio.h>\n"
+            "int drive(int); extern int exported; int public_fn(int);\n"
+            "int public_fn(int x) { return x * 10; }\n"
+            "int exported = 20;\n"
+            "int main(void) { printf(\"%d\\n\", drive(3)); return 0; }\n")
+    cmds = (
+        [CF, "-fPIC", "-c", "piclib.c", "-o", "piclib.o"],
+        [CF, "-shared", "-Wl,-z,text", "-o", "libpic.so", "piclib.o"],
+        ["cc", "-o", "pichost", "pichost.c", "-L.", "-lpic", "-Wl,-rpath,$ORIGIN"],
+        [CF, "-fPIC", "-pie", "-o", "pichost-pie", "pichost.c", "-L.", "-lpic",
+         "-Wl,-rpath,$ORIGIN"],
+    )
+    for cmd in cmds:
+        r = run(cmd, cwd=td)
+        if r.returncode:
+            print(f"  [FAIL] x86-64 PIC {cmd}: {r.returncode} {r.stderr}")
+            return False
+    for binary in ("./pichost", "./pichost-pie"):
+        r = run([binary], cwd=td)
+        if r.returncode or r.stdout.strip() != "50":
+            print(f"  [FAIL] x86-64 PIC interposition ({binary}): "
+                  f"{r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+    print("  [PASS] x86-64 PIC shared library, PIE link and symbol interposition")
+    return True
+
+
 def test_macho_object(td):
     if sys.platform != "darwin" or os.uname().machine != "arm64":
         return True
@@ -1230,6 +1270,8 @@ def main():
         if not test_native_executable(td):
             fails += 1
         if not test_native_object(td):
+            fails += 1
+        if not test_native_pic_x64(td):
             fails += 1
         if not test_macho_object(td):
             fails += 1

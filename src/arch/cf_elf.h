@@ -91,6 +91,9 @@ typedef uint64_t Elf64_Off;
 #define R_AARCH64_TLSLE_ADD_TPREL_LO12_NC 551
 
 #define R_X86_64_64 1
+#define R_X86_64_PC32 2
+#define R_X86_64_PLT32 4
+#define R_X86_64_GOTPCREL 9
 
 typedef struct {
     unsigned char e_ident[EI_NIDENT];

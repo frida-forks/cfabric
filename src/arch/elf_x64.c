@@ -26,11 +26,23 @@ enum {
 typedef struct {
     char     name[CF_IDENT_SIZE];
     uint64_t value;
+    uint64_t size;
     uint32_t name_off;
     uint16_t shndx;
     uint8_t  bind;
     uint8_t  type;
+    uint8_t  vis;
 } ESym;
+
+/* CFabric's SymbolVisibility -> ELF st_other visibility. */
+static uint8_t elf_vis(uint8_t v) {
+    switch (v) {
+    case VIS_HIDDEN:    return STV_HIDDEN;
+    case VIS_PROTECTED: return STV_PROTECTED;
+    case VIS_INTERNAL:  return STV_INTERNAL;
+    default:            return STV_DEFAULT;
+    }
+}
 
 typedef struct {
     uint8_t *p;
@@ -65,9 +77,11 @@ static uint32_t add_sym(const char *name, uint64_t value, uint16_t shndx,
     ESym *s = &s_syms[s_nsym];
     snprintf(s->name, sizeof(s->name), "%s", name);
     s->value = value;
+    s->size  = 0;
     s->shndx = shndx;
     s->bind  = bind;
     s->type  = type;
+    s->vis   = STV_DEFAULT;
     s->name_off = 0;
     return s_nsym++;
 }
@@ -124,6 +138,7 @@ bool cf_x64_write_elf(FILE *out) {
             }
             core_sym[c] = add_sym(name, core->jit_offset, SEC_TEXT,
                                   core->is_static ? STB_LOCAL : STB_GLOBAL, STT_FUNC);
+            s_syms[core_sym[c]].vis = elf_vis(core->visibility);
         }
         for (uint32_t g = 0; g < g_cf.global_count; g++) {
             const GlobalVar *gv = &g_cf.globals[g];
@@ -135,12 +150,15 @@ bool cf_x64_write_elf(FILE *out) {
             }
             glob_sym[g] = add_sym(name, gv->data_off, SEC_DATA,
                                   gv->is_static ? STB_LOCAL : STB_GLOBAL, STT_OBJECT);
+            s_syms[glob_sym[g]].size = gv->byte_size;   /* needed by copy relocations */
+            s_syms[glob_sym[g]].vis  = elf_vis(gv->visibility);
         }
     }
     for (uint32_t e = 0; e < g_cf.extern_count; e++) {
         const ExternFn *ef = &g_cf.externs[e];
         ext_sym[e] = add_sym(ef->name, 0, SHN_UNDEF, STB_GLOBAL,
                             ef->is_var ? STT_OBJECT : STT_FUNC);
+        s_syms[ext_sym[e]].vis = elf_vis(ef->visibility);
     }
 
     /* ---- .rela.text from the x86-64 absolute fixups ---- */
@@ -148,8 +166,7 @@ bool cf_x64_write_elf(FILE *out) {
     for (uint32_t i = 0; i < cf_x64_fixup_count(); i++) {
         uint32_t off, kind, target;
         cf_x64_fixup_get(i, &off, &kind, &target);
-        if ((uint64_t)off + 8 > text_size) continue;
-        uint32_t sym;
+        uint32_t sym, type = R_X86_64_64, width = 8;
         int64_t addend;
         switch (kind) {
         case CF_X64_FIX_ABS_DATA:   sym = sym_data;   addend = (int64_t)target; break;
@@ -162,11 +179,36 @@ bool cf_x64_write_elf(FILE *out) {
             if (target >= g_cf.core_count || !g_cf.cores[target].is_defined) continue;
             sym = core_sym[target]; addend = 0;
             break;
+        /* PIC forms: PC-relative displacement fields (4 bytes).  The addend is
+         * -4 because the CPU adds the displacement to the end of the field. */
+        case CF_X64_FIX_PC_DATA:
+            sym = sym_data; addend = (int64_t)target - 4; type = R_X86_64_PC32; width = 4;
+            break;
+        case CF_X64_FIX_PC_STRING:
+            sym = sym_rodata; addend = (int64_t)target - 4; type = R_X86_64_PC32; width = 4;
+            break;
+        case CF_X64_FIX_GOT_GLOBAL:
+            if (target >= g_cf.global_count || !glob_sym[target]) continue;
+            sym = glob_sym[target]; addend = -4; type = R_X86_64_GOTPCREL; width = 4;
+            break;
+        case CF_X64_FIX_GOT_CORE:
+            if (target >= g_cf.core_count || !g_cf.cores[target].is_defined) continue;
+            sym = core_sym[target]; addend = -4; type = R_X86_64_GOTPCREL; width = 4;
+            break;
+        case CF_X64_FIX_GOT_EXTERN:
+            if (target >= g_cf.extern_count) continue;
+            sym = ext_sym[target]; addend = -4; type = R_X86_64_GOTPCREL; width = 4;
+            break;
+        case CF_X64_FIX_PLT_CORE:
+            if (target >= g_cf.core_count || !g_cf.cores[target].is_defined) continue;
+            sym = core_sym[target]; addend = -4; type = R_X86_64_PLT32; width = 4;
+            break;
         default:
             continue;   /* relative branches, labels and the FP pool are in-section */
         }
-        memset(text + off, 0, 8);
-        rel_text[ntext_rel++] = (Elf64_Rela){off, ELF64_R_INFO(sym, R_X86_64_64), addend};
+        if ((uint64_t)off + width > text_size) continue;
+        memset(text + off, 0, width);
+        rel_text[ntext_rel++] = (Elf64_Rela){off, ELF64_R_INFO(sym, type), addend};
     }
 
     /* ---- .rela.data from global pointer initializers ---- */
@@ -290,6 +332,8 @@ bool cf_x64_write_elf(FILE *out) {
         s.st_info  = ELF64_ST_INFO(s_syms[i].bind, s_syms[i].type);
         s.st_shndx = s_syms[i].shndx;
         s.st_value = s_syms[i].value;
+        s.st_size  = s_syms[i].size;
+        s.st_other = s_syms[i].vis;
         fwrite(&s, sizeof(s), 1, out);
     }
     if (strtab.len)   fwrite(strtab.p, 1, strtab.len, out);
