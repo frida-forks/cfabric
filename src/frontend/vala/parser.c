@@ -487,11 +487,16 @@ VType vala_type(VParser *p, bool required) {
     }
     if (required && type.base == V_TYPE_PARAMETER && (type.array || type.stars))
         cf_die(vala_line(p), "Vala: arrays and pointers of type parameters are unsupported");
-    if (unowned && !type.array && !type.boxed_value && base != V_STRING &&
-        base != V_TYPE_PARAMETER && !vala_is_class(p, type) && !vala_is_delegate(type) && required)
-        cf_die(vala_line(p), "Vala: 'unowned' requires a reference type");
-    type.unowned = unowned;
+    /* Ownership qualifiers have no effect on scalars and raw pointers. */
+    type.unowned = unowned && (type.array || type.boxed_value || vala_types_equal(type, VT(V_STRING)) ||
+        type.base == V_TYPE_PARAMETER || vala_is_class(p, type) || vala_is_delegate(type) || vala_is_struct(p, type));
     return type;
+}
+
+static VType parse_parameter_type(VParser *p) {
+    if (vala_word(vala_peek(p), CF_STR_LIT("weak")))
+        cf_die(vala_line(p), "Vala: use 'unowned' for a borrowed parameter");
+    return vala_type(p, true);
 }
 
 static uint16_t modifiers(VParser *p) {
@@ -827,7 +832,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             VAttributes param_attr = vala_attributes(p);
             enum VParamMode mode = vala_arg_mode(p);
             bool owned = vala_take_word(p, CF_STR_LIT("owned"));
-            VType type = vala_type(p, true);
+            VType type = parse_parameter_type(p);
             if (type.base == V_TYPE_PARAMETER && (!generic_instance || mode != V_IN))
                 cf_die(vala_line(p), "Vala: this parameter requires a concrete type");
             check_type_access(p, type, mods, fallback, p->record, "parameter");
@@ -1122,7 +1127,9 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
     uint16_t id = u->function_count++;
     bool abstract = (mods & MOD_ABSTRACT) != 0;
     VType result = setter ? VT(TY_VOID) : type;
-    if (!owned && (result.array || vala_is_class(p, result) || vala_owns_string(result)))
+    if (owned && !setter)
+        result.unowned = false;
+    else if (!owned && (result.array || vala_is_class(p, result) || vala_owns_string(result)))
         result.unowned = true;
     u->functions[id] = (VFunction){
         .name = field->name,
@@ -1175,7 +1182,9 @@ static uint16_t native_property_accessor(VParser *p, const VRecord *record, cons
     /* The conventional method may have an extra ABI argument, such as a text length. */
     generic |= attr.no_accessor_method || (record->gobject && !attr.cname.len &&
         !vala_native_signature_matches(symbol, vala_abi_type(result), arguments, count));
-    if (!setter && !owned && !generic &&
+    if (!setter && owned)
+        result.unowned = false;
+    else if (!setter && !generic &&
         (vala_is_class(p, result) || vala_owns_string(result) || result.boxed_value))
         result.unowned = true;
     uint16_t id = u->function_count++;
@@ -1255,8 +1264,10 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
         }
         if (!setter && !vala_take_word(p, CF_STR_LIT("get")))
             cf_die(vala_line(p), "Vala: expected a property accessor");
+        VType owning_type = field->type;
+        owning_type.unowned = false;
         if (owned && ((setter && (!field->type.array || field->type.unowned)) ||
-                      (!field->type.array && !vala_owns_storage(p, field->type))))
+                      (!field->type.array && !vala_owns_storage(p, owning_type))))
             cf_die(vala_line(p), "Vala: invalid ownership for this property accessor");
         bool *seen = setter ? &field->writable : &field->readable;
         if (*seen) cf_die(vala_line(p), "Vala: duplicate property accessor");
@@ -1311,7 +1322,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         if (!vala_take(p, ')')) {
             do {
                 VAttributes parameter = vala_attributes(p);
-                VType type = vala_type(p, true);
+                VType type = parse_parameter_type(p);
                 CfStr name = vala_name(p);
                 abi_count += 1 + type.array;
                 if (parameter.length_pos_set &&
@@ -1508,7 +1519,7 @@ static void declare_delegate(VParser *p, bool predeclare, VAttributes attr, uint
         if (!vala_take(p, ')')) {
             do {
                 enum VParamMode mode = vala_arg_mode(p);
-                VType type = vala_type(p, true);
+                VType type = parse_parameter_type(p);
                 check_type_access(p, type, mods, delegate->access, p->record, "delegate parameter");
                 CfStr param = vala_name(p);
                 bool native_value = p->binding_source && vala_is_struct(p, type) &&

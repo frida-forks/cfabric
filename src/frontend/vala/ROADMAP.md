@@ -150,7 +150,7 @@ appears in [Remaining work](#remaining-work).
 | --- | --- |
 | Source syntax and declarations | Cover remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
 | Generic types | Add generic methods, inferred type arguments, imported generic interfaces, subclassing of imported generic classes, and support for boxed arguments and compound signatures involving type parameters. Compare generic property overrides and expand use of instantiated generic types in imported declarations. |
-| Arrays and ownership | Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
+| Arrays and ownership | Extend array ownership to elements without a retain operation where supported. Compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
 | Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Support Vala-defined variadic methods and `va_list`. |

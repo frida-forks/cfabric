@@ -410,6 +410,13 @@ Native classes support automatic properties and custom `get` and `set`
 accessors. Accessors call native methods, and automatic properties store
 their value in the instance.
 
+A `weak` reference borrows its target without increasing the reference
+count. It keeps its stored pointer when the target is finalized. Use
+`GLib.WeakRef` when you need `get()` to return null after finalization.
+A weak automatic property can declare `owned get` to return a strong
+reference while leaving its backing field weak. Parameters use `unowned`
+to declare a borrow.
+
 ## Native calls
 
 The frontend has built-in signatures for a subset of Posix, GLib, GIO, and

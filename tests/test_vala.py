@@ -7265,6 +7265,61 @@ def test_native_instance_type(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_weak_references(directory, hosted):
+    source = """
+        int released;
+        delegate int Probe ();
+        class WeakTarget : GLib.Object {
+            public int answer = 42;
+            ~WeakTarget () { released++; }
+        }
+        class Observer : GLib.Object {
+            public weak int number;
+            public weak WeakTarget? field;
+            public weak WeakTarget? borrowed { get; set; }
+            public weak WeakTarget? retained { owned get; set; }
+            public weak WeakTarget? observe (unowned WeakTarget? target) {
+                field = target;
+                borrowed = target;
+                retained = target;
+                return borrowed;
+            }
+        }
+        int main () {
+            var observer = new Observer ();
+            WeakTarget? owner = new WeakTarget ();
+            weak WeakTarget? alias = observer.observe (owner);
+            Probe probe = () => alias == null ? 0 : alias.answer;
+            observer.number = probe ();
+            if (observer.number != 42 || observer.field != owner) return 1;
+            WeakTarget? hold = observer.retained;
+            owner = null;
+            if (released != 0 || hold.answer != 42 || observer.borrowed != hold) return 2;
+            hold = null;
+            if (released != 1 || alias == null || observer.field == null || observer.borrowed == null) return 3;
+            return observer.number;
+        }
+    """
+    for profile in ("gobject", "posix"):
+        program = source if profile == "gobject" else source.replace(" : GLib.Object", "")
+        path = fixture(directory, "weak_references_" + profile + ".vala", program)
+        command = (CFABRIC, "--profile=" + profile)
+        expect(run(*command, path), code=42)
+        expect(run(*command, path, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
+        if hosted:
+            executable = path.with_suffix("")
+            expect(run(*command, "-o", executable, path))
+            expect(run(executable), code=42)
+
+    for body, diagnostic in (
+        ("void take (weak Object value) {} void main () {}", "use 'unowned' for a borrowed parameter"),
+        ("void main () { weak Object target = new Object (); }", "owning destination"),
+    ):
+        result = run(CFABRIC, "--lang=vala", "--emit-only", "-e", body)
+        expect(result, code=1)
+        assert diagnostic in result.stderr, result.stderr
+
+
 def test_native_weakref(directory, hosted):
     source = fixture(directory, "native_weakref.vala", """
         public class Observed : GLib.Object { }
@@ -8584,6 +8639,7 @@ def main():
         test_object_constructor_prelude(directory, hosted)
         test_class_member_initializer(directory, hosted)
         test_native_weakref(directory, hosted)
+        test_weak_references(directory, hosted)
         test_native_instance_type(directory, hosted)
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)
