@@ -6,6 +6,7 @@
 static VExpr expression(VParser *p, int minimum);
 static VExpr literal_string(VParser *p, const char *text);
 static VExpr compare(VParser *p, uint16_t a, uint16_t b, uint8_t cc, uint8_t flags);
+static bool assignment_operator(int kind);
 
 static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
     if (value.property) cf_die(vala_line(p), "Vala: cannot take the address of a property");
@@ -603,10 +604,68 @@ static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
     return slice;
 }
 
+static VExpr custom_index(VParser *p, VExpr receiver) {
+    const VToken *end = p->unit->tokens + p->pos;
+    for (unsigned depth = 1; depth; end++) {
+        if (end->kind == V_EOF) cf_die(vala_line(p), "Vala: expected ']' after indices");
+        if (end->kind == '[') depth++;
+        if (end->kind == ']') depth--;
+    }
+    bool setter = assignment_operator(end->kind);
+    if (end->kind == V_INC || end->kind == V_DEC)
+        cf_die(end->line, "Vala: increment and decrement require storage");
+    CfStr name = setter ? CF_STR_LIT("set") : CF_STR_LIT("get");
+    VFunction *method = vala_function(p, receiver.type.base - TY_STRUCT_BASE, (CfStr){0}, name, false);
+    if (!method || !method->receiver || method->async || !vala_can_call(p, method) ||
+        setter != vala_types_equal(method->result, VT(TY_VOID)))
+        cf_die(vala_line(p), "Vala: indexing requires an accessible '%.*s' method", CF_STR_FMT(name));
+    receiver = vala_rvalue(p, receiver);
+    bool temporary = receiver.owned_reference;
+    receiver = hold_reference(p, receiver);
+    const VTemporary *outer = p->temporaries;
+    VTemporary temporaries[MAX_CALL_ARGS + 1];
+    VExpr args[MAX_CALL_ARGS];
+    track_temporary(p, &temporaries[0], &receiver);
+    unsigned count = 0;
+    do {
+        if (count + setter >= method->count) cf_die(vala_line(p), "Vala: too many indices");
+        const VParam *param = &p->unit->params[method->params + count];
+        args[count] = hold_reference(p, vala_expected_expr(p, vala_generic_view(p, param->type, receiver.type)));
+        track_temporary(p, &temporaries[count + 1], &args[count]);
+        count++;
+    } while (vala_take(p, ','));
+    vala_expect(p, ']', "']' after indices");
+    if (setter) {
+        /* valac lowers both assignment forms to set(indices, rhs). */
+        p->pos++;
+        const VParam *param = &p->unit->params[method->params + count];
+        args[count++] = vala_expected_expr(p, vala_generic_view(p, param->type, receiver.type));
+    }
+    p->temporaries = outer;
+    VType result_type = vala_generic_view(p, method->result, receiver.type);
+    if (temporary && result_type.unowned) {
+        result_type.unowned = false;
+        if (vala_owns_storage(p, result_type)) {
+            VExpr borrowed = receiver;
+            borrowed.owned_reference = false;
+            track_temporary(p, &temporaries[0], &receiver);
+            VExpr result = vala_call_function(p, method, borrowed, args, count);
+            p->temporaries = outer;
+            result.type = result_type;
+            result = vala_own(p, result);
+            vala_discard(p, receiver);
+            return result;
+        }
+    }
+    return vala_call_function(p, method, receiver, args, count);
+}
+
 static VExpr indexed(VParser *p, VExpr value) {
     bool string_index = vala_types_equal(value.type, VT(V_STRING));
     bool collection = vala_is_class(p, value.type) &&
                       p->unit->records[value.type.base - TY_STRUCT_BASE].collection;
+    if (!collection && (vala_is_class(p, value.type) || vala_is_struct(p, value.type)))
+        return custom_index(p, value);
     bool temporary = value.owned_reference;
     if (string_index || collection) value = hold_reference(p, value);
     VTemporary retained;
@@ -2784,6 +2843,19 @@ static uint16_t membership_equal(VParser *p, VExpr needle, VExpr item) {
 }
 
 static VExpr membership(VParser *p, VExpr needle, VExpr container) {
+    if (vala_is_class(p, container.type) || vala_is_struct(p, container.type)) {
+        uint16_t record = container.type.base - TY_STRUCT_BASE;
+        if (p->unit->records[record].collection) {
+            VExpr storage = container;
+            storage.owned_reference = false;
+            return vala_collection_method(p, storage, container, CF_STR_LIT("contains"), &needle, 1);
+        }
+        VFunction *fn = vala_function(p, record, (CfStr){0}, CF_STR_LIT("contains"), false);
+        if (!fn || !fn->receiver || fn->async || !vala_can_call(p, fn) ||
+            !vala_types_equal(vala_generic_view(p, fn->result, container.type), VT(TY_BOOL)))
+            cf_die(vala_line(p), "Vala: membership requires an accessible boolean 'contains' method");
+        return vala_call_function(p, fn, container, &needle, 1);
+    }
     if (vala_types_equal(container.type, VT(V_STRING))) return string_contains(p, container, needle);
     if (vala_is_enum(container.type) && container.type.enum_kind == 2) {
         if (!vala_types_equal(needle.type, container.type))
@@ -2851,6 +2923,28 @@ static const struct { uint8_t precedence; int compound; } operators[V_MEMBERSHIP
     [V_SHL] = {10, 0}, [V_SHR] = {10, 0}, ['+'] = {11, 0}, ['-'] = {11, 0},
     ['*'] = {12, 0}, ['/'] = {12, 0}, ['%'] = {12, 0},
 };
+
+static bool assignment_operator(int kind) {
+    return kind <= V_MEMBERSHIP && operators[kind].precedence == 1;
+}
+
+/* Find a membership operator before any operator that would split off its left operand. */
+static uint32_t first_membership(const VParser *p) {
+    unsigned depth = 0;
+    for (uint32_t i = p->pos;; i++) {
+        VToken token = p->unit->tokens[i];
+        if (token.kind == V_EOF) return 0;
+        if (!depth) {
+            if (vala_word(token, CF_STR_LIT("in"))) return i;
+            if (token.kind == ')' || token.kind == ']' || token.kind == '}' || token.kind == ',' ||
+                token.kind == ';' || token.kind == ':' || token.kind == '?' || token.kind == V_COALESCE ||
+                token.kind == V_LAMBDA || token.kind == V_TEMPLATE_END || token.kind == V_OR || token.kind == V_AND ||
+                assignment_operator(token.kind)) return 0;
+        }
+        if (token.kind == '(' || token.kind == '[' || token.kind == '{' || token.kind == V_TEMPLATE) depth++;
+        if (token.kind == ')' || token.kind == ']' || token.kind == '}' || token.kind == V_TEMPLATE_END) depth--;
+    }
+}
 
 static void assign_conditional_arm(VParser *p, VExpr slot, VType type, bool aggregate, VExpr arm) {
     if (aggregate) {
@@ -2940,7 +3034,26 @@ static VExpr coalesce(VParser *p, VExpr left) {
 
 static VExpr expression(VParser *p, int minimum) {
     vala_enter(p);
-    VExpr left = unary(p);
+    int membership_priority = operators[V_MEMBERSHIP].precedence + 2;
+    uint32_t in = minimum <= membership_priority ? first_membership(p) : 0;
+    VExpr left;
+    if (in) {
+        vala_require_runtime(p);
+        uint32_t needle_start = p->pos;
+        p->pos = in + 1;
+        VExpr receiver = hold_reference(p, expression(p, membership_priority + 1));
+        uint32_t end = p->pos;
+        VTemporary temporary;
+        track_temporary(p, &temporary, &receiver);
+        p->pos = needle_start;
+        left = hold_reference(p, expression(p, membership_priority + 1));
+        if (vala_is_struct(p, left.type)) left = vala_own(p, left);
+        p->temporaries = temporary.parent;
+        p->pos = end;
+        left = membership(p, left, receiver);
+    } else {
+        left = unary(p);
+    }
     while (vala_kind(p) <= V_DOTS) {
         int op = vala_at_word(p, CF_STR_LIT("in")) ? V_MEMBERSHIP : vala_kind(p);
         bool is = vala_at_word(p, CF_STR_LIT("is"));

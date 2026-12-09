@@ -160,6 +160,13 @@ instance's type metadata, such as for `typeof (T)` or copying a value of
 type `T`. This places the GType, copy-function, and destroy-function
 accessors before the ordinary methods in the interface vtable.
 
+## Custom indexing and membership
+
+Classes, interfaces, and structs can provide a `get` method for `obj[key]`,
+a `void set` method for `obj[key] = value`, and a `bool contains` method for
+`value in obj`. Indexing accepts multiple arguments. Membership evaluates
+the container before the value, and each operand is evaluated once.
+
 ## Iteration
 
 `foreach` evaluates its collection expression once. For an indexed

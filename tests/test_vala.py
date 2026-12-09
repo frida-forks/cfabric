@@ -1942,7 +1942,7 @@ def test_array_membership(directory, hosted):
             string word = "%s".printf ("last");
             if (!(null in letters) || !(word in letters) || "other" in letters) return 1;
             int[] empty = {};
-            if (42 in empty || !(needle () in values ()) || calls != 2) return 2;
+            if (42 in empty || !(needle () in values ()) || calls != 1) return 2;
             int? number = null;
             int[] plain = {1, 23, 42};
             if (number in plain) return 3;
@@ -1964,6 +1964,45 @@ def test_array_membership(directory, hosted):
     invalid = run(CFABRIC, "--lang=vala", "-e", "bool invalid () { return 1 in 2; }")
     expect(invalid, code=1)
     assert "membership requires an array, string, or flags enum on the right" in invalid.stderr
+
+
+def test_custom_indexing(directory, hosted):
+    source = fixture(directory, "custom_indexing.vala", """
+        int order;
+        class Grid : Object {
+            int value;
+            public new int get (int row, int column) { return value + row + column; }
+            public new void set (int row, int column, int item, bool adjust = true) {
+                value = adjust ? item - row - column : item;
+            }
+            public bool contains (int item) { return item == value; }
+        }
+        int step (int digit) { order = order * 10 + digit; return digit; }
+        Grid mark (Grid grid) { step (1); return grid; }
+        int main () {
+            var grid = new Grid ();
+            mark (grid)[step (2), step (3)] = step (4);
+            assert (order == 1234 && grid[2, 3] == 4);
+            grid[1, 2] += 42;
+            assert (grid[1, 2] == 42);
+            var probe = new Grid ();
+            probe[0, 0] = 2;
+            order = 0;
+            assert (step (2) in mark (probe));
+            assert (order == 12);
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "custom_indexing"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        reference = directory / "custom_indexing_reference"
+        expect(run(valac, "--disable-warnings", "-o", reference, source, cwd=directory))
+        expect(run(reference), code=42)
 
 
 def test_posix_realpath(directory, hosted):
@@ -8353,6 +8392,7 @@ def main():
         test_diagnostic_locations(directory)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
+        test_custom_indexing(directory, hosted)
         test_posix_realpath(directory, hosted)
         test_posix_stat(directory, hosted)
         test_flags_membership(directory, hosted)
