@@ -2125,138 +2125,6 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
     return ev;
 }
 
-static uint16_t va_base(enum VaArea area, uint32_t offset) {
-    return emit_node(OP_VA_BASE, FLAG_PURE, area, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
-}
-
-static LVal va_member(uint16_t list, uint32_t off, uint8_t type) {
-    return (LVal){LV_MEM, 0, list, WIRE_NONE, (int32_t)off, 0, make_type(type)};
-}
-
-/* x86-64 SysV va_list is a 24-byte __va_list_tag record.  va_list stays a
- * pointer here, so back each one with a hidden frame record:
- *   +0 gp_offset (u32)  +8 fp_offset (u32)
- *  +16 overflow_arg_area (ptr)  +24 reg_save_area (ptr) */
-#define SYSV_VA_SIZE 24u
-static int32_t alloc_va_record(void) {
-    s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + 7u) & ~7u;
-    int32_t off = (int32_t)s_cur_core->local_mem_bytes;
-    s_cur_core->local_mem_bytes += SYSV_VA_SIZE;
-    return off;
-}
-
-static void store_va_field(int32_t off, uint32_t field, uint16_t value) {
-    uint16_t addr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
-                              WIRE_NONE, WIRE_NONE, WIRE_NONE, off + (int32_t)field);
-    emit_mem_store(va_member(addr, 0, field < 8 ? TY_U32 : TY_U64), value);
-}
-
-static void start_va_list_sysv(LVal lv, unsigned gp, unsigned fp, unsigned on_stack) {
-    s_cur_core->uses_va_start = 1;
-    int32_t off = alloc_va_record();
-    uint16_t rec = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, off);
-    if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, rec);
-    else emit_mem_store(lv, rec);
-    store_va_field(off, 0, emit_const_int((int)gp * 8));
-    store_va_field(off, 4, emit_const_int(48 + (int)fp * 16));
-    store_va_field(off, 8, va_base(VA_STACK, 8 * on_stack));
-    store_va_field(off, 16, va_base(VA_GR_TOP, 0));
-}
-
-static void start_va_list(LVal lv) {
-    unsigned gp = 0, fp = 0;
-    if (g_cf.target_arch == ARCH_X64) {
-        /* Walk the named parameters exactly as the prologue lays them out.
-         * x87 `long double` is memory-class: it consumes no register bank and
-         * is 16-byte aligned in the overflow area. */
-        unsigned stack = 0;
-        for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
-            CType type = g_cf.param_types[s_cur_core->param_offset + i];
-            if (ty_is_quad(type)) { stack = (stack + 15) & ~15u; stack += 16; }
-            else if (ty_is_float(type)) { if (fp >= 8) stack += 8; fp++; }
-            else { if (gp >= 6) stack += 8; gp++; }
-        }
-        start_va_list_sysv(lv, gp, fp, stack / 8);
-        return;
-    }
-    for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
-        CType type = g_cf.param_types[s_cur_core->param_offset + i];
-        if (ty_is_float(type) || ty_is_quad(type)) fp++;
-        else gp++;
-    }
-    unsigned on_stack = (gp > 8 ? gp - 8 : 0) + (fp > 8 ? fp - 8 : 0);
-    uint16_t stack = va_base(VA_STACK, 8 * on_stack);
-    if (!uses_arm_va_record()) {
-        if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, stack);
-        else emit_mem_store(lv, stack);
-        return;
-    }
-    s_cur_core->uses_va_start = 1;
-    uint16_t list = lval_address(lv);
-    emit_mem_store(va_member(list, offsetof(ArmVaList, stack), TY_U64), stack);
-    emit_mem_store(va_member(list, offsetof(ArmVaList, gr_top), TY_U64), va_base(VA_GR_TOP, 0));
-    emit_mem_store(va_member(list, offsetof(ArmVaList, vr_top), TY_U64), va_base(VA_VR_TOP, 0));
-    emit_mem_store(va_member(list, offsetof(ArmVaList, gr_offs), TY_I32),
-                   emit_const_int(gp < 8 ? ((int)gp - 8) * 8 : 0));
-    emit_mem_store(va_member(list, offsetof(ArmVaList, vr_offs), TY_I32),
-                   emit_const_int(fp < 8 ? ((int)fp - 8) * 16 : 0));
-}
-
-static uint16_t arm_va_arg_address(LVal lv, CType type) {
-    bool fp = ty_is_float(type);
-    uint16_t list = lval_address(lv);
-    LVal sp = va_member(list, offsetof(ArmVaList, stack), TY_U64);
-    LVal top = va_member(list, fp ? offsetof(ArmVaList, vr_top) : offsetof(ArmVaList, gr_top), TY_U64);
-    LVal off = va_member(list, fp ? offsetof(ArmVaList, vr_offs) : offsetof(ArmVaList, gr_offs), TY_I32);
-    uint16_t addr = emit_mem_load(sp);
-    uint16_t offset = emit_mem_load(off);
-    uint16_t next = emit_node(OP_ADD, FLAG_PURE, 0, offset, emit_const_int(fp ? 16 : 8), WIRE_NONE, 0);
-    uint16_t zero = emit_const_int(0);
-    uint16_t from_reg = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LE, next, zero, WIRE_NONE, 0);
-    uint16_t updated_offset = emit_node(OP_MUX, FLAG_PURE, 0, next, offset, from_reg, 0);
-    uint16_t next_stack = emit_node(OP_ADD, FLAG_PURE, 0, addr, emit_const_int(8), WIRE_NONE, 0);
-    uint16_t updated_stack = emit_node(OP_MUX, FLAG_PURE, 0, addr, next_stack, from_reg, 0);
-    emit_mem_store(off, updated_offset);
-    emit_mem_store(sp, updated_stack);
-    uint16_t reg_addr = emit_node(OP_ADD, FLAG_PURE, 0, emit_mem_load(top), offset, WIRE_NONE, 0);
-    return emit_node(OP_MUX, FLAG_PURE, 0, reg_addr, addr, from_reg, 0);
-}
-
-/* SysV va_arg: consume the next register slot while the bank has room,
- * otherwise step the overflow (stack) area.  Returns the argument address. */
-static uint16_t sysv_va_arg_address(LVal lv, CType type) {
-    bool fp = ty_is_float(type);
-    uint16_t list = lval_to_rval(lv).wire;
-    if (ty_is_quad(type)) {
-        /* Memory class: always from the overflow area, 16-byte aligned. */
-        LVal ov_l = va_member(list, 8, TY_U64);
-        uint16_t ov = emit_mem_load(ov_l);
-        uint16_t aligned = emit_node(OP_AND, FLAG_PURE, 0,
-                                     emit_node(OP_ADD, FLAG_PURE, 0, ov, emit_const_int(15),
-                                               WIRE_NONE, 0),
-                                     emit_const_int(-16), WIRE_NONE, 0);
-        emit_mem_store(ov_l, emit_node(OP_ADD, FLAG_PURE, 0, aligned, emit_const_int(16),
-                                      WIRE_NONE, 0));
-        return aligned;
-    }
-    LVal off_l = va_member(list, fp ? 4u : 0u, TY_U32);
-    LVal ov_l  = va_member(list, 8, TY_U64);
-    LVal rs_l  = va_member(list, 16, TY_U64);
-    uint32_t step  = fp ? 16u : 8u;
-    uint32_t limit = fp ? 160u : 40u;
-    uint16_t off = emit_mem_load(off_l);
-    uint16_t in_reg = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LE,
-                               off, emit_const_int((int64_t)limit), WIRE_NONE, 0);
-    uint16_t addr_reg = emit_node(OP_ADD, FLAG_PURE, 0, emit_mem_load(rs_l), off, WIRE_NONE, 0);
-    uint16_t next_off = emit_node(OP_ADD, FLAG_PURE, 0, off, emit_const_int((int64_t)step), WIRE_NONE, 0);
-    emit_mem_store(off_l, emit_node(OP_MUX, FLAG_PURE, 0, next_off, off, in_reg, 0));
-    uint16_t addr_stk = emit_mem_load(ov_l);
-    int64_t stk_step = ((int64_t)cf_type_size(type) + 7) & ~7LL;
-    uint16_t next_stk = emit_node(OP_ADD, FLAG_PURE, 0, addr_stk, emit_const_int(stk_step), WIRE_NONE, 0);
-    emit_mem_store(ov_l, emit_node(OP_MUX, FLAG_PURE, 0, addr_stk, next_stk, in_reg, 0));
-    return emit_node(OP_MUX, FLAG_PURE, 0, addr_reg, addr_stk, in_reg, 0);
-}
-
 static LVal synth_operand_lvalue(void) {
     LVal lv;
     if (peek_kind() == TOK_STAR) {
@@ -2266,6 +2134,11 @@ static LVal synth_operand_lvalue(void) {
     }
     synth_postfix(&lv);
     return lv;
+}
+
+static void write_va_cursor(LVal list, uint16_t value) {
+    if (list.kind == LV_FLOP) write_flop((uint16_t)list.slot, value);
+    else emit_mem_store(list, value);
 }
 
 static ExprVal synth_va_call(CfStr name, uint32_t line) {
@@ -2281,44 +2154,28 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     if (start) {
         expect_tok(TOK_COMMA, "',' before last named parameter");
         expect_tok(TOK_IDENT, "last named parameter");
-        start_va_list(list);
+        bool record = uses_arm_va_record();
+        uint16_t value = cf_ir_va_start(s_cur_core, record ? lval_address(list) : WIRE_NONE, line);
+        if (!record) write_va_cursor(list, value);
     } else if (cf_str_eq(name, CF_STR_LIT("va_copy"))) {
         expect_tok(TOK_COMMA, "',' before source va_list");
         LVal src = synth_operand_lvalue();
         if (src.kind == LV_NONE || !is_va_list(src.type))
             cf_die((int)line, "va_copy: second argument must be a va_list");
-        uint16_t value = lval_to_rval(src).wire;
-        if (uses_arm_va_record())
-            emit_struct_copy(lval_address(list), value, (uint32_t)sizeof(ArmVaList));
-        else if (g_cf.target_arch == ARCH_X64) {
-            int32_t off = alloc_va_record();
-            uint16_t dst = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
-                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, off);
-            if (list.kind == LV_FLOP) write_flop((uint16_t)list.slot, dst);
-            else emit_mem_store(list, dst);
-            emit_struct_copy(dst, value, SYSV_VA_SIZE);
-        }
-        else if (list.kind == LV_FLOP)
-            write_flop((uint16_t)list.slot, value);
-        else
-            emit_mem_store(list, value);
+        bool record = uses_arm_va_record();
+        uint16_t value = cf_ir_va_copy(s_cur_core, record ? lval_address(list) : WIRE_NONE,
+                                      lval_to_rval(src).wire, line);
+        if (!record) write_va_cursor(list, value);
     } else if (cf_str_eq(name, CF_STR_LIT("va_arg"))) {
         expect_tok(TOK_COMMA, "',' before the va_arg type");
         CType type = cf_parse_type_name();
         expect_tok(TOK_RPAREN, "')' after va_arg");
         if (type.is_array || ty_is_struct(type) || (!type.ptr_depth && type.base == TY_VOID))
             cf_die((int)line, "va_arg requires a scalar type");
-        uint16_t addr;
-        if (uses_arm_va_record()) {
-            addr = arm_va_arg_address(list, type);
-        } else if (g_cf.target_arch == ARCH_X64) {
-            addr = sysv_va_arg_address(list, type);
-        } else {
-            addr = lval_to_rval(list).wire;
-            uint16_t next = emit_node(OP_ADD, FLAG_PURE, 0, addr, emit_const_int(8), WIRE_NONE, 0);
-            if (list.kind == LV_FLOP) write_flop((uint16_t)list.slot, next);
-            else emit_mem_store(list, next);
-        }
+        uint16_t next;
+        uint16_t cursor = uses_arm_va_record() ? lval_address(list) : lval_to_rval(list).wire;
+        uint16_t addr = cf_ir_va_arg(cursor, type, &next, line);
+        if (next != WIRE_NONE) write_va_cursor(list, next);
         LVal value = {LV_MEM, 0, addr, WIRE_NONE, 0, 0, type};
         return (ExprVal){emit_mem_load(value), type};
     }

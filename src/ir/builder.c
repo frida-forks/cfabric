@@ -17,6 +17,122 @@ uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, ui
     return count;
 }
 
+bool cf_ir_uses_arm_va_record(void) {
+    return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
+}
+
+static uint32_t va_record_size(void) {
+    if (g_cf.target_arch == ARCH_X64) return 24;
+    return cf_ir_uses_arm_va_record() ? sizeof(ArmVaList) : 0;
+}
+
+static void check_va_space(uint32_t count, int line) {
+    if (g_cf.node_count > MAX_NODES - count) cf_die(line, "netlist node limit exceeded");
+}
+
+static uint16_t va_int(int64_t value) {
+    return cf_ir_append(OP_CONST, FLAG_PURE | (value >= 0 ? FLAG_NONNEG : 0), 0,
+                        WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(value));
+}
+
+static uint16_t va_base(enum VaArea area, uint32_t offset) {
+    return cf_ir_append(OP_VA_BASE, FLAG_PURE, area, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+}
+
+static uint16_t va_load(uint16_t list, uint32_t offset, uint8_t kind) {
+    return cf_ir_append(OP_MEM_LD, FLAG_PURE | (kind == MEM_U32 ? FLAG_NONNEG : 0), kind,
+                        list, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+}
+
+static void va_store(uint16_t list, uint32_t offset, uint8_t kind, uint16_t value) {
+    cf_ir_append(OP_MEM_ST, 0, kind, list, WIRE_NONE, value, (int32_t)offset);
+}
+
+static uint16_t va_add(uint16_t left, uint16_t right) {
+    return cf_ir_append(OP_ADD, FLAG_PURE, 0, left, right, WIRE_NONE, 0);
+}
+
+static uint16_t va_mux(uint16_t a, uint16_t b, uint16_t condition) {
+    return cf_ir_append(OP_MUX, FLAG_PURE, 0, a, b, condition, 0);
+}
+
+static uint16_t va_storage(IPCore *core, uint16_t storage, uint32_t size, int line) {
+    if (storage != WIRE_NONE) return storage;
+    uint32_t offset = (core->local_mem_bytes + 7u) & ~7u;
+    if ((uint64_t)offset + size > INT32_MAX - 16u) cf_die(line, "local frame too large for va_list");
+    core->local_mem_bytes = offset + size;
+    return cf_ir_append(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+}
+
+uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
+    check_va_space(13, line);
+    unsigned gp = 0, fp = 0;
+    unsigned gp_limit = g_cf.target_arch == ARCH_X64 ? 6 : 8;
+    for (uint8_t i = 0; i < core->num_params; i++) {
+        CType type = g_cf.param_types[core->param_offset + i];
+        if (ty_is_float(type) || ty_is_quad(type)) fp++;
+        else gp++;
+    }
+    unsigned on_stack = (gp > gp_limit ? gp - gp_limit : 0) + (fp > 8 ? fp - 8 : 0);
+    if (gp > gp_limit) gp = gp_limit;
+    if (fp > 8) fp = 8;
+    uint16_t stack = va_base(VA_STACK, 8 * on_stack);
+    uint32_t size = va_record_size();
+    if (!size) return stack;
+    core->uses_va_start = true;
+    uint16_t list = va_storage(core, storage, size, line);
+    if (g_cf.target_arch == ARCH_X64) {
+        va_store(list, 0, MEM_U32, va_int((int)gp * 8));
+        va_store(list, 4, MEM_U32, va_int(48 + (int)fp * 16));
+        va_store(list, 8, MEM_I64, stack);
+        va_store(list, 16, MEM_I64, va_base(VA_GR_TOP, 0));
+    } else {
+        va_store(list, offsetof(ArmVaList, stack), MEM_I64, stack);
+        va_store(list, offsetof(ArmVaList, gr_top), MEM_I64, va_base(VA_GR_TOP, 0));
+        va_store(list, offsetof(ArmVaList, vr_top), MEM_I64, va_base(VA_VR_TOP, 0));
+        va_store(list, offsetof(ArmVaList, gr_offs), MEM_I32, va_int(((int)gp - 8) * 8));
+        va_store(list, offsetof(ArmVaList, vr_offs), MEM_I32, va_int(((int)fp - 8) * 16));
+    }
+    return list;
+}
+
+uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line) {
+    uint32_t size = va_record_size();
+    if (!size) return source;
+    check_va_space(1 + size / 4, line);
+    uint16_t list = va_storage(core, storage, size, line);
+    for (uint32_t off = 0; off < size; off += 8)
+        va_store(list, off, MEM_I64, va_load(source, off, MEM_I64));
+    return list;
+}
+
+uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) {
+    check_va_space(18, line);
+    *next_list = WIRE_NONE;
+    if (!va_record_size()) {
+        *next_list = va_add(list, va_int(8));
+        return list;
+    }
+    bool fp = ty_is_float(type);
+    bool arm = cf_ir_uses_arm_va_record();
+    uint32_t offset_at = arm ? (fp ? offsetof(ArmVaList, vr_offs) : offsetof(ArmVaList, gr_offs)) : fp ? 4 : 0;
+    uint32_t stack_at = arm ? offsetof(ArmVaList, stack) : 8;
+    uint32_t reg_at = arm ? (fp ? offsetof(ArmVaList, vr_top) : offsetof(ArmVaList, gr_top)) : 16;
+    uint8_t offset_type = arm ? MEM_I32 : MEM_U32;
+    uint16_t offset = va_load(list, offset_at, offset_type);
+    uint16_t next = va_add(offset, va_int(fp ? 16 : 8));
+    uint16_t bound = va_int(arm ? 0 : fp ? 160 : 40);
+    uint16_t from_reg = cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LE,
+                                    arm ? next : offset, bound, WIRE_NONE, 0);
+    uint16_t stack = va_load(list, stack_at, MEM_I64);
+    uint32_t stride = arm ? 8 : ((cf_type_size(type) + 7u) & ~7u);
+    uint16_t advanced = va_add(stack, va_int(stride));
+    va_store(list, offset_at, offset_type, va_mux(next, offset, from_reg));
+    va_store(list, stack_at, MEM_I64, va_mux(stack, advanced, from_reg));
+    uint16_t reg = va_add(va_load(list, reg_at, MEM_I64), offset);
+    return va_mux(reg, stack, from_reg);
+}
+
 typedef struct {
     uint32_t length, next;
 } ArrayDimension;

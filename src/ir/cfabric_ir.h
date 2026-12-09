@@ -1195,6 +1195,10 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
 /* Update a live, thread-confined 64-bit count and return the new value.
  * A retain can branch before overflow if given a label other than UINT32_MAX. */
 uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow);
+bool cf_ir_uses_arm_va_record(void);
+uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line);
+uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line);
+uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line);
 uint32_t cf_store_literal(const void *data, size_t length);
 uint32_t cf_reserve_literal(size_t length);
 enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u, CF_RUNTIME_GOBJECT = 2u, CF_RUNTIME_TS = 4u };

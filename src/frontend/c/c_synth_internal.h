@@ -26,9 +26,7 @@ extern uint32_t cf_token_pos;
 void cf_synth_checked_c(void);
 #endif
 
-static inline bool uses_arm_va_record(void) {
-    return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
-}
+static inline bool uses_arm_va_record(void) { return cf_ir_uses_arm_va_record(); }
 
 static inline CType builtin_va_list_type(void) {
     return uses_arm_va_record() ? (CType){.base = TY_ARM_VA_LIST}
