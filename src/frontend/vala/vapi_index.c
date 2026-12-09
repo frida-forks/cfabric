@@ -97,6 +97,15 @@ static bool native_list_result(const VToken *tokens, uint32_t start, uint32_t an
            vala_word(tokens[angle - 1], CF_STR_LIT("SList"));
 }
 
+static bool generic_object_binding(const VToken *tokens, uint32_t parameters) {
+    uint32_t pos = parameters + 1;
+    while (tokens[pos].kind == V_ID || tokens[pos].kind == ',') pos++;
+    if (tokens[pos].kind != '>' || tokens[pos + 1].kind != ':') return false;
+    pos += 2;
+    if (vala_word(tokens[pos], CF_STR_LIT("GLib")) && tokens[pos + 1].kind == '.') pos += 2;
+    return vala_word(tokens[pos], CF_STR_LIT("Object")) && tokens[pos + 1].kind == '{';
+}
+
 static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int parent) {
     const VToken *tokens = index->unit->tokens;
     for (uint32_t pos = first; pos < last;) {
@@ -137,7 +146,9 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             decl.kind = B_CONSTANT;
         if (decl.kind >= B_NAMESPACE && decl.kind <= B_ERROR) {
             decl.name = tokens[++pos].text;
-            if (tokens[pos + 1].kind == '<') decl.usable = false;
+            if (tokens[pos + 1].kind == '<')
+                decl.usable = !index->posix && decl.kind == B_CLASS && !decl.compact &&
+                              generic_object_binding(tokens, pos + 1);
             if (decl.kind == B_CLASS && parent >= 0 &&
                 cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
                 cf_str_eq(decl.name, CF_STR_LIT("Error")))

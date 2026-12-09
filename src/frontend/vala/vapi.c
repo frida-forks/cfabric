@@ -32,7 +32,7 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
         record->cprefix = cf_str(prefix, (size_t)n);
     }
     bool object = record->is_class && !record->compact &&
-        (attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
+        (record->type_param_count || attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
     bool compact = record->is_class && record->compact && !record->error_type;
     record->gobject = object;
     if (!object && !compact &&
@@ -52,6 +52,12 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
     }
     if (!object && (!compact || record->cprefix.len)) return;
     char *symbol = record->native_type_function;
+    if (record->type_param_count && !record->cprefix.len && !record->native_prefix.len) {
+        vala_api_symbol(p, NULL, record, CF_STR_LIT("get_type"), symbol);
+        record->type_function = symbol;
+        record->cprefix = cf_str(symbol, strlen(symbol) - strlen("get_type"));
+        return;
+    }
     CfStr prefix = record->cprefix.len ? record->cprefix : record->native_prefix;
     if (prefix.len + 2 * record->name.len + sizeof("_get_type") >= CF_IDENT_SIZE)
         cf_die(vala_line(p), "Vala: native type name is too long");

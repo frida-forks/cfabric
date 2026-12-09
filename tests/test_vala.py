@@ -5482,30 +5482,43 @@ def test_public_generic_classes(directory, hosted):
     flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
     expect(run("cc", "-o", executable, bridge, library, rpath, *flags))
     expect(run(executable))
+    client = fixture(directory, "consumer.vala", """
+        class TrackedItem : Object {
+            public static bool destroyed;
+            ~TrackedItem () { destroyed = true; }
+        }
+        CfBox.ValueBox<TrackedItem> make () {
+            var item = new TrackedItem ();
+            return new CfBox.ValueBox<TrackedItem> (item);
+        }
+        void main () {
+            var text = new CfBox.ValueBox<string> ("hello");
+            assert (text.read () == "hello");
+            {
+                var box = make ();
+                assert (text.get_type () == box.get_type ());
+                assert (box.read () != null && !TrackedItem.destroyed);
+            }
+            assert (TrackedItem.destroyed);
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gobject-2.0", "--vapidir", directory, "--pkg", "cfbox",
+               "-o", executable, client, library, rpath))
+    expect(run(executable))
     valac = shutil.which("valac")
     if valac:
-        client = fixture(directory, "consumer.vala", """
-            class TrackedItem : Object {
-                public static bool destroyed;
-                ~TrackedItem () { destroyed = true; }
-            }
-            CfBox.ValueBox<TrackedItem> make () {
-                var item = new TrackedItem ();
-                return new CfBox.ValueBox<TrackedItem> (item);
-            }
-            void main () {
-                var text = new CfBox.ValueBox<string> ("hello");
-                assert (text.read () == "hello");
-                {
-                    var box = make ();
-                    assert (text.get_type () == box.get_type ());
-                    assert (box.read () != null && !TrackedItem.destroyed);
-                }
-                assert (TrackedItem.destroyed);
-            }
-        """)
         expect(run(valac, "--vapidir", directory, "--pkg", "cfbox", "-o", executable,
                    "-X", f"-I{directory}", "-X", library, "-X", rpath, client, cwd=directory))
+        expect(run(executable))
+        reference = directory / "reference"
+        reference.mkdir()
+        expect(run(valac, "-C", "--basedir", directory, "-d", reference, "--library=cfbox",
+                   "-H", reference / "cfbox.h", "--vapi", reference / "cfbox.vapi", source, cwd=reference))
+        native = reference / library.name
+        shared = ("-dynamiclib",) if sys.platform == "darwin" else ("-shared", "-fPIC")
+        expect(run("cc", *shared, "-o", native, reference / "box.c", *flags))
+        expect(run(CFABRIC, "--pkg", "gobject-2.0", "--vapidir", reference, "--pkg", "cfbox",
+                   "-o", executable, client, native, f"-Wl,-rpath,{reference}"))
         expect(run(executable))
 
 

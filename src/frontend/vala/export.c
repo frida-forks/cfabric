@@ -132,7 +132,7 @@ static char *symbol_word(VParser *p, char *out, char *end, CfStr name, bool word
     return out;
 }
 
-static void api_symbol(VParser *p, const VFunction *fn, const VRecord *record, CfStr name, char *symbol) {
+void vala_api_symbol(VParser *p, const VFunction *fn, const VRecord *record, CfStr name, char *symbol) {
     if (fn && fn->export_name.len) {
         vala_symbol(p, symbol, fn->export_name);
         return;
@@ -405,7 +405,7 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
         name = cf_str(accessor, length);
     }
     unsigned count = 0;
-    api_symbol(p, fn, record, name, symbol);
+    vala_api_symbol(p, fn, record, name, symbol);
     if (!callable(p, fn)) cf_die(vala_line(p), "Vala: unsupported public signature for '%s'", symbol);
     emit_wrapper(p, fn, symbol);
 
@@ -669,7 +669,7 @@ void vala_emit_public_api(VParser *p) {
         if (!public_record(parent) && !root_object(parent))
             cf_die(vala_line(p), "Vala: public metadata requires a supported public GObject parent");
         char symbol[CF_IDENT_SIZE];
-        api_symbol(p, NULL, record, CF_STR_LIT("get_type"), symbol);
+        vala_api_symbol(p, NULL, record, CF_STR_LIT("get_type"), symbol);
         IPCore *core = &g_cf.cores[record->type_core];
         for (uint16_t j = 0; j < g_cf.core_count; j++)
             if (!strcmp(g_cf.cores[j].name, symbol)) cf_die(vala_line(p), "Vala: duplicate GType symbol '%s'", symbol);

@@ -1392,7 +1392,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                              vala_owns_class(p, result.type) || vala_owns_value_box(result.type) ||
                              vala_owns_parameter(result.type) ||
                              ((delegate_result || result.type.array) && !result.type.unowned) ||
-                             ((!dispatch->external || dispatch->error_count || function->native_owned_string) &&
+                             ((!dispatch->external || dispatch->error_count || function->native_owned_string ||
+                               function->result.base == V_TYPE_PARAMETER) &&
                               vala_owns_string(result.type));
     if (function->receiver) vala_discard(p, receiver);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
@@ -2060,6 +2061,15 @@ VExpr vala_construct_typed(VParser *p, VType type, const VFunction *constructor,
     if (record->native_weakref) return vala_construct_weakref(p, type, args, count);
     VExpr value = vala_value(type, V_NONE);
     if (record->foreign) {
+        if (record->type_param_count) {
+            if (!type.generic || !constructor)
+                cf_die(vala_line(p), "Vala: this imported class requires a constructor and type arguments");
+            VExpr arguments[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
+            vala_generic_arguments(p, type, arguments);
+            value = call_function(p, constructor, value, args, count, false, arguments);
+            value.type = type;
+            return value;
+        }
         if (!constructor && record->gobject && !count && record->parent == V_NO_RECORD)
             return vala_new_gobject(p, type);
         if (!constructor) cf_die(vala_line(p), "Vala: no constructor for this imported class");

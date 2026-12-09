@@ -545,6 +545,7 @@ void vala_load_bindings(VUnit *unit);
 void vala_project_bindings(VUnit *unit, uint32_t source_end);
 bool vala_binding_package(const char *name);
 void vala_binding_record(VParser *p, VRecord *record, VAttributes attr);
+void vala_api_symbol(VParser *p, const VFunction *fn, const VRecord *record, CfStr name, char *symbol);
 VAttributes vala_attributes(VParser *p);
 void vala_symbol(VParser *p, char *out, CfStr symbol);
 size_t vala_native_words(VParser *p, char *out, size_t used, size_t capacity, CfStr name);

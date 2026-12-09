@@ -698,7 +698,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign && !record->error_type);
     bool generic_instance = record && record->type_param_count && !(mods & (MOD_STATIC | MOD_CLASS | MOD_ASYNC));
-    if (result.base == V_TYPE_PARAMETER && (!generic_instance || external))
+    if (result.base == V_TYPE_PARAMETER && !generic_instance)
         cf_die(vala_line(p), "Vala: this method cannot return a type parameter");
     bool native_virtual = p->binding_source && record && record->gobject && !ctor &&
         !(mods & (MOD_STATIC | MOD_ASYNC)) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
@@ -796,7 +796,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
     VType receiver_type = record && record->enum_kind ? vala_record_type(p, p->record) : VP(TY_VOID);
     if (fn->receiver && !fn->receiver_last) types[abi_count++] = vala_abi_type(receiver_type);
-    if (fn->class_constructor) for (unsigned i = 0; i < record->type_param_count; i++) {
+    if (ctor) for (unsigned i = 0; i < record->type_param_count; i++) {
         types[abi_count++] = vala_abi_type(vala_gtype());
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
@@ -817,7 +817,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             enum VParamMode mode = vala_arg_mode(p);
             bool owned = vala_take_word(p, CF_STR_LIT("owned"));
             VType type = vala_type(p, true);
-            if (type.base == V_TYPE_PARAMETER && (!generic_instance || external || mode != V_IN))
+            if (type.base == V_TYPE_PARAMETER && (!generic_instance || mode != V_IN))
                 cf_die(vala_line(p), "Vala: this parameter requires a concrete type");
             check_type_access(p, type, mods, fallback, p->record, "parameter");
             CfStr param_name = vala_name(p);
@@ -1882,8 +1882,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     CfStr type_params[V_MAX_GENERIC_PARAMS];
     uint8_t type_param_count = 0;
     if (vala_take(p, '<')) {
-        if (!class_type || attr.compact || p->binding_source || (mods & MOD_EXTERN))
-            cf_die(vala_line(p), "Vala: generic declarations require a source GObject class");
+        if (!class_type || attr.compact || (mods & MOD_EXTERN))
+            cf_die(vala_line(p), "Vala: generic declarations require a GObject class");
         type_param_count = type_parameter_names(p, type_params);
     }
     uint16_t enclosing = p->record;
@@ -1947,6 +1947,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
             if (native_name && !record->c_name.len) record->c_name = cf_str_cstr(native_name);
         }
         vala_binding_record(p, record, attr);
+        if (record->type_param_count && !record->gobject)
+            cf_die(vala_line(p), "Vala: a native generic class requires a GType binding");
         if (!record->is_class && !record->enum_kind && !record->error_type &&
             cf_str_eq(p->space, CF_STR_LIT("GLib"))) {
             if (cf_str_eq(name, CF_STR_LIT("Value"))) vala_define_gvalue(p, record);
