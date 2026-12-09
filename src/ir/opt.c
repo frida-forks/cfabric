@@ -765,7 +765,13 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
     uint16_t flop_const[MAX_LOCALS];
     uint16_t flop_val[MAX_LOCALS];   /* value last written to a slot in this BB */
     uint32_t flop_val_pos[MAX_LOCALS]; /* node index of that write */
-    for (int s = 0; s < MAX_LOCALS; s++) { flop_const[s] = WIRE_NONE; flop_val[s] = WIRE_NONE; flop_val_pos[s] = 0; }
+    /* Epoch tag instead of clearing all 512 slots at every label: a slot whose
+     * epoch does not match cur_epoch is empty.  The old per-label 512-entry
+     * clear was O(labels * MAX_LOCALS) and dominated this pass on programs
+     * with many basic blocks. */
+    uint32_t flop_epoch[MAX_LOCALS];
+    uint32_t cur_epoch = 1;
+    memset(flop_epoch, 0, sizeof(flop_epoch));
 
     for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
@@ -779,7 +785,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
         uint8_t op = n->op;
 
         if (op == OP_LABEL) {
-            for (int s = 0; s < MAX_LOCALS; s++) { flop_const[s] = WIRE_NONE; flop_val[s] = WIRE_NONE; }
+            cur_epoch++;
             bb_start = i + 1;
             if (s_opt_lbl_uses[n->imm] == 0) {
                 /* Unused label (e.g. dead continue): fallthrough domination preserved! */
@@ -817,7 +823,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             continue;
         }
         if (op == OP_JMP || op == OP_JMP_IND || op == OP_SWITCH_TBL || op == OP_RET) {
-            for (int s = 0; s < MAX_LOCALS; s++) { flop_const[s] = WIRE_NONE; flop_val[s] = WIRE_NONE; }
+            cur_epoch++;
             if (op == OP_JMP && s_opt_lbl_uses[n->imm] == 1 && (lc_cnt > 0 || vn_cnt > 0) && n_snaps < DOM_SNAP_MAX) {
                 DomSnap *ds = &snaps[n_snaps++];
                 ds->lbl_id = n->imm; ds->br_pos = i;
@@ -906,6 +912,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
                 /* Track both int and FP constants so FFLOP_RD of a
                  * constant-written slot folds (enables binary-FP folds). */
                 const Node *wn = (n->in0 != WIRE_NONE) ? &g_cf.nodes[n->in0] : NULL;
+                flop_epoch[ws] = cur_epoch;
                 flop_const[ws] = (wn && wn->op == OP_CONST) ? n->in0 : WIRE_NONE;
                 flop_val[ws]   = n->in0;
                 flop_val_pos[ws] = i;
@@ -914,14 +921,19 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             for (int v = 0; v < vn_cnt; ) {
                 const Node *vn = &g_cf.nodes[vn_wire[v]];
                 if (vn->op == OP_FFLOP_RD && vn->imm == ws) {
-                    vn_wire[v] = vn_wire[--vn_cnt];
+                    /* Order-preserving removal: vn_wire must stay ascending by
+                     * node index so the CSE scan can stop at the window edge. */
+                    memmove(vn_wire + v, vn_wire + v + 1,
+                            (size_t)(vn_cnt - v - 1) * sizeof(vn_wire[0]));
+                    vn_cnt--;
                 } else {
                     v++;
                 }
             }
         }
         if (op == OP_FFLOP_RD &&
-            n->imm >= 0 && n->imm < MAX_LOCALS && flop_const[n->imm] != WIRE_NONE) {
+            n->imm >= 0 && n->imm < MAX_LOCALS &&
+            flop_epoch[n->imm] == cur_epoch && flop_const[n->imm] != WIRE_NONE) {
             const Node *cn = &g_cf.nodes[flop_const[n->imm]];
             /* flop_const only holds OP_CONST wires (int or FP). */
             n->op    = OP_CONST;
@@ -1470,6 +1482,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             /* Only a write from *before* this read may be forwarded: the read
              * happened earlier in linear order and observed the old slot. */
             if (rd->op == OP_FFLOP_RD && rd->imm >= 0 && rd->imm < MAX_LOCALS &&
+                flop_epoch[rd->imm] == cur_epoch &&
                 flop_val[rd->imm] != WIRE_NONE && flop_val_pos[rd->imm] < cw)
                 cw = flop_val[rd->imm];
             /* Strip boolean normalisation: (x != 0) is x, (x == 0) inverts. */
@@ -1699,7 +1712,10 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             int hit = -1;
             for (int v = vn_cnt - 1; v >= 0; v--) {
                 uint16_t ew = vn_wire[v];
-                if (i - ew > max_dist) continue;
+                /* vn_wire is only ever appended in increasing node order (and
+                 * snapshots copy such a prefix), so the oldest entries are at
+                 * the front: once one is out of range, all earlier are too. */
+                if (i - ew > max_dist) break;
                 const Node *en = &g_cf.nodes[ew];
                 if (en->op != op || en->aux != n->aux ||
                     (en->flags & (FLAG_FLOAT | FLAG_F32)) != fmask) continue;
@@ -2510,8 +2526,12 @@ static bool core_is_inlinable_impl(uint32_t cid, uint32_t caller_id, uint32_t si
 }
 
 static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_heat) {
+    /* getenv() scans the whole environment and this runs once per call site
+     * on every inlining round; cache the answer. */
+    static int debug = -1;
+    if (debug < 0) debug = getenv("CF_INLINE_DEBUG") != NULL;
     bool ok = core_is_inlinable_impl(cid, caller_id, site_heat);
-    if (getenv("CF_INLINE_DEBUG")) {
+    if (debug) {
         const IPCore *cal = &g_cf.cores[cid];
         uint32_t live = 0;
         bool has_call = false;
@@ -5379,6 +5399,8 @@ static bool pass_licm(IPCore *core) {
  * ============================================================================ */
 static uint8_t  s_glob_elig[MAX_NODES];
 static uint8_t  s_glob_ldepth[MAX_NODES];
+/* Range-add scratch for the loop-depth sweep (see pass_hoist_global_addrs). */
+static int32_t  s_glob_diff[MAX_NODES + 1];
 
 /* ============================================================================
  * Pass: General 4x Runtime Inner-Loop Unrolling (pass_loop_unroll)
@@ -6149,15 +6171,23 @@ static void pass_hoist_global_addrs(IPCore *core) {
         else if (n->op == OP_GLOB_ADDR) has_global_addr = true;
     }
     if (!has_global_addr) return;
+    /* Loop depth = number of back-edge intervals covering each node.  A
+     * difference array + prefix sum replaces the per-branch [target..i] walk,
+     * which was O(branches * span) and dominated large single-function cores. */
+    memset(s_glob_diff + start, 0, (end - start + 1) * sizeof(*s_glob_diff));
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
         uint32_t target = s_opt_lbl_pos[n->imm];
         if (target >= start && target < i) {
-            for (uint32_t k = target; k <= i; k++) {
-                if (s_glob_ldepth[k] < 6) s_glob_ldepth[k]++;
-            }
+            s_glob_diff[target]++;
+            s_glob_diff[i + 1]--;
         }
+    }
+    int32_t run = 0;
+    for (uint32_t k = start; k < end; k++) {
+        run += s_glob_diff[k];
+        s_glob_ldepth[k] = (uint8_t)(run > 6 ? 6 : (run < 0 ? 0 : run));
     }
 
     if (g_cf.target_arch == ARCH_X64 && !(g_cf.cli_flags & CLI_PIC)) {
@@ -6294,13 +6324,25 @@ static void pass_hoist_global_addrs(IPCore *core) {
                 n_cand++;
             }
         }
+        /* coord -> bit index (open addressing over the <=64 candidate anchors)
+         * so the per-use distinct-coordinate test below is O(1).  It used to
+         * rescan seen_coord[] for every use, making this pass
+         * O(n_cand * n_nodes * n_cand) on large single-function cores. */
+        uint32_t coord_key[128];
+        int32_t  coord_bit[128];
+        for (int k = 0; k < 128; k++) coord_bit[k] = -1;
+        for (int k = 0; k < n_cand; k++) {
+            uint32_t h = ((uint32_t)cand_coord[k] * 2654435761u) & 127u;
+            while (coord_bit[h] >= 0) h = (h + 1u) & 127u;
+            coord_key[h] = (uint32_t)cand_coord[k];
+            coord_bit[h] = k;
+        }
         int32_t best_base = 0, best_gid = -1;
         uint32_t best_uses = 0, best_distinct = 0;
         for (int a = 0; a < n_cand; a++) {
             int32_t A = cand_coord[a];
-            uint32_t w_uses = 0, w_distinct = 0;
-            int32_t seen_coord[64];
-            uint32_t n_seen = 0;
+            uint32_t w_uses = 0;
+            uint64_t seen_mask = 0;
             for (uint32_t i = start; i < end; i++) {
                 const Node *n = &g_cf.nodes[i];
                 if ((n->flags & FLAG_DEAD) || (n->op != OP_MEM_LD && n->op != OP_MEM_ST)) continue;
@@ -6322,15 +6364,18 @@ static void pass_hoist_global_addrs(IPCore *core) {
                 }
                 if (!ok) continue;
                 w_uses++;
-                bool dup = false;
-                for (uint32_t k = 0; k < n_seen; k++) {
-                    if (seen_coord[k] == w_coord) { dup = true; break; }
-                }
-                if (!dup && n_seen < 64) {
-                    seen_coord[n_seen++] = w_coord;
-                    w_distinct++;
+                uint32_t h = ((uint32_t)w_coord * 2654435761u) & 127u;
+                for (uint32_t probe = 0; probe < 128u; probe++) {
+                    int32_t b = coord_bit[h];
+                    if (b < 0) break;
+                    if (coord_key[h] == (uint32_t)w_coord) {
+                        seen_mask |= 1ULL << b;
+                        break;
+                    }
+                    h = (h + 1u) & 127u;
                 }
             }
+            uint32_t w_distinct = (uint32_t)__builtin_popcountll(seen_mask);
             if (w_uses > best_uses || (w_uses == best_uses && w_distinct > best_distinct)) {
                 best_uses     = w_uses;
                 best_distinct = w_distinct;
@@ -6416,15 +6461,20 @@ static void pass_hoist_global_addrs(IPCore *core) {
                 const Node *n = &g_cf.nodes[i];
                 if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
             }
+            memset(s_glob_diff + start, 0, (end - start + 1) * sizeof(*s_glob_diff));
             for (uint32_t i = start; i < end; i++) {
                 const Node *n = &g_cf.nodes[i];
                 if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
                 uint32_t target = s_opt_lbl_pos[n->imm];
                 if (target >= start && target < i) {
-                    for (uint32_t k = target; k <= i; k++) {
-                        if (s_glob_ldepth[k] < 6) s_glob_ldepth[k]++;
-                    }
+                    s_glob_diff[target]++;
+                    s_glob_diff[i + 1]--;
                 }
+            }
+            run = 0;
+            for (uint32_t k = start; k < end; k++) {
+                run += s_glob_diff[k];
+                s_glob_ldepth[k] = (uint8_t)(run > 6 ? 6 : (run < 0 ? 0 : run));
             }
         }
     }
@@ -6437,6 +6487,10 @@ static void pass_hoist_global_addrs(IPCore *core) {
     uint32_t g_first[32], g_last[32];
     int      n_globs = 0;
     bool     core_has_calls = false;
+    /* offset -> g_off index: keeps the scan below O(n) instead of O(n*32). */
+    int32_t  g_hkey[64];
+    int      g_hval[64];
+    for (int h = 0; h < 64; h++) g_hval[h] = -1;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
@@ -6447,8 +6501,10 @@ static void pass_hoist_global_addrs(IPCore *core) {
         uint32_t d = s_glob_ldepth[i] > 5 ? 5 : s_glob_ldepth[i];
         uint32_t w = d ? (1u << (d * 3)) : 1u;
         int found = -1;
-        for (int g = 0; g < n_globs; g++) {
-            if (g_off[g] == off) { found = g; break; }
+        uint32_t hh = ((uint32_t)off * 2654435761u) & 63u;
+        while (g_hval[hh] >= 0) {
+            if (g_hkey[hh] == off) { found = g_hval[hh]; break; }
+            hh = (hh + 1u) & 63u;
         }
         if (found >= 0) {
             g_wt[found] += w;
@@ -6463,6 +6519,8 @@ static void pass_hoist_global_addrs(IPCore *core) {
             g_maxd[n_globs]  = s_glob_ldepth[i];
             g_first[n_globs] = i;
             g_last[n_globs]  = i;
+            g_hkey[hh]       = off;
+            g_hval[hh]       = n_globs;
             n_globs++;
         }
     }
@@ -6479,18 +6537,8 @@ static void pass_hoist_global_addrs(IPCore *core) {
     n_globs = kept;
     if (n_globs == 0) return;
 
-    /* Also extend [g_first, g_last] to cover any non-loop uses of the same offset */
-    for (uint32_t i = start; i < end; i++) {
-        const Node *n = &g_cf.nodes[i];
-        if ((n->flags & FLAG_DEAD) || n->op != OP_GLOB_ADDR) continue;
-        for (int g = 0; g < n_globs; g++) {
-            if (g_off[g] == n->imm) {
-                if (i < g_first[g]) g_first[g] = i;
-                if (i > g_last[g])  g_last[g]  = i;
-                break;
-            }
-        }
-    }
+    /* g_first/g_last already span every OP_GLOB_ADDR use: the collection loop
+     * above visits all of them, not just loop-nested ones. */
 
     /* Estimate peak simultaneous int Flip-Flops in any loop to avoid evicting hot loop locals */
     uint32_t s_first[MAX_LOCALS], s_last[MAX_LOCALS];
@@ -8017,7 +8065,8 @@ void cf_opt_netlist(void) {
      * faster the next one simply becomes the hot spot, and guessing which one
      * wastes more time than these four counters cost. */
     enum { P_CAS, P_SROA, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
-           P_INLINE, P_LICM, P_PEEL, P_HOIST, P_OUTLINE, P_CFG, P_NULL, P_RANGE, P_COUNT };
+           P_INLINE, P_LICM, P_PEEL, P_HOIST, P_OUTLINE, P_CFG, P_NULL, P_RANGE,
+           P_SWT, P_BSINK, P_LSFWD, P_UNROLL, P_TAILCALL, P_CSCAN, P_COUNT };
     static int64_t pass_ns[P_COUNT];
     static const char *pass_names[P_COUNT];
     static int trace = -1;
@@ -8040,6 +8089,9 @@ void cf_opt_netlist(void) {
     OPT_NAME(P_OUTLINE, "outline_cold"); OPT_NAME(P_CFG, "cfg_peephole");
     OPT_NAME(P_NULL, "null_checks");
     OPT_NAME(P_RANGE, "contract_ranges");
+    OPT_NAME(P_SWT, "switch_tail");   OPT_NAME(P_BSINK, "branch_sink");
+    OPT_NAME(P_LSFWD, "loop_store_fwd"); OPT_NAME(P_UNROLL, "loop_unroll");
+    OPT_NAME(P_TAILCALL, "sibling_tail"); OPT_NAME(P_CSCAN, "callsite_scan");
 
     cf_opt_validate_parallel();
     cf_opt_validate_unrolled();
@@ -8099,21 +8151,25 @@ void cf_opt_netlist(void) {
         for (int it = 0; it < 4; it++) {
             bool conv = false;
             OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        pass_switch_tail_dup(core);
+        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
             OPT_PASS(P_IFC, conv = pass_if_convert(core));
             if (!conv) break;
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
-        if (pass_recognize_bit_idioms(core)) {
+        bool _idiom = false;
+        OPT_PASS(P_IDIOM, _idiom = pass_recognize_bit_idioms(core));
+        if (_idiom) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
-        if (pass_expand_const_div(core)) {
+        bool _div = false;
+        OPT_PASS(P_DIV, _div = pass_expand_const_div(core));
+        if (_div) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
         OPT_PASS(P_DSP, pass_dsp_fusion(core));
         OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        pass_switch_tail_dup(core);
+        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
     }
 
     /* Round 2: Multi-round inlining (bottom-up up to 2 rounds) & re-optimize expanded callers */
@@ -8142,21 +8198,25 @@ void cf_opt_netlist(void) {
                 for (int it = 0; it < 4; it++) {
                     bool conv = false;
                     OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        pass_switch_tail_dup(core);
+        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
             OPT_PASS(P_IFC, conv = pass_if_convert(core));
                     if (!conv) break;
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 }
-                if (pass_recognize_bit_idioms(core)) {
+                bool _idiom = false;
+        OPT_PASS(P_IDIOM, _idiom = pass_recognize_bit_idioms(core));
+        if (_idiom) {
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 }
-                if (pass_expand_const_div(core)) {
+                bool _div = false;
+        OPT_PASS(P_DIV, _div = pass_expand_const_div(core));
+        if (_div) {
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 }
                 OPT_PASS(P_DSP, pass_dsp_fusion(core));
                 OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
                 OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        pass_switch_tail_dup(core);
+        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
             }
         }
         if (!any_inlined) break;
@@ -8167,7 +8227,7 @@ void cf_opt_netlist(void) {
         !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL | CLI_GPU_RUN | CLI_GPU_DUMP)) &&
         g_cf.target_arch != ARCH_WASM) {
         invalidate_callsite_counts();
-        rebuild_callsite_counts();
+        OPT_PASS(P_CSCAN, rebuild_callsite_counts());
         for (uint32_t c = 0; c < g_cf.core_count; c++) {
             IPCore *core = &g_cf.cores[c];
             if (!cf_core_has_body(core) || !core->is_static || s_core_addr_taken[c]) continue;
@@ -8184,11 +8244,15 @@ void cf_opt_netlist(void) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core) || core->label_addresses ||
             core->has_checked_memory || core->has_volatile_memory) continue;
-        if (pass_branch_sink(core)) {
+        bool _bsink = false;
+        OPT_PASS(P_BSINK, _bsink = pass_branch_sink(core));
+        if (_bsink) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
-        if (pass_loop_store_forward(core)) {
+        bool _lsfwd = false;
+        OPT_PASS(P_LSFWD, _lsfwd = pass_loop_store_forward(core));
+        if (_lsfwd) {
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         bool licm = false;
@@ -8198,7 +8262,9 @@ void cf_opt_netlist(void) {
             OPT_PASS(P_DSP, pass_dsp_fusion(core));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
-        if (pass_loop_unroll(core)) {
+        bool _unroll = false;
+        OPT_PASS(P_UNROLL, _unroll = pass_loop_unroll(core));
+        if (_unroll) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
@@ -8211,8 +8277,8 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_HOIST, pass_hoist_global_addrs(core));
         OPT_PASS(P_OUTLINE, pass_outline_cold_exits(core));
         OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        pass_switch_tail_dup(core);
-        pass_sibling_tail_calls(core, c);
+        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
+        OPT_PASS(P_TAILCALL, pass_sibling_tail_calls(core, c));
     }
 
     if (trace) {
