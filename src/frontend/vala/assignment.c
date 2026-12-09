@@ -1,7 +1,5 @@
 #include "vala.h"
 
-#include <stdlib.h>
-
 #define ASSIGN_WORDS ((MAX_LOCALS + 63) / 64)
 
 typedef struct {
@@ -10,6 +8,10 @@ typedef struct {
     uint32_t first, end, next[3];
     bool reached, queued;
 } VAssignmentBlock;
+
+static VAssignmentBlock *s_blocks;
+static uint32_t *s_indices;
+static size_t s_block_capacity, s_index_capacity;
 
 static void add_event(VParser *p, VAssignment event) {
     VUnit *u = p->unit;
@@ -84,15 +86,12 @@ void vala_check_assignments(VParser *p) {
         if (i == first || g_cf.nodes[i].op == OP_LABEL || ends_block(g_cf.nodes[i - 1].op))
             count++;
 
-    VAssignmentBlock *blocks = calloc(count, sizeof(*blocks));
-    uint32_t *labels = malloc((size_t)g_cf.label_count * sizeof(*labels));
-    uint32_t *pending = malloc((size_t)count * sizeof(*pending));
-    if (!blocks || (!labels && g_cf.label_count) || !pending) {
-        free(blocks);
-        free(labels);
-        free(pending);
-        cf_die(vala_line(p), "Vala: cannot allocate definite assignment analysis");
-    }
+    s_blocks = vala_reserve_scratch(s_blocks, &s_block_capacity, count, sizeof(*s_blocks));
+    size_t index_count = count > g_cf.label_count ? count : g_cf.label_count;
+    s_indices = vala_reserve_scratch(s_indices, &s_index_capacity, index_count, sizeof(*s_indices));
+    VAssignmentBlock *blocks = s_blocks;
+    uint32_t *labels = s_indices;
+    memset(blocks, 0, (size_t)count * sizeof(*blocks));
     uint32_t used = 0;
     for (uint32_t i = first; i < end; i++) {
         const Node *node = &g_cf.nodes[i];
@@ -125,8 +124,8 @@ void vala_check_assignments(VParser *p) {
             }
         }
     }
-    free(labels);
-
+    /* Once the successors are linked, the label index can hold the worklist. */
+    uint32_t *pending = s_indices;
     uint32_t work = 1;
     pending[0] = 0;
     blocks[0].reached = blocks[0].queued = true;
@@ -156,8 +155,6 @@ void vala_check_assignments(VParser *p) {
     for (uint32_t i = 0; i < count; i++)
         if (blocks[i].reached)
             transfer(u, &blocks[i], blocks[i].unassigned, true, &error);
-    free(pending);
-    free(blocks);
     u->assignment_count = 0;
     if (error.name.len) {
         g_cf.diagnostic_file = vala_source_path(u, error.source);

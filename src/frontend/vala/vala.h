@@ -554,6 +554,12 @@ typedef struct {
 } VBinding;
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
+
+static inline void *vala_reserve_scratch(void *data, size_t *capacity, size_t count, size_t element) {
+    void *result = cf_vec_reserve(data, capacity, count, element);
+    if (!result && count) cf_die(0, "Vala: cannot grow analysis scratch storage");
+    return result;
+}
 void vala_lex(VUnit *unit, const char *source, const char *path);
 void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...);
 void vala_check_views(VParser *p);
