@@ -42,6 +42,48 @@ passes an integer where the override expects a writable pointer. Repeating
 the `CCode` positions on the override works around the mismatch. The
 unmodified program segfaults on macOS ARM64.
 
+## Generic virtual overrides can read the wrong stack argument
+
+Recovered from the parity test added in `44cd7a8` and reproduced with
+`valac 0.56.19` on macOS ARM64. Save as `generic-override.vala`.
+
+```vala
+abstract class ValueBox<T> : Object {
+    public abstract T choose (int a, int b, int c, int d, int e, int f, int g,
+                              T value, int addend);
+}
+
+class NumberBox : ValueBox<int> {
+    public override int choose (int a, int b, int c, int d, int e, int f, int g,
+                                int value, int addend) {
+        return value + addend;
+    }
+}
+
+int main () {
+    ValueBox<int> box = new NumberBox ();
+    int answer = box.choose (1, 2, 3, 4, 5, 6, 7, 40, 2);
+    print ("%d\n", answer);
+    return answer == 42 ? 0 : 1;
+}
+```
+
+```sh
+valac -C generic-override.vala
+valac -o generic-override generic-override.vala
+./generic-override
+```
+
+The program prints `40` and exits with status `1`. The expected result is
+`42`, which CFabric produces. The generated GObject slot takes
+`gconstpointer value` and returns `gpointer`. The override takes
+`gint value` and returns `gint`. The class initializer casts the override
+to the slot's function pointer type. On Darwin ARM64, the receiver and the
+first seven integers occupy the argument registers. The caller passes
+`value` as an eight-byte pointer on the stack, so the callee reads
+`addend` four bytes before its actual location. An ABI adapter can
+convert the erased argument and result without changing the slot type.
+
 ## `va_list.arg<T>()` emits invalid C for types subject to argument promotion
 
 Reproduced with `valac 0.56.19` and Apple Clang on macOS ARM64. This entry
