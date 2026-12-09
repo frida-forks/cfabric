@@ -478,9 +478,10 @@ interfaces support owned and borrowed delegate results, including calls
 through wrapperless interface slots.
 Generated library headers, VAPIs, and GIR describe supported public delegates.
 A native caller passes the callback and its data to a borrowed parameter,
-and also passes a destroy notification to an `owned` parameter. An owned
-result supplies both output pointers, allowing the caller to invoke and
-release the returned callback.
+and also passes a destroy notification to an `owned` parameter. A shared
+library returns the callback and writes its data through the target output.
+An owned result also writes a destroy notification. A caller that only
+checks for a borrowed callback can pass a null target output.
 
 `--pkg NAME` also looks for `NAME.vapi` in the Vala data directories.
 `--vapidir DIR` adds a search directory ahead of the installed bindings.

@@ -199,7 +199,6 @@ static bool callable(VParser *p, const VFunction *fn) {
     if (fn->class_method) return false;
     if (fn->entry || fn->async || !supported_type(p, fn->result)) return false;
     if (fn->variadic && (fn->virtual_slot || !direct_variadic_value(p, fn->result))) return false;
-    if (vala_delegate_has_target(p, fn->result) && fn->result.unowned) return false;
     if (fn->result.array) {
         VType element = vala_array_element(fn->result);
         if (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL)))
@@ -258,8 +257,9 @@ static void expose_symbol(VParser *p, const VFunction *fn, uint16_t id, const ch
 
 static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     bool delegate_result = vala_delegate_has_target(p, fn->result);
+    bool owned_delegate_result = delegate_result && !fn->result.unowned;
     unsigned count = api_parameter_count(p, fn) + (fn->receiver && !fn->ctor) +
-                     fn->result.array + 2 * delegate_result + (fn->error_count != 0);
+                     fn->result.array + delegate_result + owned_delegate_result + (fn->error_count != 0);
     if (count > MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many exported parameters for '%s'", name);
     uint16_t id = vala_native_core(p, "export", count);
     IPCore *core = p->core = &g_cf.cores[id];
@@ -316,12 +316,19 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     VType pointer_out = {.base = TY_VOID, .stars = 2};
     if (delegate_result) {
         p->result = export_parameter(p, &at, pointer_out);
-        result_destroy = export_parameter(p, &at, pointer_out);
+        if (owned_delegate_result) {
+            result_destroy = export_parameter(p, &at, pointer_out);
+        } else if (fn->error_count) {
+            /* The error path clears the target even when the caller ignores it. */
+            uint32_t word = cf_ptr_size();
+            uint16_t ignored = vala_stack(p, word, word);
+            p->result = vala_node(p, OP_MUX, FLAG_PURE, 0, p->result, ignored, p->result, 0);
+        }
     }
     p->error_out = V_NONE;
     if (fn->error_count) {
         p->error_out = export_parameter(p, &at, pointer_out);
-        if (delegate_result) vala_store_pointer(p, result_destroy, 0, vala_int(p, 0));
+        if (owned_delegate_result) vala_store_pointer(p, result_destroy, 0, vala_int(p, 0));
         VExpr zero = vala_value(fn->result, V_NONE);
         for (unsigned i = 0; i < fn->result.array; i++) zero.lengths[i] = vala_int(p, 0);
         vala_write_array_lengths(p, zero, lengths);
@@ -388,10 +395,10 @@ static void length_name(FILE *file, const char *prefix, unsigned rank, unsigned 
     if (rank > 1) fprintf(file, "_%u", dimension + 1);
 }
 
-static void gir_delegate_data(FILE *file, const char *name, bool output, bool destroy) {
-    fprintf(file, "        <parameter name=\"%s\" transfer-ownership=\"none\"%s%s>",
+static void gir_delegate_data(FILE *file, const char *name, bool output, bool destroy, bool optional) {
+    fprintf(file, "        <parameter name=\"%s\" transfer-ownership=\"none\"%s%s%s>",
             name, output ? " direction=\"out\"" : " nullable=\"1\"",
-            destroy ? " scope=\"call\"" : "");
+            destroy ? " scope=\"call\"" : "", optional ? " optional=\"1\"" : "");
     if (destroy) fprintf(file, "<type name=\"GLib.DestroyNotify\" c:type=\"GDestroyNotify%s\"/>", output ? "*" : "");
     else fprintf(file, "<type name=\"gpointer\" c:type=\"void%s\"/>", output ? "**" : "*");
     fputs("</parameter>\n", file);
@@ -418,7 +425,8 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
             fn->result.nullable ? " nullable=\"1\"" : "");
     if (delegate_result) {
         unsigned target = api_parameter_count(p, fn);
-        fprintf(file, " closure=\"%u\" scope=\"notified\" destroy=\"%u\"", target, target + 1);
+        fprintf(file, " closure=\"%u\" scope=\"%s\"", target, fn->result.unowned ? "call" : "notified");
+        if (!fn->result.unowned) fprintf(file, " destroy=\"%u\"", target + 1);
     }
     fputc('>', file);
     if (fn->result.array) gir_array(file, p, fn->result, api_parameter_count(p, fn), false);
@@ -466,11 +474,11 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         if (delegate) {
             char data[2 * CF_IDENT_SIZE];
             snprintf(data, sizeof(data), "%.*s_target", CF_STR_FMT(param->name));
-            gir_delegate_data(file, data, false, false);
+            gir_delegate_data(file, data, false, false, false);
             index++;
             if (param->owned_value) {
                 snprintf(data, sizeof(data), "%.*s_target_destroy_notify", CF_STR_FMT(param->name));
-                gir_delegate_data(file, data, false, true);
+                gir_delegate_data(file, data, false, true, false);
                 index++;
             }
         }
@@ -493,8 +501,8 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         fputs("</parameter>\n", file);
     }
     if (delegate_result) {
-        gir_delegate_data(file, "result_target", true, false);
-        gir_delegate_data(file, "result_target_destroy_notify", true, true);
+        gir_delegate_data(file, "result_target", true, false, fn->result.unowned);
+        if (!fn->result.unowned) gir_delegate_data(file, "result_target_destroy_notify", true, true, false);
     }
     if (fn->variadic)
         fputs("        <parameter name=\"...\" transfer-ownership=\"none\"><varargs/></parameter>\n", file);
@@ -579,8 +587,11 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
             length_name(file, "result_length", fn->result.array, dim);
         }
         if (vala_delegate_has_target(p, fn->result)) {
-            fprintf(file, "%svoid** result_target, void (**result_destroy)(void*)", count ? ", " : "");
-            count += 2;
+            fprintf(file, "%svoid** result_target", count++ ? ", " : "");
+            if (!fn->result.unowned) {
+                fputs(", void (**result_destroy)(void*)", file);
+                count++;
+            }
         }
         if (fn->error_count) fprintf(file, "%sGError** error", count++ ? ", " : "");
         if (fn->variadic) fputs(", ...", file);

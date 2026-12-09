@@ -43,8 +43,19 @@ int main(void) {
     if (released || delegate_demo_call_saved(20) != 42 || delegate_demo_call_plain(double_it) != 84) {
         return 4;
     }
+    DelegateDemoTransform borrowed = delegate_demo_view_saved(FALSE, &target, &error);
+    if (error || !borrowed || !target || borrowed(20, target, 2.0) != 42 || released) {
+        return 6;
+    }
+    if (!delegate_demo_view_saved(FALSE, NULL, &error) || error ||
+        delegate_demo_view_saved(TRUE, NULL, &error) ||
+        !g_error_matches(error, DELEGATE_DEMO_ERROR, DELEGATE_DEMO_ERROR_BAD_OFFSET)) {
+        return 7;
+    }
+    g_clear_error(&error);
     delegate_demo_clear();
-    if (released != 1 || delegate_demo_call_saved(20) != -1) {
+    if (released != 1 || delegate_demo_call_saved(20) != -1 ||
+        delegate_demo_view_saved(FALSE, &target, &error) || error || target) {
         return 5;
     }
     puts("exported delegates: 42");

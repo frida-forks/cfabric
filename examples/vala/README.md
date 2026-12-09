@@ -19,7 +19,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `native_record_values.vala` and `native_record_values.c` | A record input across a C ABI, caller-allocated record results, and managed string fields | `native record values: 42 after` |
 | `native_struct_values.vala` and `native_values.c` | C structs passed and returned by value, including packed records and floating-point aggregates | `native struct values: 42` |
 | `native_variadic.vala` and `native_variadic.c` | Variadic calls in both directions, a copied `va_list`, a native `va_list` parameter, and mixed-width fixed stack arguments | `native variadic: 42` |
-| `exported_delegates.vala` and its C and Vala clients | Shared-library delegate parameters and results, callback ownership, and propagation of a native `GError` | `exported delegates: 42` |
+| `exported_delegates.vala` and its C and Vala clients | Shared-library callback ownership, owned and borrowed delegate results, and propagation of a native `GError` | `exported delegates: 42` |
 | `exported_variadic.vala` and its C and Vala clients | Shared-library variadic exports, a `va_list` entry point, format attributes, and sentinels in the generated VAPI | `exported variadic: 42` |
 | `managed_structs.vala` | A struct with a capturing delegate and boxed value, struct copying, and `ref` and `out` parameters | `40 42` |
 | `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |

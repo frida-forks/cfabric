@@ -6258,7 +6258,11 @@ def test_exported_delegates(directory, hosted):
     compiler = shutil.which("g-ir-compiler")
     if compiler:
         expect(run(compiler, gir, "-o", directory / "DelegateDemo-1.0.typelib"))
-    assert 'closure="1" scope="notified" destroy="2"' in gir.read_text()
+    metadata = gir.read_text()
+    assert 'closure="1" scope="notified" destroy="2"' in metadata
+    borrowed = metadata.split('c:identifier="delegate_demo_view_saved"', 1)[1].split("</function>", 1)[0]
+    assert 'closure="1" scope="call"' in borrowed
+    assert 'name="result_target" transfer-ownership="none" direction="out" optional="1"' in borrowed
 
     flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
     rpath = f"-Wl,-rpath,{directory}"

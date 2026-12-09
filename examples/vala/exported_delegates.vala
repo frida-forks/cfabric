@@ -24,6 +24,11 @@ namespace DelegateDemo {
         return saved == null ? -1 : saved (number, 2.0);
     }
 
+    public unowned Transform? view_saved (bool fail) throws Error {
+        if (fail) throw new Error.BAD_OFFSET ("saved delegate unavailable");
+        return saved;
+    }
+
     public void clear () {
         saved = null;
     }
