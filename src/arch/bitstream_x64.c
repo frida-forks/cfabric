@@ -82,6 +82,13 @@ static int32_t  s_extra_flop_off;  /* spilled Flip-Flops (int or FP) */
 static int32_t  s_spill_off;       /* spilled combinational wires */
 static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
 static int32_t  s_va_off;          /* distance from rbp to the variadic save area */
+static uint32_t s_frame_below;     /* total bytes between rbp and rsp (steady state) */
+
+/* Register staging is addressed from rbp so a dynamic alloca (which lowers
+ * rsp) cannot move it.  Outgoing stack arguments stay rsp-relative. */
+static inline int32_t x64_stage_disp(uint32_t off) {
+    return (int32_t)off - (int32_t)s_frame_below;
+}
 static int32_t  s_param_off;       /* incoming int-arg staging (6 slots) */
 static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
 static uint32_t s_stage_base;      /* outgoing stack-arg extent (16-aligned): the staging
@@ -91,6 +98,7 @@ static uint8_t  s_saved_gprs[5];
 static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
 static bool     s_win64;
+static bool     s_dynamic_stack;   /* alloca: rsp is lowered during the body */
 /* Hosted ELF object on Linux x86-64: absolute references are left as
  * relocations for the object writer instead of being patched to runtime
  * addresses.  Distinct from s_win64, which targets a fixed-address PE image. */
@@ -575,7 +583,8 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     /* For indirect calls, save target fn ptr into [rsp + 144] before moving arguments */
     if (cn->op == OP_CALL_IND) {
         int fpr = load_xint(cn->in0, X_RAX);
-        rex(true, fpr, 0, X_RSP); eb(0x89); modrm_mem(fpr, X_RSP, -1, 0, (int32_t)s_indirect_off);
+        rex(true, fpr, 0, X_RBP); eb(0x89);
+        modrm_mem(fpr, X_RBP, -1, 0, x64_stage_disp((uint32_t)s_indirect_off));
     }
 
     /* Direct parallel move into the ABI argument registers when every int
@@ -701,13 +710,13 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             if (m->fp) {
                 if (m->via_scratch) {
                     /* park the value about to be destroyed in the stage slot */
-                    eb(0xF2); rex(false, m->dst, 0, X_RSP); eb(0x0F); eb(0x11);
-                    modrm_mem(m->dst, X_RSP, -1, 0, cycle_save_off);
+                    eb(0xF2); rex(false, m->dst, 0, X_RBP); eb(0x0F); eb(0x11);
+                    modrm_mem(m->dst, X_RBP, -1, 0, x64_stage_disp((uint32_t)cycle_save_off));
                 }
                 if (m->src == -2) {
                     /* redirected reader: load the parked value straight in */
-                    eb(0xF2); rex(false, m->dst, 0, X_RSP); eb(0x0F); eb(0x10);
-                    modrm_mem(m->dst, X_RSP, -1, 0, cycle_save_off);
+                    eb(0xF2); rex(false, m->dst, 0, X_RBP); eb(0x0F); eb(0x10);
+                    modrm_mem(m->dst, X_RBP, -1, 0, x64_stage_disp((uint32_t)cycle_save_off));
                 } else {
                     int xm = load_xfp(m->wire, m->dst);
                     x_movsd_rr(m->dst, xm, m->f32);
@@ -735,12 +744,12 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                     stage_va[pos] = variadic && an->next != 0xFFFFu;
                     if (afp) {
                         int xm = load_xfp(an->in0, 0);
-                        eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11);
-                        modrm_mem(xm, X_RSP, -1, 0, stage_slot[pos]);
+                        eb(0xF2); rex(false, xm, 0, X_RBP); eb(0x0F); eb(0x11);
+                        modrm_mem(xm, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[pos]));
                     } else {
                         int r = load_xint(an->in0, X_RAX);
-                        rex(true, r, 0, X_RSP); eb(0x89);
-                        modrm_mem(r, X_RSP, -1, 0, stage_slot[pos]);
+                        rex(true, r, 0, X_RBP); eb(0x89);
+                        modrm_mem(r, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[pos]));
                     }
                     if (pos + 1 > n_slots) n_slots = pos + 1;
                 } else {
@@ -758,17 +767,17 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             }
             for (int i = 0; i < n_slots; i++) {
                 if (stage_fp[i]) {
-                    eb(0xF2); rex(false, i, 0, X_RSP); eb(0x0F); eb(0x10);
-                    modrm_mem(i, X_RSP, -1, 0, stage_slot[i]);
+                    eb(0xF2); rex(false, i, 0, X_RBP); eb(0x0F); eb(0x10);
+                    modrm_mem(i, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[i]));
                     if (stage_va[i]) {
                         /* Win64 variadic doubles must also be present in the
                          * positional GPR slot for va_arg. */
-                        rex(true, X64_WIN_ARG_GPR[i], 0, X_RSP); eb(0x8B);
-                        modrm_mem(X64_WIN_ARG_GPR[i], X_RSP, -1, 0, stage_slot[i]);
+                        rex(true, X64_WIN_ARG_GPR[i], 0, X_RBP); eb(0x8B);
+                        modrm_mem(X64_WIN_ARG_GPR[i], X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[i]));
                     }
                 } else {
-                    rex(true, X64_WIN_ARG_GPR[i], 0, X_RSP); eb(0x8B);
-                    modrm_mem(X64_WIN_ARG_GPR[i], X_RSP, -1, 0, stage_slot[i]);
+                    rex(true, X64_WIN_ARG_GPR[i], 0, X_RBP); eb(0x8B);
+                    modrm_mem(X64_WIN_ARG_GPR[i], X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_slot[i]));
                 }
             }
             n_fp = n_slots;
@@ -785,7 +794,8 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             if (afp) {
                 int xm = load_xfp(an->in0, 0);
                 int32_t soff;
-                if (ridx < 8) {
+                bool soff_rbp = ridx < 8;
+                if (soff_rbp) {
                     soff = (int32_t)(s_stage_base + 48u) + ridx * 8;
                     stage_fp[ridx] = soff;
                     stage_f32[ridx] = af32;
@@ -794,11 +804,14 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                     soff = stack_off;
                     stack_off += 8;
                 }
-                eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11); modrm_mem(xm, X_RSP, -1, 0, soff);
+                int sb = soff_rbp ? X_RBP : X_RSP;
+                int32_t sd = soff_rbp ? x64_stage_disp((uint32_t)soff) : soff;
+                eb(0xF2); rex(false, xm, 0, sb); eb(0x0F); eb(0x11); modrm_mem(xm, sb, -1, 0, sd);
             } else {
                 int r = load_xint(an->in0, X_RAX);
                 int32_t soff;
-                if (ridx < 6) {
+                bool soff_rbp = ridx < 6;
+                if (soff_rbp) {
                     soff = (int32_t)s_stage_base + ridx * 8;
                     stage_int[ridx] = soff;
                     if (ridx + 1 > n_int) n_int = ridx + 1;
@@ -806,17 +819,21 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                     soff = stack_off;
                     stack_off += 8;
                 }
-                rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
+                int sb = soff_rbp ? X_RBP : X_RSP;
+                int32_t sd = soff_rbp ? x64_stage_disp((uint32_t)soff) : soff;
+                rex(true, r, 0, sb); eb(0x89); modrm_mem(r, sb, -1, 0, sd);
             }
         }
         /* Load staged args cleanly into ABI registers */
         for (int i = 0; i < n_int; i++) {
             int dst = X64_ARG_GPR[i];
-            rex(true, dst, 0, X_RSP); eb(0x8B); modrm_mem(dst, X_RSP, -1, 0, stage_int[i]);
+            rex(true, dst, 0, X_RBP); eb(0x8B);
+            modrm_mem(dst, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_int[i]));
         }
         for (int i = 0; i < n_fp; i++) {
             eb(stage_f32[i] ? 0xF3 : 0xF2);
-            rex(false, i, 0, X_RSP); eb(0x0F); eb(0x10); modrm_mem(i, X_RSP, -1, 0, stage_fp[i]);
+            rex(false, i, 0, X_RBP); eb(0x0F); eb(0x10);
+            modrm_mem(i, X_RBP, -1, 0, x64_stage_disp((uint32_t)stage_fp[i]));
         }
         }
     }
@@ -826,8 +843,13 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             eb(0xE9); /* jmp rel32 body_offset */
             add_xfix(XFIX_TAIL_REL32, (uint32_t)cn->imm);
         } else {
-            if (!s_cur_x64_frameless && s_sub_rsp > 0) {
-                x64_add_rsp(s_sub_rsp);
+            if (!s_cur_x64_frameless) {
+                if (s_dynamic_stack) {
+                    rex(true, X_RSP, 0, X_RBP); eb(0x8D);
+                    modrm_mem(X_RSP, X_RBP, -1, 0, -(int32_t)(s_n_int_saved * 8));
+                } else if (s_sub_rsp > 0) {
+                    x64_add_rsp(s_sub_rsp);
+                }
             }
             for (int ri = s_n_int_saved - 1; ri >= 0; ri--) {
                 int r = s_saved_gprs[ri];
@@ -847,7 +869,8 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                  ? XFIX_PLT_CORE : XFIX_CORE_REL32, (uint32_t)cn->imm);
     } else if (cn->op == OP_CALL_IND) {
         if (!s_win64) x_mov_ri64(X_RAX, (uint64_t)n_fp);
-        rex(true, X_R11, 0, X_RSP); eb(0x8B); modrm_mem(X_R11, X_RSP, -1, 0, (int32_t)s_indirect_off);
+        rex(true, X_R11, 0, X_RBP); eb(0x8B);
+        modrm_mem(X_R11, X_RBP, -1, 0, x64_stage_disp((uint32_t)s_indirect_off));
         rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
     } else {
         /* OP_EXTERN_CALL: SysV AMD64 variadic convention requires al = #xmm args */
@@ -1021,6 +1044,7 @@ static void emit_x64_atomic(const Node *n) {
 }
 
 static void emit_one_core_x64(IPCore *core) {
+    s_dynamic_stack = core->dynamic_stack;
     core->jit_offset = s_off;
 
     /* Collect exact callee-saved GPRs actually assigned by PnR */
@@ -1103,10 +1127,11 @@ static void emit_one_core_x64(IPCore *core) {
                         ? ((s_indirect_off + 8u + 15u) & ~15u) : 0u;
     uint32_t total_below_rbp = (uint32_t)cur + call_stage;
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
+    s_frame_below = total_below_rbp;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
     bool frameless = (!core->has_calls && !has_any_tail && !has_large_block &&
-                      !core->uses_va_start &&
+                      !core->uses_va_start && !core->dynamic_stack &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8 &&
                       (!s_win64 || core->num_params <= 4));
@@ -2001,6 +2026,17 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
+        case OP_ALLOCA: {
+            int count = load_xint(n->in0, X_RAX);
+            if (count != X_RAX) x_mov_rr(X_RAX, count);
+            rex(true, 0, 0, X_RAX); eb(0x83); modrm_rr(0, X_RAX); eb(0x0F); /* add rax, 15 */
+            rex(true, 0, 0, X_RAX); eb(0x83); modrm_rr(4, X_RAX); eb(0xF0); /* and rax, -16 */
+            rex(true, X_RAX, 0, X_RSP); eb(0x29); modrm_rr(X_RAX, X_RSP);    /* sub rsp, rax */
+            int rd = dst_xint(n, X_RAX);
+            x_mov_rr(rd, X_RSP);
+            store_xint(n, rd);
+            break;
+        }
         case OP_STACK_ADDR: {
             int rd = dst_xint(n, X_RAX);
             int32_t disp = -(s_local_mem_off) + n->imm;
@@ -2509,8 +2545,13 @@ static void emit_one_core_x64(IPCore *core) {
     /* ---- Epilogue ---- */
     s_lbl_off[s_epi_lbl] = s_off;
     s_lbl_seen[s_epi_lbl] = 1;
-    if (!frameless && s_sub_rsp > 0) {
-        x64_add_rsp(s_sub_rsp);
+    if (!frameless) {
+        if (s_dynamic_stack) {
+            rex(true, X_RSP, 0, X_RBP); eb(0x8D);
+            modrm_mem(X_RSP, X_RBP, -1, 0, -(int32_t)(s_n_int_saved * 8));
+        } else if (s_sub_rsp > 0) {
+            x64_add_rsp(s_sub_rsp);
+        }
     }
     for (int i = s_n_int_saved - 1; i >= 0; i--) {
         int r = s_saved_gprs[i];

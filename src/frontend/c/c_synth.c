@@ -2409,8 +2409,9 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         return (ExprVal){coerce_wire(value.wire, value.type, type), type};
     }
     if (cf_str_eq(name, CF_STR_LIT("__builtin_alloca"))) {
-        if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
-            cf_die((int)line, "alloca requires the native ARM64 emitter");
+        if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||
+            (g_cf.cli_flags & CLI_VERILOG))
+            cf_die((int)line, "alloca requires the native ARM64 or x86-64 emitter");
         ExprVal count = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t size = coerce_wire(count.wire, count.type, make_type(TY_U64));

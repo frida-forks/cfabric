@@ -16,6 +16,9 @@ available natively on this host (see below).
   `R_X86_64_PLT32` for preemptible calls. `-no-pie` remains the default for
   `--exe`; pass `-pie` explicitly to get a PIE (`-fPIC` makes calls
   interposable).
+- **`alloca` / `__builtin_alloca`**: dynamic stack allocation with calls
+  afterwards; register staging is `rbp`-relative, so a lowered `rsp` cannot
+  corrupt it. Covered by `tests/programs/44_alloca.c`.
 - **Variadic function definitions**: `va_start`/`va_arg`/`va_copy`/`va_end`
   on the SysV `__va_list_tag` record (24 bytes), with a 176-byte
   argument-register save area in the prologue. Covered by
@@ -36,7 +39,6 @@ Each of these is a substantial cross-cutting feature, not a local fix.
 
 | Gap | Where | Why it is large |
 | :--- | :--- | :--- |
-| `alloca` | `src/arch/bitstream_x64.c`, frame layout | Dynamic `rsp` invalidates the fixed frame teardown and any `rsp`-relative call staging. |
 | Thread-local storage | `src/arch/bitstream_x64.c` (`OP_TLS_ADDR`) | Needs `fs:` addressing and ELF TLS relocations (`R_X86_64_TLSGD`/`TPOFF`). |
 | 128-bit `long double` | `src/ir/cfabric_ir.h`, `src/frontend/c/c_decl.c` | x86-64 currently maps it to F64; the quad ABI is ARM64-only. |
 | Object-IR batching / parallel object pipeline | `src/ir/codegen.c`, `src/arch/bitstream_arm64_parallel.inc` | The batch pipeline is hard-wired to ARM64, which is why the large generated object test (`tests/test_tooling.py`) stays ARM64-only. |
