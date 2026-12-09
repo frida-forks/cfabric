@@ -8,6 +8,41 @@
 static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
 static bool         s_warned_about_attributes;
+
+typedef struct {
+    uint16_t inner;
+    uint8_t depth;
+} VolatileQualifier;
+
+static VolatileQualifier s_volatile_quals[UINT16_MAX + 1u];
+static uint16_t s_volatile_count;
+
+bool cf_decl_has_volatile_types(void) {
+    return s_volatile_count != 0;
+}
+
+bool cf_volatile_qualified(CType type) {
+    return type.volatile_quals && s_volatile_quals[type.volatile_quals].depth == type.ptr_depth;
+}
+
+void cf_qualify_volatile(CType *type) {
+    if (cf_volatile_qualified(*type)) return;
+    for (uint16_t i = s_volatile_count; i; i--) {
+        const VolatileQualifier *qualifier = &s_volatile_quals[i];
+        if (qualifier->inner == type->volatile_quals && qualifier->depth == type->ptr_depth) {
+            type->volatile_quals = i;
+            return;
+        }
+    }
+    if (s_volatile_count == UINT16_MAX) cf_die((int)cur_line(), "too many volatile-qualified types");
+    s_volatile_quals[++s_volatile_count] = (VolatileQualifier){(uint16_t)type->volatile_quals, type->ptr_depth};
+    type->volatile_quals = s_volatile_count;
+}
+
+void cf_unqualify_volatile(CType *type) {
+    if (cf_volatile_qualified(*type)) type->volatile_quals = s_volatile_quals[type->volatile_quals].inner;
+}
+
 typedef struct {
     char name[10];
     uint8_t base;
@@ -73,6 +108,7 @@ static bool lookup_typedef(CfStr name, CType *type) {
 
 void cf_decl_reset(void) {
     s_typedef_count = 0;
+    s_volatile_count = 0;
     s_warned_about_attributes = false;
 }
 
@@ -89,6 +125,7 @@ CType cf_deref_type(CType t) {
     if (t.is_array && !t.ptr_to_arr) return cf_array_element(t);
     if (t.ptr_depth) {
         if (atomic_object(t)) t.atomic_level = 0;
+        cf_unqualify_volatile(&t);
         t.ptr_depth--;
         if (t.ptr_to_arr) t.ptr_to_arr--;
         return t;
@@ -133,7 +170,8 @@ static void add_typedef(CfStr name, CType t) {
     s_typedefs[idx] = t;
 }
 
-void cf_parse_array_dimensions(CType *type, bool parameter) {
+bool cf_parse_array_dimensions(CType *type, bool parameter) {
+    bool volatile_pointer = false;
     uint32_t lengths[64];
     size_t count = 0;
     while (peek_kind() == TOK_LBRACK) {
@@ -144,6 +182,7 @@ void cf_parse_array_dimensions(CType *type, bool parameter) {
         if (parameter && !count) {
             while (is_type_qualifier(peek_kind()) || (!minimum && peek_kind() == TOK_KW_STATIC)) {
                 if (peek_kind() == TOK_KW_STATIC) minimum = true;
+                if (peek_kind() == TOK_KW_VOLATILE) volatile_pointer = true;
                 cf_token_pos++;
             }
         }
@@ -161,6 +200,7 @@ void cf_parse_array_dimensions(CType *type, bool parameter) {
         expect_tok(TOK_RBRACK, "']'");
     }
     while (count) cf_decl_apply_dims(type, lengths[--count]);
+    return volatile_pointer;
 }
 
 uint32_t cf_required_alignment(CType type) {
@@ -320,6 +360,7 @@ void cf_parse_pointer_stars(CType *type) {
         *type = addr_of_type(*type);
         while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_KW_ATOMIC) {
             if (peek_kind() == TOK_KW_ATOMIC) qualify_atomic(type);
+            if (peek_kind() == TOK_KW_VOLATILE) cf_qualify_volatile(type);
             cf_token_pos++;
         }
         parse_attributes(NULL);
@@ -361,14 +402,27 @@ bool cf_virtual_signature(const VirtualPrototype *proto, FnSig *sig) {
     return true;
 }
 
+static bool same_fn_param_types(FnSig a, FnSig b) {
+    if (!a.num_params || a.param_offset == b.param_offset) return true;
+    const CType *left = g_cf.param_types + a.param_offset;
+    const CType *right = g_cf.param_types + b.param_offset;
+    if (!memcmp(left, right, a.num_params * sizeof(*left))) return true;
+    if (!cf_decl_has_volatile_types()) return false;
+    for (uint8_t i = 0; i < a.num_params; i++) {
+        CType l = left[i], r = right[i];
+        cf_unqualify_volatile(&l);
+        cf_unqualify_volatile(&r);
+        if (memcmp(&l, &r, sizeof(l))) return false;
+    }
+    return true;
+}
+
 uint16_t cf_register_fn_sig(FnSig sig) {
     for (uint32_t i = 0; i < g_cf.fn_sig_count; i++) {
         const FnSig *entry = &g_cf.fn_sigs[i];
         if (entry->num_params == sig.num_params && entry->is_variadic == sig.is_variadic &&
             memcmp(&entry->ret_type, &sig.ret_type, sizeof(CType)) == 0 &&
-            (!sig.num_params || entry->param_offset == sig.param_offset ||
-             memcmp(g_cf.param_types + entry->param_offset, g_cf.param_types + sig.param_offset,
-                    sig.num_params * sizeof(CType)) == 0)) {
+            same_fn_param_types(*entry, sig)) {
             return (uint16_t)(i + 1);
         }
     }
@@ -431,9 +485,10 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                 } else if (peek_kind() == TOK_LPAREN) {
                     name = cf_parse_declarator_name();
                 }
-                if (peek_kind() == TOK_LBRACK) cf_parse_array_dimensions(&pt, true);
+                bool volatile_pointer = cf_parse_array_dimensions(&pt, true);
                 if (pt.is_array && !pt.ptr_to_arr) {
                     pt = cf_ptr_to(pt);
+                    if (volatile_pointer) cf_qualify_volatile(&pt);
                 } else if (is_function_type(pt)) {
                     pt.ptr_depth++;
                 }
@@ -464,30 +519,27 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
 /* Parses `(*[name][ [N] ])(param_types...)` after return type specifier + return stars */
 bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) {
     if (!is_fn_ptr_declarator()) return false;
-    cf_token_pos += 2;
-    unsigned pointers = 1;
-    while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_STAR) {
-        if (peek_kind() == TOK_STAR) pointers++;
-        cf_token_pos++;
-    }
+    uint32_t stars = ++cf_token_pos;
+    CType ft = make_type(TY_VOID);
+    cf_parse_pointer_stars(&ft);
     if (out_name) *out_name = (CfStr){0};
     if (peek_kind() == TOK_IDENT) {
         if (out_name) *out_name = tok_name(cur_tok());
         cf_token_pos++;
     }
-    CType ft = make_type(TY_VOID);
     cf_parse_array_dimensions(&ft, false);
     expect_tok(TOK_RPAREN, "')' in function pointer declarator");
     if (!ft.is_array && peek_kind() == TOK_LBRACK) {
         CType at = ret_ty;
         cf_parse_array_dimensions(&at, false);
-        while (pointers--) at = addr_of_type(at);
+        uint32_t end = cf_token_pos;
+        cf_token_pos = stars;
+        cf_parse_pointer_stars(&at);
+        cf_token_pos = end;
         *out_ty = at;
         return true;
     }
     FnSig sig = cf_parse_fn_parameters(ret_ty, NULL);
-    if (pointers > UINT8_MAX) cf_die((int)cur_line(), "pointer nesting is too deep");
-    ft.ptr_depth = (uint8_t)pointers;
     ft.fn_sig = cf_register_fn_sig(sig);
     *out_ty = ft;
     return true;
@@ -699,13 +751,14 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     int  long_cnt = 0;
     bool is_short = false, is_char = false;
     bool is_void = false, is_bool = false, is_float = false, is_double = false;
-    bool got_base = false, named_type = false, atomic = false;
+    bool got_base = false, named_type = false, atomic = false, is_volatile = false;
     CType res;
 
     for (;;) {
         parse_attributes(attrs);
         uint16_t k = peek_kind();
         if (is_type_qualifier(k) || k == TOK_KW_INLINE || k == TOK_KW_REGISTER) {
+            if (k == TOK_KW_VOLATILE) is_volatile = true;
             cf_token_pos++;
             continue;
         }
@@ -834,6 +887,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
 
     if (named_type) {
         if (atomic) qualify_atomic(&res);
+        if (is_volatile) cf_qualify_volatile(&res);
         return res;
     }
     if (!got_base) {
@@ -854,6 +908,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     }
     else                res = make_type(is_unsigned ? TY_U32 : TY_I32);
     if (atomic) qualify_atomic(&res);
+    if (is_volatile) cf_qualify_volatile(&res);
     return res;
 }
 

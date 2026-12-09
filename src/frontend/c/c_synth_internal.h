@@ -81,7 +81,11 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
 CType cf_parse_type_name(void);
 CfStr cf_parse_declarator_name(void);
 void cf_parse_pointer_stars(CType *type);
-void cf_parse_array_dimensions(CType *type, bool parameter);
+bool cf_parse_array_dimensions(CType *type, bool parameter);
+bool cf_decl_has_volatile_types(void);
+bool cf_volatile_qualified(CType type);
+void cf_qualify_volatile(CType *type);
+void cf_unqualify_volatile(CType *type);
 FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names);
 bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty);
 void cf_parse_typedef_decl(void);

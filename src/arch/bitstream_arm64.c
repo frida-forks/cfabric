@@ -2361,7 +2361,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 }
                 break;
             }
-            if (n->in1 == WIRE_NONE &&
+            if (n->in1 == WIRE_NONE && !cf_mem_is_volatile(n) &&
                 (mk == MEM_I64 || mk == MEM_F64 || mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32)) {
                 uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
                 if (j < core->end_node) {
@@ -2369,7 +2369,7 @@ static void emit_one_core_arm64(IPCore *core) {
                     bool same_base = (s_arm_frame_fold[i] || s_arm_frame_fold[j])
                                          ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
                                          : (n2->in0 == n->in0);
-                    if (n2->op == OP_MEM_LD && n2->in1 == WIRE_NONE && same_base &&
+                    if (n2->op == OP_MEM_LD && n2->in1 == WIRE_NONE && same_base && !cf_mem_is_volatile(n2) &&
                         !(object && s_glob_fold_gid[j] != UINT32_MAX) &&
                         MEM_AUX_KIND(n2->aux) == mk &&
                         n->reg != REG_NONE && n->reg != REG_SPILLED &&
@@ -2433,7 +2433,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 emit_arm_mem_op(true, mk, val_r, 16u, WIRE_NONE, 0, 0);
                 break;
             }
-            if (n->in1 == WIRE_NONE &&
+            if (n->in1 == WIRE_NONE && !cf_mem_is_volatile(n) &&
                 (mk == MEM_I64 || mk == MEM_F64 || mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32)) {
                 uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, true);
                 if (j < core->end_node) {
@@ -2441,7 +2441,7 @@ static void emit_one_core_arm64(IPCore *core) {
                     uint8_t mk2 = MEM_AUX_KIND(n2->aux);
                     bool same_kind = (mk == mk2) ||
                                      ((mk == MEM_I32 || mk == MEM_U32) && (mk2 == MEM_I32 || mk2 == MEM_U32));
-                    if (n2->op == OP_MEM_ST && n2->in1 == WIRE_NONE &&
+                    if (n2->op == OP_MEM_ST && n2->in1 == WIRE_NONE && !cf_mem_is_volatile(n2) &&
                         ((s_arm_frame_fold[i] || s_arm_frame_fold[j])
                              ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
                              : (n2->in0 == n->in0)) &&

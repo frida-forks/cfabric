@@ -1143,7 +1143,12 @@ static bool    fn_signature_matches(CType old_ret, uint8_t old_np, uint32_t old_
 static uint32_t reserve_local_storage(CType type, uint8_t requested);
 static uint32_t parse_label_address(void);
 static uint16_t lval_address(LVal lv);
+static void emit_object_copy(uint16_t dst, uint16_t src, uint32_t bytes, uint8_t dst_aux, uint8_t src_aux);
 static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes);
+
+static uint8_t volatile_mem_aux(CType type) {
+    return cf_volatile_qualified(type) ? MEM_AUX_VOLATILE : 0;
+}
 
 static bool is_va_list(CType type) {
     CType builtin = builtin_va_list_type();
@@ -1173,6 +1178,7 @@ static uint16_t access_bitfield(LVal lv, uint16_t value) {
     unsigned width = (unsigned)lv.slot >> 3;
     unsigned shift = (unsigned)lv.slot & 7;
     uint16_t result = WIRE_NONE;
+    uint8_t vaux = volatile_mem_aux(lv.type);
     for (unsigned done = 0; done < width; shift = 0) {
         unsigned bytes = (width - done + shift + 7) / 8;
         unsigned size = bytes >= 8 ? 8 : bytes >= 4 ? 4 : bytes >= 2 ? 2 : 1;
@@ -1183,7 +1189,7 @@ static uint16_t access_bitfield(LVal lv, uint16_t value) {
         bool store = value != WIRE_NONE;
         uint16_t old = WIRE_NONE;
         if (!store || count != size * 8)
-            old = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(mk, lv.scale),
+            old = emit_node(OP_MEM_LD, vaux ? 0 : FLAG_PURE, MEM_AUX(mk, lv.scale) | vaux,
                             lv.addr_wire, lv.idx_wire, WIRE_NONE, lv.offset);
         if (store) {
             uint16_t piece = value;
@@ -1194,7 +1200,7 @@ static uint16_t access_bitfield(LVal lv, uint16_t value) {
                 old = mask_wire(old, ~(mask << shift));
                 piece = emit_node(OP_OR, FLAG_PURE, 0, old, piece, WIRE_NONE, 0);
             }
-            emit_node(OP_MEM_ST, 0, MEM_AUX(mk, lv.scale), lv.addr_wire, lv.idx_wire, piece, lv.offset);
+            emit_node(OP_MEM_ST, 0, MEM_AUX(mk, lv.scale) | vaux, lv.addr_wire, lv.idx_wire, piece, lv.offset);
         } else {
             if (shift) old = emit_node(OP_LSR_IMM, FLAG_PURE, shift, old, WIRE_NONE, WIRE_NONE, 0);
             if (count + shift < size * 8) old = mask_wire(old, mask);
@@ -1251,15 +1257,16 @@ static uint16_t emit_mem_load(LVal lv) {
     if (atomic_object(lv.type))
         return emit_atomic(OP_ATOMIC_LD, lv.type, lval_address(lv), WIRE_NONE, ATOMIC_SEQ_CST);
     uint8_t mk = type_to_mem_kind(lv.type);
-    uint8_t fl = FLAG_PURE | type_wire_flags(lv.type);
+    uint8_t vaux = volatile_mem_aux(lv.type);
+    uint8_t fl = type_wire_flags(lv.type) | (vaux ? 0 : FLAG_PURE);
     if (mk == MEM_U8 || mk == MEM_U16 || mk == MEM_U32) fl |= FLAG_NONNEG;
-    return emit_node(OP_MEM_LD, fl, MEM_AUX(mk, lv.scale),
+    return emit_node(OP_MEM_LD, fl, MEM_AUX(mk, lv.scale) | vaux,
                      lv.addr_wire, lv.idx_wire, WIRE_NONE, lv.offset);
 }
 
 static void emit_mem_store(LVal lv, uint16_t val_wire) {
     if (ty_is_quad(lv.type)) {
-        emit_struct_copy(lval_address(lv), val_wire, 16);
+        emit_object_copy(lval_address(lv), val_wire, 16, volatile_mem_aux(lv.type), 0);
         return;
     }
     if (lv.kind == LV_BITFIELD) {
@@ -1274,7 +1281,7 @@ static void emit_mem_store(LVal lv, uint16_t val_wire) {
     }
     uint8_t mk = type_to_mem_kind(lv.type);
     uint8_t fl = type_wire_flags(lv.type);
-    emit_node(OP_MEM_ST, fl, MEM_AUX(mk, lv.scale),
+    emit_node(OP_MEM_ST, fl, MEM_AUX(mk, lv.scale) | volatile_mem_aux(lv.type),
               lv.addr_wire, lv.idx_wire, val_wire, lv.offset);
 }
 
@@ -1307,43 +1314,36 @@ static LVal member_lval(const StructField *field, uint16_t base) {
     return lv;
 }
 
-static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes) {
-    if (dst_addr == src_addr) return;   /* self-assignment: nothing to move */
+static void emit_object_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes,
+                             uint8_t dst_aux, uint8_t src_aux) {
+    bool ordinary = !(dst_aux | src_aux);
+    if (ordinary && dst_addr == src_addr) return;
     /* Small copies stay unrolled so store-to-load forwarding and the load-CSE
      * passes keep seeing plain MEM_LD/MEM_ST; anything bigger becomes one
      * block node, which the backends lower to a tight register loop. */
-    if (cf_bulk_mem_ok() && bytes > 64) {
+    if (ordinary && cf_bulk_mem_ok() && bytes > 64) {
         emit_node(OP_MEM_BLOCK, 0, 0, dst_addr, src_addr, WIRE_NONE, (int32_t)bytes);
         return;
     }
-    if (cf_batches_object_ir() && bytes > 4) {
+    if (ordinary && cf_batches_object_ir() && bytes > 4) {
         emit_node(OP_MEM_BLOCK, 0, 0, dst_addr, src_addr, WIRE_NONE, (int32_t)bytes);
         return;
     }
     uint32_t word = cf_target_ilp32() ? 4u : 8u;
-    uint32_t off = 0;
-    while (off + word <= bytes) {
-        uint8_t mk = (word == 8u) ? MEM_I64 : MEM_U32;
-        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(mk, 0),
+    for (uint32_t off = 0; off < bytes;) {
+        uint32_t left = bytes - off;
+        uint32_t width = left >= word ? word : left >= 4 ? 4 : 1;
+        uint8_t mk = width == 8 ? MEM_I64 : width == 4 ? MEM_U32 : MEM_U8;
+        uint16_t v = emit_node(OP_MEM_LD, src_aux ? 0 : FLAG_PURE, MEM_AUX(mk, 0) | src_aux,
                                src_addr, WIRE_NONE, WIRE_NONE, (int32_t)off);
-        emit_node(OP_MEM_ST, 0, MEM_AUX(mk, 0),
+        emit_node(OP_MEM_ST, 0, MEM_AUX(mk, 0) | dst_aux,
                   dst_addr, WIRE_NONE, v, (int32_t)off);
-        off += word;
+        off += width;
     }
-    while (off + 4 <= bytes) {
-        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U32, 0),
-                               src_addr, WIRE_NONE, WIRE_NONE, (int32_t)off);
-        emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U32, 0),
-                  dst_addr, WIRE_NONE, v, (int32_t)off);
-        off += 4;
-    }
-    while (off < bytes) {
-        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U8, 0),
-                               src_addr, WIRE_NONE, WIRE_NONE, (int32_t)off);
-        emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U8, 0),
-                  dst_addr, WIRE_NONE, v, (int32_t)off);
-        off += 1;
-    }
+}
+
+static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes) {
+    emit_object_copy(dst_addr, src_addr, bytes, 0, 0);
 }
 
 static ExprVal lval_to_rval(LVal lv) {
@@ -1353,19 +1353,29 @@ static ExprVal lval_to_rval(LVal lv) {
         ev.wire = read_flop((uint16_t)lv.slot);
         return ev;
     }
-    if ((lv.type.is_array && !lv.type.ptr_to_arr) || ty_is_struct(lv.type)) {
+    if (lv.type.is_array && !lv.type.ptr_to_arr) {
         /* Array objects decay to address (cf_ptr_to keeps the row shape for 2-D
          * arrays: T[M][N] decays to T(*)[N], so a second subscript chains
          * through it); structs pass around by address internally. A pointer to
          * array (ptr_to_arr) is an ordinary 8-byte pointer value, loaded. */
         ev.wire = lval_address(lv);
-        if (lv.type.is_array) {
-            ev.type = cf_ptr_to(lv.type);
+        ev.type = cf_ptr_to(lv.type);
+        return ev;
+    }
+    if (ty_is_struct(lv.type) || ty_is_quad(lv.type)) {
+        ev.wire = lval_address(lv);
+        if (cf_volatile_qualified(lv.type)) {
+            uint32_t off = reserve_local_storage(lv.type, 0);
+            uint16_t copy = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
+            emit_object_copy(copy, ev.wire, cf_type_size(lv.type), 0, MEM_AUX_VOLATILE);
+            ev.wire = copy;
+            cf_unqualify_volatile(&ev.type);
         }
         return ev;
     }
     ev.wire = emit_mem_load(lv);
     if (atomic_object(ev.type)) ev.type.atomic_level = 0;
+    cf_unqualify_volatile(&ev.type);
     if (lv.kind == LV_BITFIELD && (lv.slot >> 3) < 32 && cf_type_size(lv.type) <= 4)
         ev.type = make_type(TY_I32);
     return ev;
@@ -1741,12 +1751,8 @@ static ExprVal synth_paren_lvalue(LVal *out_lv) {
             out_lv->offset    = 0;
             out_lv->scale     = 0;
             out_lv->type      = dt;
-            if (ty_is_struct(dt) || (dt.is_array && !dt.ptr_to_arr)) {
-                ev.wire = p.wire;                    /* address, as `*` does */
-                ev.type = dt;
-            } else {
-                ev = lval_to_rval(*out_lv);
-            }
+            ev.wire = WIRE_NONE;
+            ev.type = dt;
         }
     } else {
         ev = synth_postfix(out_lv);
@@ -1991,6 +1997,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             RecordMember member = require_field(sd, fname);
             lv = member_lval(member.field, base_addr);
             lv.offset = (int32_t)member.offset;
+            if (cf_volatile_qualified(st_ty)) cf_qualify_volatile(&lv.type);
             ev.wire      = WIRE_NONE;
             continue;
         }
@@ -2942,7 +2949,7 @@ static ExprVal synth_unary(void) {
             return p; /* A function designator decays back to the same pointer. */
         }
         CType dt = cf_deref_type(p.type);
-        if (ty_is_struct(dt) || (dt.is_array && !dt.ptr_to_arr)) {
+        if (dt.is_array && !dt.ptr_to_arr) {
             ExprVal r = { p.wire, dt };
             return r;
         }
@@ -3178,12 +3185,23 @@ static ExprVal synth_prec(int min_prec) {
     return lhs;
 }
 
+static bool volatile_name(CfStr name) {
+    int id = cf_synth_find_local(name);
+    if (id >= 0) return s_locals[id].type.volatile_quals != 0;
+    id = cf_synth_find_symbol(SYM_GLOBAL, name);
+    if (id >= 0) return g_cf.globals[id].type.volatile_quals != 0;
+    id = cf_synth_find_symbol(SYM_EXTERN, name);
+    return id >= 0 && g_cf.externs[id].is_var && g_cf.externs[id].ret_type.volatile_quals != 0;
+}
+
 static bool expr_tokens_are_pure(uint32_t start, uint32_t end) {
+    bool has_volatile_types = cf_decl_has_volatile_types();
     for (uint32_t i = start; i < end; i++) {
         uint16_t k = g_cf.tokens[i].kind;
         if (k == TOK_INC || k == TOK_DEC || k == TOK_ASSIGN ||
             (k >= TOK_PLUSEQ && k <= TOK_RSHIFTEQ) ||
-            k == TOK_LAND || k == TOK_LOR || k == TOK_LBRACK || k == TOK_ARROW) {
+            k == TOK_LAND || k == TOK_LOR || k == TOK_LBRACK || k == TOK_ARROW ||
+            k == TOK_KW_VOLATILE || (k == TOK_DOT && has_volatile_types)) {
             return false;
         }
         if (k == TOK_STAR) {
@@ -3191,15 +3209,26 @@ static bool expr_tokens_are_pure(uint32_t start, uint32_t end) {
             if (i == start) return false;
             uint16_t prev = g_cf.tokens[i - 1].kind;
             if (prev != TOK_IDENT && prev != TOK_INT && prev != TOK_FLOAT &&
-                prev != TOK_CHAR && prev != TOK_RPAREN) {
+                prev != TOK_CHAR && (prev != TOK_RPAREN || has_volatile_types)) {
                 return false;
             }
         }
-        if (k == TOK_IDENT && i + 1 < end && g_cf.tokens[i + 1].kind == TOK_LPAREN) {
-            return false; /* function call */
+        if (k == TOK_IDENT && ((i + 1 < end && g_cf.tokens[i + 1].kind == TOK_LPAREN) ||
+                               (has_volatile_types && volatile_name(tok_name(&g_cf.tokens[i]))))) {
+            return false;
         }
     }
     return true;
+}
+
+static CType merge_volatile_pointee(CType type, CType other) {
+    if (type.ptr_depth && type.ptr_depth == other.ptr_depth && other.volatile_quals &&
+        cf_volatile_qualified(cf_deref_type(other))) {
+        CType pointee = cf_deref_type(type);
+        cf_qualify_volatile(&pointee);
+        type.volatile_quals = pointee.volatile_quals;
+    }
+    return type;
 }
 
 static ExprVal synth_cond(void) {
@@ -3267,7 +3296,8 @@ static ExprVal synth_cond(void) {
             ExprVal rs = { tmp, st };
             return rs;
         }
-        CType rt = (ty_is_ptr_or_arr(tv.type)) ? tv.type : usual_arith_type(tv.type, fv.type);
+        CType rt = ty_is_ptr_or_arr(tv.type) ? merge_volatile_pointee(tv.type, fv.type)
+                                             : usual_arith_type(tv.type, fv.type);
         uint16_t tw = coerce_wire(tv.wire, tv.type, rt);
         uint16_t fw = coerce_wire(fv.wire, fv.type, rt);
         g_cf.stat_mux_gates++;
@@ -3306,7 +3336,7 @@ static ExprVal synth_cond(void) {
 
     emit_label(lbl_end);
     ExprVal r = { emit_node(OP_FFLOP_RD, FLAG_PURE | type_wire_flags(tv.type), 0,
-                            WIRE_NONE, WIRE_NONE, WIRE_NONE, tmp_slot), tv.type };
+                            WIRE_NONE, WIRE_NONE, WIRE_NONE, tmp_slot), merge_volatile_pointee(tv.type, fv.type) };
     return r;
 }
 
@@ -3417,8 +3447,11 @@ static ExprVal synth_assign(void) {
             cf_die((int)cur_line(), "unsupported atomic compound assignment");
         }
         if (aop == TOK_ASSIGN && ty_is_struct(lv.type)) {
-            emit_struct_copy(lval_address(lv), rhs.wire, cf_type_size(lv.type));
-            ExprVal r = { lval_address(lv), lv.type };
+            uint16_t address = lval_address(lv);
+            uint8_t vaux = volatile_mem_aux(lv.type);
+            emit_object_copy(address, rhs.wire, cf_type_size(lv.type), vaux, 0);
+            ExprVal r = { vaux ? rhs.wire : address, lv.type };
+            cf_unqualify_volatile(&r.type);
             return r;
         }
         uint16_t val_w;
@@ -3909,7 +3942,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
     v->global_idx  = -1;
 
     bool stack_needed = alignment || ty.is_array || ty_is_struct(ty) ||
-                        atomic_object(ty) || ty_is_quad(ty) || is_escaped_name(name);
+                        atomic_object(ty) || cf_volatile_qualified(ty) || ty_is_quad(ty) || is_escaped_name(name);
     if (stack_needed) {
         v->on_stack  = 1;
         v->stack_off = reserve_local_storage(ty, alignment);
@@ -3935,7 +3968,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
                 uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                                           WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
                 if (ty_is_struct(ty)) {
-                    emit_struct_copy(base, iv.wire, cf_type_size(ty));
+                    emit_object_copy(base, iv.wire, cf_type_size(ty), volatile_mem_aux(ty), 0);
                 } else {
                     uint16_t w = convert_value(iv.wire, iv.type, ty);
                     LVal lv = { LV_MEM, 0, base, WIRE_NONE, 0, 0, ty };
@@ -4347,6 +4380,7 @@ static bool resolve_simd_arr(CfStr name, const LocalVar *iv_loc,
         if (!ty.is_array || ty.ptr_depth != 0 || ty.inner_shape != 0) return false;
         out->is_glob = true; out->on_stack = false; out->id = gi;
     }
+    if (ty.volatile_quals) return false;
     out->base_ty = ty.base;
     switch (ty.base) {
     case TY_U8:  case TY_I8:  out->elem_sz = 1; out->elem_sh = 0; out->vec_kind = VEC_I8x16; out->lanes = 16; return true;
@@ -7798,6 +7832,7 @@ static void synth_stmt_value(ExprVal *value) {
                     }
                     bool ptr_byte = ptr_loc && !ptr_loc->on_stack &&
                                     ptr_loc->type.ptr_depth == 1 && !ptr_loc->type.is_array &&
+                                    !ptr_loc->type.volatile_quals &&
                                     (ptr_loc->type.base == TY_U8 || ptr_loc->type.base == TY_I8) &&
                                     ptr_loc != iv_loc && ptr_loc != bound_loc && ptr_loc != step_loc;
 
@@ -8022,6 +8057,7 @@ static void synth_stmt_value(ExprVal *value) {
                                   acc_loc != iv_loc && acc_loc != bound_loc;
                     bool ptr_u8 = ptr_loc && !ptr_loc->on_stack &&
                                   ptr_loc->type.ptr_depth == 1 && !ptr_loc->type.is_array &&
+                                  !ptr_loc->type.volatile_quals &&
                                   ptr_loc->type.base == TY_U8 &&
                                   ptr_loc != iv_loc && ptr_loc != bound_loc;
                     if (acc_ok && ptr_u8) {
@@ -9292,7 +9328,8 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
                 lv->on_stack = 1;
                 lv->stack_off = reserve_local_storage(pty, 0);
                 param->quad_offset = lv->stack_off;
-            } else if (atomic_object(pty) || is_escaped_name(param->name) || ty_is_struct(pty)) {
+            } else if (atomic_object(pty) || cf_volatile_qualified(pty) ||
+                       is_escaped_name(param->name) || ty_is_struct(pty)) {
                 /* Struct params are passed as the address of the caller's object;
                  * give the callee its own memory copy so field access and writes
                  * are safe and identical to pass-by-value semantics. */
@@ -9307,8 +9344,8 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
                 uint16_t sa = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lv->stack_off);
                 if (ty_is_struct(pty)) {
-                    emit_struct_copy(sa, pw, sz);
-                    if (demote_n < MAX_CALL_ARGS) {
+                    emit_object_copy(sa, pw, sz, volatile_mem_aux(pty), 0);
+                    if (!cf_volatile_qualified(pty) && demote_n < MAX_CALL_ARGS) {
                         demote_off[demote_n]  = lv->stack_off;
                         demote_sz[demote_n]   = sz;
                         demote_slot[demote_n] = slot;

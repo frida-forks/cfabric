@@ -357,6 +357,7 @@ static inline uint8_t cf_mem_width(uint8_t kind) {
 #define MEM_AUX(kind, scale)  ((uint8_t)(((kind) & 0x0F) | (((scale) & 0x03) << 4)))
 #define MEM_AUX_KIND(aux)     ((aux) & 0x0F)
 #define MEM_AUX_SCALE(aux)    (((aux) >> 4) & 0x03)
+#define MEM_AUX_VOLATILE      0x40u
 
 /* Netlist Opcodes */
 enum NetOp {
@@ -525,6 +526,10 @@ static inline bool cf_op_is_inline_asm(uint8_t op) {
            op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG;
 }
 
+static inline bool cf_mem_is_volatile(const Node *node) {
+    return (node->op == OP_MEM_LD || node->op == OP_MEM_ST) && (node->aux & MEM_AUX_VOLATILE);
+}
+
 /* ============================================================================
  * Compact C99 Type System Representation
  * ============================================================================ */
@@ -556,6 +561,7 @@ typedef struct {
     uint8_t  atomic_level; /* atomic qualifier at pointer depth + 1, or zero */
     uint32_t array_len;   /* Element count of the outermost array dimension */
     uint32_t inner_shape; /* Index + 1 of the remaining dimensions, or zero */
+    uint32_t volatile_quals; /* C qualifier list, outermost depth first */
 } CType;
 
 enum AtomicOrder {
@@ -712,6 +718,7 @@ typedef struct {
     uint8_t  is_static;
     bool     is_asm;           /* A standalone assembly label uses its literal object symbol name. */
     bool     has_checked_memory;
+    bool     has_volatile_memory;
     bool     checked_scalar_inline; /* Eligible for scalar-only inlining in a checked caller. */
     bool     checked_thread_worker;
     bool     checked_borrow_result;

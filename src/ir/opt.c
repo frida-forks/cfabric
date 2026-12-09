@@ -81,7 +81,7 @@ static void cf_opt_validate_parallel(void) {
             for (uint32_t i = core->start_node; i < core->end_node; i++) {
                 const Node *n = &g_cf.nodes[i];
                 if (n->flags & FLAG_DEAD) continue;
-                bool bad = cf_op_is_inline_asm(n->op);
+                bool bad = cf_op_is_inline_asm(n->op) || cf_mem_is_volatile(n);
                 if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) {
                     bad = true;
                 } else if (n->op == OP_ARG && cf_par_addr_shared(n->in0, 0)) {
@@ -112,6 +112,8 @@ static void cf_opt_validate_parallel(void) {
             if (n->flags & FLAG_DEAD) continue;
             if (cf_op_is_inline_asm(n->op))
                 cf_die(0, "--parallel: loop '%s' contains inline assembly", core->name);
+            if (cf_mem_is_volatile(n))
+                cf_die(0, "--parallel: loop '%s' accesses volatile memory", core->name);
             if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) {
                 cf_die(0, "--parallel: loop '%s' stores to global memory; it cannot be "
                           "parallelized safely (use a per-iteration index into a buffer "
@@ -1950,7 +1952,7 @@ static void pass_dce(uint32_t start, uint32_t end) {
             s_dce_wr_next[i]  = s_dce_wr_head[n->imm];
             s_dce_wr_head[n->imm] = i;
         }
-        if (is_side_effect_root(n->op)) {
+        if (is_side_effect_root(n->op) || cf_mem_is_volatile(n)) {
             n->flags |= FLAG_LIVE;
             s_dce_stack[sp++] = i;
         }
@@ -2453,7 +2455,7 @@ static bool core_is_inlinable_impl(uint32_t cid, uint32_t caller_id, uint32_t si
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (cf_core_has_quad_abi(cal)) return false;
-    if (!cal->is_defined || cal->label_addresses || cal->dynamic_stack ||
+    if (!cal->is_defined || cal->label_addresses || cal->dynamic_stack || cal->has_volatile_memory ||
         cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
     if (g_cf.cores[caller_id].checked_scalar_inline) return checked_scalar_leaf(cal);
@@ -7791,8 +7793,15 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core)) continue;
-        if (core->has_checked_memory) {
-            /* Keep borrow accesses and cleanup side effects on their verified paths. */
+        core->has_volatile_memory = false;
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            if (cf_mem_is_volatile(&g_cf.nodes[i])) {
+                core->has_volatile_memory = true;
+                break;
+            }
+        }
+        if (core->has_checked_memory || core->has_volatile_memory) {
+            /* Preserve checked and volatile accesses on their original paths. */
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
             continue;
         }
@@ -7843,7 +7852,7 @@ void cf_opt_netlist(void) {
         bool any_inlined = false;
         for (uint32_t c = 0; c < g_cf.core_count; c++) {
             IPCore *core = &g_cf.cores[c];
-            if (!cf_core_has_body(core) || core->label_addresses ||
+            if (!cf_core_has_body(core) || core->label_addresses || core->has_volatile_memory ||
                 (core->has_checked_memory && !core->checked_scalar_inline)) continue;
             bool inlined = false;
             OPT_PASS(P_INLINE, inlined = inline_into_core(c));
@@ -7902,7 +7911,8 @@ void cf_opt_netlist(void) {
     /* Round 3: General LICM, global base hoisting & cold loop-exit outlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!cf_core_has_body(core) || core->label_addresses || core->has_checked_memory) continue;
+        if (!cf_core_has_body(core) || core->label_addresses ||
+            core->has_checked_memory || core->has_volatile_memory) continue;
         if (pass_branch_sink(core)) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));

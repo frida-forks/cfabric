@@ -1423,6 +1423,35 @@ def overflow_cases():
     ]
 
 
+def volatile_access_cases():
+    return (
+        ("global", "volatile int value; int main(void) { int x = value; (void)value; return x + value; }",
+         ["MEM_LD", "MEM_LD", "MEM_LD"]),
+        ("local", "int main(void) { volatile int value = 1; value = 3; return value - 3; }",
+         ["MEM_ST", "MEM_ST", "MEM_LD"]),
+        ("pointer_layers", """
+            typedef volatile int Element;
+            static int value;
+            int main(void) {
+                Element *volatile p = &value;
+                Element *volatile *pp = &p;
+                (void)(*(*pp));
+                (void)&(*p);
+                return 0;
+            }
+        """, ["MEM_ST", "MEM_LD", "MEM_LD", "MEM_LD"]),
+        ("qualified_member", """
+            struct Pair { int x, y; };
+            volatile struct Pair pair;
+            int main(void) { pair.x = 2; (void)pair.x; (void)pair.y; return 0; }
+        """, ["MEM_ST", "MEM_LD", "MEM_LD"]),
+        ("conditional", """
+            volatile int value;
+            int main(int argc, char **argv) { return argc == 1 ? 0 : value; }
+        """, ["BRZ", "MEM_LD"]),
+    )
+
+
 def main():
     print("\n=== Correctness-fix regressions ===")
     if not os.path.exists(CF):
@@ -1432,6 +1461,15 @@ def main():
     fails = 0
     checked = 0
     with tempfile.TemporaryDirectory() as td:
+        for name, source, expected in volatile_access_cases():
+            got = run([CF, "--emit-only", "--netlist", "-e", source], cwd=td)
+            ops = re.findall(r"\bw\d+\s+(MEM_LD|MEM_ST|BRZ|MUX|VLOAD|VSTORE)\b", got.stderr)
+            checked += 1
+            if got.returncode != 0 or ops != expected:
+                print("  [FAIL] volatile_%s: expected %r, got %r (rc=%d)"
+                      % (name, expected, ops, got.returncode))
+                fails += 1
+
         # --- differential ---
         for name, src in sorted(differential_cases().items()):
             path = os.path.join(td, name + ".c")
