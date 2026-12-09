@@ -8483,6 +8483,14 @@ def test_extern_contracts(directory, hosted):
         expect(result, code=1)
         assert diagnostic in result.stderr, result.stderr
 
+    if shutil.which("pkg-config") and run("pkg-config", "--exists", "gio-2.0").returncode == 0:
+        command = (CFABRIC, "--pkg", "gio-2.0", "--lang=vala", "--emit-only", "-e")
+        prefix = "extern async int check (int number) requires (number > 0) ensures "
+        expect(run(*command, prefix + "(result > 0); void main () {}"))
+        result = run(*command, prefix + "(result + number); void main () {}")
+        expect(result, code=1)
+        assert "condition must be bool" in result.stderr, result.stderr
+
 
 def test_diagnostic_locations(directory):
     source = fixture(directory, "diagnostic.vala",

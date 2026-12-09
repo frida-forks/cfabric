@@ -979,7 +979,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     cf_die(line, "Vala: parameter 'result' conflicts with the postcondition result");
         }
     }
-    if (fn->async && (ctor || fn->requires || fn->ensures || p->specialization ||
+    if (fn->async && (ctor || (!external && (fn->requires || fn->ensures)) || p->specialization ||
                       (fn->receiver && record->enum_kind)))
         cf_die(vala_line(p), "Vala: unsupported async declaration modifier or contract");
     if (fn->receiver && fn->receiver_last) {
