@@ -2023,11 +2023,11 @@ static void emit_closure_release(VParser *p, int id) {
 uint32_t vala_class_header(void) { return 8 + cf_ptr_size(); }
 
 VExpr vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfStr name,
-                          VExpr *args, uint8_t count) {
+                          VExpr *args, uint8_t count, VType instance, const uint16_t *metadata) {
     VType type = VT(TY_STRUCT_BASE + record_id);
     if (p->unit->records[record_id].foreign) {
         if (name.len || count) cf_die(vala_line(p), "Vala: imported base constructors cannot take arguments");
-        return vala_new_gobject_with(p, type, address, NULL, 0);
+        return vala_new_gobject_metadata(p, instance, address, NULL, 0, metadata);
     }
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (ctor) {
@@ -2041,7 +2041,8 @@ VExpr vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfSt
     } else {
         if (name.len || count) cf_die(vala_line(p), "Vala: no matching base constructor");
         uint16_t parent = p->unit->records[record_id].parent;
-        if (parent != V_NO_RECORD) return vala_base_construct(p, parent, address, name, args, count);
+        if (parent != V_NO_RECORD)
+            return vala_base_construct(p, parent, address, name, args, count, instance, metadata);
     }
     return vala_allocate_class(p, type, address);
 }
@@ -2090,14 +2091,15 @@ VExpr vala_construct_typed(VParser *p, VType type, const VFunction *constructor,
                 return value;
             }
             if (count) cf_die(vala_line(p), "Vala: default constructor takes no arguments");
-            value = vala_base_construct(p, record->parent, actual, (CfStr){0}, NULL, 0);
             uint16_t wires[V_MAX_GENERIC_PARAMS * V_GENERIC_WORDS];
             for (unsigned i = 0; i < record->type_param_count * V_GENERIC_WORDS; i++) wires[i] = metadata[i].wire;
+            value = vala_base_construct(p, record->parent, actual, (CfStr){0}, NULL, 0, type, wires);
             vala_store_generic_metadata(p, record_id, value.wire, wires);
             value.type = type;
             return value;
         }
-        value = vala_base_construct(p, record_id, actual, constructor ? constructor->name : (CfStr){0}, args, count);
+        value = vala_base_construct(p, record_id, actual, constructor ? constructor->name : (CfStr){0},
+                                    args, count, type, NULL);
         value.type = type;
         return value;
     }
@@ -2110,7 +2112,7 @@ VExpr vala_construct_typed(VParser *p, VType type, const VFunction *constructor,
         }
         uint16_t allocator = vala_core_pointer(p, record->allocator - 1);
         value = vala_base_construct(p, record_id, allocator,
-                                    constructor ? constructor->name : (CfStr){0}, args, count);
+                                    constructor ? constructor->name : (CfStr){0}, args, count, type, NULL);
         value.type = type;
         return value;
     }

@@ -1,5 +1,7 @@
 #include "vala.h"
 
+#include <ctype.h>
+
 VType vala_type_parameter(uint16_t record, unsigned index) {
     return (VType){.base = V_TYPE_PARAMETER, .generic = record * V_MAX_GENERIC_PARAMS + index};
 }
@@ -70,6 +72,16 @@ static int32_t metadata_offset(const VRecord *record, unsigned word) {
     return (int32_t)(record->type_param_offset + word * cf_ptr_size());
 }
 
+CfStr vala_generic_property_name(VParser *p, const VRecord *record, unsigned word, char *name) {
+    static const char *const suffix[V_GENERIC_WORDS] = {"-type", "-dup-func", "-destroy-func"};
+    CfStr param = record->type_params[word / V_GENERIC_WORDS];
+    int length = snprintf(name, CF_IDENT_SIZE, "%.*s%s", CF_STR_FMT(param), suffix[word % V_GENERIC_WORDS]);
+    if (length < 0 || length >= CF_IDENT_SIZE) cf_die(vala_line(p), "Vala: generic property name is too long");
+    for (size_t i = 0; i < param.len; i++)
+        name[i] = name[i] == '_' ? '-' : (char)tolower((unsigned char)name[i]);
+    return cf_str(name, (size_t)length);
+}
+
 VExpr vala_generic_metadata(VParser *p, VType parameter, uint16_t instance, unsigned kind) {
     uint16_t owner = parameter.generic / V_MAX_GENERIC_PARAMS;
     unsigned word = (parameter.generic % V_MAX_GENERIC_PARAMS) * V_GENERIC_WORDS + kind;
@@ -131,7 +143,7 @@ void vala_generic_arguments(VParser *p, VType type, VExpr *arguments) {
 VExpr vala_generic_reference(VParser *p, VExpr value, bool copy) {
     value = vala_rvalue(p, value);
     uint16_t instance = value.generic_receiver ? value.generic_receiver - 1 : V_NONE;
-    uint16_t done = cf_new_label(vala_line(p));
+    uint32_t done = cf_new_label(vala_line(p));
     VType pointer = VP(TY_VOID);
     VExpr storage = {0};
     VExpr argument = vala_value(pointer, value.wire);

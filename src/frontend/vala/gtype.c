@@ -276,6 +276,10 @@ static void prepare_properties(VParser *p, VRecord *record) {
         get |= readable;
         set |= writable;
     }
+    if (record->type_param_count) {
+        record->first_type_property = id + 1;
+        get = set = true;
+    }
     if (get) record->get_property_core = vala_native_core(p, "get_property", 4) + 1;
     if (set) record->set_property_core = vala_native_core(p, "set_property", 4) + 1;
     if (get) g_cf.param_types[g_cf.cores[record->get_property_core - 1].param_offset + 1] = vala_abi_type(VT(TY_U32));
@@ -1235,6 +1239,21 @@ static void install_properties(VParser *p, const VRecord *record, uint16_t klass
         VExpr property_id = vala_value(VT(TY_U32), vala_int(p, field->gproperty));
         native(p, "g_object_class_install_property", VT(TY_VOID), (VExpr[]){pointer(klass), property_id, spec}, 3);
     }
+    for (unsigned i = 0; i < record->type_param_count * V_GENERIC_WORDS; i++) {
+        char buffer[CF_IDENT_SIZE];
+        VExpr name = property_name(p, vala_generic_property_name(p, record, i, buffer));
+        /* G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS */
+        VExpr flags = vala_value(VT(TY_U32), vala_int(p, 1u | 2u | 8u | (7u << 5)));
+        VExpr spec;
+        if (i % V_GENERIC_WORDS == V_GENERIC_TYPE) {
+            VExpr none = vala_typeof(p, VT(TY_VOID));
+            spec = native(p, "g_param_spec_gtype", VP(TY_VOID), (VExpr[]){name, name, name, none, flags}, 5);
+        } else {
+            spec = native(p, "g_param_spec_pointer", VP(TY_VOID), (VExpr[]){name, name, name, flags}, 4);
+        }
+        VExpr property_id = vala_value(VT(TY_U32), vala_int(p, record->first_type_property + i));
+        native(p, "g_object_class_install_property", VT(TY_VOID), (VExpr[]){pointer(klass), property_id, spec}, 3);
+    }
 }
 
 static VExpr copy_property_strv(VParser *p, VExpr value) {
@@ -1305,6 +1324,28 @@ static void emit_property_bridge(VParser *p, const VRecord *record, bool setter)
         }
         vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
         vala_branch(p, OP_LABEL, V_NONE, next);
+    }
+    if (record->type_param_count) {
+        uint16_t storage = vala_native_field_address(p, record, object);
+        for (unsigned i = 0; i < record->type_param_count * V_GENERIC_WORDS; i++) {
+            unsigned id_value = record->first_type_property + i;
+            uint32_t next = cf_new_label(vala_line(p));
+            vala_branch(p, OP_BRZ, equals(p, id, id_value), next);
+            int32_t offset = record->type_param_offset + i * cf_ptr_size();
+            bool gtype = i % V_GENERIC_WORDS == V_GENERIC_TYPE;
+            VType abi = gtype ? vala_gtype() : VP(TY_VOID);
+            if (setter) {
+                const char *symbol = gtype ? "g_value_get_gtype" : "g_value_get_pointer";
+                VExpr word = native(p, symbol, abi, &value, 1);
+                vala_store_pointer(p, storage, offset, word.wire);
+            } else {
+                const char *symbol = gtype ? "g_value_set_gtype" : "g_value_set_pointer";
+                VExpr word = vala_value(abi, vala_load_pointer(p, storage, offset));
+                native(p, symbol, VT(TY_VOID), (VExpr[]){value, word}, 2);
+            }
+            vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+            vala_branch(p, OP_LABEL, V_NONE, next);
+        }
     }
     end_helper(p, core, V_NONE);
 }
@@ -1402,15 +1443,25 @@ bool vala_param_spec_field(VParser *p, VExpr receiver, CfStr name, VExpr *out) {
 }
 
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count) {
+    return vala_new_gobject_metadata(p, type, gtype, properties, count, NULL);
+}
+
+VExpr vala_new_gobject_metadata(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties,
+                                uint8_t count, const uint16_t *metadata) {
     VExpr actual = vala_value(vala_gtype(), gtype);
     VExpr names = empty_pointer(p), values = empty_pointer(p);
     uint32_t word = cf_ptr_size();
     uint32_t value_size = gvalue_data_offset(p) + 16;
+    const VRecord *record = metadata ? &p->unit->records[type.base - TY_STRUCT_BASE] : NULL;
+    unsigned generic_count = record ? record->type_param_count * V_GENERIC_WORDS : 0;
+    unsigned total = count + generic_count;
+    if (total) {
+        names = pointer(vala_stack(p, word * total, word));
+        values = pointer(vala_stack(p, value_size * total, vala_align(p, VT(TY_I64))));
+    }
     if (count) {
         VExpr klass = native(p, "g_type_class_ref", VP(TY_VOID), &actual, 1);
         vala_abort_unless(p, klass.wire);
-        names = pointer(vala_stack(p, word * count, word));
-        values = pointer(vala_stack(p, value_size * count, vala_align(p, VT(TY_I64))));
         uint16_t collected = vala_stack(p, 8, 8);
         for (uint8_t i = 0; i < count; i++) {
             VExpr name = property_name(p, properties[i].name);
@@ -1423,10 +1474,25 @@ VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgum
         }
         native(p, "g_type_class_unref", VT(TY_VOID), &klass, 1);
     }
+    for (unsigned i = 0; i < generic_count; i++) {
+        char buffer[CF_IDENT_SIZE];
+        VExpr name = property_name(p, vala_generic_property_name(p, record, i, buffer));
+        vala_store_pointer(p, names.wire, (count + i) * word, name.wire);
+        bool is_gtype = i % V_GENERIC_WORDS == V_GENERIC_TYPE;
+        VExpr property_type = is_gtype ? native(p, "g_gtype_get_type", vala_gtype(), NULL, 0) :
+                               vala_typeof(p, VP(TY_VOID));
+        uint16_t address = at_offset(p, values.wire, (count + i) * value_size);
+        vala_copy(p, address, V_NONE, value_size, vala_align(p, VT(TY_I64)));
+        VExpr value = pointer(address);
+        native(p, "g_value_init", VP(TY_VOID), (VExpr[]){value, property_type}, 2);
+        VExpr input = vala_value(is_gtype ? vala_gtype() : VP(TY_VOID), metadata[i]);
+        native(p, is_gtype ? "g_value_set_gtype" : "g_value_set_pointer", VT(TY_VOID),
+               (VExpr[]){value, input}, 2);
+    }
     VExpr object = native(p, "g_object_new_with_properties", VP(TY_VOID), (VExpr[]){
-        actual, vala_value(VT(TY_U32), vala_int(p, count)), names, values,
+        actual, vala_value(VT(TY_U32), vala_int(p, total)), names, values,
     }, 4);
-    for (uint8_t i = 0; i < count; i++)
+    for (unsigned i = 0; i < total; i++)
         native(p, "g_value_unset", VT(TY_VOID), (VExpr[]){pointer(at_offset(p, values.wire, i * value_size))}, 1);
     vala_abort_unless(p, object.wire);
     VExpr floating = native(p, "g_object_is_floating", VT(TY_BOOL), &object, 1);

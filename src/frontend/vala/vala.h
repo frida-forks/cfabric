@@ -116,6 +116,7 @@ typedef struct {
     uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
     uint16_t construct_block, constructor_core, get_property_core, set_property_core;
+    uint16_t first_type_property;
     uint16_t static_construct_block, static_init_core;
     uint16_t class_construct_block, base_init;
     uint32_t class_private_size;
@@ -563,6 +564,7 @@ VType vala_type_parameter(uint16_t record, unsigned index);
 VType vala_self_type(VParser *p);
 VExpr vala_generic_metadata(VParser *p, VType parameter, uint16_t instance, unsigned kind);
 void vala_generic_arguments(VParser *p, VType type, VExpr *arguments);
+CfStr vala_generic_property_name(VParser *p, const VRecord *record, unsigned word, char *name);
 void vala_store_generic_metadata(VParser *p, uint16_t record, uint16_t instance, const uint16_t *metadata);
 bool vala_owns_parameter(VType type);
 VExpr vala_generic_reference(VParser *p, VExpr value, bool copy);
@@ -726,6 +728,8 @@ void vala_copy_weakref(VParser *p, uint16_t destination, uint16_t source, bool i
 void vala_clear_weakref(VParser *p, uint16_t value);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
+VExpr vala_new_gobject_metadata(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties,
+                                uint8_t count, const uint16_t *metadata);
 VExpr vala_new_fundamental(VParser *p, VType type);
 uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t receiver);
 uint16_t vala_gobject_instance_address(VParser *p, const VRecord *record, uint16_t receiver);
@@ -797,7 +801,7 @@ VExpr vala_allocate_class(VParser *p, VType type, uint16_t allocator);
 void vala_emit_class_allocators(VParser *p);
 void vala_failed_precondition(VParser *p);
 VExpr vala_base_construct(VParser *p, uint16_t record, uint16_t receiver, CfStr name,
-                          VExpr *args, uint8_t count);
+                          VExpr *args, uint8_t count, VType instance, const uint16_t *metadata);
 void vala_chain_constructor(VParser *p);
 uint32_t vala_class_header(void);
 void vala_resolve_dispatch(VParser *p);

@@ -461,7 +461,8 @@ void vala_chain_constructor(VParser *p) {
         }
         p->temporaries = outer;
         vala_expect(p, ';', "';' after Object construction");
-        p->self = vala_new_gobject_with(p, type, receiver, properties, count).wire;
+        p->self = vala_new_gobject_metadata(p, type, receiver, properties, count,
+                                            p->constructor_generics).wire;
         return;
     }
     bool explicit = false;
@@ -502,7 +503,8 @@ void vala_chain_constructor(VParser *p) {
         }
         if (name.len || count) break;
     }
-    p->self = vala_base_construct(p, target, receiver, name, args, count).wire;
+    p->self = vala_base_construct(p, target, receiver, name, args, count, type,
+                                  p->constructor_generics).wire;
     uint32_t initialized = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRNZ, p->self, initialized);
     vala_failed_precondition(p);

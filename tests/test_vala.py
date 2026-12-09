@@ -5371,10 +5371,12 @@ def test_generic_classes(directory, hosted):
         }
         class ValueBox<T> : Object {
             private T value;
+            private Type construction_type;
+            construct { construction_type = typeof (T); }
             public ValueBox (T value) { this.value = value; }
             public T read () { T result = value; return result; }
             public void write (T value) { this.value = value; }
-            public Type item_type () { return typeof (T); }
+            public Type item_type () { return construction_type; }
         }
         ValueBox<TrackedItem> make () {
             var item = new TrackedItem ();
@@ -5388,6 +5390,7 @@ def test_generic_classes(directory, hosted):
             assert (text.item_type () == typeof (string));
             var number = new ValueBox<int> (-42);
             assert (number.read () == -42);
+            assert (number.item_type () == typeof (int));
             assert (text.get_type () == number.get_type ());
             {
                 var box = make ();
@@ -5469,12 +5472,20 @@ def test_public_generic_classes(directory, hosted):
             CfBoxValueBox *box = cf_box_value_box_new(G_TYPE_STRING, copy_value, release_value, text);
             g_free(text);
             if (copies != 1 || releases || G_TYPE_FROM_INSTANCE(box) != cf_box_value_box_get_type()) return 1;
+            GType item_type = G_TYPE_INVALID;
+            g_object_get(box, "t-type", &item_type, NULL);
+            if (item_type != G_TYPE_STRING) return 4;
             char *saved = cf_box_value_box_read(box);
             cf_box_value_box_write(box, "replacement");
             if (copies != 3 || releases != 1 || strcmp(saved, "initial")) return 2;
             g_free(saved);
             g_object_unref(box);
-            return releases == 2 ? 0 : 3;
+            if (releases != 2) return 3;
+            box = g_object_new(cf_box_value_box_get_type(), "t-type", G_TYPE_STRING,
+                               "t-dup-func", copy_value, "t-destroy-func", release_value, NULL);
+            cf_box_value_box_write(box, "native");
+            g_object_unref(box);
+            return copies == 4 && releases == 3 ? 0 : 5;
         }
     """)
     executable = directory / "consumer"
