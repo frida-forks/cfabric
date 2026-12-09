@@ -318,9 +318,9 @@ static int glib_func_type(VParser *p, CfStr space, CfStr name) {
     if (!cf_str_eq(name, CF_STR_LIT("Func")) ||
         (space.len ? !cf_str_eq(space, glib) : !vala_is_imported(p, glib)) || !vala_has_glib())
         return -1;
-    vala_expect(p, '<', "'<' after GLib.Func");
+    vala_expect_type_open(p, "'<' after GLib.Func");
     VType element = vala_type(p, true);
-    vala_expect(p, '>', "'>' after GLib.Func element type");
+    vala_type_close(p, "'>' after GLib.Func element type");
     if (element.array || element.boxed_value ||
         !(element.stars || element.base == V_STRING || vala_is_class(p, element)))
         cf_die(vala_line(p), "Vala: GLib.Func requires a reference or pointer element type");
@@ -419,21 +419,21 @@ VType vala_type(VParser *p, bool required) {
         }
         if (record >= 0) {
             const VRecord *decl = &p->unit->records[record];
-            if (decl->type_param_count && vala_take(p, '<')) {
+            if (decl->type_param_count && vala_take_type_open(p)) {
                 VType arguments[V_MAX_GENERIC_PARAMS];
                 for (unsigned i = 0; i < decl->type_param_count; i++) {
                     if (i) vala_expect(p, ',', "',' between type arguments");
                     arguments[i] = vala_type(p, true);
                 }
-                vala_expect(p, '>', "'>' after type arguments");
+                vala_type_close(p, "'>' after type arguments");
                 instantiation = vala_instantiate(p, (uint16_t)record, arguments).generic;
             }
             if (decl->binding_source && cf_str_eq(decl->space, CF_STR_LIT("GLib")) &&
                 cf_str_eq(decl->name, CF_STR_LIT("Thread"))) {
-                vala_expect(p, '<', "'<' after Thread");
+                vala_expect_type_open(p, "'<' after Thread");
                 if (!vala_types_equal(vala_type(p, true), VP(TY_VOID)))
                     cf_die(vala_line(p), "Vala: Thread currently requires a void* result");
-                vala_expect(p, '>', "'>' after Thread result");
+                vala_type_close(p, "'>' after Thread result");
             }
             base = (uint16_t)(TY_STRUCT_BASE + record);
             enum_kind = decl->enum_kind;
@@ -1664,12 +1664,12 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name) {
     if (id < 0) return NULL;
     const VGeneric *generic = &u->generics[id];
     VSpecialization spec = {.generic = (uint16_t)id};
-    p->pos++;
+    vala_expect_type_open(p, "'<' before type arguments");
     for (uint8_t i = 0; i < generic->count; i++) {
         if (i) vala_expect(p, ',', "',' between type arguments");
         spec.arguments[i] = vala_type(p, true);
     }
-    vala_expect(p, '>', "'>' after type arguments");
+    vala_type_close(p, "'>' after type arguments");
     for (size_t i = 0; i < u->specialization_count; i++) {
         const VSpecialization *existing = &u->specializations[i];
         if (existing->generic != id) continue;
@@ -1947,8 +1947,6 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
             if (native_name && !record->c_name.len) record->c_name = cf_str_cstr(native_name);
         }
         vala_binding_record(p, record, attr);
-        if (record->type_param_count && !record->gobject)
-            cf_die(vala_line(p), "Vala: a native generic class requires a GType binding");
         if (!record->is_class && !record->enum_kind && !record->error_type &&
             cf_str_eq(p->space, CF_STR_LIT("GLib"))) {
             if (cf_str_eq(name, CF_STR_LIT("Value"))) vala_define_gvalue(p, record);

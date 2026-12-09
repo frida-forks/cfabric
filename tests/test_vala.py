@@ -5377,6 +5377,7 @@ def test_generic_classes(directory, hosted):
             public T read () { T result = value; return result; }
             public void write (T value) { this.value = value; }
             public Type item_type () { return construction_type; }
+            public ValueBox<T> duplicate () { return new ValueBox<T> (value); }
         }
         ValueBox<TrackedItem> make () {
             var item = new TrackedItem ();
@@ -5388,6 +5389,9 @@ def test_generic_classes(directory, hosted):
             text.write ("goodbye");
             assert (text.read () == "goodbye");
             assert (text.item_type () == typeof (string));
+            ValueBox<ValueBox<string>> nested = new ValueBox<ValueBox<string>> (text.duplicate ());
+            assert (nested.read ().read () == "goodbye");
+            assert ((32 >> 2) == 8);
             var number = new ValueBox<int> (-42);
             assert (number.read () == -42);
             assert (number.item_type () == typeof (int));

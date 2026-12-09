@@ -496,6 +496,8 @@ typedef struct {
     uint16_t result_lengths[V_MAX_ARRAY_RANK];
     uint16_t class_self;
     uint16_t depth;
+    uint16_t type_angles;
+    uint32_t split_type_end;
     const VLoop *loop;
     const VTry *error_scope, *finally_boundary;
     uint16_t error_out;
@@ -881,6 +883,7 @@ static inline const char *vala_source_path(const VUnit *u, uint32_t source) {
 }
 static inline VToken vala_peek(const VParser *p) {
     VToken token = p->unit->tokens[p->pos];
+    if (p->split_type_end == p->pos + 1) token.kind = '>';
     g_cf.diagnostic_file = vala_source_path(p->unit, token.source);
     return token;
 }
@@ -933,6 +936,7 @@ static inline void vala_require_runtime(VParser *p) {
 }
 static inline bool vala_take(VParser *p, int kind) {
     if (vala_kind(p) != kind) return false;
+    if (p->split_type_end == p->pos + 1) p->split_type_end = 0;
     p->pos++;
     return true;
 }
@@ -957,6 +961,23 @@ static inline CfStr vala_name(VParser *p) {
 }
 static inline void vala_enter(VParser *p) {
     if (++p->depth > 256) cf_die(vala_line(p), "Vala: syntax is nested too deeply");
+}
+static inline bool vala_take_type_open(VParser *p) {
+    if (!vala_take(p, '<')) return false;
+    vala_enter(p);
+    p->type_angles++;
+    return true;
+}
+static inline void vala_expect_type_open(VParser *p, const char *description) {
+    if (!vala_take_type_open(p)) cf_die(vala_line(p), "Vala: expected %s", description);
+}
+static inline void vala_type_close(VParser *p, const char *description) {
+    /* A shift token closes two nested argument lists. The inner list
+     * leaves its second angle at the same token position for the caller. */
+    if (p->type_angles > 1 && vala_kind(p) == V_SHR) p->split_type_end = p->pos + 1;
+    else vala_expect(p, '>', description);
+    p->type_angles--;
+    p->depth--;
 }
 
 static inline enum VParamMode vala_arg_mode(VParser *p) {

@@ -44,6 +44,11 @@ appears in [Remaining work](#remaining-work).
   and nested types. Interfaces support prerequisites, default and abstract
   members, and interface-qualified implementations. Class and interface
   references support runtime `is` and `as` tests.
+- [x] **Generic GObject classes.** Source classes with type parameters share
+  their GType across instantiations. Fields, constructors, and instance
+  methods use the type, copy, and destroy metadata supplied for each
+  instance. C and `valac` clients exercise exported classes, and CFabric
+  also consumes VAPIs for supported `valac`-generated generic classes.
 - [x] **Class storage and construction.** Static fields, properties, and
   initialization are supported. In the GObject profile, `class` fields and
   `class construct` use per-type storage and initialization for GObject and
@@ -138,7 +143,7 @@ appears in [Remaining work](#remaining-work).
 | Area | Work needed for parity |
 | --- | --- |
 | Source syntax and declarations | Add local functions and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
-| Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
+| Generic types | Add inheritance from generic classes, generic interfaces and methods, inferred type arguments, and support for boxed arguments and compound signatures involving type parameters. Expand use of instantiated generic types in imported declarations. |
 | Arrays and ownership | Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |

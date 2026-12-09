@@ -232,9 +232,9 @@ static VExpr object_data(VParser *p, VExpr receiver, CfStr name) {
     bool set = cf_str_eq(name, CF_STR_LIT("set_data"));
     bool steal = cf_str_eq(name, CF_STR_LIT("steal_data"));
     VType type = VT(TY_VOID);
-    if (vala_take(p, '<')) {
+    if (vala_take_type_open(p)) {
         type = vala_type(p, true);
-        vala_expect(p, '>', "'>' after object data type");
+        vala_type_close(p, "'>' after object data type");
     }
     bool temporary_receiver = receiver.owned_reference;
     receiver = hold_reference(p, receiver);
@@ -1930,9 +1930,9 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     CfStr scope = prefix.len ? vala_qualified_space(p, prefix) : prefix;
     if (vala_kind(p) == '<' && (!strcmp(name, "Bus.get_proxy_sync") ||
                                 !strcmp(name, "GLib.Bus.get_proxy_sync"))) {
-        p->pos++;
+        vala_expect_type_open(p, "'<' after D-Bus proxy");
         VType type = vala_type(p, true);
-        vala_expect(p, '>', "'>' after D-Bus interface");
+        vala_type_close(p, "'>' after D-Bus interface");
         VExpr args[MAX_CALL_ARGS];
         uint8_t count = arguments(p, args, 0);
         return vala_dbus_proxy(p, type, args, count);

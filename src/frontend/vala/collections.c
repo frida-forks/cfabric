@@ -78,7 +78,7 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
         if (cf_str_eq(name, cf_str_cstr(names[i]))) kind = (enum VCollection)i;
     }
     if (!kind) return -1;
-    vala_expect(p, '<', "'<' after collection type");
+    vala_expect_type_open(p, "'<' after collection type");
     VType key = VT(TY_VOID);
     bool hash = kind == V_COLLECTION_HASH || kind == V_COLLECTION_HASH_ITER;
     bool map = hash || kind == V_COLLECTION_GEE_MAP;
@@ -87,7 +87,7 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
         vala_expect(p, ',', "',' between HashTable type arguments");
     }
     VType value = vala_type(p, true);
-    vala_expect(p, '>', "'>' after collection type arguments");
+    vala_type_close(p, "'>' after collection type arguments");
     if (kind == V_COLLECTION_SET) key = value;
     bool list = kind == V_COLLECTION_LIST || kind == V_COLLECTION_SLIST;
     if (kind == V_COLLECTION_VALUE_ARRAY) {
@@ -108,9 +108,9 @@ int vala_thread_pool_type(VParser *p, CfStr space, CfStr name) {
     CfStr glib = CF_STR_LIT("GLib");
     if (!cf_str_eq(name, CF_STR_LIT("ThreadPool")) || (space.len && !cf_str_eq(space, glib)) ||
         (!space.len && vala_posix_profile()) || !vala_has_glib()) return -1;
-    vala_expect(p, '<', "'<' after ThreadPool");
+    vala_expect_type_open(p, "'<' after ThreadPool");
     VType element = vala_type(p, true);
-    vala_expect(p, '>', "'>' after ThreadPool element type");
+    vala_type_close(p, "'>' after ThreadPool element type");
     bool managed = !element.array && !element.stars &&
                    (element.base == V_STRING || vala_is_class(p, element));
     if (element.array || element.boxed_value || element.unowned || (!element.stars && !managed))
