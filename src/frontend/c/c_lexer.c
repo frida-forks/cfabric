@@ -419,12 +419,22 @@ static void undef_macro(CfStr name) {
     }
 }
 
+/* ASCII identifier bytes: 1 can continue a name, 2 can also start one. */
+static const unsigned char ident_class[256] = {
+    ['0'] = 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    ['A'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    ['N'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    ['_'] = 2,
+    ['a'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    ['n'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+};
+
 static bool is_ident_start(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    return ident_class[(unsigned char)c] == 2;
 }
 
 static bool is_ident_char(char c) {
-    return is_ident_start(c) || (c >= '0' && c <= '9');
+    return ident_class[(unsigned char)c] != 0;
 }
 
 static void preprocess_text(const char *src, int depth, CfStr dir, bool stable);
@@ -1731,7 +1741,41 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
             } else if (active && cf_str_eq(directive, CF_STR_LIT("line"))) {
                 /* accepted and ignored: we have no #line support */
             } else if (active && cf_str_eq(directive, CF_STR_LIT("pragma"))) {
-                /* accepted and ignored (tigr.h uses #pragma once) */
+                const char *r = q;
+                while (r < end && (*r == ' ' || *r == '\t')) r++;
+                if ((size_t)(end - r) >= 2 && memcmp(r, "cf", 2) == 0 &&
+                    (r + 2 == end || r[2] == ' ' || r[2] == '\t')) {
+                    r += 2;
+                    while (r < end && (*r == ' ' || *r == '\t')) r++;
+                    if ((size_t)(end - r) >= 3 && memcmp(r, "hls", 3) == 0 &&
+                        (r + 3 == end || r[3] == ' ' || r[3] == '\t')) {
+                        r += 3;
+                        while (r < end && (*r == ' ' || *r == '\t')) r++;
+                        const char *kw = r;
+                        while (r < end && !(*r == ' ' || *r == '\t' || *r == '=' || *r == '(')) r++;
+                        size_t kwlen = (size_t)(r - kw);
+                        while (r < end && (*r == ' ' || *r == '\t' || *r == '=' || *r == '(')) r++;
+                        if ((size_t)(end - r) >= 2 && memcmp(r, "II", 2) == 0) {
+                            r += 2;
+                            while (r < end && (*r == ' ' || *r == '\t' || *r == '=')) r++;
+                        }
+                        uint16_t val = 0;
+                        while (r < end && *r >= '0' && *r <= '9') {
+                            val = (uint16_t)(val * 10u + (uint16_t)(*r - '0'));
+                            r++;
+                        }
+                        if (kwlen == 6 && memcmp(kw, "kernel", 6) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_KERNEL, val);
+                        } else if (kwlen == 6 && memcmp(kw, "stream", 6) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_STREAM, 1u);
+                        } else if (kwlen == 8 && memcmp(kw, "pipeline", 8) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_PIPELINE, val ? val : 1u);
+                        } else if (kwlen == 6 && memcmp(kw, "unroll", 6) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_UNROLL, val ? val : 2u);
+                        }
+                    }
+                }
+                /* other pragmas accepted and ignored (tigr.h uses #pragma once) */
             } else if (active && cf_str_eq(directive, CF_STR_LIT("warning"))) {
                 /* accepted and ignored (no warning infrastructure) */
             } else if (active && directive.len) {
@@ -2274,6 +2318,12 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__PTRDIFF_TYPE__", "long long");
         DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long long");
         DEFINE_MACRO("__INTPTR_TYPE__", "long long");
+    } else if (cf_target_8086() || cf_target_pdp11()) {
+        /* 16-bit targets: 16-bit pointers and size_t. */
+        DEFINE_MACRO("__SIZE_TYPE__", "unsigned short");
+        DEFINE_MACRO("__PTRDIFF_TYPE__", "short");
+        DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned short");
+        DEFINE_MACRO("__INTPTR_TYPE__", "short");
     } else {
         /* Every other CFabric target is LP64. */
         DEFINE_MACRO("__SIZE_TYPE__", "unsigned long");
@@ -2340,6 +2390,33 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__riscv", "1");
         DEFINE_MACRO("__riscv_xlen", "64");
         if (g_cf.cli_flags & CLI_ZBB) DEFINE_MACRO("__riscv_zbb", "1");
+    } else if (g_cf.target_arch == ARCH_X86) {
+        /* Intel IA-32: ILP32, little-endian, `char` is signed, `long double`
+         * is the 80-bit x87 type (12 bytes at 4-byte alignment). */
+        DEFINE_MACRO("__i386__", "1");
+        DEFINE_MACRO("__i386", "1");
+        if (g_cf.target_cpu == CF_CPU_X86_I686) {
+            DEFINE_MACRO("__i686__", "1");
+            DEFINE_MACRO("__i686", "1");
+        }
+        DEFINE_MACRO("__ILP32__", "1");
+        DEFINE_MACRO("__ATOMIC_RELAXED", "0");
+        DEFINE_MACRO("__ATOMIC_CONSUME", "1");
+        DEFINE_MACRO("__ATOMIC_ACQUIRE", "2");
+        DEFINE_MACRO("__ATOMIC_RELEASE", "3");
+        DEFINE_MACRO("__ATOMIC_ACQ_REL", "4");
+        DEFINE_MACRO("__ATOMIC_SEQ_CST", "5");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "4");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "4");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "4");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "12");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "4");
     } else if (g_cf.target_arch == ARCH_XTENSA) {
         /* Espressif ESP32 / ESP32-S2 / ESP32-S3: Xtensa LX6/LX7, little-endian,
          * ILP32, call0 ABI.  Plain `char` is unsigned. */
@@ -2354,6 +2431,43 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__SIZEOF_POINTER__", "4");
         DEFINE_MACRO("__SIZEOF_SIZE_T__", "4");
         DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "4");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "2");
+    } else if (g_cf.target_arch == ARCH_I8086) {
+        /* Intel 8086 / MS-DOS real mode: little-endian, 16-bit pointers,
+         * ILP16 .COM image.  `int` remains the frontend's 32-bit type but
+         * arithmetic is carried in 16-bit registers. */
+        DEFINE_MACRO("__i8086__", "1");
+        DEFINE_MACRO("__i8086", "1");
+        DEFINE_MACRO("__8086__", "1");
+        DEFINE_MACRO("__MSDOS__", "1");
+        DEFINE_MACRO("__DOS__", "1");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "2");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "2");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "2");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "2");
+    } else if (g_cf.target_arch == ARCH_PDP11) {
+        /* Digital PDP-11: word-addressed 16-bit pointers, ILP16.  `int` stays
+         * the frontend's 32-bit type but arithmetic is carried in 16-bit
+         * registers, exactly as on the 8086. */
+        DEFINE_MACRO("__pdp11__", "1");
+        DEFINE_MACRO("__pdp11", "1");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "2");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "2");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "2");
         DEFINE_MACRO("__SIZEOF_SHORT__", "2");
         DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
         DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
@@ -2479,6 +2593,25 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
             }
             if (len == 8 && memcmp(st, "__LINE__", 8) == 0) {
                 emit_tok(TOK_INT, 0, line, (int64_t)line);
+                continue;
+            }
+            /* Build stamps: fixed 11-byte ("Mmm dd yyyy") and 8-byte
+             * ("hh:mm:ss") strings so the values are deterministic.  They are
+             * ordinary string tokens; concat_string_tokens() later joins them
+             * with adjacent literals. */
+            if (len == 8 && memcmp(st, "__DATE__", 8) == 0) {
+                uint32_t off = cf_store_literal("Jan 01 1970", 12);
+                emit_tok(TOK_STR, 11, line, (int64_t)off);
+                continue;
+            }
+            if (len == 8 && memcmp(st, "__TIME__", 8) == 0) {
+                uint32_t off = cf_store_literal("00:00:00", 9);
+                emit_tok(TOK_STR, 8, line, (int64_t)off);
+                continue;
+            }
+            if (len == 11 && memcmp(st, "__VERSION__", 11) == 0) {
+                uint32_t off = cf_store_literal("CFabric C99", 12);
+                emit_tok(TOK_STR, 11, line, (int64_t)off);
                 continue;
             }
             CfStr name = cf_str(st, len);
@@ -2728,7 +2861,51 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
 #include "c_lexer_prefix.inc"
 #endif
 
+/* Translation phase 6: adjacent ordinary string literal tokens concatenate,
+ * however they were produced.  Runs of plain "..." already merge while
+ * lexing, but predefined identifiers (__DATE__, __FILE__, ...) and macro
+ * expansions arrive as separate TOK_STR tokens, so `"built " __DATE__` used
+ * to be a syntax error. */
+static void concat_string_tokens(void) {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < g_cf.tok_count; ) {
+        if (g_cf.tokens[i].kind != TOK_STR) {
+            g_cf.tokens[out++] = g_cf.tokens[i++];
+            continue;
+        }
+        uint32_t j = i, total = 0;
+        while (j < g_cf.tok_count && g_cf.tokens[j].kind == TOK_STR) {
+            total += g_cf.tokens[j].len;
+            j++;
+        }
+        if (j == i + 1) {   /* nothing to join */
+            g_cf.tokens[out++] = g_cf.tokens[i];
+            i = j;
+            continue;
+        }
+        if (total > UINT16_MAX)
+            cf_die((int)g_cf.tokens[i].line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
+        /* Reserve the whole joined literal first: the reservation may move the
+         * pool, and the source pieces are addressed by offset, not pointer. */
+        uint32_t off = cf_reserve_literal(total + 1u);
+        uint32_t at = off;
+        for (uint32_t k = i; k < j; k++) {
+            uint32_t at_src = (uint32_t)g_cf.tokens[k].val;
+            memcpy(g_cf.str_pool + at, g_cf.str_pool + at_src, g_cf.tokens[k].len);
+            at += g_cf.tokens[k].len;
+        }
+        g_cf.str_pool[at] = '\0';
+        g_cf.tokens[out] = g_cf.tokens[i];
+        g_cf.tokens[out].len = (uint16_t)total;
+        g_cf.tokens[out].val = (int64_t)off;
+        out++;
+        i = j;
+    }
+    g_cf.tok_count = out;
+}
+
 void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
+    cf_hls_pragma_take(UINT32_MAX, CF_HLS_PRAGMA_NONE, NULL);
     preprocess_source(src, use_cli_defines);
 #ifdef CF_EMBED
     uint32_t first_map_index = 0;
@@ -2749,6 +2926,7 @@ void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
             try_reserve_tokens(estimated_tokens);
     }
     cursor = tokenize_text(base, base + start, base + s_pp_output.len, cursor);
+    concat_string_tokens();
     /* Errors found at the end of input belong to the last token's line, not
      * to the one after the final newline. */
     uint32_t eof_line = g_cf.tok_count ? g_cf.tokens[g_cf.tok_count - 1].line : cursor.line;
@@ -2756,6 +2934,7 @@ void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
     cf_embed_note_eof_file();
 #endif
     emit_tok(TOK_EOF, 0, eof_line, 0);
+    cf_unit_transition(CF_UNIT_LEXED);
 #ifdef CF_EMBED
     cf_embed_lexed();
 #endif

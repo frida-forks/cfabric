@@ -102,6 +102,17 @@ static bool lookup_typedef(CfStr name, CType *type) {
                     base = TY_I32;
                 else if (cf_str_eq(name, CF_STR_LIT("wchar_t")))
                     base = TY_I16;
+            } else if (cf_target_8086() || cf_target_pdp11()) {
+                /* 16-bit targets: size_t and pointers are 16 bits wide. */
+                if (cf_str_eq(name, CF_STR_LIT("size_t")) ||
+                    cf_str_eq(name, CF_STR_LIT("uintptr_t")))
+                    base = TY_U16;
+                else if (cf_str_eq(name, CF_STR_LIT("ssize_t")) ||
+                         cf_str_eq(name, CF_STR_LIT("intptr_t")) ||
+                         cf_str_eq(name, CF_STR_LIT("ptrdiff_t")))
+                    base = TY_I16;
+                else if (cf_str_eq(name, CF_STR_LIT("wchar_t")))
+                    base = TY_U16;
             }
             *type = make_type(base);
             return true;
@@ -368,7 +379,17 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                       cf_str_eq(name, CF_STR_LIT("dllexport")) ||
                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
-                      cf_str_eq(name, CF_STR_LIT("pure")))) {
+                      cf_str_eq(name, CF_STR_LIT("pure")) ||
+                      /* Accepted because they do not change code generation
+                       * here: control flow never falls out of a `noreturn`
+                       * function, `used` only controls pruning, and
+                       * `always_inline` matches the default inliner. */
+                      cf_str_eq(name, CF_STR_LIT("noreturn")) ||
+                      cf_str_eq(name, CF_STR_LIT("used")) ||
+                      cf_str_eq(name, CF_STR_LIT("always_inline")) ||
+                      /* Ignored uniformly for both definitions and calls, so
+                       * caller and callee still agree on the cdecl ABI. */
+                      cf_str_eq(name, CF_STR_LIT("regparm")))) {
                     s_warned_about_attributes = true;
                     fprintf(stderr, "cfabric: line %u: warning: ignoring unsupported declaration attribute '%.*s'\n",
                             attribute->line, CF_STR_FMT(name));
@@ -480,23 +501,10 @@ uint16_t cf_register_fn_sig(FnSig sig) {
             return (uint16_t)(i + 1);
         }
     }
-    static uint32_t capacity;
-    if (!g_cf.fn_sigs) capacity = 0;
-    if (g_cf.fn_sig_count == capacity) {
-        if (capacity == UINT16_MAX) cf_die((int)cur_line(), "too many function pointer signatures");
-        uint32_t next = capacity ? capacity * 2 : 64;
-        if (next > UINT16_MAX) next = UINT16_MAX;
-        FnSig *signatures = realloc(g_cf.fn_sigs, next * sizeof(*signatures));
-        if (!signatures) cf_die((int)cur_line(), "cannot grow function signature table");
-        g_cf.fn_sigs = signatures;
-        capacity = next;
-    }
-    uint32_t id = g_cf.fn_sig_count++;
-    g_cf.fn_sigs[id] = sig;
-    return (uint16_t)(id + 1);
+    return cf_append_fn_sig(sig, (int)cur_line());
 }
 
-CfStr cf_parse_declarator_name(void) {
+CfStr cf_parse_declarator_name(CType *type, bool parameter) {
     uint32_t first = cf_token_pos;
     while (peek_kind() == TOK_LPAREN) cf_token_pos++;
     uint32_t parens = cf_token_pos - first;
@@ -506,6 +514,10 @@ CfStr cf_parse_declarator_name(void) {
     }
     CfStr name = tok_name(cur_tok());
     cf_token_pos++;
+    /* A parenthesized declarator may carry its array suffix inside the
+     * parentheses: `static const char *(azHelp[])`.  Apply it to the type
+     * before closing the grouping parens. */
+    if (peek_kind() == TOK_LBRACK) cf_parse_array_dimensions(type, parameter);
     while (parens--) expect_tok(TOK_RPAREN, "')' after declarator name");
     return name;
 }
@@ -542,7 +554,7 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                     name = tok_name(cur_tok());
                     cf_token_pos++;
                 } else if (peek_kind() == TOK_LPAREN) {
-                    name = cf_parse_declarator_name();
+                    name = cf_parse_declarator_name(&pt, true);
                 }
                 bool volatile_pointer = cf_parse_array_dimensions(&pt, true);
                 if (pt.is_array && !pt.ptr_to_arr) {
@@ -1131,7 +1143,7 @@ void cf_parse_typedef_decl(void) {
             cf_try_parse_fn_ptr_decl(base, &alias, &fpt, NULL);
             base = fpt;
         } else {
-            alias = cf_parse_declarator_name();
+            alias = cf_parse_declarator_name(&base, false);
             if (!alias.len) cf_die((int)cur_line(), "expected typedef alias name");
             if (peek_kind() == TOK_LPAREN) {
                 FnSig sig = cf_parse_fn_parameters(base, NULL);

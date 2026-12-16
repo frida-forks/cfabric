@@ -1,0 +1,1915 @@
+#include "rt_caps.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* ============================================================================
+ * The catalog
+ *
+ * Adding a capability is three things: an id in rt_caps.h, an entry here, and
+ * an emitter below. Nothing else in the compiler needs to know it exists: the C
+ * frontend discovers the name in the token stream, registers the symbol from
+ * the signature recorded here, and every backend consumes the nodes.
+ * ============================================================================ */
+
+typedef struct {
+    const char *name;
+    uint16_t    ret_base;
+    uint8_t     ret_ptr;
+    uint16_t    param_base[CF_RT_MAX_PARAMS];
+    uint8_t     param_ptr[CF_RT_MAX_PARAMS];
+    uint8_t     nparams;
+    /* One-line description for --rt-list. */
+    const char *summary;
+    bool        verilog_ok;   /* false = the capability has no RTL form */
+    CfRtKind    kind;
+    /* CF_RT_KIND_CORE only: the C source the compiler compiles into the image.
+     * CORE capabilities have no netlist body, so this is their whole definition. */
+    const char *source;
+    /* CF_RT_KIND_CORE only: the C symbol the source defines, when it is not the
+     * capability's own name (the TypeScript runtime already owns `__cf_ts_*`). */
+    const char *symbol;
+    uint8_t     group;        /* CF_RT_GROUP_C or CF_RT_GROUP_TS */
+} CfRtCapEntry;
+
+/* The TypeScript prelude is generated from the runtime's own headers by
+ * tools/gen_ts_core_prelude.py and committed, so the layouts a CORE unit sees
+ * cannot drift from the ones the linked runtime uses. `make test-rt` fails when
+ * the committed file is stale. */
+static const char s_ts_core_prelude[] =
+#include "ts_core_prelude.inc"
+;
+
+/* JSON is embedded whole: one unit defines both entry points, and binding by
+ * symbol picks up both. Generated from ts_json.c (see tools/gen_ts_json_unit.py). */
+static const char s_ts_json_unit[] =
+#include "ts_json_unit.inc"
+;
+
+static const char s_ts_search_unit[] =
+#include "ts_search_unit.inc"
+;
+
+static const char s_ts_bigint_unit[] =
+#include "ts_bigint_unit.inc"
+;
+
+static const char s_ts_error_unit[] =
+#include "ts_error_unit.inc"
+;
+
+static const char s_ts_node_unit[] =
+    "#include <errno.h>\n#include <spawn.h>\n#include <pwd.h>\n#include <dirent.h>\n#include <sys/stat.h>\n#include <fcntl.h>\n#include <unistd.h>\n"
+#include "ts_node_unit.inc"
+;
+
+/* The Lisp runtime: written as ordinary C in src/runtime/lisp/lisp_core.c and
+ * generated into this unit by tools/gen_core_unit.py. It needs no prelude --
+ * no libc, no allocation, only the caller's cells. */
+static const char s_lisp_unit[] =
+#include "lisp_core_unit.inc"
+;
+
+/* The hardware-safe evaluator: ordinary C, appended to the program and compiled
+ * into netlist cores. See src/runtime/lisp/lisp_vm.c. */
+static const char s_lisp_vm_unit[] =
+#include "lisp_vm_unit.inc"
+;
+
+/* The same evaluator with captured environments. A program that does not close
+ * over a frame never names it and never pays its ~1,900 LUTs. */
+static const char s_lisp_vm_capture_unit[] =
+#include "lisp_vm_capture_unit.inc"
+;
+
+/* The scheduler's decision: ordinary C too, because it is a loop and a shift,
+ * which the HLS subset covers exactly. See src/runtime/sched.c. */
+static const char s_sched_unit[] =
+#include "sched_unit.inc"
+;
+
+static const CfRtCapEntry s_caps[CF_RT_CAP_COUNT] = {
+    [CF_RT_CAP_NONE] = { .name = 0 },
+    [CF_RT_CAP_CRC32] = {
+        .name       = "cfrt_crc32",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .nparams    = 2,
+        .summary    = "incremental CRC-32 over one byte (zlib-compatible)",
+        .verilog_ok = true,
+    },
+    [CF_RT_CAP_SAT_ADD_I16] = {
+        .name       = "cfrt_sat_add_i16",
+        .ret_base   = TY_I32,
+        .param_base = { TY_I32, TY_I32 },
+        .nparams    = 2,
+        .summary    = "saturating 16-bit add, clamped to [-32768, 32767]",
+        .verilog_ok = true,
+    },
+    /* A ring buffer over a caller-supplied array of unsigned words. The array
+     * owns both the header and the storage, so the capability has no static
+     * state of its own and a kernel that declares the array keeps it in local
+     * BRAM. Layout (unsigned words):
+     *   ring[0] = capacity, ring[1] = write index, ring[2] = read index,
+     *   ring[3 .. 3+capacity-1] = data. */
+    [CF_RT_CAP_RING_INIT] = {
+        .name       = "cfrt_ring_init",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "reset a ring over ring[0..] and return its capacity",
+        .verilog_ok = true,
+    },
+    [CF_RT_CAP_RING_PUSH] = {
+        .name       = "cfrt_ring_push",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "append one word; 1 stored, 0 when full",
+        .verilog_ok = true,
+    },
+    [CF_RT_CAP_RING_POP] = {
+        .name       = "cfrt_ring_pop",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "remove one word; 0 when empty, so check cfrt_ring_count first",
+        .verilog_ok = true,
+    },
+    [CF_RT_CAP_RING_COUNT] = {
+        .name       = "cfrt_ring_count",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "words currently buffered",
+        .verilog_ok = true,
+    },
+    /* A bump allocator over a caller-supplied array of unsigned words. Byte
+     * granular but four-byte aligned. Header (bytes): capacity, used; the
+     * storage follows at byte 12. No free, by design: the point is a bound the
+     * frontend can prove, which is what a heap-capable language needs on
+     * hardware as much as on the host. */
+    [CF_RT_CAP_POOL_INIT] = {
+        .name       = "cfrt_pool_init",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "reset an arena over pool[0..] and return its byte capacity",
+        .verilog_ok = true,
+    },
+    [CF_RT_CAP_POOL_ALLOC] = {
+        .name       = "cfrt_pool_alloc",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "allocate bytes, 4-byte aligned; 0 when the arena is full",
+        .verilog_ok = true,
+    },
+    [CF_RT_CAP_POOL_USED] = {
+        .name       = "cfrt_pool_used",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "bytes handed out since init or reset",
+        .verilog_ok = true,
+    },
+    [CF_RT_CAP_POOL_RESET] = {
+        .name       = "cfrt_pool_reset",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "hand every allocation back; returns the capacity",
+        .verilog_ok = true,
+    },
+    /* A channel between two FSMDs. Same header as cfrt_ring_* natively (so the
+     * two share an implementation), but in RTL it becomes a port set on each
+     * kernel and one cf_fifo module in the top. The channel is a global array
+     * so both kernels can name it; its size is 4 header words + the depth. */
+    [CF_RT_CAP_FIFO_INIT] = {
+        .name       = "cfrt_fifo_init",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "reset a channel over chan[0..]; returns its depth",
+        .verilog_ok = true,
+        .kind       = CF_RT_KIND_PORT,
+    },
+    [CF_RT_CAP_FIFO_PUSH] = {
+        .name       = "cfrt_fifo_push",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "enqueue one word; 1 stored, 0 when full",
+        .verilog_ok = true,
+        .kind       = CF_RT_KIND_PORT,
+    },
+    [CF_RT_CAP_FIFO_POP] = {
+        .name       = "cfrt_fifo_pop",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "dequeue one word; check cfrt_fifo_count first",
+        .verilog_ok = true,
+        .kind       = CF_RT_KIND_PORT,
+    },
+    [CF_RT_CAP_FIFO_COUNT] = {
+        .name       = "cfrt_fifo_count",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "words currently buffered",
+        .verilog_ok = true,
+        .kind       = CF_RT_KIND_PORT,
+    },
+    /* The first CORE capability: no netlist body at all. The compiler compiles
+     * this text with its own frontend and binds the result into the image, so
+     * the capability reaches a program without a header and without a library.
+     * It exists to prove that path; CORE is where runtimes that are too
+     * pointer-shaped for nodes (the TypeScript runtime, a Lisp reader) will go.
+     * CORE is native-only -- see docs/rt-roadmap.md -- and the frontend refuses
+     * it on every target that has no link step. */
+    [CF_RT_CAP_MIX32] = {
+        .name       = "cfrt_mix32",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .nparams    = 2,
+        .summary    = "32-bit hash combine (CORE: compiled C, native only)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .source =
+            "unsigned cfrt_mix32(unsigned a, unsigned b) {\n"
+            "    unsigned h = a ^ (b + 0x9e3779b9u + (a << 6) + (a >> 2));\n"
+            "    h ^= h >> 16;\n"
+            "    h *= 0x85ebca6bu;\n"
+            "    h ^= h >> 13;\n"
+            "    return h;\n"
+            "}\n",
+    },
+    /* The first ports of the TypeScript runtime. The unit is selected by
+     * language, not by a `cfrt_` token: a TS program calls these by their own
+     * names, which the frontend already emits.
+     *
+     * COUPLING: the struct prefixes `CfTsString` in
+     * `src/frontend/ts/ts_runtime.h` (refs, length, then the UTF-16 text). Only
+     * the two leading fields are touched here, and a drift in them would corrupt
+     * reference counts rather than fail to compile -- so keep this text in step
+     * with that header, or replace the duplication with a generated prelude (see
+     * docs/rt-roadmap.md). */
+    [CF_RT_CAP_TS_STRING_RETAIN] = {
+        .name       = "cfrt_ts_string_retain",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript string refcount: retain (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_string_retain",
+        .source =
+            "CfTsString *__cf_ts_string_retain(CfTsString *string) {\n"
+            "    if (string->refs) string->refs++;\n"
+            "    return string;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_STRING_RELEASE] = {
+        .name       = "cfrt_ts_string_release",
+        .ret_base   = TY_VOID,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript string refcount: release (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_string_release",
+        .source =
+            "void __cf_ts_string_release(CfTsString *string) {\n"
+            "    if (string->refs && --string->refs == 0) free(string);\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_EMPTY] = {
+        .name       = "cfrt_ts_any_empty",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_BOOL },
+        .nparams    = 1,
+        .summary    = "TypeScript boxed undefined / null (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_empty",
+        .source =
+            "CfTsAny *__cf_ts_any_empty(bool is_null) {\n"
+            "    CfTsAny *value = &cf_ts_core_empty[is_null ? 1 : 0];\n"
+            "    value->lifetime.refs = 0;\n"
+            "    value->tag = is_null ? CF_TS_NULL : CF_TS_UNDEFINED;\n"
+            "    return value;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_FROM_NUMBER] = {
+        .name       = "cfrt_ts_any_from_number",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_F64 },
+        .nparams    = 1,
+        .summary    = "TypeScript boxed number (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_from_number",
+        .source =
+            "CfTsAny *__cf_ts_any_from_number(double number) {\n"
+            "    CfTsAny *value = malloc(sizeof(CfTsAny));\n"
+            "    value->lifetime.refs = 1;\n"
+            "    value->tag = CF_TS_NUMBER;\n"
+            "    value->as.number = number;\n"
+            "    return value;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_FROM_BOOL] = {
+        .name       = "cfrt_ts_any_from_bool",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_BOOL },
+        .nparams    = 1,
+        .summary    = "TypeScript boxed boolean (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_from_bool",
+        .source =
+            "CfTsAny *__cf_ts_any_from_bool(bool boolean) {\n"
+            "    CfTsAny *value = &cf_ts_core_boolean[boolean ? 1 : 0];\n"
+            "    value->lifetime.refs = 0;\n"
+            "    value->tag = CF_TS_BOOLEAN;\n"
+            "    value->as.boolean = boolean;\n"
+            "    return value;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_EXPECT_NUMBER] = {
+        .name       = "cfrt_ts_any_expect_number",
+        .ret_base   = TY_F64,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript typed boundary: expect a number (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_expect_number",
+        .source =
+            "double __cf_ts_any_expect_number(const CfTsAny *value) {\n"
+            "    cf_ts_core_expect_tag(value, CF_TS_NUMBER, \"number\");\n"
+            "    return value->as.number;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_EXPECT_BOOL] = {
+        .name       = "cfrt_ts_any_expect_bool",
+        .ret_base   = TY_BOOL,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript typed boundary: expect a boolean (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_expect_bool",
+        .source =
+            "bool __cf_ts_any_expect_bool(const CfTsAny *value) {\n"
+            "    cf_ts_core_expect_tag(value, CF_TS_BOOLEAN, \"boolean\");\n"
+            "    return value->as.boolean;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_TRUTHY] = {
+        .name       = "cfrt_ts_any_truthy",
+        .ret_base   = TY_BOOL,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript truthiness of a boxed value (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_truthy",
+        .source =
+            "bool __cf_ts_any_truthy(const CfTsAny *value) {\n"
+            "    if (value->tag == CF_TS_UNDEFINED || value->tag == CF_TS_NULL) return false;\n"
+            "    if (value->tag == CF_TS_BOOLEAN) return value->as.boolean;\n"
+            "    if (value->tag == CF_TS_BIGINT) return ((const CfTsBigInt *)value)->length != 0;\n"
+            "    if (value->tag == CF_TS_NUMBER)\n"
+            "        return value->as.number != 0 && value->as.number == value->as.number;\n"
+            "    if (value->tag == CF_TS_STRING) return value->as.string->length != 0;\n"
+            "    return true;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_RETAIN] = {
+        .name       = "cfrt_ts_any_retain",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript boxed value: retain (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_retain",
+        .source =
+            "CfTsAny *__cf_ts_any_retain(CfTsAny *value) {\n"
+            "    if (!value) cf_ts_core_error(\"module constant read before initialization\");\n"
+            "    if (value->lifetime.refs) value->lifetime.refs++;\n"
+            "    return value;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_STRING_EQUAL] = {
+        .name       = "cfrt_ts_string_equal",
+        .ret_base   = TY_BOOL,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "TypeScript string equality by code unit (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_string_equal",
+        .source =
+            "bool __cf_ts_string_equal(const CfTsString *left, const CfTsString *right) {\n"
+            "    size_t i;\n"
+            "    if (left == right) return true;\n"
+            "    if (left->length != right->length) return false;\n"
+            "    for (i = 0; i < left->length; i++)\n"
+            "        if (left->text[i] != right->text[i]) return false;\n"
+            "    return true;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ANY_ARRAY] = {
+        .name       = "cfrt_ts_any_array",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = {  },
+        .nparams    = 0,
+        .summary    = "TypeScript boxed array (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_array",
+        .source =
+            "CfTsAny *__cf_ts_any_array(void) {\n"
+            "    TsAggregate *aggregate = malloc(sizeof(TsAggregate));\n"
+            "    if (!aggregate) abort();\n"
+            "    aggregate->value.lifetime.refs = 1;\n"
+            "    aggregate->value.tag = CF_TS_ARRAY;\n"
+            "    aggregate->value.as.collection = &aggregate->collection;\n"
+            "    aggregate->collection.length = 0;\n"
+            "    aggregate->collection.capacity = 0;\n"
+            "    aggregate->collection.entries = 0;\n"
+            "    aggregate->collection.lookup = 0;\n"
+            "    aggregate->events = 0;\n"
+            "    aggregate->prototype = 0;\n"
+            "    aggregate->callback = 0;\n"
+            "    aggregate->table = 0;\n"
+            "    aggregate->file_url = false;\n"
+            "    aggregate->error = false;\n"
+            "    aggregate->file_type = 0;\n"
+            "    aggregate->regexp = 0;\n"
+            "    aggregate->frozen = false;\n"
+            "    return &aggregate->value;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ANY_OBJECT] = {
+        .name       = "cfrt_ts_any_object",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = {  },
+        .nparams    = 0,
+        .summary    = "TypeScript boxed object (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_object",
+        .source =
+            "CfTsAny *__cf_ts_any_object(void) {\n"
+            "    TsAggregate *aggregate = malloc(sizeof(TsAggregate));\n"
+            "    if (!aggregate) abort();\n"
+            "    aggregate->value.lifetime.refs = 1;\n"
+            "    aggregate->value.tag = CF_TS_OBJECT;\n"
+            "    aggregate->value.as.collection = &aggregate->collection;\n"
+            "    aggregate->collection.length = 0;\n"
+            "    aggregate->collection.capacity = 0;\n"
+            "    aggregate->collection.entries = 0;\n"
+            "    aggregate->collection.lookup = 0;\n"
+            "    aggregate->events = 0;\n"
+            "    aggregate->prototype = 0;\n"
+            "    aggregate->callback = 0;\n"
+            "    aggregate->table = 0;\n"
+            "    aggregate->file_url = false;\n"
+            "    aggregate->error = false;\n"
+            "    aggregate->file_type = 0;\n"
+            "    aggregate->regexp = 0;\n"
+            "    aggregate->frozen = false;\n"
+            "    return &aggregate->value;\n"
+            "}\n"
+            "CfTsAny *__cf_ts_object_create(CfTsAny *prototype) {\n"
+            "    CfTsAny *value = __cf_ts_any_object();\n"
+            "    if (prototype->tag != CF_TS_NULL) ((TsAggregate *)value)->prototype = __cf_ts_any_retain(prototype);\n"
+            "    return value;\n"
+            "}\n"
+            "void __cf_ts_freeze(CfTsAny *value) {\n"
+            "    if (value->tag == CF_TS_ARRAY || value->tag == CF_TS_OBJECT)\n"
+            "        ((TsAggregate *)value)->frozen = true;\n"
+            "    if (value->tag == CF_TS_BUFFER && value->as.byte_length)\n"
+            "        cf_ts_core_error(\"cannot freeze nonempty Buffer\");\n"
+            "}\n"
+            "bool __cf_ts_is_frozen(const CfTsAny *value) {\n"
+            "    if (value->tag == CF_TS_ARRAY || value->tag == CF_TS_OBJECT)\n"
+            "        return ((const TsAggregate *)value)->frozen;\n"
+            "    return value->tag != CF_TS_BUFFER || !value->as.byte_length;\n"
+            "}\n"
+            "static void cf_ts_check_writable(const CfTsAny *value) {\n"
+            "    if ((value->tag == CF_TS_ARRAY || value->tag == CF_TS_OBJECT) &&\n"
+            "        ((const TsAggregate *)value)->frozen) cf_ts_core_error(\"cannot modify frozen value\");\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ARRAY_PUSH] = {
+        .name       = "cfrt_ts_array_push",
+        .ret_base   = TY_F64,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "TypeScript array append (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_array_push",
+        .source =
+            "double __cf_ts_array_push(CfTsAny *array, CfTsAny *value) {\n"
+            "    cf_ts_core_expect_tag(array, CF_TS_ARRAY, \"array\");\n"
+            "    cf_ts_check_writable(array);\n"
+            "    CfTsCollection *collection = array->as.collection;\n"
+            "    if (collection->length == collection->capacity)\n"
+            "        collection->entries = cf_ts_grow_buffer(collection->entries,\n"
+            "            &collection->capacity, sizeof(CfTsProperty));\n"
+            "    collection->entries[collection->length].key = 0;\n"
+            "    collection->entries[collection->length].value = __cf_ts_any_retain(value);\n"
+            "    collection->entries[collection->length].index = 0;\n"
+            "    collection->entries[collection->length].flags = 0;\n"
+            "    collection->length++;\n"
+            "    return (double)collection->length;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ANY_RELEASE] = {
+        .name       = "cfrt_ts_any_release",
+        .ret_base   = TY_VOID,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript boxed value: release, iterative (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_release",
+        .source =
+            "static void cf_ts_core_queue_release(CfTsAny **pending, CfTsAny *value) {\n"
+            "    if (!value->lifetime.refs || --value->lifetime.refs) return;\n"
+            "    value->lifetime.pending_release = *pending;\n"
+            "    *pending = value;\n"
+            "}\n"
+            "void __cf_ts_any_release(CfTsAny *value) {\n"
+            "    CfTsAny *pending = 0;\n"
+            "    CfTsAny *current;\n"
+            "    cf_ts_core_queue_release(&pending, value);\n"
+            "    while (pending) {\n"
+            "        current = pending;\n"
+            "        pending = current->lifetime.pending_release;\n"
+            "        cf_ts_table_release(&pending, current);\n"
+            "        if (current->tag == CF_TS_PROMISE)\n"
+            "            cf_ts_core_queue_release(&pending, ((TsPromise *)current)->result);\n"
+            "        if (current->tag == CF_TS_STRING)\n"
+            "            __cf_ts_string_release(current->as.string);\n"
+            "        if (current->tag == CF_TS_ARRAY || current->tag == CF_TS_OBJECT) {\n"
+            "            CfTsCollection *collection = current->as.collection;\n"
+            "            size_t i;\n"
+            "            for (i = 0; i < collection->length; i++) {\n"
+            "                if (collection->entries[i].key)\n"
+            "                    __cf_ts_string_release(collection->entries[i].key);\n"
+            "                cf_ts_core_queue_release(&pending, collection->entries[i].value);\n"
+            "            }\n"
+            "            CfTsAny *events = ((TsAggregate *)current)->events;\n"
+            "            if (events) cf_ts_core_queue_release(&pending, events);\n"
+            "            CfTsAny *prototype = ((TsAggregate *)current)->prototype;\n"
+            "            if (prototype) cf_ts_core_queue_release(&pending, prototype);\n"
+            "            free(collection->entries);\n"
+            "            free(collection->lookup);\n"
+            "        }\n"
+            "        free(current);\n"
+            "    }\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_OBJECT_SET] = {
+        .name       = "cfrt_ts_object_set",
+        .ret_base   = TY_VOID,
+        .param_base = { TY_U32, TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1, 1 },
+        .nparams    = 3,
+        .summary    = "TypeScript object property set (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_object_set",
+        .source =
+#include "ts_object_unit.inc"
+,
+    },
+    [CF_RT_CAP_TS_NEW_STRING] = {
+        .name       = "cfrt_ts_new_string",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .nparams    = 1,
+        .summary    = "TypeScript string allocation (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "cf_ts_new_string",
+        .source =
+            "CfTsString *cf_ts_new_string(size_t length) {\n"
+            "    CfTsString *string = malloc(sizeof(CfTsString) + length * sizeof(uint16_t));\n"
+            "    if (!string) abort();\n"
+            "    string->refs = 1;\n"
+            "    string->length = length;\n"
+            "    return string;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_JOIN_PARTS] = {
+        .name       = "cfrt_ts_join_parts",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "TypeScript string concatenation of parts (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_join_parts",
+        .source =
+            "CfTsString *__cf_ts_join_parts(CfTsStringPart *parts, size_t count) {\n"
+            "    size_t i, j, length = 0;\n"
+            "    CfTsString *string;\n"
+            "    uint16_t *out;\n"
+            "    for (i = 0; i < count; i++) {\n"
+            "        cf_ts_core_part_to_string(&parts[i]);\n"
+            "        length += parts[i].length;\n"
+            "    }\n"
+            "    string = cf_ts_new_string(length);\n"
+            "    out = string->text;\n"
+            "    for (i = 0; i < count; i++) {\n"
+            "        if (parts[i].kind == CF_TS_PART_STRING || parts[i].kind == CF_TS_PART_OWNED_STRING) {\n"
+            "            for (j = 0; j < parts[i].length; j++)\n"
+            "                out[j] = parts[i].value.string->text[j];\n"
+            "            if (parts[i].kind == CF_TS_PART_OWNED_STRING)\n"
+            "                __cf_ts_string_release((CfTsString *)parts[i].value.string);\n"
+            "        } else {\n"
+            "            for (j = 0; j < parts[i].length; j++)\n"
+            "                out[j] = (unsigned char)parts[i].ascii[j];\n"
+            "        }\n"
+            "        out += parts[i].length;\n"
+            "    }\n"
+            "    return string;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ANY_FROM_STRING] = {
+        .name       = "cfrt_ts_any_from_string",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript boxed string (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_from_string",
+        .source =
+            "CfTsAny *__cf_ts_any_from_string(CfTsString *string) {\n"
+            "    CfTsAny *value = malloc(sizeof(CfTsAny));\n"
+            "    if (!value) abort();\n"
+            "    value->lifetime.refs = 1;\n"
+            "    value->tag = CF_TS_STRING;\n"
+            "    value->as.string = __cf_ts_string_retain(string);\n"
+            "    return value;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ANY_EXPECT_STRING] = {
+        .name       = "cfrt_ts_any_expect_string",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript typed boundary: expect a string (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_expect_string",
+        .source =
+            "CfTsString *__cf_ts_any_expect_string(const CfTsAny *value) {\n"
+            "    cf_ts_core_expect_tag(value, CF_TS_STRING, \"string\");\n"
+            "    return __cf_ts_string_retain(value->as.string);\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_BOX_OWNED_STRING] = {
+        .name       = "cfrt_ts_box_owned_string",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript box an owned string (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "cf_ts_box_owned_string",
+        .source =
+            "CfTsAny *cf_ts_box_owned_string(CfTsString *string) {\n"
+            "    CfTsAny *value = malloc(sizeof(CfTsAny));\n"
+            "    if (!value) abort();\n"
+            "    value->lifetime.refs = 1;\n"
+            "    value->tag = CF_TS_STRING;\n"
+            "    value->as.string = string;\n"
+            "    return value;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ANY_ADD] = {
+        .name       = "cfrt_ts_any_add",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "TypeScript addition and concatenation (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_add",
+        .source =
+            "static double cf_ts_core_numeric(const CfTsAny *value) {\n"
+            "    if (value->tag == CF_TS_UNDEFINED) return 0.0 / 0.0;\n"
+            "    if (value->tag == CF_TS_NULL) return 0;\n"
+            "    if (value->tag == CF_TS_BOOLEAN) return value->as.boolean;\n"
+            "    if (value->tag == CF_TS_NUMBER) return value->as.number;\n"
+            "    abort();\n"
+            "}\n"
+            "CfTsAny *__cf_ts_any_add(const CfTsAny *left, const CfTsAny *right) {\n"
+            "    CfTsStringPart parts[2];\n"
+            "    if (left->tag == CF_TS_BUFFER || right->tag == CF_TS_BUFFER)\n"
+            "        cf_ts_core_error(\"use Buffer.toString() before addition\");\n"
+            "    if (left->tag == CF_TS_ARRAY || right->tag == CF_TS_ARRAY) {\n"
+            "        fprintf(stderr, \"cfabric: TypeScript: array coercion in addition is unsupported\\n\");\n"
+            "        exit(1);\n"
+            "    }\n"
+            "    if (left->tag == CF_TS_STRING || right->tag == CF_TS_STRING ||\n"
+            "        left->tag == CF_TS_OBJECT || right->tag == CF_TS_OBJECT) {\n"
+            "        parts[0].kind = CF_TS_PART_ANY;\n"
+            "        parts[0].value.any = left;\n"
+            "        parts[1].kind = CF_TS_PART_ANY;\n"
+            "        parts[1].value.any = right;\n"
+            "        return cf_ts_box_owned_string(__cf_ts_join_parts(parts, 2));\n"
+            "    }\n"
+            "    if (left->tag == CF_TS_BIGINT || right->tag == CF_TS_BIGINT)\n"
+            "        return __cf_ts_arithmetic(left, right, '+');\n"
+            "    return __cf_ts_any_from_number(cf_ts_core_numeric(left) + cf_ts_core_numeric(right));\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ANY_EQUAL] = {
+        .name       = "cfrt_ts_any_equal",
+        .ret_base   = TY_BOOL,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "TypeScript strict equality (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_equal",
+        .source =
+            "bool __cf_ts_any_equal(const CfTsAny *left, const CfTsAny *right) {\n"
+            "    if (left->tag != right->tag) return false;\n"
+            "    if (left->tag == CF_TS_UNDEFINED || left->tag == CF_TS_NULL) return true;\n"
+            "    if (left->tag == CF_TS_BOOLEAN) return left->as.boolean == right->as.boolean;\n"
+            "    if (left->tag == CF_TS_NUMBER) return left->as.number == right->as.number;\n"
+            "    if (left->tag == CF_TS_BIGINT) {\n"
+            "        const CfTsBigInt *a = (const CfTsBigInt *)left, *b = (const CfTsBigInt *)right;\n"
+            "        return a->negative == b->negative && a->length == b->length &&\n"
+            "               !memcmp(a->words, b->words, a->length * sizeof(uint32_t));\n"
+            "    }\n"
+            "    if (left->tag == CF_TS_STRING)\n"
+            "        return __cf_ts_string_equal(left->as.string, right->as.string);\n"
+            "    return left == right;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ANY_GET] = {
+        .name       = "cfrt_ts_any_get",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "TypeScript property read, including length (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_any_get",
+        .source =
+            "static CfTsAny *cf_ts_core_get_property(const CfTsAny *value, const CfTsString *key) {\n"
+            "    if (value->tag == CF_TS_OBJECT) {\n"
+            "        const CfTsAny *receiver = value;\n"
+            "        TsTable *table = ((const TsAggregate *)value)->table;\n"
+            "        if (table && key->length == 4 && key->text[0] == 's' && key->text[1] == 'i' &&\n"
+            "            key->text[2] == 'z' && key->text[3] == 'e') return cf_ts_table_size(table);\n"
+            "        do {\n"
+            "            const CfTsCollection *object = value->as.collection;\n"
+            "            size_t property = object->capacity ? *cf_ts_core_find_property(object, key) : 0;\n"
+            "            if (property) return cf_ts_property_value(receiver, &object->entries[property - 1]);\n"
+            "            value = ((const TsAggregate *)value)->prototype;\n"
+            "        } while (value);\n"
+            "    } else if (value->tag == CF_TS_ARRAY || value->tag == CF_TS_STRING || value->tag == CF_TS_BUFFER) {\n"
+            "        size_t length = value->tag == CF_TS_ARRAY\n"
+            "            ? value->as.collection->length\n"
+            "            : (value->tag == CF_TS_BUFFER ? value->as.byte_length : value->as.string->length);\n"
+            "        if (key->length == 6 && key->text[0] == 'l' && key->text[1] == 'e' &&\n"
+            "            key->text[2] == 'n' && key->text[3] == 'g' && key->text[4] == 't' &&\n"
+            "            key->text[5] == 'h')\n"
+            "            return __cf_ts_any_from_number((double)length);\n"
+            "        {\n"
+            "            uint32_t index = cf_ts_core_array_index(key);\n"
+            "            if (index != 0xffffffffu && index < length) {\n"
+            "                if (value->tag == CF_TS_BUFFER)\n"
+            "                    return __cf_ts_any_from_number(((const unsigned char *)(value + 1))[index]);\n"
+            "                if (value->tag == CF_TS_ARRAY)\n"
+            "                    return __cf_ts_any_retain(value->as.collection->entries[index].value);\n"
+            "                {\n"
+            "                    CfTsString *unit = cf_ts_new_string(1);\n"
+            "                    unit->text[0] = value->as.string->text[index];\n"
+            "                    return cf_ts_box_owned_string(unit);\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        if (value->tag == CF_TS_BUFFER) return cf_ts_byte_field(value, key);\n"
+            "        if (value->tag == CF_TS_ARRAY && ((const TsAggregate *)value)->prototype)\n"
+            "            return cf_ts_core_get_property(((const TsAggregate *)value)->prototype, key);\n"
+            "    }\n"
+            "    return __cf_ts_any_empty(false);\n"
+            "}\n"
+            "CfTsAny *__cf_ts_any_get(const CfTsAny *value, const CfTsAny *key) {\n"
+            "    CfTsStringPart part;\n"
+            "    CfTsString *name;\n"
+            "    CfTsAny *property;\n"
+            "    if (value->tag == CF_TS_NULL || value->tag == CF_TS_UNDEFINED) {\n"
+            "        fprintf(stderr, \"cfabric: TypeScript: cannot read a property of null or undefined\\n\");\n"
+            "        exit(1);\n"
+            "    }\n"
+            "    if (key->tag == CF_TS_STRING) return cf_ts_core_get_property(value, key->as.string);\n"
+            "    part.kind = CF_TS_PART_ANY;\n"
+            "    part.value.any = key;\n"
+            "    name = __cf_ts_join_parts(&part, 1);\n"
+            "    property = cf_ts_core_get_property(value, name);\n"
+            "    __cf_ts_string_release(name);\n"
+            "    return property;\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_LOG_PARTS] = {
+        .name       = "cfrt_ts_log_parts",
+        .ret_base   = TY_VOID,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "TypeScript console output of parts (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_log_parts",
+        .source =
+            "void __cf_ts_log_parts(CfTsStringPart *parts, size_t count) {\n"
+            "    TsOutput out;\n"
+            "    size_t i, j;\n"
+            "    out.used = 0;\n"
+            "    out.high = 0;\n"
+            "    fflush(0);\n"
+            "    for (i = 0; i < count; i++) {\n"
+            "        cf_ts_core_part_to_string(&parts[i]);\n"
+            "        if (parts[i].kind == CF_TS_PART_STRING || parts[i].kind == CF_TS_PART_OWNED_STRING) {\n"
+            "            for (j = 0; j < parts[i].length; j++)\n"
+            "                cf_ts_core_put_unit(&out, parts[i].value.string->text[j]);\n"
+            "            if (parts[i].kind == CF_TS_PART_OWNED_STRING)\n"
+            "                __cf_ts_string_release((CfTsString *)parts[i].value.string);\n"
+            "        } else {\n"
+            "            for (j = 0; j < parts[i].length; j++)\n"
+            "                cf_ts_core_put_unit(&out, (unsigned char)parts[i].ascii[j]);\n"
+            "        }\n"
+            "    }\n"
+            "    cf_ts_core_put_unit(&out, '\\n');\n"
+            "    cf_ts_core_flush(&out);\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_STRING_LOG] = {
+        .name       = "cfrt_ts_string_log",
+        .ret_base   = TY_VOID,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript console output of one string (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_string_log",
+        /* Keep string-only output independent of generic value formatting. */
+        .source =
+            "void __cf_ts_string_log(const CfTsString *string) {\n"
+            "    TsOutput out;\n"
+            "    size_t i;\n"
+            "    out.used = 0;\n"
+            "    out.high = 0;\n"
+            "    fflush(0);\n"
+            "    for (i = 0; i < string->length; i++) cf_ts_core_put_unit(&out, string->text[i]);\n"
+            "    cf_ts_core_put_unit(&out, '\\n');\n"
+            "    cf_ts_core_flush(&out);\n"
+            "}\n"
+,
+    },
+    [CF_RT_CAP_TS_ARRAY_FILTER_BOOLEAN] = {
+        .name       = "cfrt_ts_array_filter_boolean",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript filter array by truthiness (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_array_filter_boolean",
+        .source =
+            "CfTsAny *__cf_ts_array_filter_boolean(const CfTsAny *array) {\n"
+            "    CfTsAny *out;\n"
+            "    size_t i;\n"
+            "    cf_ts_core_expect_tag(array, CF_TS_ARRAY, \"array\");\n"
+            "    out = __cf_ts_any_array();\n"
+            "    for (i = 0; i < array->as.collection->length; i++) {\n"
+            "        CfTsAny *item = array->as.collection->entries[i].value;\n"
+            "        if (__cf_ts_any_truthy(item)) __cf_ts_array_push(out, item);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_STRING_INCLUDES] = {
+        .name       = "cfrt_ts_string_includes",
+        .ret_base   = TY_BOOL,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "TypeScript UTF-16 substring search (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_string_includes",
+        .source     = s_ts_search_unit,
+    },
+    [CF_RT_CAP_TS_STRING_SLICE] = {
+        .name       = "cfrt_ts_string_slice",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32, TY_F64, TY_F64 },
+        .param_ptr  = { 1, 0, 0 },
+        .nparams    = 3,
+        .summary    = "TypeScript UTF-16 slice (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_string_slice",
+        .source =
+            "static size_t cf_ts_slice_index(double index, size_t length) {\n"
+            "    if (index != index || index <= -(double)length) return 0;\n"
+            "    if (index >= (double)length) return length;\n"
+            "    if (index <= -1) return length - (size_t)(-index);\n"
+            "    return index > 0 ? (size_t)index : 0;\n"
+            "}\n"
+            "static CfTsString *cf_ts_substring(const CfTsString *text, size_t first, size_t last) {\n"
+            "    size_t count = first < last ? last - first : 0;\n"
+            "    CfTsString *out = cf_ts_new_string(count);\n"
+            "    if (count) memcpy(out->text, text->text + first, count * sizeof(uint16_t));\n"
+            "    return out;\n"
+            "}\n"
+            "CfTsString *__cf_ts_string_slice(const CfTsString *text, double start, double end) {\n"
+            "    return cf_ts_substring(text, cf_ts_slice_index(start, text->length),\n"
+            "                           cf_ts_slice_index(end, text->length));\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_STRING_TRIM] = {
+        .name       = "cfrt_ts_string_trim",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript strip ECMAScript whitespace (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_string_trim",
+        .source =
+            "static bool cf_ts_trim_space(uint16_t c) {\n"
+            "    return (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 ||\n"
+            "           (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||\n"
+            "           c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff;\n"
+            "}\n"
+            "CfTsString *__cf_ts_string_trim(const CfTsString *text) {\n"
+            "    size_t first = 0, last = text->length;\n"
+            "    while (first < last && cf_ts_trim_space(text->text[first])) first++;\n"
+            "    while (first < last && cf_ts_trim_space(text->text[last - 1])) last--;\n"
+            "    return cf_ts_substring(text, first, last);\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_MATH_EXTREME] = {
+        .name       = "cfrt_ts_math_extreme",
+        .ret_base   = TY_F64,
+        .param_base = { TY_F64, TY_F64, TY_BOOL },
+        .nparams    = 3,
+        .summary    = "TypeScript two-argument Math.min and Math.max (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_math_extreme",
+        .source =
+            "double __cf_ts_math_extreme(double a, double b, bool maximum) {\n"
+            "    if (a != a) return a;\n"
+            "    if (b != b) return b;\n"
+            "    if (a == 0 && b == 0) return (1.0 / a > 0) == maximum ? a : b;\n"
+            "    return (a > b) == maximum ? a : b;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_TYPEOF] = {
+        .name       = "cfrt_ts_typeof",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript typeof (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_typeof",
+        .source =
+            "CfTsString *__cf_ts_typeof(const CfTsAny *value) {\n"
+            "    const char *name = \"object\";\n"
+            "    if (value->tag == CF_TS_OBJECT && ((TsAggregate *)value)->callback) name = \"function\";\n"
+            "    size_t n = 0, i;\n"
+            "    CfTsString *out;\n"
+            "    if (value->tag == CF_TS_UNDEFINED) name = \"undefined\";\n"
+            "    if (value->tag == CF_TS_BOOLEAN) name = \"boolean\";\n"
+            "    if (value->tag == CF_TS_NUMBER) name = \"number\";\n"
+            "    if (value->tag == CF_TS_BIGINT) name = \"bigint\";\n"
+            "    if (value->tag == CF_TS_STRING) name = \"string\";\n"
+            "    while (name[n]) n++;\n"
+            "    out = cf_ts_new_string(n);\n"
+            "    for (i = 0; i < n; i++) out->text[i] = name[i];\n"
+            "    return out;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_NULLISH] = {
+        .name       = "cfrt_ts_nullish",
+        .ret_base   = TY_BOOL,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript null or undefined check (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_nullish",
+        .source =
+            "bool __cf_ts_nullish(const CfTsAny *value) {\n"
+            "    return value->tag == CF_TS_NULL || value->tag == CF_TS_UNDEFINED;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_ARRAY_JOIN] = {
+        .name       = "cfrt_ts_array_join",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "TypeScript join flat array values (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_array_join",
+        .source =
+            "CfTsString *__cf_ts_array_join(const CfTsAny *array, const CfTsString *separator) {\n"
+            "    size_t i, n, used = 0;\n"
+            "    CfTsStringPart *parts;\n"
+            "    CfTsString *text;\n"
+            "    cf_ts_core_expect_tag(array, CF_TS_ARRAY, \"array\");\n"
+            "    n = array->as.collection->length;\n"
+            "    if (!n) return cf_ts_new_string(0);\n"
+            "    if (n > (size_t)-1 / (2 * sizeof(CfTsStringPart))) abort();\n"
+            "    parts = malloc(2 * n * sizeof(CfTsStringPart));\n"
+            "    if (!parts) abort();\n"
+            "    for (i = 0; i < n; i++) {\n"
+            "        const CfTsAny *entry = array->as.collection->entries[i].value;\n"
+            "        if (i) {\n"
+            "            parts[used].kind = CF_TS_PART_STRING;\n"
+            "            parts[used++].value.string = separator;\n"
+            "        }\n"
+            "        if (!__cf_ts_nullish(entry)) {\n"
+            "            parts[used].kind = CF_TS_PART_ANY;\n"
+            "            parts[used++].value.any = entry;\n"
+            "        }\n"
+            "    }\n"
+            "    text = __cf_ts_join_parts(parts, used);\n"
+            "    free(parts);\n"
+            "    return text;\n"
+            "}\n",
+    },
+    [CF_RT_CAP_TS_THROW_ERROR] = {
+        .name       = "cfrt_ts_throw_error",
+        .ret_base   = TY_VOID,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript exception propagation and uncaught errors (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_throw_error",
+        .source     = s_ts_error_unit,
+    },
+    [CF_RT_CAP_TS_FS] = {
+        .name       = "cfrt_ts_fs",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript node:fs, node:path, node:os, node:child_process, node:crypto, node:util and Buffer (CORE, TS runtime)",
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_fs_read",
+        .source     = s_ts_node_unit,
+    },
+    [CF_RT_CAP_TS_BIGINT] = {
+        .name       = "cfrt_ts_bigint",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript arbitrary-precision integers (CORE, TS runtime)",
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_bigint",
+        .source     = s_ts_bigint_unit,
+    },
+    [CF_RT_CAP_TS_JSON] = {
+        .name       = "cfrt_ts_json",
+        .ret_base   = TY_U32,
+        .ret_ptr    = 1,
+        .param_base = { TY_U32 },
+        .param_ptr  = { 1 },
+        .nparams    = 1,
+        .summary    = "TypeScript JSON.parse and JSON.stringify (CORE, TS runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_TS,
+        .symbol     = "__cf_ts_json_parse",
+        .source     = s_ts_json_unit,
+    },
+    /* A unit defines more than one entry point; the source hangs off one entry
+     * so it is included once, and the others exist for --rt-list and for the
+     * prototype a C program is registered against. */
+    [CF_RT_CAP_LISP_INIT] = {
+        .name       = "cfrt_lisp_init",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "Lisp: reset a caller-owned cell heap (CORE, Lisp runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_LISP,
+    },
+    [CF_RT_CAP_LISP_EVAL] = {
+        .name       = "cfrt_lisp_eval",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_VOID },
+        .param_ptr  = { 1, 1 },
+        .nparams    = 2,
+        .summary    = "Lisp: read and evaluate one form in the heap (CORE, Lisp runtime)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_LISP,
+        .source     = s_lisp_unit,
+    },
+    [CF_RT_CAP_LISP_TO_INT] = {
+        .name       = "cfrt_lisp_to_int",
+        .ret_base   = TY_I32,
+        .param_base = { TY_U32 },
+        .nparams    = 1,
+        .summary    = "Lisp: decode a fixnum result, 0 for any other value (CORE)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_LISP,
+    },
+    [CF_RT_CAP_LISP_PRINT] = {
+        .name       = "cfrt_lisp_print",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32, TY_VOID, TY_U32 },
+        .param_ptr  = { 1, 0, 1, 0 },
+        .nparams    = 4,
+        .summary    = "Lisp: format a value into a buffer, returning its length (CORE)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_LISP,
+    },
+    [CF_RT_CAP_LISP_VM] = {
+        .name       = "cfrt_lisp_vm",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "Lisp: evaluate a bytecode program, as netlist (LOWERED)",
+        .verilog_ok = true,
+        .kind       = CF_RT_KIND_LOWERED,
+        .group      = CF_RT_GROUP_LISP,
+        .source     = s_lisp_vm_unit,
+    },
+    [CF_RT_CAP_LISP_VM_CAPTURE] = {
+        .name       = "cfrt_lisp_vm_capture",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 1, 0 },
+        .nparams    = 2,
+        .summary    = "Lisp: evaluate bytecode that closes over frames (LOWERED, tagged)",
+        .verilog_ok = true,
+        .kind       = CF_RT_KIND_LOWERED,
+        .group      = CF_RT_GROUP_LISP,
+        .source     = s_lisp_vm_capture_unit,
+    },
+    [CF_RT_CAP_LISP_CAPTURES] = {
+        .name       = "cfrt_lisp_captures",
+        .ret_base   = TY_U32,
+        .param_base = { 0 },
+        .nparams    = 0,
+        .summary    = "Lisp: whether the last compile needs the capture VM (CORE)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_LISP,
+    },
+    [CF_RT_CAP_SCHED_NEXT] = {
+        .name       = "cfrt_sched_next",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_U32 },
+        .param_ptr  = { 0, 0 },
+        .nparams    = 2,
+        .summary    = "Scheduler: the next ready actor, round-robin (LOWERED)",
+        .verilog_ok = true,
+        .kind       = CF_RT_KIND_LOWERED,
+        .group      = CF_RT_GROUP_C,
+        .source     = s_sched_unit,
+    },
+    [CF_RT_CAP_LISP_COMPILE] = {
+        .name       = "cfrt_lisp_compile",
+        .ret_base   = TY_U32,
+        .param_base = { TY_U32, TY_VOID, TY_U32, TY_U32 },
+        .param_ptr  = { 1, 1, 1, 0 },
+        .nparams    = 4,
+        .summary    = "Lisp: read a form and emit bytecode for cfrt_lisp_vm (CORE)",
+        .verilog_ok = false,
+        .kind       = CF_RT_KIND_CORE,
+        .group      = CF_RT_GROUP_LISP,
+    },
+};
+
+/* Declarations shared by every capability in a group. Each capability's own
+ * source stays self-contained -- it is the unit that must not repeat a typedef. */
+static const char *const s_group_prelude[] = {
+    [CF_RT_GROUP_C] = NULL,
+    [CF_RT_GROUP_TS] = s_ts_core_prelude,
+    [CF_RT_GROUP_LISP] = NULL,
+};
+
+const char *cf_rt_cap_group_prelude(int group) {
+    if (group < 0 || group >= (int)(sizeof s_group_prelude / sizeof s_group_prelude[0])) return NULL;
+    return s_group_prelude[group];
+}
+
+CfRtKind cf_rt_cap_kind(CfRtCap cap) {
+    if (cap <= CF_RT_CAP_NONE || cap >= CF_RT_CAP_COUNT) return CF_RT_KIND_INLINE;
+    return s_caps[cap].kind;
+}
+
+const char *cf_rt_cap_source(CfRtCap cap) {
+    if (cap <= CF_RT_CAP_NONE || cap >= CF_RT_CAP_COUNT) return NULL;
+    CfRtKind kind = s_caps[cap].kind;
+    return (kind == CF_RT_KIND_CORE || kind == CF_RT_KIND_LOWERED) ? s_caps[cap].source : NULL;
+}
+
+const char *cf_rt_cap_symbol(CfRtCap cap) {
+    if (cap <= CF_RT_CAP_NONE || cap >= CF_RT_CAP_COUNT) return NULL;
+    if (s_caps[cap].kind != CF_RT_KIND_CORE) return NULL;
+    return s_caps[cap].symbol ? s_caps[cap].symbol : s_caps[cap].name;
+}
+
+int cf_rt_cap_group(CfRtCap cap) {
+    if (cap <= CF_RT_CAP_NONE || cap >= CF_RT_CAP_COUNT) return CF_RT_GROUP_C;
+    return s_caps[cap].group;
+}
+
+const char *cf_rt_cap_name(CfRtCap cap) {
+    if (cap <= CF_RT_CAP_NONE || cap >= CF_RT_CAP_COUNT) return NULL;
+    return s_caps[cap].name;
+}
+
+CfRtCap cf_rt_cap_lookup(CfStr name) {
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        const char *n = s_caps[i].name;
+        if (!n) continue;
+        size_t len = strlen(n);
+        if (name.len == len && memcmp(name.ptr, n, len) == 0) return (CfRtCap)i;
+    }
+    return CF_RT_CAP_NONE;
+}
+
+bool cf_rt_cap_signature(CfRtCap cap, CType *ret, CType *params, uint8_t *nparams) {
+    if (cap <= CF_RT_CAP_NONE || cap >= CF_RT_CAP_COUNT) return false;
+    const CfRtCapEntry *e = &s_caps[cap];
+    if (!e->name) return false;
+    *ret = (CType){ .base = e->ret_base, .ptr_depth = e->ret_ptr };
+    for (uint8_t i = 0; i < e->nparams; i++)
+        params[i] = (CType){ .base = e->param_base[i], .ptr_depth = e->param_ptr[i] };
+    *nparams = e->nparams;
+    return true;
+}
+
+/* --- netlist emission helpers ------------------------------------------- */
+
+static uint16_t rt_node(uint8_t op, uint8_t flags, uint8_t aux,
+                        uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
+    if (g_cf.node_count >= MAX_NODES)
+        cf_die(0, "netlist node overflow while synthesizing a runtime capability");
+    return cf_ir_append(op, flags, aux, a, b, c, imm);
+}
+
+static uint16_t rt_param(uint8_t slot) {
+    return rt_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, slot);
+}
+
+static uint16_t rt_const(int64_t value) {
+    uint8_t flags = FLAG_PURE | (value >= 0 ? FLAG_NONNEG : 0);
+    return rt_node(OP_CONST, flags, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                   (int32_t)cf_add_const(value));
+}
+
+static uint16_t rt_bin(uint8_t op, uint16_t a, uint16_t b, uint8_t bits, bool uns) {
+    uint16_t w = rt_node(op, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
+    cf_ir_set_node_bits(w, bits, uns);
+    return w;
+}
+
+static uint16_t rt_and_imm(uint16_t a, int64_t mask, uint8_t bits, bool uns) {
+    uint16_t w = rt_node(OP_AND_IMM, FLAG_PURE, 0, a, WIRE_NONE, WIRE_NONE,
+                         (int32_t)cf_add_const(mask));
+    cf_ir_set_node_bits(w, bits, uns);
+    return w;
+}
+
+static uint16_t rt_lsr_imm(uint16_t a, uint8_t amount, uint8_t bits, bool uns) {
+    uint16_t w = rt_node(OP_LSR_IMM, FLAG_PURE, amount, a, WIRE_NONE, WIRE_NONE, 0);
+    cf_ir_set_node_bits(w, bits, uns);
+    return w;
+}
+
+/* --- capabilities -------------------------------------------------------- */
+
+/* Incremental CRC-32 over one byte, zlib-compatible:
+ *
+ *   unsigned c = (crc ^ 0xFFFFFFFFu) ^ (word & 0xFFu);
+ *   for (int i = 0; i < 8; i++)
+ *       c = (c >> 1) ^ (0xEDB88320u & -(c & 1u));
+ *   return c ^ 0xFFFFFFFFu;
+ *
+ * So `cfrt_crc32(0, 'a')` is 0xE8B7BE43 and the result chains, exactly like
+ * zlib's crc32(). Eight iterations unrolled: no memory, no state, so it lowers
+ * to a combinational XOR tree on FPGA and to straight-line code natively. */
+static void emit_crc32(IPCore *core) {
+    (void)core;
+    uint16_t crc  = rt_param(0);
+    uint16_t word = rt_param(1);
+    /* Incoming arguments may carry junk above their declared width. */
+    crc  = rt_and_imm(crc, 0xFFFFFFFF, 32, true);
+    word = rt_and_imm(word, 0xFFFFFFFF, 32, true);
+
+    uint16_t ones = rt_const(0xFFFFFFFF);
+    uint16_t c = rt_bin(OP_XOR, rt_bin(OP_XOR, crc, ones, 32, true),
+                        rt_and_imm(word, 0xFF, 32, true), 32, true);
+    for (int i = 0; i < 8; i++) {
+        uint16_t bit  = rt_and_imm(c, 1, 32, true);
+        uint16_t mask = rt_bin(OP_SUB, rt_const(0), bit, 32, true);
+        uint16_t poly = rt_bin(OP_AND, rt_const(0xEDB88320), mask, 32, true);
+        c = rt_bin(OP_XOR, rt_lsr_imm(c, 1, 32, true), poly, 32, true);
+    }
+    uint16_t out = rt_bin(OP_XOR, c, ones, 32, true);
+    rt_node(OP_RET, 0, 0, rt_and_imm(out, 0xFFFFFFFF, 32, true), WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* Saturating 16-bit add:
+ *
+ *   long s = (long)a + (long)b;
+ *   if (s > 32767)  s = 32767;
+ *   if (s < -32768) s = -32768;
+ *   return (int)s;
+ *
+ * The MUX form keeps it branch-free, which is what the HLS scheduler wants. */
+static void emit_sat_add_i16(IPCore *core) {
+    (void)core;
+    uint16_t a = rt_param(0);
+    uint16_t b = rt_param(1);
+    uint16_t high = rt_const(32767);
+    uint16_t low  = rt_const(-32768);
+
+    uint16_t sum = rt_bin(OP_ADD, a, b, 32, false);
+    /* Choose with OP_CMP against constant wires, not OP_CMP_IMM: negative
+     * immediates are not encodable by every backend's cmp-immediate form. */
+    uint16_t over  = rt_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GT, sum, high, WIRE_NONE, 0);
+    uint16_t under = rt_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, sum, low, WIRE_NONE, 0);
+    uint16_t clamped_low = rt_node(OP_MUX, FLAG_PURE, 0, low, sum, under, 0);
+    uint16_t clamped     = rt_node(OP_MUX, FLAG_PURE, 0, high, clamped_low, over, 0);
+    cf_ir_set_node_bits(clamped, 32, false);
+
+    rt_node(OP_RET, 0, 0, clamped, WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* --- ring buffer ---------------------------------------------------------- */
+
+/* Caller-owned layout, in 32-bit words. Keeping the header inside the array is
+ * what makes this synthesizable: no static state, no allocator, and a kernel
+ * that declares the array keeps the whole thing in local BRAM. The explicit
+ * count is what lets the ring hold exactly `ring[0]` words; head/tail alone can
+ * only distinguish full from empty by wasting a slot. */
+enum {
+    RT_RING_CAP_OFF   = 0,
+    RT_RING_HEAD_OFF  = 4,
+    RT_RING_TAIL_OFF  = 8,
+    RT_RING_LEN_OFF   = 12,
+    RT_RING_DATA_OFF  = 16,
+};
+
+static uint16_t rt_u32_load(uint16_t base, int32_t off) {
+    uint16_t w = rt_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U32, 0),
+                         base, WIRE_NONE, WIRE_NONE, off);
+    cf_ir_set_node_bits(w, 32, true);
+    return w;
+}
+
+static uint16_t rt_u32_load_idx(uint16_t base, uint16_t index, int32_t off) {
+    /* aux scale = 2, so the address is base + (index << 2) + off. */
+    uint16_t w = rt_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U32, 2),
+                         base, index, WIRE_NONE, off);
+    cf_ir_set_node_bits(w, 32, true);
+    return w;
+}
+
+static void rt_u32_store(uint16_t base, int32_t off, uint16_t value) {
+    rt_node(OP_MEM_ST, 0, MEM_AUX(MEM_U32, 0), base, WIRE_NONE, value, off);
+}
+
+static void rt_u32_store_idx(uint16_t base, uint16_t index, int32_t off, uint16_t value) {
+    rt_node(OP_MEM_ST, 0, MEM_AUX(MEM_U32, 2), base, index, value, off);
+}
+
+static uint16_t rt_add(uint16_t a, uint16_t b) {
+    return rt_bin(OP_ADD, a, b, 32, true);
+}
+
+/* Pointer arithmetic: keep the result 64-bit so the HLS width analysis does not
+ * truncate an address. */
+static uint16_t rt_add64(uint16_t a, uint16_t b) {
+    uint16_t w = rt_node(OP_ADD, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
+    cf_ir_set_node_bits(w, 64, true);
+    return w;
+}
+
+static uint16_t rt_gt_u32(uint16_t a, uint16_t b) {
+    return rt_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HI, a, b, WIRE_NONE, 0);
+}
+
+static uint16_t rt_eq(uint16_t a, uint16_t b) {
+    return rt_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a, b, WIRE_NONE, 0);
+}
+
+/* choose(cond, when_true, when_false) — OP_MUX computes in2 ? in0 : in1. */
+static uint16_t rt_choose(uint16_t cond, uint16_t when_true, uint16_t when_false) {
+    uint16_t w = rt_node(OP_MUX, FLAG_PURE, 0, when_true, when_false, cond, 0);
+    cf_ir_set_node_bits(w, 32, true);
+    return w;
+}
+
+static void rt_branch(uint8_t op, uint16_t condition, uint32_t target) {
+    rt_node(op, 0, 0, condition, WIRE_NONE, WIRE_NONE, (int32_t)target);
+}
+
+static void rt_label(uint32_t label) {
+    rt_node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)label);
+}
+
+/* Compiler-side view of the ring header, read once per call. */
+typedef struct {
+    uint16_t cap, head, tail, len;
+} RtRing;
+
+static RtRing rt_ring_open(uint16_t ring) {
+    RtRing r;
+    r.cap  = rt_u32_load(ring, RT_RING_CAP_OFF);
+    r.head = rt_u32_load(ring, RT_RING_HEAD_OFF);
+    r.tail = rt_u32_load(ring, RT_RING_TAIL_OFF);
+    r.len  = rt_u32_load(ring, RT_RING_LEN_OFF);
+    return r;
+}
+
+static void emit_ring_init(IPCore *core) {
+    (void)core;
+    uint16_t ring = rt_param(0);
+    uint16_t cap  = rt_param(1);
+    rt_u32_store(ring, RT_RING_CAP_OFF,  cap);
+    rt_u32_store(ring, RT_RING_HEAD_OFF, rt_const(0));
+    rt_u32_store(ring, RT_RING_TAIL_OFF, rt_const(0));
+    rt_u32_store(ring, RT_RING_LEN_OFF,  rt_const(0));
+    rt_node(OP_RET, 0, 0, cap, WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* unsigned cfrt_ring_push(unsigned *ring, unsigned value) {
+ *     unsigned cap = ring[0], head = ring[1], len = ring[3];
+ *     if (len == cap) return 0;              // full
+ *     unsigned next = head + 1; if (next == cap) next = 0;
+ *     ring[4 + head] = value;
+ *     ring[1] = next;
+ *     ring[3] = len + 1;
+ *     return 1;
+ * } */
+static void emit_ring_push(IPCore *core) {
+    (void)core;
+    uint16_t ring = rt_param(0);
+    uint16_t value = rt_param(1);
+    RtRing r = rt_ring_open(ring);
+
+    uint32_t over = cf_new_label(0);
+    rt_branch(OP_BRNZ, rt_eq(r.len, r.cap), over);
+
+    uint16_t next  = rt_add(r.head, rt_const(1));
+    uint16_t wraps = rt_eq(next, r.cap);
+    next = rt_choose(wraps, rt_const(0), next);
+
+    rt_u32_store_idx(ring, r.head, RT_RING_DATA_OFF, value);
+    rt_u32_store(ring, RT_RING_HEAD_OFF, next);
+    rt_u32_store(ring, RT_RING_LEN_OFF, rt_add(r.len, rt_const(1)));
+    rt_node(OP_RET, 0, 0, rt_const(1), WIRE_NONE, WIRE_NONE, 0);
+
+    rt_label(over);
+    rt_node(OP_RET, 0, 0, rt_const(0), WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* unsigned cfrt_ring_pop(unsigned *ring) {
+ *     unsigned cap = ring[0], tail = ring[2], len = ring[3];
+ *     if (len == 0) return 0;                // empty
+ *     unsigned v = ring[4 + tail];
+ *     unsigned next = tail + 1; if (next == cap) next = 0;
+ *     ring[2] = next;
+ *     ring[3] = len - 1;
+ *     return v;
+ * } */
+static void emit_ring_pop(IPCore *core) {
+    (void)core;
+    uint16_t ring = rt_param(0);
+    RtRing r = rt_ring_open(ring);
+
+    uint32_t empty = cf_new_label(0);
+    rt_branch(OP_BRNZ, rt_eq(r.len, rt_const(0)), empty);
+
+    uint16_t value = rt_u32_load_idx(ring, r.tail, RT_RING_DATA_OFF);
+    uint16_t next  = rt_add(r.tail, rt_const(1));
+    uint16_t wraps = rt_eq(next, r.cap);
+    next = rt_choose(wraps, rt_const(0), next);
+    rt_u32_store(ring, RT_RING_TAIL_OFF, next);
+    rt_u32_store(ring, RT_RING_LEN_OFF, rt_bin(OP_SUB, r.len, rt_const(1), 32, true));
+    rt_node(OP_RET, 0, 0, value, WIRE_NONE, WIRE_NONE, 0);
+
+    rt_label(empty);
+    rt_node(OP_RET, 0, 0, rt_const(0), WIRE_NONE, WIRE_NONE, 0);
+}
+
+static void emit_ring_count(IPCore *core) {
+    (void)core;
+    rt_node(OP_RET, 0, 0, rt_u32_load(rt_param(0), RT_RING_LEN_OFF),
+            WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* --- bump allocator ------------------------------------------------------- */
+
+/* Header in the caller's array, byte offsets: capacity, then used. Storage
+ * follows at byte 12, four-byte aligned. No free, by design: a bound the
+ * frontend can prove is what a heap-capable language needs on hardware as much
+ * as on the host. */
+enum {
+    RT_POOL_CAP_OFF  = 0,
+    RT_POOL_USED_OFF = 4,
+    RT_POOL_DATA_OFF = 12,
+};
+
+static uint32_t emit_pool_init(IPCore *core) {
+    (void)core;
+    uint16_t pool  = rt_param(0);
+    uint16_t bytes = rt_param(1);
+    uint16_t cap   = rt_and_imm(bytes, ~(int64_t)3, 32, true);
+    rt_u32_store(pool, RT_POOL_CAP_OFF,  cap);
+    rt_u32_store(pool, RT_POOL_USED_OFF, rt_const(0));
+    rt_node(OP_RET, 0, 0, cap, WIRE_NONE, WIRE_NONE, 0);
+    return 0;
+}
+
+/* unsigned *cfrt_pool_alloc(unsigned *pool, unsigned bytes) {
+ *     unsigned cap = pool[0], used = pool[1];
+ *     unsigned need = (bytes + 3) & ~3u;
+ *     if (bytes > 0xFFFFFFFCu || used + need > cap) return 0;
+ *     unsigned *p = (unsigned *)((char *)pool + 12 + used);
+ *     pool[1] = used + need;
+ *     return p;
+ * } */
+static void emit_pool_alloc(IPCore *core) {
+    (void)core;
+    uint16_t pool  = rt_param(0);
+    uint16_t bytes = rt_param(1);
+
+    uint16_t cap  = rt_u32_load(pool, RT_POOL_CAP_OFF);
+    uint16_t used = rt_u32_load(pool, RT_POOL_USED_OFF);
+
+    uint16_t need = rt_and_imm(rt_add(bytes, rt_const(3)), ~(int64_t)3, 32, true);
+    uint16_t next = rt_add(used, need);
+
+    uint16_t too_big = rt_gt_u32(bytes, rt_const(0xFFFFFFFC));
+    uint16_t too_late = rt_gt_u32(next, cap);
+    uint16_t bad = rt_node(OP_OR, FLAG_PURE | FLAG_BOOL, 0, too_big, too_late, WIRE_NONE, 0);
+    cf_ir_set_node_bits(bad, 1, true);
+
+    uint32_t fail = cf_new_label(0);
+    rt_branch(OP_BRNZ, bad, fail);
+
+    uint16_t base = rt_add64(pool, rt_const(RT_POOL_DATA_OFF));
+    uint16_t addr = rt_add64(base, used);
+    cf_ir_set_node_bits(addr, 64, true);
+    rt_u32_store(pool, RT_POOL_USED_OFF, next);
+    rt_node(OP_RET, 0, 0, addr, WIRE_NONE, WIRE_NONE, 0);
+
+    rt_label(fail);
+    rt_node(OP_RET, 0, 0, rt_const(0), WIRE_NONE, WIRE_NONE, 0);
+}
+
+static void emit_pool_used(IPCore *core) {
+    (void)core;
+    rt_node(OP_RET, 0, 0, rt_u32_load(rt_param(0), RT_POOL_USED_OFF),
+            WIRE_NONE, WIRE_NONE, 0);
+}
+
+static void emit_pool_reset(IPCore *core) {
+    (void)core;
+    uint16_t pool = rt_param(0);
+    rt_u32_store(pool, RT_POOL_USED_OFF, rt_const(0));
+    rt_node(OP_RET, 0, 0, rt_u32_load(pool, RT_POOL_CAP_OFF), WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* --- channel: single-producer single-consumer, lock-free ------------------ */
+
+/* The ring above keeps an explicit occupancy word, which is fine inside one
+ * FSMD but unsafe between threads: both sides would write it. The channel
+ * instead uses two monotonic counters that each side owns outright, so the
+ * occupancy is derived (head - tail, wrap-safe) and no word is ever written by
+ * both ends. The address is `counter % depth`, which costs one divide and keeps
+ * the capacity exact (a head/tail-only ring would waste a slot).
+ *
+ * Ordering is the textbook SPSC pattern: the data write happens before the
+ * index is published with release, and a consumer reads the index with acquire
+ * before touching the data. */
+enum {
+    RT_CH_CAP_OFF   = 0,    /* depth */
+    RT_CH_HEAD_OFF  = 4,    /* producer-owned, monotonic */
+    RT_CH_TAIL_OFF  = 8,    /* consumer-owned, monotonic */
+    RT_CH_LOCK_OFF  = 12,   /* producer try-lock; several producers share a channel */
+    RT_CH_DATA_OFF  = 16,   /* 4 header words, then the slots */
+};
+
+static uint16_t rt_addr(uint16_t base, int32_t off) {
+    return rt_add64(base, rt_const(off));
+}
+
+static uint16_t rt_ld_atomic(uint16_t base, int32_t off, int order) {
+    uint16_t w = rt_node(OP_ATOMIC_LD, 0, MEM_U32, rt_addr(base, off), WIRE_NONE, WIRE_NONE, order);
+    cf_ir_set_node_bits(w, 32, true);
+    return w;
+}
+
+static void rt_st_atomic(uint16_t base, int32_t off, uint16_t value, int order) {
+    rt_node(OP_ATOMIC_ST, 0, MEM_U32, rt_addr(base, off), value, WIRE_NONE, order);
+}
+
+/* Atomic exchange, returning the previous value: the channel's try-lock. */
+static uint16_t rt_xchg(uint16_t base, int32_t off, uint16_t value, int order) {
+    uint16_t w = rt_node(OP_ATOMIC_RMW, 0, MEM_U32, rt_addr(base, off), value, WIRE_NONE,
+                         order | (ATOMIC_RMW_EXCHANGE << ATOMIC_ORDER_BITS));
+    cf_ir_set_node_bits(w, 32, true);
+    return w;
+}
+
+static uint16_t rt_ld_plain(uint16_t base, int32_t off) {
+    return rt_u32_load(base, off);
+}
+
+static void emit_fifo_native_init(IPCore *core) {
+    (void)core;
+    uint16_t chan  = rt_param(0);
+    uint16_t depth = rt_param(1);
+    rt_u32_store(chan, RT_CH_CAP_OFF,  depth);
+    rt_u32_store(chan, RT_CH_HEAD_OFF, rt_const(0));
+    rt_u32_store(chan, RT_CH_TAIL_OFF, rt_const(0));
+    rt_node(OP_RET, 0, 0, depth, WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* unsigned cfrt_fifo_push(unsigned *chan, unsigned v) {
+ *     unsigned cap = atomic_load(&chan[0]), head = chan[1];
+ *     unsigned tail = atomic_load_acquire(&chan[2]);
+ *     if (head - tail >= cap) return 0;              // full
+ *     chan[4 + head % cap] = v;
+ *     atomic_store_release(&chan[1], head + 1);
+ *     return 1;
+ * } */
+static void emit_fifo_native_push(IPCore *core) {
+    (void)core;
+    uint16_t chan = rt_param(0);
+    uint16_t v    = rt_param(1);
+
+    /* Several producers may share a channel, and the head update is a
+     * read-modify-write, so it runs under a try-lock in the otherwise unused
+     * fourth header word. Losing the lock is reported exactly like a full
+     * channel: the caller's retry loop is the backpressure contract, and a
+     * single-producer program never sees contention. */
+    uint16_t busy = rt_xchg(chan, RT_CH_LOCK_OFF, rt_const(1), ATOMIC_ACQUIRE);
+    uint32_t contended = cf_new_label(0);
+    rt_branch(OP_BRNZ, rt_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE,
+                               busy, rt_const(0), WIRE_NONE, 0), contended);
+
+    uint16_t cap   = rt_ld_atomic(chan, RT_CH_CAP_OFF, ATOMIC_ACQUIRE);
+    uint16_t head  = rt_ld_plain(chan, RT_CH_HEAD_OFF);
+    uint16_t tail  = rt_ld_atomic(chan, RT_CH_TAIL_OFF, ATOMIC_ACQUIRE);
+    uint16_t used  = rt_bin(OP_SUB, head, tail, 32, true);
+
+    uint32_t full = cf_new_label(0);
+    rt_branch(OP_BRNZ, rt_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, used, cap, WIRE_NONE, 0), full);
+
+    uint16_t idx = rt_bin(OP_UMOD, head, cap, 32, true);
+    rt_u32_store_idx(chan, idx, RT_CH_DATA_OFF, v);
+    rt_st_atomic(chan, RT_CH_HEAD_OFF, rt_add(head, rt_const(1)), ATOMIC_RELEASE);
+    rt_st_atomic(chan, RT_CH_LOCK_OFF, rt_const(0), ATOMIC_RELEASE);
+    rt_node(OP_RET, 0, 0, rt_const(1), WIRE_NONE, WIRE_NONE, 0);
+
+    rt_label(full);
+    rt_st_atomic(chan, RT_CH_LOCK_OFF, rt_const(0), ATOMIC_RELEASE);
+    rt_node(OP_RET, 0, 0, rt_const(0), WIRE_NONE, WIRE_NONE, 0);
+
+    rt_label(contended);
+    rt_node(OP_RET, 0, 0, rt_const(0), WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* unsigned cfrt_fifo_pop(unsigned *chan) {
+ *     unsigned cap = atomic_load(&chan[0]), tail = chan[2];
+ *     unsigned head = atomic_load_acquire(&chan[1]);
+ *     if (head == tail) return 0;                    // empty
+ *     unsigned v = chan[4 + tail % cap];
+ *     atomic_store_release(&chan[2], tail + 1);
+ *     return v;
+ * } */
+static void emit_fifo_native_pop(IPCore *core) {
+    (void)core;
+    uint16_t chan = rt_param(0);
+
+    uint16_t cap  = rt_ld_atomic(chan, RT_CH_CAP_OFF, ATOMIC_ACQUIRE);
+    uint16_t tail = rt_ld_plain(chan, RT_CH_TAIL_OFF);
+    uint16_t head = rt_ld_atomic(chan, RT_CH_HEAD_OFF, ATOMIC_ACQUIRE);
+
+    uint32_t empty = cf_new_label(0);
+    rt_branch(OP_BRNZ, rt_eq(head, tail), empty);
+
+    uint16_t idx = rt_bin(OP_UMOD, tail, cap, 32, true);
+    uint16_t v   = rt_u32_load_idx(chan, idx, RT_CH_DATA_OFF);
+    rt_st_atomic(chan, RT_CH_TAIL_OFF, rt_add(tail, rt_const(1)), ATOMIC_RELEASE);
+    rt_node(OP_RET, 0, 0, v, WIRE_NONE, WIRE_NONE, 0);
+
+    rt_label(empty);
+    rt_node(OP_RET, 0, 0, rt_const(0), WIRE_NONE, WIRE_NONE, 0);
+}
+
+static void emit_fifo_native_count(IPCore *core) {
+    (void)core;
+    uint16_t chan = rt_param(0);
+    uint16_t head = rt_ld_atomic(chan, RT_CH_HEAD_OFF, ATOMIC_ACQUIRE);
+    uint16_t tail = rt_ld_plain(chan, RT_CH_TAIL_OFF);
+    rt_node(OP_RET, 0, 0, rt_bin(OP_SUB, head, tail, 32, true), WIRE_NONE, WIRE_NONE, 0);
+}
+
+void cf_rt_cap_emit(IPCore *core, CfRtCap cap) {
+    switch (cap) {
+    case CF_RT_CAP_CRC32:       emit_crc32(core); break;
+    case CF_RT_CAP_SAT_ADD_I16: emit_sat_add_i16(core); break;
+    case CF_RT_CAP_RING_INIT:   emit_ring_init(core); break;
+    case CF_RT_CAP_RING_PUSH:   emit_ring_push(core); break;
+    case CF_RT_CAP_RING_POP:    emit_ring_pop(core); break;
+    case CF_RT_CAP_RING_COUNT:  emit_ring_count(core); break;
+    case CF_RT_CAP_POOL_INIT:   emit_pool_init(core); break;
+    case CF_RT_CAP_POOL_ALLOC:  emit_pool_alloc(core); break;
+    case CF_RT_CAP_POOL_USED:   emit_pool_used(core); break;
+    case CF_RT_CAP_POOL_RESET:  emit_pool_reset(core); break;
+    case CF_RT_CAP_FIFO_INIT:   emit_fifo_native_init(core); break;
+    case CF_RT_CAP_FIFO_PUSH:   emit_fifo_native_push(core); break;
+    case CF_RT_CAP_FIFO_POP:    emit_fifo_native_pop(core); break;
+    case CF_RT_CAP_FIFO_COUNT:  emit_fifo_native_count(core); break;
+    default:
+        cf_die(0, "runtime capability '%s' has no emitter", cf_rt_cap_name(cap));
+    }
+}
+
+/* --- listing ------------------------------------------------------------- */
+
+static const char *ty_name(uint16_t base) {
+    switch (base) {
+    case TY_VOID: return "void";
+    case TY_I8:   return "i8";
+    case TY_U8:   return "u8";
+    case TY_I16:  return "i16";
+    case TY_U16:  return "u16";
+    case TY_I32:  return "i32";
+    case TY_U32:  return "u32";
+    case TY_I64:  return "i64";
+    case TY_U64:  return "u64";
+    case TY_F32:  return "f32";
+    case TY_F64:  return "f64";
+    default:      return "?";
+    }
+}
+
+void cf_rt_cap_list(FILE *out) {
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        const CfRtCapEntry *e = &s_caps[i];
+        if (!e->name) continue;
+        fprintf(out, "%-22s %s%s(", e->name, ty_name(e->ret_base), e->ret_ptr ? " *" : "");
+        if (e->nparams == 0) {
+            fprintf(out, "void");
+        } else {
+            for (uint8_t p = 0; p < e->nparams; p++)
+                fprintf(out, "%s%s%s", p ? ", " : "", ty_name(e->param_base[p]),
+                        e->param_ptr[p] ? " *" : "");
+        }
+        fprintf(out, ")");
+        if (e->kind == CF_RT_KIND_CORE)      fprintf(out, "  [native only: compiled C]");
+        else if (e->kind == CF_RT_KIND_LOWERED) fprintf(out, "  [netlist: C body]");
+        else if (!e->verilog_ok)             fprintf(out, "  [native only]");
+        if (e->summary) fprintf(out, "  -- %s", e->summary);
+        fputc('\n', out);
+    }
+}

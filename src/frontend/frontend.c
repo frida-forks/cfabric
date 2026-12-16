@@ -43,9 +43,10 @@ static const Language languages[] = {
     [CF_LANG_D]       = {"microd",      {".d"}, {"d", "dlang"}},
     [CF_LANG_ADA]     = {"microada",    {".adb", ".ads"}, {"ada"}},
     [CF_LANG_MOJO]    = {"micromojo",   {".mojo"}, {"mojo"}},
-    [CF_LANG_V]       = {"microv",      {".v"}, {"v", "vlang"}},
+    [CF_LANG_V]       = {"v",           {".v"}, {"vlang"}},
     [CF_LANG_TS]      = {"ts",         {".ts"}, {"typescript"}},
     [CF_LANG_TYPED_FORTH] = {"tforth", {".tforth", ".forth"}, {"typed-forth"}},
+    [CF_LANG_LISP]    = {"lisp",       {".lisp"}, {0}},
     [CF_LANG_ASM]     = {"asm",        {".s"}, {"assembly"}},
 };
 
@@ -61,6 +62,25 @@ bool cf_frontend_option_has_arg(const char *arg) {
 }
 
 CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
+#if CF_FRONTEND_V
+    if (!strcmp(argv[*index], "--help-v")) {
+        fprintf(stderr,
+            "CFabric V options\n"
+            "  cfabric [options] <file.v|directory> [program arguments]\n"
+            "  --lang=v -e <source>      Run inline V source\n"
+            "  -D <name>                Enable a custom V define\n"
+            "  -D <name>=<value>        Override a compile-time $d default\n"
+            "  --exe -o <path>          Emit a native executable\n"
+            "  -c -o <path>             Emit a native object (can be archived with ar)\n"
+            "  -shared -o <path>        Link a native shared library\n"
+            "\n"
+            "Standard library lookup after project modules:\n"
+            "  VLIBROOT                 Use this directory as vlib\n"
+            "  VROOT                    Use vlib under this V checkout\n"
+            "  v env VROOT              Find the checkout using v on PATH by default\n");
+        return CF_FRONTEND_EXIT;
+    }
+#endif
 #if CF_FRONTEND_VALA
     return vala_cli_option(argc, argv, index);
 #else
@@ -75,6 +95,9 @@ void cf_frontend_help_topics(void) {
 #if CF_FRONTEND_VALA
     vala_cli_help_topic();
 #endif
+#if CF_FRONTEND_V
+    fprintf(stderr, "  --help-v               Show V frontend and library options\n");
+#endif
 }
 
 bool cf_frontend_enabled(CfLanguage language) {
@@ -83,8 +106,10 @@ bool cf_frontend_enabled(CfLanguage language) {
     case CF_LANG_C: return CF_FRONTEND_C;
     case CF_LANG_FAB: return CF_FRONTEND_FAB;
     case CF_LANG_VALA: return CF_FRONTEND_VALA;
+    case CF_LANG_V: return CF_FRONTEND_V;
     case CF_LANG_TS: return CF_FRONTEND_TS;
     case CF_LANG_TYPED_FORTH: return CF_FRONTEND_TYPED_FORTH;
+    case CF_LANG_LISP: return CF_FRONTEND_LISP;
     default: return CF_LEGACY_MICRO && (unsigned)language < LANGUAGE_COUNT;
     }
 }
@@ -101,8 +126,12 @@ CfLanguage cf_frontend_detect(const char *path) {
             }
         }
     }
+#if CF_FRONTEND_V
+    if (v_is_source_directory(path)) return CF_LANG_V;
+#endif
     if (CF_FRONTEND_C) return CF_LANG_C;
     if (CF_FRONTEND_VALA) return CF_LANG_VALA;
+    if (!CF_FRONTEND_TS && CF_FRONTEND_V) return CF_LANG_V;
     return CF_LANG_TS;
 }
 
@@ -147,15 +176,21 @@ void cf_frontend_compile(CfLanguage language, const char *source, const char *pa
 #if CF_FRONTEND_VALA
     case CF_LANG_VALA: vala_compile_pipeline(source, path); return;
 #endif
+#if CF_FRONTEND_V
+    case CF_LANG_V: v_compile_pipeline(source, path); return;
+#endif
 #if CF_FRONTEND_TS
     case CF_LANG_TS: ts_compile_pipeline(source, path); return;
 #endif
 #if CF_FRONTEND_TYPED_FORTH
     case CF_LANG_TYPED_FORTH: typed_forth_compile_pipeline(source, path); return;
 #endif
+#if CF_FRONTEND_LISP
+    case CF_LANG_LISP: lisp_compile_pipeline(source, path); return;
+#endif
     default:
 #if CF_LEGACY_MICRO
-        micro_compile(language, source);
+        micro_compile(language, source, path);
 #else
         cf_die(0, "no frontend for '%s'", cf_frontend_name(language));
 #endif

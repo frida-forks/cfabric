@@ -4,10 +4,11 @@
 
 Add a shared, Rust-style verifier between participating frontends and the
 CFabric netlist. It checks which values are initialized, who owns them, which
-references can access them, and how they may cross thread boundaries. Lowering
-uses the verified facts to emit cleanup and required runtime checks. A proven
-access can become an ordinary load or store. The existing atomics remain
-explicit operations through optimization and emission.
+references can access them, and how ownership and access rights survive
+thread transfer and coroutine suspension. Lowering uses the verified facts
+to emit cleanup and required runtime checks. A proven access can become an
+ordinary load or store. The existing atomics remain explicit operations
+through optimization and emission.
 
 ```mermaid
 flowchart LR
@@ -28,9 +29,11 @@ tests. Keep it stable if the title or delivery order changes.
 | --- | --- | --- |
 | Checked C and typed IR | Opt-in CLI, a typed control-flow graph, definite initialization, whole-local moves, and conditional heap cleanup on normal returns. Checked C exposes slice allocation, resize, move, release, and bounds-checked entry borrows on hosted ARM64. | Qualify more exits and backends. Verify the shared bounded-memory RTL fixture and its request protocol. [SAF-001](#saf-001), [SAF-004–006](#saf-004), [SAF-008](#saf-008), [SAF-012](#saf-012), [SAF-018](#saf-018), [SAF-022](#saf-022). |
 | Borrows and calls | Checked C and Vala array views use last-use analysis across branches and loops. Typed IR tracks ownership of disjoint struct fields and strong handles to immutable heap cells. Vala tracks borrowed lookups and invalidation through local `GLib.HashTable` aliases. | Add nested projections, reborrows, destructors, and checked foreign reference-counted objects. Extend cleanup and ownership rules to exceptional exits and suspension. [SAF-009–011](#saf-009), [SAF-019–020](#saf-019), [SAF-024](#saf-024), [SAF-026](#saf-026). |
+| TForth ownership and views | Both compilation paths verify owner transfers and local exclusive loans. A control-flow analysis checks shared slice last use before writes and tracks possible origins at `THEN`. Shared reborrows suspend their mutable parents, and checked splitting produces disjoint mutable views. Hosted AOT and JIT cases compare read-only C slice entries with optimization on and off. | Infer changing origins on loop back-edges, extend last-use checks to other operations, and add nested exclusive reborrows and checked foreign handles. [SAF-009–012](#saf-009), [SAF-015](#saf-015). |
 | Nullability and provenance | C and Vala can eliminate some redundant null checks, and checked slices emit bounds guards. | Qualify checked nullable access end to end and track allocation identity, extent, alignment, and permissions for any admitted raw-pointer conversion. [SAF-007](#saf-007), [SAF-017](#saf-017), [SAF-023](#saf-023). |
 | Integer safety | The ordinary C path checks signed arithmetic and left shifts, division faults, full-width shift counts, and integer conversions to signed destinations. Unsupported frontend combinations are rejected. | Qualify the remaining targets and cover floating-point conversions and unchecked length and offset arithmetic. [SAF-025](#saf-025). |
-| Thread safety | Hosted ARM64 C checks builtin atomic alignment and orderings. Checked C can transfer an owned slice to a joinable worker and recover it after join. | Check scoped borrowed captures and shared mutation through verified primitives. Qualify atomics on additional targets. [SAF-013](#saf-013), [SAF-014](#saf-014). |
+| Thread safety | Hosted ARM64 checked C transfers owned slices and keeps shared slice loans live until join. C validates atomic alignment and orderings for covered targets. TForth transfers an owned slice through generated C on hosted ARM64. Vala can join a checked GLib worker that exclusively accesses a local owned integer array. | Add shared TForth and Vala worker loans and broaden payloads. Add scoped borrowed captures and synchronized mutation. [SAF-013](#saf-013), [SAF-014](#saf-014). |
+| Coroutines | Checked Vala verifies owned integer arrays and dead views across GIO idle and direct async calls, including a caught error. | Verify suspended frames, resume and cleanup edges, and callback lifetimes. Add a hosted stackless subset for TForth and checked C. [SAF-026](#saf-026). |
 | No undefined behavior | Checked paths verify selected operations and emit runtime guards where required by their subset. | Combine the guarantees by mode and target and qualify them through lowering and optimization. [SAF-003](#saf-003), [SAF-012](#saf-012), [SAF-015](#saf-015), [SAF-027](#saf-027). |
 
 ## Current compiler
@@ -61,15 +64,27 @@ value, so a caller needs a separate proof before relying on that clause.
 [Vala error handling](../vala.md#errors) ·
 [Vala compatibility roadmap](../../src/frontend/vala/ROADMAP.md)
 
-TForth verifies stack types, owner moves, and live shared borrows in its own
-frontend before lowering to C. Its joins preserve ownership and borrow
-origins and its scalar results prevent views from escaping through returns.
-It uses the ordinary C lowering for integer traps. C-ABI entry guards check
-slice lengths, alignment, address overflow, conflicting argument ranges, and
-null string arguments. The trusted caller still supplies valid storage and
-preserves alias and lifetime contracts beyond the stated arguments.
-[TForth safety and C ABI](../tforth.md#slices-and-ownership) ·
-[TForth regression tests](../../tests/test_tforth.py)
+TForth checks stack types, owner transfers, and local shared and exclusive
+loans in its frontend before generated C or direct lowering. Both paths use
+the same TForth checks. The frontend shares the backward liveness solver
+with checked IR. Its transfers account for copies and moves on two stacks,
+including parallel assignments on loop back-edges. A write through an
+owner is allowed when all shared slice views have reached their last use.
+Owner release and transfer still require the views to be discarded.
+Private words can return one owner or one shared slice tied to an input
+with `slice@name`. Each return checks the declared input origin, and callers
+propagate that origin from the argument to the result.
+
+Both native paths guard read-only slice descriptors and dynamic indexed
+accesses and subslices. Generated C also guards byte and string descriptors
+and checks for overlap involving owned arguments. C callers still establish
+the real allocation extent, initialization, lifetime, and aliases beyond
+the supplied descriptors. Raw imports require the host opt-in and an
+unsafe word. TForth retains its own ownership transfers while the shared
+checked IR has different call, cleanup, and result rules.
+[TForth ownership](../tforth/ownership.md) · [TForth C ABI](../tforth/interop.md) ·
+[TForth roadmap](../../src/frontend/tforth/ROADMAP.md#13-verify-ownership-and-borrowing-on-the-same-graph)
+
 
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
 pointer types, and the C parser currently consumes that qualifier without
@@ -178,7 +193,7 @@ and invalid syntax. On ARM64 it links and runs the emitted object. The
 Verilog test simulates both branch values with nonzero bits above the input
 boolean byte.
 [Checked C adapter](../../src/frontend/c/c_checked.c) ·
-[Source acceptance tests](../../tests/test_checked_ir.py)
+[Source acceptance tests](../../tests/core/checked/test_checked_ir.py)
 
 <a name="saf-002"></a>
 ### SAF-002 · Establish and enforce performance baselines
@@ -248,7 +263,7 @@ maximum resident set sizes of 3,702,784 bytes before the change, 3,735,552
 bytes in the new legacy mode, and 3,358,720 bytes in checked mode.
 
 Repeat the native comparison with
-`python3 tests/test_checked_ir.py build/test_checked_ir --compiler ./cfabric --baseline /path/to/before/cfabric`.
+`python3 tests/core/checked/test_checked_ir.py build/test_checked_ir --compiler ./cfabric --baseline /path/to/before/cfabric`.
 
 ## Semantics and verification
 
@@ -293,6 +308,11 @@ Record where storage and temporary lifetimes begin and end. Keep enough type
 and projection information to follow reference values through assignments,
 aggregate fields, and control-flow joins. Represent implicit reborrows and
 potential destructor calls explicitly so verification can see their effects.
+Use distinct successors for failed and successful spawn, and for suspension,
+resume, and terminal cleanup. Record each capture's source place and whether
+it is copied, moved, or borrowed with shared or exclusive permission.
+Keep suspended state visible to the verifier, including values needed only
+for cleanup. [Thread transfer](#saf-014) · [Suspended frames](#saf-026)
 
 Keep language parsing, ABI representation, and runtime hooks in the frontend
 or target. For example, Vala can encode an ownership transfer followed by a
@@ -363,7 +383,7 @@ back edge, an unreachable block, and optimization on and off.
 The fixture exercises the graph, verifier scratch space, and definite
 initialization from SAF-004 through SAF-006.
 [Typed IR and verifier](../../src/ir/checked.c) ·
-[Fixture and benchmark](../../tests/test_checked_ir.py)
+[Fixture and benchmark](../../tests/core/checked/test_checked_ir.py)
 
 The measurements compare the equivalent legacy C function from base
 revision `5755152` with the checked graph. Both paths use the same backend
@@ -385,7 +405,7 @@ at both optimization levels. The fixture measures execution latency in
 simulation. Synthesized frequency is unavailable for this run.
 
 Repeat the native comparison with
-`python3 tests/test_checked_ir.py build/test_checked_ir --bench`.
+`python3 tests/core/checked/test_checked_ir.py build/test_checked_ir --bench`.
 
 #### Whole-local moves and reinitialization
 
@@ -405,7 +425,7 @@ value transfer on native and Verilog targets.
 the same read after that branch restores the source from the destination.
 The tests cover an uninitialized move source, a move on a loop back edge,
 and a join where a reinitialized move must be excluded from the diagnostic.
-[Move fixture](../../tests/test_checked_ir.c)
+[Move fixture](../../tests/core/checked/test_checked_ir.c)
 
 The benchmark compares the same graph with a copy on base revision
 `a3affe3`, a copy after the change, and an explicit move after the change.
@@ -432,9 +452,9 @@ uses the fixture's copy operation.
 
 ```sh
 make test-checked
-cc -O2 -std=c99 -Isrc -Isrc/ir -Iinclude tests/test_checked_ir.c \
+cc -O2 -std=c99 -Isrc -Isrc/ir -Iinclude tests/core/checked/test_checked_ir.c \
     -L/path/to/baseline -lcfabric -Wl,-rpath,/path/to/baseline -o /tmp/before_move
-python3 tests/test_checked_ir.py build/test_checked_ir --move-baseline /tmp/before_move
+python3 tests/core/checked/test_checked_ir.py build/test_checked_ir --move-baseline /tmp/before_move
 ```
 
 <a name="saf-007"></a>
@@ -474,7 +494,11 @@ active enum variant when a partially initialized value leaves scope. Check
 implicit cleanup against the loan rules before emitting drops and flags.
 Preserve the frontend's evaluation order for replacement, including when
 the previous value is destroyed. Add failure and unwind edges alongside
-their corresponding language features.
+their corresponding language features. A pending join is a cleanup
+obligation on every normal or recoverable scope exit. A suspended frame
+carries initialization and drop obligations through terminal cleanup. End
+callback access before releasing the storage or loans it can observe. [Thread transfer](#saf-014) ·
+[Suspended frames](#saf-026)
 [Vala cleanup](../../src/frontend/vala/parser.c) ·
 [Rust drop elaboration](https://rustc-dev-guide.rust-lang.org/mir/drop-elaboration.html)
 
@@ -501,7 +525,7 @@ cleanup order for two live owners, and a return with no live owners.
 Scope exits, replacement cleanup, unwinding, and frontend resource
 hooks build on this normal-return slice.
 [Cleanup verifier and lowering](../../src/ir/checked.c) ·
-[Cleanup fixture](../../tests/test_checked_cleanup.c)
+[Cleanup fixture](../../tests/core/checked/test_checked_cleanup.c)
 
 The ARM64 macOS benchmark uses 25 samples after five warmups. Each sample
 executes 10 million alternating calls. The scalar copy fixture compares
@@ -533,7 +557,7 @@ with the current fixtures.
 
 ```sh
 make test-checked
-python3 tests/test_checked_ir.py build/test_checked_ir \
+python3 tests/core/checked/test_checked_ir.py build/test_checked_ir \
     --cleanup-fixture build/test_checked_cleanup \
     --move-baseline /path/to/baseline/build/test_checked_ir
 ```
@@ -567,7 +591,7 @@ Determine the view's lifetime and access permissions from its source and
 operations. Vala supports writes through `unowned` slices. Admit such a write
 when the verifier proves exclusive access or a trusted shared-mutation
 contract covers it. Diagnose cases outside the documented checked subset.
-[Vala slice fixture](../../tests/test_vala.py) ·
+[Vala slice fixture](../../tests/frontends/vala/test_vala.py) ·
 [Rust borrow checker](https://rustc-dev-guide.rust-lang.org/borrow-check.html)
 
 <a name="saf-010"></a>
@@ -592,9 +616,14 @@ reference. A frontend that permits partial moves with custom destructors
 must specify which initialized fields each destructor may observe and check
 those requirements before cleanup.
 
-Add escaping captures and borrows across suspension as their lifetime and
-cleanup rules become available. Treat lexical checking as the initial sound
-subset and measure the incremental cost of each extension.
+Keep a captured loan live until the worker joins or terminal cleanup
+establishes that a coroutine and its callbacks can no longer access it.
+A last use in the parent can end a local copy of a view while an
+independently captured loan remains live.
+Include these uses in liveness alongside destructor uses. Track possible
+origins at joins. A later write, move, resize, or drop must be valid for
+every possible live origin. [Thread transfer](#saf-014) ·
+[Suspended frames](#saf-026)
 [Rust region inference](https://rustc-dev-guide.rust-lang.org/borrow-check/region-inference.html) ·
 [Rust move paths](https://rustc-dev-guide.rust-lang.org/borrow-check/moves-and-initialization/move-paths.html)
 
@@ -624,10 +653,13 @@ forms gain checked support.
 
 For native callbacks, record whether the callee can invoke the callback
 synchronously, retain it, reenter checked code, or invoke it on another
-thread. Check the callback's capture lifetime and any effects it can have
-on live loans at the call site. A foreign nonlocal exit that can bypass
-cleanup or a required join needs an explicit control-flow edge and a
-cleanup contract. Reject such a boundary when either is unavailable.
+thread. Record the execution context, whether invocation is one-shot or
+repeatable, who owns each capture, and what signals that the callee and its
+callbacks have stopped accessing their captures. Check the callback's
+capture lifetime and effects on live loans. A foreign nonlocal exit that
+can bypass cleanup or a required join needs an explicit control-flow edge
+and a cleanup contract. Reject such a boundary when either is unavailable.
+[Coroutine callbacks and cancellation](#saf-026)
 
 In checked code, a C `nonnull` parameter requires a non-null argument and
 `returns_nonnull` requires a non-null result. Check the obligation at the
@@ -712,21 +744,33 @@ remain open.
 | Other C targets and checked C | Checked C transfers a unique slice to a joinable worker on hosted ARM64. | The C atomic builtin path rejects x86-64, RV64, wasm, CUDA, HIP, and Verilog. GPU internals can still emit atomics for operations such as allocator bookkeeping. Checked IR has no atomic access rights or cross-thread strong handles. |
 | Ordinary C on macOS ARM64, native objects | File-scope `_Thread_local` definitions and `extern` declarations, including block-scope `extern`. C23 accepts `thread_local` with `-std=c23`. Mach-O stores a TLV descriptor in `__thread_vars` and the initial template in `__thread_data`. `TLS_ADDR` resolves the current thread's address through the descriptor thunk. A separate-object pthread test verified initialized data and thread isolation at `-O0` and `-O2`. | JIT, ELF and other target ABIs, block-scope TLS definitions, and GNU `__thread` are unsupported. The ELF writer rejects TLS definitions and imports before serializing an object, including when cross-compiling from macOS. Zero-initialized TLS uses regular template bytes. Checked IR has no TLS lifetime or escape rules. |
 
-[Hosted atomics tests](../../tests/test_hosted.py) ·
+[Hosted atomics tests](../../tests/integration/test_hosted.py) ·
 [C virtual atomics header](../../src/frontend/c/c_virtual_headers.c) ·
 [Metal atomics](../gpu-targets.md#supported-netlist-subset) ·
 [Mach-O TLS lowering](../../src/arch/bitstream_arm64_macho.inc) ·
-[TLS object tests](../../tests/test_tooling.py)
+[TLS object tests](../../tests/integration/test_tooling.py)
 
 <a name="saf-014"></a>
 ### SAF-014 · Check thread transfer and shared mutation
 
-Compute `Send`- and `Sync`-style properties from types and the contracts of
-trusted runtime primitives. Check thread arguments, closure captures, and
-thread result values. A detached thread must own its captures or use data
-with a sufficient lifetime. A scoped thread can borrow data when its join
-is guaranteed before the borrow ends. Permit shared mutation through checked
-primitives such as atomics or a lock whose guard carries the access right.
+Compute `Send`-style ownership transfer and `Sync`-style shared access
+separately. Check worker arguments, closure captures, results, and cleanup
+on the thread that executes it. Derive these permissions from the fields,
+aliases, and trusted runtime contracts of each type. A thread-bound value
+also carries the thread or executor on which it may be used and released.
+Check worker access to globals and thread-local storage transitively through
+calls. Start with scalars and uniquely owned buffers. Admit a shared
+immutable object only after its lifetime, contents, and retain and release
+operations are qualified. Permit shared mutation through checked atomics or
+a lock whose guard carries the access right.
+
+Use a noncopyable join handle. Every normal or recoverable error exit from
+its scope must consume that handle by joining, or prove that scope cleanup
+joins before dropping captured storage. Start with explicit join. Reject a
+second join and a handle escaping the scope that owns the join obligation.
+The initial subset uses joinable workers. Admission of detached workers
+requires a separate contract for owned or static captures, shutdown, and
+release on the worker thread.
 
 An atomic pointer can publish an address with release/acquire ordering. Its
 pointee still needs a lifetime guarantee, such as a retained owner or a lock
@@ -736,10 +780,14 @@ CFabric's libc-backed Vala classes use ordinary loads and stores for
 reference counts. In the GObject profile, generated fundamental classes
 use GLib atomic reference counts and GObject subclasses use the GObject
 runtime. Checked thread transfers still need to verify the contained data
-and any mutation protocol.
+and any mutation protocol. Define the synchronization contract of each
+runtime hook. A successful spawn publishes captured state to the worker.
+A successful join makes the worker's writes visible before returning the
+owner or ending its loans. Preserve these boundaries through optimization.
 [Libc reference-count lowering](../../src/frontend/vala/ir.c) ·
 [GType reference-count lowering](../../src/frontend/vala/gtype.c) ·
-[Rust thread transfer and sharing](https://doc.rust-lang.org/stable/book/ch16-04-extensible-concurrency-sync-and-send.html)
+[Rust thread transfer and sharing](https://doc.rust-lang.org/nomicon/send-and-sync.html) ·
+[Rust scoped threads](https://doc.rust-lang.org/std/thread/fn.scope.html)
 
 #### Initial checked C thread transfer
 
@@ -755,18 +803,53 @@ child, and a spawn that would invalidate a live borrow.
 
 The first hosted ARM64 object implementation uses POSIX `pthread_create`
 and `pthread_join`. Worker input is limited to the slice and its length.
-A join error traps before any parent access resumes. Scoped shared
-borrows, thread-safe reference-counted objects, and locks remain open.
-[Checked thread tests](../../tests/test_checked_ir.py)
+A join error traps before any parent access resumes. Thread-safe
+reference-counted objects and locks remain open.
+[Checked thread tests](../../tests/core/checked/test_checked_ir.py)
 
-For the first scoped shared borrow, let a worker read an immutable slice
-while the parent retains the owner. The successful spawn attaches a loan
-to the join handle. The loan stays live through join even if the parent's
-last use of its view occurred before spawn. Parent and worker can read
-concurrently. Mutation, resize, move, and release of the owner require
-the loan to end. A failed spawn leaves only the parent's existing loans.
-Test both spawn outcomes, early return with a pending join, and mutation
-immediately after a successful join.
+For a scoped shared borrow, declare the worker's first parameter as
+`__checked_view` and use a `__checked_shared_thread` local. Call the same
+`__checked_spawn_thread(handle, owner, worker)`. A success attaches a
+shared loan to the handle and leaves the owner with the parent.
+`__checked_join_thread(handle)` consumes the handle and ends the loan.
+A handle can hold a loan of different owners on different incoming
+paths. The verifier retains the possible loan origins at the join and
+ends all origins of that handle when it is joined. Parent and worker
+can read concurrently. Mutation, resize, move, and release of the
+owner require all worker loans to end. Failed spawn preserves the owner
+and creates no loan. The hosted ARM64 tests exercise both outcomes, two
+handles borrowing the same slice, and a write after both have been joined.
+
+#### Shared atomic slices
+
+On hosted ARM64, allocate a `__checked_atomic_slice` with the checked
+slice allocator and borrow it as a `__checked_atomic_view`. Indexing uses
+bounds-checked sequentially consistent loads and stores. An atomic worker
+declares `__checked_atomic_view` and uses a shared thread handle, so the
+parent can access the same buffer atomically while the worker runs. An
+atomic slice cannot be borrowed as an ordinary view. Moving, resizing, or
+releasing it still requires all local views and worker loans to end.
+The native fixture exercises a shared store, an observed worker write
+after join, and spawn failure with optimization on and off.
+[Checked thread fixtures](../../tests/core/checked/test_checked_ir.py)
+
+#### Frontend delivery for checked threads
+
+| Frontend | First checked thread surface | Follow-up |
+| --- | --- | --- |
+| C | Hosted ARM64 supports the owned and scoped read-only slice contracts. Treat raw pthread calls and unknown worker effects as foreign boundaries. | Admit exclusive captures after reborrowing checks. Add checked synchronization and qualify more targets. |
+| TForth | A declared `thread-worker` receives and returns an owned slice. In `spawn-thread name IF`, success supplies a unique join handle and failure supplies the original owner. Checks cover both stacks and every `EXIT`. | Add scoped shared views with the same handle-bound lifetime. Reject worker access to shared mutable `VARIABLE` or `BASE` state until those accesses have a verified synchronization or isolation rule. |
+| Vala | `__checked_thread (worker, array)` grants exclusive access to a local owned integer array until join and returns a scalar. On spawn failure it executes the same checked worker inline. | Qualify retained payloads, capture eligibility and cleanup in each runtime profile, and delivery of a result to the owning main context. |
+
+A successful scoped shared spawn derives a loan independent of the parent's
+copies of the view. Joining the handle ends only that worker's loan. If two
+workers share the same owner, the parent's conflicting operations remain
+blocked until both loans have ended. A later exclusive worker capture must
+suspend all overlapping parent access through owner or view paths. Admit
+nonoverlapping access only after the projection or split establishes
+disjointness ([SAF-009](#saf-009), [SAF-020](#saf-020)).
+[GLib threading contracts](https://gnome.pages.gitlab.gnome.org/gtk/glib/threads.html) ·
+[TForth concurrency roadmap](../../src/frontend/tforth/ROADMAP.md#threads-and-coroutines)
 
 ## Acceptance and delivery
 
@@ -784,6 +867,29 @@ cases. Compare the linear fast path with the general solver on generated
 straight-line bodies, and test the worklist on small graphs with joins and
 back edges.
 
+TForth's paired native cases build generated-C and direct objects and
+run the same C caller through AOT and JIT with optimization on and off.
+They cover valid empty and overlapping shared slices, malformed descriptors,
+dynamic subslice bounds, and a load guarded by a branch. Separate ownership
+cases cover conflicts through either stack, loop back-edges, private borrowed
+results, and exact cleanup of transferred owners on normal exits. Extend
+the matrix when new view types, checked foreign handles, or targets are
+admitted. [TForth regression suite](../../tests/frontends/tforth/test_tforth.py)
+
+For concurrency, check frontend decisions against the same ownership
+scenarios on the shared verifier:
+
+| Boundary | Accept and run | Reject or trap before conflicting access |
+| --- | --- | --- |
+| Spawn and join | Failure keeps the owner. Successful join restores it once. Two shared workers may read and the parent may write after both join. | Pending join at an early exit, lost handle, double join, owner access during an exclusive capture, and mutation or release with any shared worker outstanding. |
+| Suspension and cleanup | A frame holds an owner across two suspensions, returns it on completion, and drops remaining initialized owners in order on error or acknowledged cancellation. A view used only before suspension ends locally. | A frame captures a dead stack slot, a loan whose owner can resize during suspension, or a guard that the first profile forbids across suspension. Reentrant or late callbacks cannot resume a running or completed frame or use freed captures. |
+| Runtime and foreign ABI | Run same-context resume and worker-to-context result delivery with the declared bindings. Instrument initialization, transfers, drops, joins, and callback teardown. | Reject transfer of thread-bound state, unverified callback retention, and unload while a worker or continuation can still execute generated code. |
+
+Use deterministic synchronization to exercise both spawn outcomes and
+cancellation ordering. Record native execution separately for each hosted
+target, lowering, and optimization setting. Add stress tests for later
+cross-thread cancellation and synchronization support.
+
 Simulate the first shared bounded-access fixture on Verilog. Check that the
 success path accesses the expected address and returns the expected value.
 Check that the failure path completes with an error and issues no memory
@@ -795,9 +901,9 @@ threads land, cover rejected transfers, memory-ordering litmus tests, and
 multithreaded stress tests on each supported target. Keep the legacy golden
 check and performance baseline from [SAF-002](#saf-002) in the release criteria.
 [Vala conformance criteria](../../src/frontend/vala/ROADMAP.md#conformance-criteria) ·
-[Hosted atomic tests](../../tests/test_hosted.py) ·
-[GPU atomic tests](../../tests/test_gpu_targets.py) ·
-[Verilog simulation tests](../../tests/test_fpga_hls.py)
+[Hosted atomic tests](../../tests/integration/test_hosted.py) ·
+[GPU atomic tests](../../tests/backends/gpu/test_gpu_targets.py) ·
+[Verilog simulation tests](../../tests/backends/fpga/test_fpga_hls.py)
 
 <a name="saf-016"></a>
 ### SAF-016 · Deliver the first checked slice on ARM64 and Verilog
@@ -854,7 +960,7 @@ checks shared copies and exclusive moves, scope exits, joins, back edges,
 and both optimization modes. Verilog still accepts the scalar checked
 fixtures and rejects stack-reference IR before lowering.
 [Checked IR](../../src/ir/checked.h) ·
-[Borrow fixture](../../tests/test_checked_borrows.c)
+[Borrow fixture](../../tests/core/checked/test_checked_borrows.c)
 
 On ARM64 macOS, the borrow benchmark compares the same pointer selection
 in legacy C and checked IR on the borrow implementation. It measures
@@ -877,7 +983,7 @@ the scalar checked baseline measured 115.500 → 122.833 µs optimized and
 73.666 → 69.333 µs unoptimized. Its verifier medians were 97 → 111 ns and
 98 → 107 ns respectively. Scalar native code size stayed at 32 and 36 bytes.
 
-Repeat with `python3 tests/test_checked_ir.py build/test_checked_borrows --bench`.
+Repeat with `python3 tests/core/checked/test_checked_ir.py build/test_checked_borrows --bench`.
 
 <a name="saf-017"></a>
 #### SAF-017 · Qualify C and Vala nullability end to end
@@ -995,7 +1101,7 @@ move requires every field to be initialized. The heap fixture verifies
 conditional field moves, sibling access, and exactly-once drops on
 success and allocation failure with optimization on and off. Nested
 projections, active enum variants, and custom destructors remain open.
-[Field ownership fixture](../../tests/test_checked_heap.c)
+[Field ownership fixture](../../tests/core/checked/test_checked_heap.c)
 
 <a name="saf-021"></a>
 #### SAF-021 · Define the checked Rust source subset
@@ -1042,7 +1148,7 @@ release per successful allocation, and checks that old references stay
 expired after replacement. It exercises allocation, moves, early returns,
 and release with optimization on and off. Owner arguments and results
 remain open.
-[Heap ownership fixture](../../tests/test_checked_heap.c) ·
+[Heap ownership fixture](../../tests/core/checked/test_checked_heap.c) ·
 [Checked IR](../../src/ir/checked.h)
 
 On ARM64 macOS, the checked heap fixture and equivalent legacy C compiled
@@ -1159,7 +1265,7 @@ Cover rebinding or releasing the last known strong reference with a live
 [Checked IR](../../src/ir/checked.h) ·
 [Checked C adapter](../../src/frontend/c/c_checked.c) ·
 [Native counter lowering](../../src/ir/builder.c) ·
-[Instrumented cleanup tests](../../tests/test_checked_heap.c)
+[Instrumented cleanup tests](../../tests/core/checked/test_checked_heap.c)
 
 <a name="saf-025"></a>
 #### SAF-025 · Define and verify integer behavior
@@ -1189,26 +1295,93 @@ Qualify promotions, constant evaluation, and dynamic guards with
 optimization on and off. Record separately which targets execute the
 tests and which only compile or emit code.
 [C arithmetic lowering](../../src/frontend/c/c_synth.c) ·
-[Arithmetic regression tests](../../tests/test_correctness_fixes.py) ·
+[Arithmetic regression tests](../../tests/core/test_correctness_fixes.py) ·
 [C11 draft, §6.3.1.3 and §6.5.7](https://www.sigbus.info/n1570)
 
 <a name="saf-026"></a>
 #### SAF-026 · Verify lifetimes on error and suspension edges
 
-Extend checked ownership to Vala's existing error propagation and async
-lowering. Include throws and ordinary scope exits in cleanup analysis
-([SAF-008](#saf-008)). When a function suspends, track which owners and
-views move into the frame, which callbacks can observe them, and what
-keeps their storage live. Admit a borrowed value across `yield` when the
-checker can prove a suitable owner and access permission through resume
-and cleanup. Require a verified thread-transfer rule if the callback can
-resume on another thread ([SAF-014](#saf-014)).
+Start with stackless coroutines that resume serially on one verified
+executor. A suspension stores live values in a typed frame and records the
+resume point. The verifier checks the frame layout and cleanup obligations
+before lowering. When an operation completes immediately, take its ready
+edge directly. A pending operation transfers control to the executor.
+Treat code that runs while the coroutine is suspended as able to call back
+and invalidate shared state, even on a single thread.
 
-Exercise successful resume, propagated errors, and cancellation where the
-runtime supports it. Include a captured view whose owner is released or
-whose backing storage is invalidated before resume. Verify exactly-once
-cleanup of the owners still held on each exit.
-[Vala errors](../vala.md#errors) · [Vala async lowering](../../src/frontend/vala/async.c)
+The first resumable subset stores scalars and eligible owned values.
+Require local loans to end before suspension. Later, admit a shared
+external loan only when its origin outlives the coroutine and its permitted
+access is preserved through terminal cleanup. Prevent move, release,
+resize, and conflicting writes for that period. A reference
+into the frame itself needs stable storage and verified projections so that
+neither moving the frame nor replacing a borrowed field invalidates it.
+Keep self-referential frames and exclusive loans across suspension pending
+those proofs. The first executor profile requires releasing lock guards
+before a suspension that can run other tasks.
+[Lifetime inference](#saf-010) · [Rust address stability and pinning](https://doc.rust-lang.org/std/pin/)
+
+##### Frame ownership and callback lifetime
+
+- Model start, run, suspend, resume, completion, error, and cancellation
+  edges. Transfer a result or error once. Drop only the initialized values
+  still owned by the frame, in frontend cleanup order, and release the
+  frame after callbacks can no longer access it.
+- Treat a cancellation request and acknowledgement as separate events.
+  Keep captured storage and loans valid until acknowledgement and until
+  pending callbacks lose access. A runtime adapter must drain callbacks or
+  retain the state and loans they can still observe until they retire.
+  Enforce a single active resume, including when a callback fires during
+  registration or arrives after the operation is terminal.
+- Verify where frame values can be accessed and released. A context that
+  dispatches callbacks serially may still be run by different OS threads.
+  Require a fixed-thread guarantee for thread-affine values. Moving a
+  pending task between threads additionally requires transfer eligibility
+  for the frame, registered captures, result, and cleanup. Defer migration
+  until these rules and their synchronization are verified.
+- Keep generated code and runtime data alive through the last worker or
+  continuation. The initial JIT scope must drain checked tasks before code
+  unload or session reset. Qualify longer-lived tasks through an explicit
+  lifetime contract with the embedder.
+
+##### Frontend delivery for checked coroutines
+
+| Frontend | First suspension surface | Acceptance target |
+| --- | --- | --- |
+| Vala | Checked `async` admits scalar signatures and local owned integer arrays. An idle pair schedules on the task's acquired main context, and a checked async call awaits its GIO completion. Resume and frame destruction check the recorded starting thread. Live unowned views across suspension or propagated errors are rejected. | Extend owned captures and qualify cancellation acknowledgement and additional callback lifetimes. |
+| TForth | Hosted generated C supports a single `task-word` taking and returning an owned slice. At `task-yield`, both stacks may contain only scalars and owners. The caller resumes or cancels an exclusive handle. | Qualify direct lowering, additional frame value types, and loans whose lifetime includes suspension. Current fixtures cover states before first resume, after two yields, and on cancellation. |
+| C | A hosted ARM64 `__checked_coroutine` lowers `__checked_yield()` to an opaque frame and uses the checked IR's move, loan, and cleanup rules. | Broaden the signature and state types. Add checked callers that track frame-handle consumption through the source verifier. |
+
+The first checked C declaration is
+`__checked_coroutine long long name(long long input)` with a local
+`__checked_slice`. The generated C ABI exports three functions.
+
+```c
+void *name_start(long long input);
+_Bool name_resume(void *frame, long long *result);
+void name_cancel(void *frame);
+```
+
+A null result from start signals frame allocation failure. A false result
+from resume leaves the frame pending and keeps the caller's result slot
+untouched. A true result writes the scalar, drops any remaining slices, and
+consumes the frame. Cancel consumes a pending frame and releases its
+initialized owners. The C caller supplies a valid writable result slot and
+uses a single live frame without copying its ownership or resuming it
+concurrently. The compiler rejects local borrows that would be used after
+a yield. Native tests cover cancellation before resume and in two
+suspension states, including one where an owner has been released.
+
+Represent TForth's logical stacks as checked values. Synchronous words
+still use ordinary native calls. Each suspended task stores its live state
+and cleanup obligations in its frame. Track stackful context switching,
+detached tasks, and coroutine migration separately. Give each admitted
+frontend, runtime, and target an entry in the qualification matrix.
+[Qualification matrix](#initial-qualification-matrix)
+[Vala async compatibility](../../src/frontend/vala/ROADMAP.md#checked-threads-and-coroutines) ·
+[Vala async lowering](../../src/frontend/vala/async.c) ·
+[GIO task callbacks](https://gnome.pages.gitlab.gnome.org/gtk/gio/class.Task.html) ·
+[GLib execution contexts](https://developer.gnome.org/documentation/tutorials/main-contexts.html)
 
 <a name="saf-027"></a>
 #### SAF-027 · Qualify the no-UB claim by mode and target
@@ -1235,12 +1408,14 @@ mode and target advertised with the full guarantee.
 
 | Mode and evidence | Current guarantee for the admitted operations | Open qualification |
 | --- | --- | --- |
-| Hosted ARM64 checked C and typed IR. Source diagnostics, native execution, and instrumented drops. | Definite initialization and moves, disjoint field ownership in typed IR, stack loans, and cleanup on modeled normal returns. Heap slice accesses use a bounds guard before computing the address. Allocation and release trust the paired runtime hooks. | Add checked nullable access and more projected borrows. Verify trusted ABI entry contracts and inspect the optimized failure path for each admitted memory operation. [Checked IR fixtures](../../tests/test_checked_ir.py) · [Heap and field fixtures](../../tests/test_checked_heap.c) |
+| Hosted ARM64 checked C and typed IR. Source diagnostics, native execution, and instrumented drops. | Definite initialization and moves, disjoint field ownership in typed IR, stack loans, and cleanup on modeled normal returns. Heap slice accesses use a bounds guard before computing the address. Allocation and release trust the paired runtime hooks. | Add checked nullable access and more projected borrows. Verify trusted ABI entry contracts and inspect the optimized failure path for each admitted memory operation. [Checked IR fixtures](../../tests/core/checked/test_checked_ir.py) · [Heap and field fixtures](../../tests/core/checked/test_checked_heap.c) |
 | Hosted ARM64 checked C strong handles. Source diagnostics, native objects, and instrumented frees. | Immutable cells, retained aliases, handle moves, shared borrows, and exactly one free on final release. Normal returns clean up conditionally live handles. | Qualify foreign object hooks, generic payloads, and thread transfer. [SAF-024](#saf-024) |
-| Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A successful spawn transfers one owned slice. The worker has exclusive access until join synchronizes and returns ownership. The lowering trusts the POSIX runtime's spawn and join contracts. | Shared borrowed captures, checked atomic access rights, and lock guards. [SAF-014](#saf-014) |
-| Vala `--checked-views`. Source diagnostics and native examples. | Last-use checking for read-only array views, direct call effects, and local string HashTable entry borrows. Array indexing and slicing are bounds-guarded. | Checked reference-counted object borrows, nullable dereferences, and cleanup through errors or suspension. [Vala regression tests](../../tests/test_vala.py) |
-| Ordinary C `--overflow-checks`. Hosted ARM64 and wasm runtime fixtures. | Guards for covered signed arithmetic and left shifts, divide and remainder faults, full-width shift counts, and integer conversions to signed destinations. | Cover floating-point-to-integer conversions and qualify x86-64 and RV64 runtime execution. [Arithmetic regression tests](../../tests/test_correctness_fixes.py) |
-| TForth. Hosted ARM64 JIT and native executable fixtures, plus wasm scalar execution. | Static stack and ownership checks, runtime slice and ABI descriptor guards, and checked signed arithmetic and narrowing. | Foreign allocation provenance and effects remain trusted. Qualify runtime execution on additional native targets. [TForth regression tests](../../tests/test_tforth.py) |
+| Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A worker can take an owned slice, borrow a read-only slice, or share a bounds-checked atomic slice until join. The lowering trusts the POSIX spawn and join contracts. | Exclusive scoped captures, more atomic operations and targets, and lock guards. [SAF-014](#saf-014) |
+| Vala `--checked-views`. Source diagnostics and native examples. | Last-use checking for read-only array views, direct call effects, and local string HashTable entry borrows. Array indexing and slicing are bounds-guarded. | Checked reference-counted object borrows, nullable dereferences, and cleanup through errors or suspension. [Vala regression tests](../../tests/frontends/vala/test_vala.py) |
+| Vala `--checked-views --pkg gio-2.0` native JIT. | Checked scalar signatures, owned integer arrays through resume and caught errors, and rejection of unowned views across yield. Guards check the starting thread at resume and destruction. | Qualify GIO cancellation acknowledgement, additional callback lifetimes, and more frame types. [SAF-026](#saf-026) |
+| Hosted ARM64 checked C coroutine objects and TForth tasks through generated C. | Explicit serial resume and cancellation. C drops initialized owners in its opaque frame. TForth accounts for owners on both stacks. | Add checked C handle users and qualify TForth direct lowering and further targets. [SAF-026](#saf-026) |
+| Ordinary C `--overflow-checks`. Hosted ARM64 and wasm runtime fixtures. | Guards for covered signed arithmetic and left shifts, divide and remainder faults, full-width shift counts, and integer conversions to signed destinations. | Cover floating-point-to-integer conversions and qualify x86-64 and RV64 runtime execution. [Arithmetic regression tests](../../tests/core/test_correctness_fixes.py) |
+| TForth. Hosted ARM64 JIT and native executable fixtures, plus wasm scalar execution. | Static stack and ownership checks, runtime slice and ABI descriptor guards, and checked signed arithmetic and narrowing. | Foreign allocation provenance and effects remain trusted. Qualify runtime execution on additional native targets. [TForth regression tests](../../tests/frontends/tforth/test_tforth.py) |
 | Checked Verilog scalar entry point. RTL emission and scalar simulation fixtures. | The verifier checks the supported scalar control flow before emission. | Run a bounded external-memory simulation and show that the failure path completes without issuing a memory request. [SAF-012](#saf-012), [SAF-015](#saf-015). |
 
 For each claim promoted to release criteria, record a positive case, a
@@ -1259,6 +1434,18 @@ separate from runtime or RTL simulation evidence.
    under [SAF-020](#saf-020). Use an object-valued GObject collection
    to qualify the distinction between retaining an element and borrowing
    it from the collection under [SAF-024](#saf-024).
-3. Keep the first scoped shared loan live through join under
-   [SAF-014](#saf-014). Then admit synchronized mutation through checked
-   atomic objects or lock guards under [SAF-013](#saf-013).
+3. Use the hosted ARM64 checked C worker as the reference for
+   [SAF-014](#saf-014). Use its join-scoped shared loan tests, including
+   a failed spawn and two simultaneous shared workers. The TForth owned handoff is available through generated C and Vala has
+   a checked GLib worker adapter. Qualify TForth direct lowering and
+   additional Vala captures.
+4. Implement the first serialized, owned coroutine frame under
+   [SAF-026](#saf-026). Vala verifies thread-affine resume and error cleanup through GIO. TForth verifies
+   explicit resume and cancellation through generated C. Checked C exports hosted start, resume, and cancel functions. Add
+   cancellation acknowledgement for GIO and checked C callers that consume
+   frame handles directly.
+5. Extend scoped worker captures to exclusive projections and shared
+   references with richer lifetimes. Checked C has shared atomic slices.
+   TForth has shared reborrows and checked splitting with disjoint
+   mutable views. Qualify lock guards and synchronization on more
+   targets under [SAF-013](#saf-013) and [SAF-014](#saf-014).

@@ -33,6 +33,15 @@ uint16_t cf_ir_i64_overflow(uint8_t op, uint16_t left, uint16_t right, uint16_t 
     return cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, signs, zero, WIRE_NONE, 0);
 }
 
+uint16_t cf_ir_div_overflow(uint16_t left, uint16_t right, int64_t minimum) {
+    if (g_cf.node_count > MAX_NODES - 5u) cf_die(0, "netlist node limit exceeded");
+    uint16_t min = cf_ir_append(OP_CONST, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(minimum));
+    uint16_t neg1 = cf_ir_append(OP_CONST, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(-1));
+    uint16_t is_min = cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, left, min, WIRE_NONE, 0);
+    uint16_t is_neg1 = cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, right, neg1, WIRE_NONE, 0);
+    return cf_ir_append(OP_AND, FLAG_PURE | FLAG_BOOL, 0, is_min, is_neg1, WIRE_NONE, 0);
+}
+
 bool cf_ir_uses_arm_va_record(void) {
     return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN && !cf_target_windows();
 }
@@ -80,13 +89,78 @@ static uint16_t va_storage(IPCore *core, uint16_t storage, uint32_t size, int li
     return cf_ir_append(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
 }
 
+/* Stack words an IA-32 argument occupies: cdecl pushes everything, floating
+ * point included, and the emitter counts 64-bit integers and fp64 as two
+ * words.  Structs travel as their address (one word). */
+static unsigned x86_arg_words(CType type) {
+    if (ty_is_struct(type)) return 1;
+    if (ty_is_float(type)) return ty_is_f32(type) ? 1u : 2u;
+    if (ty_is_wide_int(type)) return 2;
+    return 1;
+}
+
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
     check_va_space(13, line);
+    if (g_cf.target_arch == ARCH_JVM) {
+        /* The JVM ABI passes variadic cores a hidden pointer to an area in
+         * which the caller stored every argument in an 8-byte slot, named
+         * parameters included.  va_list is a cursor into it; the variadic
+         * arguments begin after the named ones.  The area is reachable from
+         * the callee through the hidden parameter (see st_lower_core). */
+        core->uses_va_start = true;
+        return va_base(VA_VARARGS, 8u * core->num_params);
+    }
+    if (g_cf.target_arch == ARCH_X86) {
+        /* Every named argument is a stack word (no register bank): the first
+         * variadic argument starts right after them.  va_list is a plain
+         * pointer into the argument area. */
+        unsigned words = 0;
+        for (uint8_t i = 0; i < core->num_params; i++)
+            words += x86_arg_words(g_cf.param_types[core->param_offset + i]);
+        return va_base(VA_STACK, words * 4u);
+    }
     if (cf_target_windows()) {
         /* Windows: va_list points at 8-byte argument slots, the homed
          * register arguments first; the named parameters take the first. */
         core->uses_va_start = true;
         return va_base(VA_STACK, 8u * core->num_params);
+    }
+    if (g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_MIPS32 ||
+        g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_PPC32 ||
+        g_cf.target_arch == ARCH_OR1K) {
+        /* AAPCS32 / MIPS o32 / ILP32 psABI / PowerPC32 / OpenRISC: the callee
+         * saves the argument registers
+         * contiguously with the caller's stack arguments (o32 reserves the
+         * 16-byte home), so the first variadic argument follows them.
+         * stack arguments, so the first variadic argument is at that save
+         * area plus the words the named parameters consumed.  The layout
+         * mirrors the ARM32 emitter's parameter loop and argument staging. */
+        core->uses_va_start = true;
+        uint32_t n_reg = g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_MIPS32 ? 4u
+                       : g_cf.target_arch == ARCH_OR1K ? 6u : 8u;
+        uint32_t reg = 0, stack_off = 0, fp_reg = 0;
+        for (uint8_t i = 0; i < core->num_params; i++) {
+            CType type = g_cf.param_types[core->param_offset + i];
+            uint32_t need = ty_is_float(type) ? (ty_is_f32(type) ? 1u : 2u)
+                          : ty_is_wide_int(type) ? 2u : 1u;
+            if (g_cf.target_arch == ARCH_PPC32 && ty_is_float(type)) {
+                /* PPC32 passes a named floating-point parameter in the FP
+                 * bank (it is not coerced), so it takes no integer home. */
+                if (fp_reg < 8u) { fp_reg++; continue; }
+                if (need == 2u && (stack_off & 4u)) stack_off += 4u;
+                stack_off += need * 4u;
+                continue;
+            }
+            if (need == 2u && (reg & 1u)) reg++;
+            if (reg + need <= n_reg) {
+                reg += need;
+            } else {
+                reg = n_reg;
+                if (need == 2u && (stack_off & 4u)) stack_off += 4u;
+                stack_off += need * 4u;
+            }
+        }
+        return va_base(VA_STACK, 4u * reg + stack_off);
     }
     unsigned gp = 0, fp = 0, on_stack = 0;
     bool x64 = g_cf.target_arch == ARCH_X64;
@@ -139,8 +213,23 @@ uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line
 uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) {
     check_va_space(22, line);
     *next_list = WIRE_NONE;
+    if (g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_MIPS32 ||
+        g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_PPC32 ||
+        g_cf.target_arch == ARCH_OR1K) {
+        /* The cursor is a plain pointer into the saved argument area; a
+         * double or 64-bit integer is 8-byte aligned, as the caller staged
+         * it. */
+        if (ty_is_float(type) || ty_is_wide_int(type)) {
+            uint16_t aligned = cf_ir_append(OP_AND, FLAG_PURE, 0, va_add(list, va_int(7)),
+                                            va_int(-8), WIRE_NONE, 0);
+            *next_list = va_add(aligned, va_int(8));
+            return aligned;
+        }
+        *next_list = va_add(list, va_int(4));
+        return list;
+    }
     if (!va_record_size()) {
-        *next_list = va_add(list, va_int(8));
+        *next_list = va_add(list, va_int(g_cf.target_arch == ARCH_X86 ? x86_arg_words(type) * 4u : 8u));
         return list;
     }
     bool arm = cf_ir_uses_arm_va_record();
@@ -185,6 +274,9 @@ static ArrayDimension *s_array_shape;
 static uint32_t s_array_shapes;
 static size_t s_array_capacity;
 
+static uint32_t s_local_object_count;
+static size_t   s_local_object_capacity;
+
 void cf_reset_ir(void) {
     g_cf.node_count = 0;
     g_cf.const_count = 0;
@@ -207,13 +299,44 @@ void cf_reset_ir(void) {
     g_cf.object_ir_batched = false;
     g_cf.function_gc_prepared = false;
     g_cf.partial_object_ir = false;
+    cf_unit_transition(CF_UNIT_RESET);
     s_param_type_count = 0;
+    s_local_object_count = 0;
     s_body_param_count = 0;
     s_array_shapes = 0;
 }
 
 void cf_reset_core(IPCore *core) {
-    *core = (IPCore){.slots = core->slots, .slot_capacity = core->slot_capacity};
+    *core = (IPCore){
+        .slots = core->slots,
+        .slot_capacity = core->slot_capacity,
+        .state = CF_CORE_DECLARED
+    };
+}
+
+void cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value) {
+    if (kind == CF_HLS_PRAGMA_NONE) return;
+    if (g_cf.hls_pragma_count < 256) {
+        g_cf.hls_pragmas[g_cf.hls_pragma_count++] = (CfHlsPragmaEntry){
+            .line = line, .kind = kind, .value = value, .used = 0
+        };
+    }
+}
+
+bool cf_hls_pragma_take(uint32_t max_line, uint8_t kind, uint16_t *out_value) {
+    if (kind == CF_HLS_PRAGMA_NONE) {
+        g_cf.hls_pragma_count = 0;
+        return false;
+    }
+    for (uint32_t i = 0; i < g_cf.hls_pragma_count; i++) {
+        CfHlsPragmaEntry *e = &g_cf.hls_pragmas[i];
+        if (!e->used && e->kind == kind && e->line <= max_line && (max_line - e->line) <= 4u) {
+            e->used = 1;
+            if (out_value) *out_value = e->value;
+            return true;
+        }
+    }
+    return false;
 }
 
 const GlobalInit *cf_global_initializers(uint32_t *count) {
@@ -287,6 +410,29 @@ static void *grow_param_pool(void *entries, size_t *capacity, size_t needed, siz
     return grown;
 }
 
+/* Local objects of the core being synthesized, appended to one translation
+ * unit pool.  Recording is in core creation order; a frontend that appends to
+ * an older core after starting another marks its extent list unusable so SROA
+ * falls back to the whole-frame rule. */
+void cf_record_local_object(IPCore *core, uint32_t off, uint32_t size) {
+    if (!core || core->local_objs_lost) return;
+    if (core->local_obj_count == 0) core->local_obj_offset = s_local_object_count;
+    else if (core->local_obj_offset + core->local_obj_count != s_local_object_count) {
+        core->local_objs_lost = 1;
+        return;
+    }
+    if (s_local_object_count >= s_local_object_capacity) {
+        g_cf.local_objects = grow_param_pool(g_cf.local_objects, &s_local_object_capacity,
+                                             s_local_object_count + 1,
+                                             sizeof(*g_cf.local_objects));
+    }
+    g_cf.local_objects[s_local_object_count].off = off;
+    g_cf.local_objects[s_local_object_count].size = size;
+    s_local_object_count++;
+    g_cf.local_object_count = s_local_object_count;
+    core->local_obj_count++;
+}
+
 uint32_t cf_reserve_param_types(uint8_t count) {
     uint32_t offset = s_param_type_count;
     if (count > UINT32_MAX - offset) cf_die(0, "function parameter table overflow");
@@ -297,6 +443,22 @@ uint32_t cf_reserve_param_types(uint8_t count) {
     }
     s_param_type_count = needed;
     return offset;
+}
+
+uint16_t cf_append_fn_sig(FnSig sig, int line) {
+    static uint32_t capacity;
+    if (!g_cf.fn_sigs) capacity = 0;
+    if (g_cf.fn_sig_count == capacity) {
+        if (capacity == UINT16_MAX) cf_die(line, "too many function pointer signatures");
+        uint32_t next = capacity ? capacity * 2 : 64;
+        if (next > UINT16_MAX) next = UINT16_MAX;
+        FnSig *signatures = realloc(g_cf.fn_sigs, next * sizeof(*signatures));
+        if (!signatures) cf_die(line, "cannot grow function signature table");
+        g_cf.fn_sigs = signatures;
+        capacity = next;
+    }
+    g_cf.fn_sigs[g_cf.fn_sig_count++] = sig;
+    return (uint16_t)g_cf.fn_sig_count;
 }
 
 uint32_t cf_save_body_params(const CfStr *names, uint8_t count) {
@@ -352,5 +514,7 @@ void cf_embed_builder_release(void) {
     s_array_capacity = 0;
     s_param_type_count = s_body_param_count = 0;
     s_param_type_capacity = s_body_param_capacity = 0;
+    s_local_object_count = 0;
+    s_local_object_capacity = 0;
 }
 #endif

@@ -189,9 +189,22 @@ verification is tracked in the [optional safety verification RFC](../../../docs/
 4. Run conformance comparisons as each area lands. Record remaining failures
    by version, profile, package, and target ABI.
 
+## Checked threads and coroutines
+
+- [x] Check the exclusive handoff of a local integer array to a named
+  joinable GLib worker, then return its scalar result to the caller.
+- [ ] Qualify retained payloads, shared captures, and context affinity.
+  [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
+- [x] Check owned integer arrays and unowned views across GIO idle suspension
+  and yielded checked calls. Cover error propagation into a checked catch,
+  and guard resume and frame destruction with the starting thread identity.
+- [ ] Qualify GIO cancellation acknowledgement, additional callback
+  lifetimes, and more capture types.
+  [Shared coroutine contract](../../../docs/rfc/safetyplan.md#saf-026)
+
 ## Conformance criteria
 
-- [x] The [focused Vala suite](../../../tests/test_vala.py) compares selected
+- [x] The [focused Vala suite](../../../tests/frontends/vala/test_vala.py) compares selected
   acceptance, rejection, and execution cases with `valac`. It covers both
   profiles, tests the embedding API, runs native link fixtures on hosted
   ARM64, and includes a scalar WebAssembly smoke test.

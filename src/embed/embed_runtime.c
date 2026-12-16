@@ -113,6 +113,7 @@ void cf_embed_release_state(void) {
     free(g_cf.fn_sigs);
     free(g_cf.param_types);
     free(g_cf.body_params);
+    free(g_cf.local_objects);
     free(g_cf.global_inits);
     cf_embed_synth_release();
     cf_embed_scratch_release();
@@ -161,6 +162,12 @@ uint32_t cf_jit_capacity(void) {
     return (uint32_t)((size_t)g_cf.jit_slab_size - off);
 }
 
+uint32_t cf_grow_object_buffer(uint32_t used, uint32_t additional) {
+    (void)used;
+    (void)additional;
+    return cf_jit_capacity();
+}
+
 /* Compile-phase telemetry is not collected. */
 int64_t cf_now_ns(void) { return 0; }
 
@@ -175,7 +182,14 @@ void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {
 void cf_die(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    cf_embed_format_location(g_cf.last_err, sizeof(g_cf.last_err), line);
+    int first = 0;
+    const char *region = line > 0 ? cf_diag_region_find(line, &first) : NULL;
+    if (region) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s:%d: ",
+                 region, line - first + 1);
+    } else {
+        cf_embed_format_location(g_cf.last_err, sizeof(g_cf.last_err), line);
+    }
     size_t n = strlen(g_cf.last_err);
     if (n < sizeof(g_cf.last_err))
         vsnprintf(g_cf.last_err + n, sizeof(g_cf.last_err) - n, fmt, ap);
@@ -289,10 +303,19 @@ static void target_unavailable(void) {
 }
 
 void cf_bitstream_emit_rv64(void) { target_unavailable(); }
+void cf_bitstream_emit_rv32(void) { target_unavailable(); }
+void cf_bitstream_emit_ppc32(void) { target_unavailable(); }
+void cf_bitstream_emit_mips32(void) { target_unavailable(); }
+void cf_bitstream_emit_or1k(void) { target_unavailable(); }
 void cf_bitstream_emit_xtensa(void) { target_unavailable(); }
 void cf_bitstream_emit_z80(void) { target_unavailable(); }
 void cf_bitstream_emit_6502(void) { target_unavailable(); }
 void cf_bitstream_emit_68k(void) { target_unavailable(); }
+void cf_bitstream_emit_8086(void) { target_unavailable(); }
+void cf_bitstream_emit_pdp11(void) { target_unavailable(); }
+void cf_bitstream_emit_arm32(void) { target_unavailable(); }
+void cf_bitstream_emit_arm32_thumb(void) { target_unavailable(); }
+void cf_bitstream_emit_x86(void) { target_unavailable(); }
 void cf_bitstream_emit_wasm(void) { target_unavailable(); }
 void cf_gpu_emit_source(void) { target_unavailable(); }
 uint32_t cf_rv64_label_offset(uint32_t id) {

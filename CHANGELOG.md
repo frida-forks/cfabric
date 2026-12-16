@@ -10,8 +10,8 @@ All notable changes to CFabric are recorded here. The format follows
 - **24 Micro-Language Frontends (`src/micro/`)**: Added **Odin** (`.odin` / `--lang odin`), **D** (`.d` / `--lang d`), **Ada** (`.adb`, `.ads` / `--lang ada`), and **Mojo** (`.mojo` / `--lang mojo`), bringing the experimental micro-language family to 24 frontends.
 - **Verilog-2001 FPGA HLS & Synthesis Verification**:
   - `src/fpga/verilog.c`: Split basic blocks on `OP_MEM_LD`/`OP_MEM_ST` for multi-cycle memory ordering, handled `OP_STR_ADDR` and `OP_EXTERN_CALL`, and connected testbench memory + `data_arena` preloading.
-  - Verified **55/55** micro-conformance kernels (`tests/test_micro_conformance.py`) across native execution and Verilator simulation, **6/6** FPGA HLS kernels (`tests/test_fpga_hls.py`), and **4/4** Yosys synthesis checks (`tests/test_fpga_synth.py`).
-- **IR & Optimization Correctness Suites**: Added `tests/test_ir_invariants.py` and `tests/test_opt_correctness.py` (A/B `-O0` vs `-O2` verification across 11 optimization categories).
+  - Verified **55/55** micro-conformance kernels (`tests/frontends/micro/test_micro_conformance.py`) across native execution and Verilator simulation, **6/6** FPGA HLS kernels (`tests/backends/fpga/test_fpga_hls.py`), and **4/4** Yosys synthesis checks (`tests/backends/fpga/test_fpga_synth.py`).
+- **IR & Optimization Correctness Suites**: Added `tests/core/test_ir_invariants.py` and `tests/core/test_opt_correctness.py` (A/B `-O0` vs `-O2` verification across 11 optimization categories).
 - **Reproducible Benchmark Harness (`benchmarks/run_benchmarks.py`)**: Added per-phase compiler timing (`parse`, `ir_gen`, `opt`, `codegen`) and `benchmarks/results.json`.
 - **Release Readiness Report (`docs/M10_RELEASE_READINESS.md`)**: Published final architecture overview, supported language matrix, compiler target matrix, conformance results, FPGA validation results, and known limitations.
 
@@ -21,6 +21,1037 @@ All notable changes to CFabric are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+
+- **The `.lisp` frontend** (`src/frontend/lisp/`, `CF_LANG_LISP`): cfabric now
+  accepts Lisp source directly. The reader and bytecode compiler are the same
+  ordinary C the catalog carries, included in the compiler under renamed entry
+  points and run **at compile time**; the emitted program is C whose only
+  runtime dependency is `cfrt_lisp_vm` (or `cfrt_lisp_vm_capture` when it
+  closes over a frame), a `LOWERED` capability. So
+  `cfabric examples/lisp/fact.lisp` prints 120 and
+  `cfabric --verilog --tb examples/lisp/fact.lisp` reports `PRINTF=120` and
+  `RESULT=120` in Verilator, from one source. A form
+  outside the bytecode subset fails the compile with its line and text instead
+  of returning zero, and `;` comments are now part of the reader. New
+  `make test-lisp` (native at both optimization modes, inline `--lang=lisp`,
+  Verilog, and the refusal), in `test-portable`.
+- **A measured price for every capability** (`tools/rt_area.py`, `make
+  rt-area`): one small complete kernel per capability, synthesized with Yosys
+  `synth_ice40`, with an empty harness as the baseline. The table in
+  `docs/rt-runtime.md` shows `cfrt_crc32` at +49 LUTs, the scheduler at +90, the
+  base Lisp VM at +4,396 for a two-word program and +4,452 for `(fib 8)` —
+  ~85% of an iCE40 UP5K — the capture evaluator at +6,563, and the PORT channel
+  cheaper than the inlined ring because the queue moves into BRAM.
+- **Functions as values** (`src/runtime/lisp/lisp_core.c`, `lisp_isa.h`): a
+  function's name in value position now emits its *index*, and a call whose
+  operator is a parameter or a variable becomes a dispatch — the compiler tests
+  the value against each function of the right arity and puts a direct `CALL` in
+  each arm, with `POP`s and a zero when nothing matches. So `(define twice
+  (lambda (f x) (f (f x))))` and `(twice sq 3)` = 81 run **in Verilator**, on a
+  base machine, which still has no indirect call and no tagged words: eight
+  functions is a short enough list to test, and the tests are bytecode. `POP` (opcode 14) is
+  the one new instruction, for the path where nothing matches.
+  Cost: 4,516 LUTs for the largest program in the suite, against 4,335 before;
+  the same `(fib 8)` design measured 3,524 before the divider and 4,397 then.
+  Capture followed as a separate capability (above), so this price belongs to a
+  program that does not close over a frame.
+- **Captured closures, as a second evaluator** (`src/runtime/lisp/lisp_vm_capture.c`,
+  `cfrt_lisp_vm_capture`): a lambda that reads an enclosing frame now compiles to
+  `CAPTURE`/`CLOSURE` opcodes and a tagged value (`n << 1` for a fixnum,
+  `environment << 9 | function << 1 | 1` for a closure), so a number can never be
+  mistaken for a captured frame. The environments are a 16-word bump array in the
+  VM; a call carries an environment word; two live closures from the same
+  creation site keep two frames, a closure passed to another function finds its
+  own environment, and nested closures work. `(twice (addn 3) 4)` is 10 in
+  Verilator. The base evaluator stayed at **4,499 LUTs** for a two-word program;
+  the capture one is **6,666 LUTs** for two live closures, so it is a separate
+  LOWERED capability: `cfrt_lisp_captures` (a new CORE query) reports the dialect
+  and the frontend names only the machine it needs. `set!` through a captured
+  binding is out and is reported, not guessed at. The instruction word is now
+  five opcode bits and a 27-bit payload, because opcode 15 is `CALLABLE` and a
+  four-bit field could not name it.
+- **The scheduler's decision** (`src/runtime/sched.c`, `cfrt_sched_next`):
+  Phase G's missing mechanism, as a `LOWERED` capability rather than a new kind.
+  It returns the first ready bit at or after `start`, wrapping once —
+  `0xFFFFFFFF` when nothing is ready — and the caller advances `start` past each
+  grant, which is the whole of round-robin. The readiness mask comes from the
+  channels, so the queues are also the bookkeeping. Three producers and one
+  scheduler drain twenty-four items over three queues and report eight grants
+  each (**888**) natively with four pthreads and in Verilator, at **790 LUTs and
+  0 BRAM** for the three-actor design. It is policy, not a kernel: the FSMD is
+  the program's loop and each actor is a `case`, so there is no context to save.
+- **Division, and two bugs it exposed** (`src/runtime/lisp/lisp_isa.h`,
+  `lisp_vm.c`, `lisp_core.c`): `DIV` and `MOD` complete the arithmetic, so
+  `(/ 100 7)`, `(% 100 7)`, `(/ -7 2)` = -3 and `(gcd 1071 462)` = 21 all run on
+  the circuit. The VM keeps **one** division site and derives the remainder from
+  the quotient, so both cost one pass through the sequential divider; the divider
+  costs about 800 LUTs (4,335 against 3,536 for the largest program), paid whether
+  a program divides or not. Division by zero is defined as zero on both sides
+  rather than inherited from the hardware.
+- **`let` and `set!`, on the same frames** (`src/runtime/lisp/lisp_core.c`): a
+  `let` binding is a frame slot the compiler allocates — inits are emitted in the
+  enclosing scope and the names enter the slot table only afterwards, so bindings
+  are parallel and an inner `let` shadows a parameter of the same name; the slot
+  ends with the body. `set!` is a `STORE` followed by the `LOAD` that makes the
+  expression worth the assigned value, and it writes through the binding cell, so
+  a global changed inside a function stays changed — `(bump)` twice moves `g`
+  from 5 to 7 in Verilator. The `CORE` evaluator implements both (mutation in
+  place, parallel binding) and remains the oracle. No new opcode, and the
+  differential grew from three programs to eight, each checked three ways.
+
+### Changed
+
+- **`--verilog` refuses an opcode it cannot emit** (`src/fpga/verilog.c`): it used
+  to warn and leave `/* UNSUPPORTED */` in the RTL, so a kernel with a function
+  pointer elaborates, simulates, and computes something else. A design with a
+  hole is worse than no design; the compile fails now, and a must-fail kernel in
+  `test_fpga_hls.py` pins it.
+- **The frame is eight slots per call, not four** (`src/runtime/lisp/lisp_isa.h`):
+  `let` needed the room, and the array is a register file whose address width was
+  already there — one LUT more on the same design, measured A/B.
+- `test-rt` reports the synthesis number of the *largest* program in the suite
+  rather than whichever case happened to be written last, so the number describes
+  the machine and not the test's order.
+
+### Fixed
+
+- **A ternary speculated a division, and x86-64 traps on that**
+  (`src/frontend/c/c_synth_expr.inc`): `d ? a / d : 7` lowered both arms and
+  selected, so the divide ran even when `d` was zero. Arm64's `sdiv` returns 0 and
+  the program worked; x86-64's `idiv` raises SIGFPE and the process dies with no
+  message. That is what failed the Linux CI job in `test-rt`: the `CORE` evaluator
+  answers `(/ 5 0)` through a ternary. `expr_tokens_are_pure` now rejects `/` and
+  `%`, so the ternary takes the branching path (`BRNZ` before `SDIV`). The IR-level
+  if-conversion already had the rule; the frontend did not.
+- **Negative literals were not negative** (`src/runtime/lisp/lisp_vm.c`): a `NUM`
+  payload is 28 bits and was pushed unextended, so `-7` arrived as 2^28 - 7 —
+  `(quote -7)` returned 268435449 from the circuit while the `CORE` evaluator
+  said -7. `NUM` now sign-extends.
+- **`<` compared unsigned** (`src/runtime/lisp/lisp_vm.c`): `(< -1 0)` was false
+  on the circuit and true in the evaluator, because the compare was unsigned.
+  Values are fixnums, so the compare is signed.
+- **The width of a product was the width of its widest operand**
+  (`src/fpga/verilog.c`): Verilog's truncating rule, not C's. With the division
+  folded into constants and the callee inlined, `q * 10 + r` was computed at
+  eight bits, so `pack(100, 7)` returned 142 natively and **-114** in Verilator.
+  The emitter now computes the exact width of a product (sum of the factors, plus
+  one for a fused addend) and caps it where C would truncate — 32 bits for `int`,
+  64 for wider operands; sums get one extra bit for the same reason. Existing
+  kernels measure identically, and two FPGA HLS kernels cover the shapes.
+
+## [1.6.0] - 2026-12-14
+
+### Added
+
+- **A Lisp program on a circuit: variables, calls and recursion**
+  (`src/runtime/lisp/lisp_isa.h`, `lisp_vm.c`, `lisp_core.c`): the evaluator
+  gained a frame, a return stack and four opcodes (`LOAD`, `STORE`, `CALL`,
+  `RET`), and the compiler gained what a *program* needs — a sequence of forms,
+  `define` of a lambda into a global slot with a jump over the body, parameters
+  as frame slots, calls by address with a compile-time arity check.
+  `(fact 5)` returns 120 and `(fib 8)` returns 21 **in Verilator**, from source,
+  and recursion works because a function's name is a binding rather than a
+  value: closures stay out, and the `CORE` evaluator remains the oracle.
+  The opcode table is now one header inlined into both generated units by
+  `tools/gen_core_unit.py`, so the compiler and the machine cannot drift.
+  Bounds are static — 4 parameter slots, 16 globals, call depth 8, 16 values —
+  and every array is declared from them. Cost: **3,520 LUTs and 0 BRAM** for the
+  recursive VM, against 2,586 for the expression evaluator it grew from.
+  `make test-rt` runs the differential over seven expressions and three programs
+  (`fact`, `fib`, and a global read from inside a function) three ways each.
+- **Fan-out is a pattern, not a mechanism** (`tests/backends/fpga/test_fifo.py`,
+  `docs/rt-runtime.md`): a subscriber gets its own channel and the producer
+  writes each, so the delivery guarantee is the storage — no consumer can take a
+  message meant for another — and backpressure is per subscriber. One producer
+  and two subscribers, 64 items each, verified natively with three pthreads and
+  in Verilator, **507 LUTs and 4 BRAM** for the pair. A kernel already supported
+  several channels; what was missing was the statement and the test.
+- **`LOWERED` capabilities: a C body that becomes netlist**
+  (`src/frontend/c/c_pipeline.c`, `src/rt_core.c`, `src/ir/rt_caps.c`): the
+  fourth realization, and the one the whole runtime story was for. Before lexing,
+  the pipeline scans the program for `cfrt_` names, appends the matching bodies
+  to the program's own translation unit, and compiles one TU — so the frontend
+  sees ordinary functions and the HLS emitter sees one netlist. No new call
+  convention, no IR merge, no second unit.
+  `cfrt_lisp_vm` is the first capability on the path: the F4 bytecode evaluator
+  moved from a hand-written test program into `src/runtime/lisp/lisp_vm.c`.
+  The rules are the HLS subset (pointer-free, recursion-free, no libc), and the
+  emitters already report violations; what it costs on native is measured: 476
+  nodes, about half a millisecond, instead of one `CORE` call.
+- **`cfrt_lisp_compile`: source in, bytecode out** (`src/runtime/lisp/lisp_core.c`):
+  the reader and compiler are a `CORE` capability — they need text and recursion —
+  while the evaluator is the lowered circuit. `if` compiles to `JZ`/`JMP` with
+  backpatched targets, `quote` of a number is a constant, and unary minus gets a
+  zero. One source, two execution models, one answer.
+- **The Lisp runtime, and a generator for runtimes written in C**
+  (`src/runtime/lisp/lisp_core.c`, `tools/gen_core_unit.py`): `cfrt_lisp_init`,
+  `cfrt_lisp_eval`, `cfrt_lisp_to_int` — a reader, evaluator and result decoder
+  over a caller-owned cell heap. Values are 32-bit tagged words (fixnum, cons
+  index, symbol id, nil/true) because `cfrt_pool_alloc` rounds to 4 bytes and
+  pointer tagging needs more; the heap is the program's array, so there is no
+  allocation, no libc and no prelude — 2,768 bytes, 1.4 ms.
+  `define` and `lambda` then landed on top: an association-list environment,
+  closures (a cons of environment and `(params . body)`), recursion through the
+  global list, and user symbols stored in the heap as `(length . chars)` and
+  compared structurally — no interning table, no state outside the caller's
+  cells.
+  A printer finished the language slice: `cfrt_lisp_print` formats into the
+  caller's buffer (snprintf-like) rather than calling `write`, so the unit stays
+  freestanding and the caller owns output; lists, dotted pairs, symbols and
+  negative numbers all print from the heap alone.
+  Runtimes are now **written as C**, not escaped into strings:
+  `tools/gen_core_unit.py` turns a source file into committed unit text, the
+  same shape as the JSON and prelude generators, and `make test-rt` fails when
+  it is stale. A local `#include "name.h"` is inlined rather than dropped, which
+  is how two runtimes share one table without a linker. The scan and unit
+  builders are group-aware, so naming one capability of a runtime brings its
+  whole unit.
+
+### Fixed
+
+- **A non-inlined call did not pass its arguments** (`src/fpga/verilog.c`): the
+  emitter pulsed `call_N_start` but never drove `call_N_arg0..`, so a callee too
+  large to inline ran on zeroes. Found by growing the VM past the inlining
+  budget: `cfrt_lisp_vm` became a module and the RTL returned 0 where native
+  returned 120. The arguments are now taken from the `OP_ARG` nodes of the call
+  site, as the printf path already did.
+- **A callee's frame overlapped its caller's** (`src/fpga/verilog.c`): every
+  core's local frame and every global started at the same low addresses, so a
+  module-level call wrote into its caller's arrays — and a global array beside a
+  local array in one function aliased (`l[3] * 100 + g[3]` returned
+  `13 * 100 + 13` in Verilator). Each core now gets a region above the data
+  segment, sized by the frame the frontend laid out for it, with no run-time
+  cost because the base is a constant. Recursion inside a lowered body is
+  unaffected: it is a loop, not a nested module.
+- **The reader could not tell an empty list from a syntax error**
+  (`src/runtime/lisp/lisp_core.c`): `()` was treated as a failure whenever it was
+  followed by anything but `)`, so `(lambda () ...)` did not read at all. The
+  reader now reports success separately from its value.
+- **`if` compiled to nothing** (`src/runtime/lisp/lisp_core.c`): the arity check
+  tested the third form's tag instead of the list's, so every `if` produced zero
+  instructions and a numeric else-branch was rejected.
+- **Every unknown name bound the same symbol** (`src/runtime/lisp/lisp_core.c`):
+  an unknown identifier hashed to the fixed id of every other unknown one, so
+  `(addz 1)` bound `y`.
+
+### Changed
+
+- **A diagnostic inside a lowered body names the capability** (`src/runtime.c`,
+  `src/rt_core.c`, `src/frontend/c/c_pipeline.c`): the appended body's line range
+  is registered when the body is appended, so `cfabric: cfrt_lisp_vm:82:
+  unexpected token in expression` replaces a line number past the end of the
+  user's file. The number counts into the capability's generated text, header
+  included.
+- **`--rt`, the README and `docs/rt-runtime.md` describe four capability kinds**
+  rather than two, and "Why netlist, not generated C" answers `LOWERED`: the
+  objections there are about a *separate* translation unit, and `LOWERED`
+  appends to the program's own.
+
+## [1.5.0] - 2026-12-14
+
+### Added
+
+- **Fan-in: several kernels may push one channel** (`src/fpga/verilog.c`,
+  `src/ir/rt_caps.c`): up to four producers, one consumer. Natively `push` takes
+  a try-lock in the channel's unused fourth header word, because the head update
+  is a read-modify-write; a caller that loses reports what a full channel
+  reports, so the existing `while (!push)` loop is the whole protocol and the
+  kernels needed no change. In RTL the `cf_fifo_<name>` module grows one write
+  port per producer and grants one writer per cycle, scanning one-hot masks from
+  the last winner so grants rotate; a producer that asked and lost also sees
+  `full`. Measured: 280 LUTs / 2 BRAM for one producer, **355 / 2** for two,
+  **511 / 2** for three — the storage is one ring, the growth is the arbiter.
+  Verified natively with three pthreads and in Verilator for two and three
+  producers (8256 items each), plus latch-free synthesis.
+
+## [1.4.0] - 2026-12-14
+
+### Added
+
+- **`RT_CORE`: capabilities the netlist cannot carry** (`src/rt_core.c`,
+  `src/ir/rt_caps.c`, `src/frontend/c/c_synth.c`): a third realization besides
+  `INLINE` nodes and `PORT` handshakes. The catalog now holds C source, and
+  `cf_rt_core_prepare()` compiles it with the compiler's own C frontend into a
+  fresh slice of the JIT slab before the program is compiled, then binds each
+  entry point with `cf_add_symbol()` — which the resolver already consults
+  first. The first capability on the path is `cfrt_mix32` (a 32-bit hash
+  combine): 5 lines of C, **96 bytes** of machine code, no archive, no `-l`, no
+  resolver table entry. `CF_RT_CORE_TRACE=1` prints the binding.
+- **A CORE unit is bound by whichever linker the output uses** (`src/main.c`,
+  `src/link_api.c`): `--exe` emits it as a second object (`cf_rt_core.o`) for the
+  host linker, which is the first place "no archive, no `-l`" is directly
+  observable; `--link` compiles it as one more translation unit and lets the
+  finalizer resolve the relocations the references already recorded. `-c` cannot
+  carry it — one object is one unit — and `--verilog` has no link step, so those
+  two report the capability by name at the call site instead of leaving an
+  unresolved symbol for a backend to trip over. The rule this protects is in
+  `docs/rt-runtime.md`: a capability a hardware kernel can call must be `INLINE`
+  or `PORT`.
+- `cf_add_symbol()` moved from `src/api.c` to `src/runtime.c`, next to the
+  resolver that reads its table, so the compiler binary can bind a CORE
+  capability without linking the embeddable API object.
+- `tests/rt/test_rt_caps.py` grew four cases: the CORE values against an
+  independent Python reference with the binding trace asserted, the refusal on a
+  target without a link step, an `--exe` build that links two objects and runs,
+  and a `--link` build across two translation units. 18/18 pass.
+
+- **`--rt=embedded|synth`** (`src/main.c`, `src/ir/rt_caps.c`): chooses how a
+  capability is provided. `embedded` (the default) links the runtime; `synth`
+  compiles the capabilities the catalog carries and uses those. The first
+  TypeScript helpers are now in the catalog — string `retain`/`release`, 8 lines
+  of `ts_runtime.c` — and `--rt=synth` compiles them into a **100-byte** unit
+  that is bound ahead of the program. `make test-ts` holds the A/B: three
+  programs must produce identical bytes through both modes.
+- **Boxed TypeScript values in the catalog** (`src/ir/rt_caps.c`): six more
+  helpers — `__cf_ts_any_empty`, `from_number`, `from_bool`, `expect_number`,
+  `expect_bool`, `truthy` — alongside the string reference count, for **eight
+  helpers in 720 bytes** of machine code. The unit is compiled without headers,
+  so the layouts (`CfTsString`, `CfTsAny`, the tag enum) and the libc prototypes
+  live in the group prelude and are a contract with `ts_runtime.h`; `make
+  test-ts` holds it by running every example through both modes and requiring
+  identical stdout, status and diagnostics, including the typed-boundary message
+  and exit code.
+
+- **The TypeScript runtime is catalog text, and the archive is gone**
+  (`src/ir/rt_caps.c`, `tools/gen_ts_json_unit.py`, `src/frontend/ts/`): the
+  logging helpers and JSON are ported, so all 26 helpers now come from the
+  catalog — **17,816 bytes compiled in 4.7 ms**. `libcf_ts_runtime.a`,
+  `cf_ts_runtime.inc`, `cf_ts_resolve_runtime()`, `CF_RUNTIME_TS`, `ts_runtime.c`
+  and the vendored ryu are deleted. The JIT binds the unit by address, `--exe`
+  links it as a second object (`cc program.o cf_rt_core.o`, no archive and no
+  `-l`), and `--link` compiles it as one more translation unit. `-c` refuses:
+  one object is one unit, and the runtime is a second one. `--rt=embedded` with a
+  TypeScript input now says this build has no embedded runtime; C and the
+  micro-language frontends are unchanged.
+- **JSON is generated from its own source** (`tools/gen_ts_json_unit.py`): the
+  322 lines are embedded whole rather than transcribed, with the single edit
+  that compiling without a locale requires (`strtod_l` with a `newlocale` C
+  locale becomes plain `strtod`). `make test-rt` fails when the generated file
+  is stale.
+- **The console path cannot name `stdout`** (`tools/gen_ts_core_prelude.py`): on
+  Mach-O the symbol is `__stdoutp`, reached through a `<stdio.h>` macro a headerless
+  unit does not have. Output goes through `fflush(0)` and fd 1, which also keeps
+  a native import's `printf` ordered with `console.log`.
+- **The number formatter is shared with the compiler** (`src/frontend/ts/ts_number.h`):
+  `ts.c` folds constant string conversions at compile time, so the formatter
+  moved into a header the generator embeds; one implementation, two hosts.
+
+- **The TypeScript value protocol** (`src/ir/rt_caps.c`,
+  `tools/gen_ts_core_prelude.py`): `box_owned_string`, `any_add` (concatenation
+  and numeric, with the undefined→NaN and null→0 rules), strict `any_equal`, and
+  `any_get` (object property, `length`, index, the `[object Object]` path). Four
+  helpers, **24 in total, 8720 bytes**. The property lookup moved into the
+  prelude so `object_set` and `get` share one implementation. Under `--rt=synth`
+  a program now routinely mixes the two runtimes — `JSON.parse` from the archive,
+  the read on its result from the unit — and the A/B agrees on values and on the
+  null-read diagnostic. Four names remain embedded: the two JSON entry points and
+  the two logging ones.
+
+- **The TypeScript string side, and a formatter without ryu**
+  (`src/ir/rt_caps.c`, `tools/gen_ts_core_prelude.py`): `cf_ts_new_string`,
+  `__cf_ts_join_parts`, `any_from_string`, `any_expect_string` and
+  `cf_ts_format_number` — twenty helpers, **6976 bytes**. The formatter is the
+  interesting one: it used ryu for shortest round-trip digits, which a CORE unit
+  cannot link. The ported version raises `%.*e` precision until `strtod` returns
+  the same double (at most 17 attempts) and reuses the archive's ECMAScript
+  formatting tail, so the digits are still the shortest that round-trip.
+  `make test-ts` pins `0.1`, `1/3`, `1.7976931348623157e+308`,
+  `123456789012345680000`, `1e+21` and `2.220446049250313e-16` in both modes.
+  `CF_RT_CORE_DUMP=<path>` writes the unit the compiler compiled, which is what
+  a diagnostic inside it refers to.
+
+- **The TypeScript collection cluster, and a generated prelude**
+  (`src/ir/rt_caps.c`, `tools/gen_ts_core_prelude.py`): `any_retain`,
+  `string_equal`, `any_array`, `any_object`, `array_push`, `any_release` and
+  `object_set` join the catalog — a `--rt=synth` program can now build the data
+  `JSON.stringify` walks, with the same FNV lookup table and `array_index` rule
+  as the linked runtime. Fifteen helpers, **3312 bytes**.
+  The layouts a unit needs are no longer mirrored by hand: the script derives
+  them from `ts_runtime.h` and `ts_value.h` into `src/ir/ts_core_prelude.inc`,
+  which is committed so every build system sees the same bytes.
+  `make test-rt` regenerates and compares it, because one added field would
+  otherwise shift every offset the unit uses without failing to compile.
+
+- **Each module group gets a prelude; a failing CORE unit no longer unwinds into
+  its caller** (`src/ir/rt_caps.c`, `src/rt_core.c`): every capability's source
+  must stand alone, so both TypeScript helpers carried the `CfTsString` typedef
+  and the concatenated unit died on a duplicate typedef — and the `cf_die` inside
+  that nested compile longjmp'd into a frame whose state had already changed,
+  which is a segfault rather than a diagnostic. Group preludes remove the
+  duplication, and `compile_unit()` installs its own `setjmp` and restores the
+  caller's before reporting. The same crash also hid that `--exe` needed
+  `required_libraries` restored after the unit was emitted, or the TypeScript
+  archive was not staged at all.
+- **`--rt=synth` was JIT-only while the port was partial** (`src/main.c`): a
+  static archive defines the same helper symbols, so the host linker reports
+  duplicates when a synthesized object is linked next to it. In the JIT the bound
+  symbol shadows the resolver and both implementations coexist; `--exe` and
+  `--link` said so instead of failing in `ld`. Superseded by the archive's
+  removal above, which is what made `--exe` and `--link` carry the unit.
+
+### Fixed
+
+- **`? :` did not apply the integer promotions** (`src/frontend/c/c_synth_expr.inc`,
+  C99 6.5.15): the branching form stored the true arm at its own type, so
+  `at < n ? table[at] : -1` with a `uint16_t` table returned 65535 instead of
+  -1. Found by the TypeScript JSON parser, which is built on that idiom; pinned
+  by `tests/programs/51_ternary_integer_promotion.c`.
+- **A multi-input hosted link compiled the CORE unit in executable mode**
+  (`src/main.c`): the unit has to be a relocatable object on the link line, and
+  the multi-input path never initialised the fabric the object writer re-emits
+  through.
+
+## [1.3.0] - 2026-12-14
+
+### Added
+
+- **`cfrt_ring_*`: a caller-owned ring buffer capability** (`src/ir/rt_caps.c`):
+  `init`, `push`, `pop` and `count` over an array of 32-bit words whose first
+  four entries are capacity, write index, read index and occupancy, with the
+  data following. The explicit occupancy lets the ring hold exactly `cap` words
+  instead of wasting a slot, and keeping the header in the caller's array means
+  the capability owns no static state — a kernel that declares the array keeps
+  the whole ring in local BRAM. Verified natively for wrap-around, full, empty
+  and refill, and in Verilator for a single call per kernel.
+- **`--verilog` testbench prints every `printf` argument** (`src/fpga/verilog.c`):
+  it emitted a `$display` for the first formatted argument only, so a kernel that
+  printed five values produced one `PRINTF` line and a differential could not see
+  the rest. Arguments are now collected per call, ordered by slot, and each gets
+  its own line — which also showed that the ring's "lost" elements were an
+  artifact of the capture, not of the computation.
+- **Channel synthesis check and no inferred latches** (`src/fpga/verilog.c`,
+  `tests/backends/fpga/test_fifo.py`): every channel output is now driven in the
+  combinational default (`we`, `wdata`, `re`), so a state that does not touch the
+  channel cannot latch its value — Yosys reported exactly that latch on
+  `chan_wdata` before the fix. The test now also synthesizes the design with
+  `synth_ice40` and asserts the capacity edges (exactly full, one past it). A
+  two-kernel pipeline with one depth-16 channel is 280 LUTs and 2 BRAMs.
+- **Native channel is single-producer/single-consumer, lock-free**
+  (`src/ir/rt_caps.c`): the channel no longer reuses the ring's shared occupancy
+  word, which two threads cannot both write. It uses two monotonic counters that
+  each side owns outright, so occupancy is derived (`head - tail`, wrap-safe) and
+  the capacity is exact; the address is `counter % depth`. The data write happens
+  before the index is published with a release store, and a consumer acquires the
+  index before reading the data. `tests/backends/fpga/test_fifo.py` now runs the
+  differential over two real pthreads with depth 8, so backpressure is exercised
+  (528 x3).
+- **Channel push emitted bitwise instead of logical not**: the push result is
+  `!full` and was written as `~full`. On a 1-bit wire inside a wide assignment
+  that is `0xFFFFFFFE`, which is truthy, so a full channel looked writable, one
+  item was dropped per full-channel pass and the consumer waited for it forever.
+  The failure only *looked* size-dependent (a depth-16 channel deadlocked above
+  46 items, depth 20 was fine) because it needs a push evaluated on a cycle where
+  the channel is full. The test now drives 128 items through a depth-16 channel.
+- **Generated pipeline top (`--verilog --tb`)** (`src/fpga/verilog.c`): a
+  design that uses channels now gets a `cf_top` module — one `cf_fifo_<name>`
+  per channel, every participating kernel instantiated, the sides wired, all
+  kernels started together — plus a `tb_cf_top` testbench that prints the sum of
+  the kernels' return values. Each kernel's `done` is a one-cycle pulse, so the
+  top latches completion per kernel and asserts `done` once it has seen all of
+  them. Pipeline kernels must take no parameters and use no external memory
+  (concurrent machines sharing one memory bus have no defined arbitration), which
+  is diagnosed rather than left to race. `tests/backends/fpga/test_fifo.py`
+  checks the generated top end to end: 45 natively, 45 in Verilator.
+- **`cfrt_fifo_*`: a channel between two FSMDs** (`src/ir/rt_caps.c`,
+  `src/fpga/verilog.c`): the first `RT_PORT` capability. Natively a channel is
+  the ring implementation over a global array; in RTL a kernel that pushes grows
+  `chan_we/chan_wdata/chan_full`, a kernel that pops grows
+  `chan_re/chan_rdata/chan_count`, and the top instantiates one `cf_fifo_<name>`
+  module. The global array is the declaration — its name names the channel and
+  its size (`4 + depth` words) gives the depth. A port capability is never
+  inlined, and its call no longer ends a basic block: doing so left the result
+  wire "cross-block" and the emitter read its latch from the previous cycle.
+  `tests/backends/fpga/test_fifo.py` (`make test-fifo`) wires a producer and a
+  consumer to one channel and checks that the drained sum matches natively and
+  in Verilator (45 both). Generating the top automatically is the next slice.
+- **`cfrt_pool_*`: a caller-owned bump allocator** (`src/ir/rt_caps.c`):
+  `init`, `alloc`, `used` and `reset` over an array of 32-bit words whose first
+  two entries are the byte capacity and the bytes used. The caller owns the
+  arena, so there is a bound the frontend can state and RTL can size; `alloc`
+  returns a pointer (four-byte aligned) and `0` on exhaustion, and there is no
+  `free` by design — allocate until done, then reset. Verified natively for
+  allocation, writes through the returned pointers, exhaustion and reset, and in
+  Verilator for a round trip.
+- **Synthesized runtime capabilities (`src/ir/rt_caps.c`, `docs/rt-runtime.md`)**:
+  a `cfrt_*` call is no longer an extern. After Pass A the C frontend scans the
+  token stream, registers each catalogued name as a defined core with the
+  catalog's signature, and `cf_rt_cap_emit()` writes the body as netlist nodes.
+  The call site becomes an ordinary `OP_CORE_CALL`, so the optimizer,
+  register allocator and every backend treat the synthesized runtime like
+  hand-written code — and the identical nodes reach the Verilog FSMD emitter,
+  with no runtime library, header or link step. Names beginning with `cfrt_`
+  are reserved; an unknown one is a compile error naming `--rt-list`. Initial
+  catalog: `cfrt_crc32` (incremental, zlib-compatible) and
+  `cfrt_sat_add_i16` (branch-free saturating add). `make test-rt` checks the
+  arithmetic against an independent reference, determinism of the netlist, the
+  error path, and RTL agreement under Verilator.
+- **`--verilog`: three shapes that diverged from native are fixed** — a push
+  loop through a memory array followed by a drain loop (was 0), the same through
+  `cfrt_ring` (was 10), and chained `cfrt_crc32` calls over a variable (was
+  112844655). All three were plain C programs first, so the cause was not the
+  capabilities. `slot = v; ...; slot` inside one basic block must yield `v`; the
+  native emitters execute the two in order, but the Verilog emitter lowers
+  `OP_FFLOP_WR` to `next_ff_N` (clocked) and `OP_FFLOP_RD` to the current
+  register, so a read in the same state observed the previous value. An inlined
+  call produces exactly that shape. `verilog.c` now emits such a read as the
+  value being written earlier in the same state; a slot only lives in a Flip-Flop
+  when its address is not taken, so no aliasing store can intervene. The rule is
+  local to this backend on purpose: the same forwarding in `opt.c` fixed these
+  programs but grew a >64 KiB computed-goto method past the JVM splitter's
+  budget. Covered by
+  `slot_forward_helper_loops`, `slot_forward_ring` and `slot_forward_chained_crc`
+  in `tests/backends/fpga/test_fpga_hls.py` (12/12).
+- **Bare-metal `printf` and cross-target coverage matrix**: the C frontend
+  expands `printf` into a fixed-arity runtime call on 32-bit bare-metal
+  targets (which cannot compile variadic definitions),
+  `tests/baremetal/mini_libc.c` provides the formatter and the libc subset the
+  corpus uses, and `tests/coverage/target_matrix.py` (`make test-coverage`,
+  `make test-coverage-run`) reports per target which `tests/programs` compile
+  and which execute identically to a native build.
+- **FP wires and double homes on the 32-bit targets**: doubles take even/odd
+  GPR pairs as Flip-Flops on MIPS32/OpenRISC; FP wires are coloured on ARM32
+  (VFP singles and doubles, a double reserving its odd partner) and
+  single-precision wires on MIPS32/OpenRISC (shared GPR file, across the
+  `mtc1`/`mfc1` boundary on MIPS).
+- **Thumb register allocation**: the `--density` emitter colours Flip-Flops
+  and wires into `r5`-`r7` (16-bit `PUSH`/`POP` cannot reach higher
+  registers) and saves exactly the registers it uses.
+- **Constant rematerialisation on PPC32/RV32**: a spilled integer constant is
+  rebuilt at each use instead of round-tripping through a frame slot.
+- **Floating-point register allocation (ARM32, MIPS32, OpenRISC)**: ARM32
+  colours VFP Flip-Flops into `s16`-`s31` (doubles as even `d8`-`d15` pairs,
+  saved with `vpush`/`vpop`); MIPS32 and OpenRISC colour single-precision
+  Flip-Flops into their shared GPR pool (doubles still spill there).
+- **Floating-point register allocation (PPC32, RV32)**: PnR colours FP
+  Flip-Flops into the callee-saved FPR file (`f14`-`f31` on PPC32,
+  `fs0`/`fs1`/`fs2`-`fs11` on RV32) and the emitters save/restore those
+  registers. FP wires are coloured too, except values whose frame slot the
+  emitter uses as multi-word scratch.
+- **RV32 register allocation**: PnR colours RV32 integer Flip-Flops and wires
+  into `s1` and `s2`-`s11` and the emitter saves/restores them above the slots
+  (the `s0` frame pointer and incoming-argument layout are unchanged).
+  `CF_NO_REGALLOC=1` restores spill-all.
+- **PPC32 register allocation**: PnR colours PPC32 integer Flip-Flops and
+  wires into `r14`-`r30` and the emitter saves/restores the used registers.
+  `CF_NO_REGALLOC=1` restores spill-all.
+- **ARM32 register allocation (A32)**: PnR colours ARM32 integer Flip-Flops
+  and wires into `r5`-`r8`, `r10` and `r11` (callee-saved; `r9` reserved) and
+  the emitter pushes/pops exactly the registers it uses. `CF_NO_REGALLOC=1`
+  restores spill-all; the Thumb (`--density`) emitter is still spill-all.
+- **MIPS32 register allocation**: PnR colours MIPS32 integer Flip-Flops and
+  wires into `$s0`-`$s7` by live interval, and the emitter saves/restores the
+  `$s` registers it uses. `CF_NO_REGALLOC=1` restores spill-all.
+- **OpenRISC 1000 register allocation**: PnR now colours OpenRISC integer
+  Flip-Flops and wires into the callee-saved file `r14`-`r31` by live
+  interval (spilling when intervals overlap), and the emitter saves/restores
+  the callee-saved registers it uses. `CF_NO_REGALLOC=1` restores the old
+  spill-all behaviour. Verified differentially under `qemu-system-or1k`.
+- **OpenRISC 1000 backend** (`--arch=or1k`): a spill-all emitter for
+  big-endian OpenRISC 1000 (ILP32) covering integer C, 64-bit integers,
+  floating point, 32-bit atomics (`l.lwa`/`l.swa`) and ELF32 object output
+  (`-c`), plus a bootable bare-metal image for QEMU's `or1k-sim` machine.
+  Verified differentially under `qemu-system-or1k`.
+- **JVM target (`--jvm`, `--arch=jvm`)**: a classfile backend built on a new
+  verified typed stack IR (`src/ir/stack_ir.h`, `stack_lower.c`,
+  `stack_verify.c`) and a classfile writer (`src/arch/jvm_classfile.c`).
+  Every IP core becomes a `static long f_<name>(long …)` method in one
+  `CFProgram` class (classfile v49, so the inference verifier applies and no
+  `StackMapTable` is needed). C globals and string literals live in a shadow
+  `byte[]` heap initialised from `__cf_init_globals`; little-endian load/store
+  helpers, unsigned division/compare and float bit-moves are generated as
+  static methods. Integer/FP scalar C, branches, recursion, calls and typed
+  memory are supported; `STACK_ADDR`, function pointers, varargs, atomics,
+  SIMD and libc calls are rejected with a diagnostic. Measured on OpenJDK 27
+  against `javac`: 0.81–1.00× of `javac` time under C2 on `fib`, `sieve`,
+  `mandelbrot` and `collatz`, with identical results; 2–4.7× slower under the
+  interpreter, which is what the code-shaping milestone targets. See
+  [`docs/jvm-target.md`](docs/jvm-target.md), `make test-jvm` and
+  `make bench-jvm`.
+
+- **JVM target: M4 — verifier-derived `StackMapTable` and >64 KiB methods.**
+  The stack IR verifier now runs a block-level local-state fixpoint over the
+  CFG (labels are block starts, conflicting paths join to `top`, loads are
+  checked against the join) and publishes deduplicated frame vectors for every
+  branch target and every empty-stack point. The classfile moves to v52 and
+  carries one `full_frame` per frame point, including the two hand-written
+  helpers with internal branches. A method whose body would exceed the 64 KiB
+  `code_length` limit is now split instead of rejected: monolithic emission is
+  tried first, and if it does not fit the IR is cut at IR labels (and, for a
+  block larger than the budget, at operand-stack-depth-0 points). Each part is
+  `static int f_<core>_p<k>(long[] sl, double[] sd)`; its prologue restores the
+  entry locals, every control transfer stores the exit locals and returns the
+  next part index, and the public `f_<core>` is a `tableswitch` dispatcher.
+  `CF_JVM_FORCE_SPLIT=<bytes>` forces the splitter on small programs for
+  testing, `CF_JVM_FLAT_BOOL=1` selects the branchless comparison form.
+
+  Measured: the M4 bytecode is identical to M3 apart from constant-pool
+  indices, and the v52/frames cost is inside noise (0.95–1.05× in a paired
+  same-run A/B); the branchless form loses 19% on `sieve` under C2 because its
+  comparison feeds a branch, so the javac branch shape stays the default (the
+  alternative is 12% faster on `fib` under C1); splitting costs 3–5× when a
+  hot loop crosses a part boundary, which is why it remains a size fallback.
+  `tests/test_jvm_target.py` re-emits the whole corpus at a 64-byte part budget
+  and compiles a generated >64 KiB function through the automatic path; both
+  must match the native JIT. The fusion slack in `max_stack` was raised from 6
+  to 20 slots after a large return expression overflowed the JVM's stack check.
+  See [`docs/jvm-target.md`](docs/jvm-target.md#m4-delta-stackmaptable--splitting).
+
+- **JVM target: M5 — libc shim, stack frames and self tail calls.**
+  A C library call is lowered to a sequence of small `ST_INVOKE` primitives:
+  `printf` with a constant format is parsed at compile time into literal
+  `PrintStream` writes plus integer/hex/string/double specs (the Java format is
+  derived from the C one; `%f` goes through an exact `BigDecimal` because
+  `Formatter` rounds half-up and C rounds half-even; `Locale.ROOT` keeps the
+  C decimal point), and `puts`, `putchar`, `exit`/`abort`,
+  `memcpy`/`memmove`/`memset`, `strlen`/`strcmp`, `malloc`/`calloc`/`free`,
+  `atoi`/`atol`/`atoll`, `sin`/`cos` and `getenv` are one-call helpers.
+  `STACK_ADDR` now works: a core with address-taken locals allocates its
+  `local_mem_bytes` from a static bump pointer at entry, restores it before
+  every return, and keeps the frame base in an extra local. A self tail call
+  becomes a loop that stores the new arguments and jumps back after the
+  prologue. The `tests/jvm_diff.py` harness (also `make test-jvm-diff`) runs the
+  whole 49-program differential corpus through `java` with
+  `CF_JVM_PLAIN_MAIN=1` and diffs stdout + exit code against `clang -O2`:
+  0/49 before M5, 39/49 now, with the remaining ten reported by feature.
+
+  The corpus found and this change fixes seven real backend bugs, none of which
+  the hand-written corpus had caught: `MUX_TST1` and `MUX_CMP_IMM` had their
+  arms swapped (`(n&1)?a:b` computed the opposite branch); `BR_CMP_IMM`
+  sign-extended the immediate for unsigned comparisons (`v >= 0xA000u` compared
+  against `0xFFFFA000`); an aggregate static initializer at `base+k` was not
+  recognised as an array access, half-initialising a direct array; `OP_ARG.aux`
+  is a register index so mixed int/FP calls mapped arguments wrongly; a core
+  returning `float`/`double` pushed the ABI result as `F64` instead of raw bits;
+  and `(unsigned long long)->double` used a rounding-incorrect identity.
+  See [`docs/jvm-target.md`](docs/jvm-target.md#m5-delta-libc-frames-tail-calls).
+
+- **JVM target: function pointers.** `CORE_ADDR` is the core id as a long
+  (stored, passed, returned, compared, put in a table) and `CALL_IND` stages
+  the callee and arguments in scratch slots and `tableswitch`es over the core
+  ids, invoking the matching core with its own arity. A new
+  `tests/jvm/fnptr.c` covers calls through a variable, a static callback
+  table, a callback argument, a ternary-selected pointer and a void callback.
+  Two latent bugs surfaced: `CALL_IND` was missing from the value-op set (so
+  its result had no temp), and an argument temp was retired at the `ARG` node
+  instead of the call that reads it, so a call result passed to `printf` could
+  be clobbered by the next argument's evaluation. `qsort` remains unsupported.
+
+- **JVM target: atomic builtins.** The frontend accepts `__atomic_*` and
+  `__sync_*` for this target; `ATOMIC_LD`/`ST`/`ADD`/`RMW`/`CAS` lower to plain
+  load/store/read-modify-write/compare-and-swap (with a two-cell spill for the
+  address and old value), and a fence is a no-op. The target cannot create
+  threads, so no other thread can observe a reordering; this is exactly atomic
+  for every program it can compile. The differential corpus's atomics program
+  now matches `clang -O2`, taking the suite to 40/49.
+
+- **JVM target: variadic definitions.** The frontend accepts `va_start`,
+  `va_arg`, `va_copy` and `va_end` for this target. A variadic core is emitted
+  with a hidden first `long` parameter: a pointer to an area the caller filled
+  with every argument in an 8-byte slot. `va_start` returns a cursor into that
+  area past the named parameters; `va_arg` loads the requested width and
+  advances one slot; `va_copy` copies the cursor and `va_end` is a no-op. The
+  caller evaluates each argument once, packs the area from the stack
+  (`ST_VA_AREA`), reloads the named arguments from it rather than evaluating
+  them again, and releases the area after the call (`ST_VA_LEAVE`). Indirect
+  calls pack one area for the candidate cores that are variadic; a split
+  variadic core forwards the hidden pointer through its state arrays. The IR
+  slot model is unchanged: the hidden pointer is not an IR local, and a
+  monolithic variadic method simply shifts its IR locals two JVM slots up.
+  Re-entrancy is structural (the pointer is a per-call argument, not a global),
+  and an area is released on return, so a call in a loop does not accumulate
+  memory. `tests/jvm/varargs.c` covers the ABI (ints, doubles, promotions,
+  `va_copy`, nesting, a function pointer and 5,000 calls in a loop) in both the
+  monolithic and force-split modes. The differential corpus's long-double
+  program now matches `clang -O2` (long double is f64 here and the program only
+  uses exact values), taking the suite to 41/49; program 43 still needs
+  `vsnprintf`, which the shim does not provide.
+
+- **JVM target: the rest of the libc surface.** The shim now covers
+  `strtol`/`strtoll`/`strtoul`/`strtoull` (whitespace, sign, `0x` and
+  leading-`0` prefixes, an end pointer, digits via `Character.digit`),
+  `strtod`/`atof` (scans the longest decimal prefix and uses
+  `Double.parseDouble`, so ordinary input is correctly rounded), `memchr`,
+  `strcspn`/`strspn`/`strpbrk` (nested byte loops, int-only frames) and
+  `strncat`/`strcat` (`System.arraycopy` plus a terminator). `snprintf` and
+  `sprintf` with a literal format re-use the compile-time printf parser: the
+  shim redirects its static `SINK` (`System.out` normally) to a
+  `PrintStream` over a fresh `ByteArrayOutputStream`, formats exactly like
+  `printf`, then copies `min(n-1, length)` bytes into the caller's buffer,
+  terminates it, restores the sink and returns the full length. Nested
+  `snprintf` calls in argument position are safe (a call is materialised
+  before the outer call starts), and the lowering guards the unreachable
+  non-materialised case. `tests/jvm/libc_extra.c` covers the surface in both
+  the monolithic and split modes; programs 10 and 24 now match `clang -O2`,
+  taking the differential corpus to 43/49.
+
+- **JVM target: computed goto.** `&&label` becomes the label's dense id plus
+  one (a non-null `long`), so label addresses can be stored in arrays, passed
+  around and compared; `goto *p` pops the id and emits a `tableswitch` over
+  every label whose address is taken in the function, each case jumping to
+  that label's bytecode offset and an unknown value throwing immediately
+  instead of falling into unrelated code. The stack-IR verifier gives
+  `ST_JMP_IND` one CFG edge per address-taken label, so the stack-map frames
+  and the reachability check come from the same dataflow as static branches;
+  a computed-goto core is kept monolithic because its label set cannot travel
+  through the splitter's state arrays. A static initializer holding `&&label`
+  is diagnosed (the label lives in another core; use a local array).
+  `tests/jvm/computed_goto.c` covers forward and backward dispatch, a local
+  address table and address identity. Program 36 now matches `clang -O2`,
+  taking the corpus to 44/49.
+
+  The stack lowering also grew a netlist reachability pass: code that no path
+  reaches (the frontend emits an end-of-then jump even after a `goto`) is
+  dropped, because an unreachable instruction has no stack-map frame the JVM
+  verifier can justify. That makes `<label>`-only predecessors and general
+  dead code after a `goto` compile instead of being rejected.
+
+- **JVM target: `alloca`.** `__builtin_alloca` (and `alloca.h`) is accepted
+  for this target. The size is evaluated once; the frame arena is bumped by
+  `((size + 15) & ~15) + 16` and the returned address is rounded up to 16, so
+  it suits any scalar. A core that calls `alloca` gets the same
+  per-activation frame as an address-taken local (even when it has none): the
+  prologue marks the arena and every return rolls the bump pointer back, so
+  allocations live until the function returns and loops need no bookkeeping.
+  The IR value `alloca` produces now gets a temp like a call result, which
+  also fixed a temp-reuse collision the first version hit. `tests/jvm/alloca.c`
+  covers dynamic arrays, a formatted tag, a loop, alignment and recursion;
+  program 44 now matches `clang -O2`, taking the corpus to 45/49.
+
+- **JVM target: `qsort` and `vsnprintf`.** `qsort` is an insertion sort written
+  in bytecode over `size`-strided elements; the comparator arrives as a core
+  id, and a second helper dispatches it to the matching two-argument core with
+  its own call site. The scratch element comes from the frame arena and is
+  released before returning. `vsnprintf`/`vsprintf` now parse a *runtime*
+  format string: each conversion's C spec is translated to a Java one (length
+  modifiers stripped, `i`→`d`), the value is read from the `va_list` cursor,
+  and `java.util.Formatter` renders it; `%f` without flags/width uses the
+  exact `BigDecimal` path, `%s` builds the string from the heap, `%u` uses
+  `Long.toUnsignedString`, and the output is copied into the caller's buffer
+  with C's truncation and full-length return. `tests/jvm/qsort.c` and
+  `tests/jvm/vsnprintf.c` cover both; programs 13 and 43 now match
+  `clang -O2`, taking the corpus to 47/49. Two Java/C formatter differences
+  are documented: `%g` keeps trailing zeros, and an integer precision such as
+  `%.3d` is stripped because Java's formatter rejects it.
+
+- **SROA: do not partially promote an escaping stack frame.** A frame is one
+  object, so a pointer into any part of it can reach every slice. The pass used
+  to treat each `STACK_ADDR` offset as a separate object and rejected only
+  slices overlapping a tainted base's extent; on targets without bulk-memory
+  copies (the JVM) the unrolled struct-array initializer built later elements
+  from separate bases, those elements were promoted, and the shadow-heap
+  stores vanished, so reading the array through a pointer saw zeros. Any
+  tainted stack base now disables promotion for the whole core. A
+  brace-initialised local struct array in `tests/jvm/qsort.c` is the
+  regression.
+
+- **JVM target: `va_arg` of a struct.** A variadic aggregate argument occupies
+  one 8-byte slot holding the address of the caller's object, so
+  `va_arg(ap, struct S)` now loads that pointer and copies the object into a
+  frame temp instead of diagnosing "va_arg requires a scalar type"; writing
+  through the result does not modify the caller's argument. `tests/
+  test_jvm_target.py` gains an `ORACLE: clang` header for files whose feature
+  the host targets do not implement, and `tests/jvm/va_aggregate.c` covers
+  16-, 12- and 16-byte structs (including a leading `double`) and a scalar
+  interleaved with aggregates.
+
+- **JVM target: split methods merge basic blocks into regions.** The method
+  splitter used to cut at every label, so a 64 KiB-forced method became one
+  part per basic block and every loop that crossed a block boundary paid a
+  state-array round trip (measured 3.6x on `copy_i64`). Consecutive blocks now
+  merge into a single-entry region as long as the region fits the budget and
+  every label it absorbs is only entered from inside it (address-taken labels
+  always start a part, and a backward edge into a label keeps it a part start).
+  `copy_i64` drops from 38 parts to 2 and from 3.6x to 1.1x at a 1000-byte
+  budget, `sum_f64` from 58 to 4. Two related fixes: an in-part conditional
+  branch used the `-1/0/1` comparison test on the `0/1` flag the comparison
+  produces (wrong direction for every condition except `!=` and `>`), and a
+  part that ended in a `jmp` to the following instruction emitted no return at
+  all. `tests/jvm/region_cond.c` covers every condition code plus a float
+  `if/else` inside a loop, and `tests/jvm_diff.py --split=64` now runs the
+  whole differential corpus through the splitter.
+
+- **JVM target: malloc/free with a real free list.** The shim's allocator was
+  a pure bump pointer: `free` was a no-op, so any long-running loop leaked the
+  fixed 8 MiB region.  Blocks now carry an 8-byte boundary tag (size with a
+  free bit), allocation is first fit over an address-ordered free list with
+  splitting, and `free` reinserts the block and coalesces with its physical
+  neighbours.  `tests/jvm/malloc_reuse.c` runs 20k alloc/free cycles, checks
+  that live blocks survive the reuse of their neighbours, and that freeing
+  everything coalesces into one 100 KiB block.
+
+- **SROA: scope a leaked stack address to its object.** The conservative fix
+  above disabled promotion for the whole core when any stack base escaped.
+  The C frontend now records every local object's extent in the frame
+  (`CfLocalObject`, one pool per translation unit), so an escaping pointer
+  taints only the object it points into: independent locals keep their
+  promoted flip-flops, and every element of the escaping object (including
+  the separately-based stores of an unrolled struct initializer) stays in
+  memory.  Cores without extents (other frontends, `va_list` storage, scopes
+  whose extents overlap ambiguously) keep the whole-frame rule.
+  `tests/core/test_sroa_objects.py` checks both directions.
+
+- **JVM target: scalar vectorised C and framed split methods.** Every frontend
+  vectorisation entry point now excludes the JVM target (the min/max and
+  shifted-max templates were missing the gate and emitted `V*` ops the backend
+  does not lower), so vectorised C compiles as its scalar loop — program 39
+  joins the corpus. A framed split method now allocates its heap frame in the
+  public dispatcher and carries the base through the state arrays (the
+  verifier already marks that slot as a `long`), releasing it when the part
+  loop finishes; this exposed a splitter bug where the final mid-block segment
+  start was never recorded, so a single-block method could report "1 part" and
+  still overflow 64 KiB. Program 38 (a self-hosting compiler) now matches
+  `clang -O2` in 230-odd parts, and the generated >64 KiB test gained a framed
+  variant. The differential corpus is **49/49**.
+- **JVM target code shaping**: single-use expression trees in the same basic
+  block are fused into their user instead of being stored to a local and
+  reloaded, only materialized values get a local, and those slots are recycled
+  per basic block from per-JVM-type free lists (a slot never changes type).
+  Block-local temps skip the zero-init that flip-flop slots and cross-block
+  values still need. Shift-by-constant became its own stack-IR op, dropping
+  the `ldc2_w`+`l2i` narrowing from every sign/zero extension. Generated IR
+  shrank 19–31 % and `-Xint` time dropped 11.6 % (fib), 13.9 % (sieve),
+  17.1 % (mandelbrot) and 26.8 % (collatz); C1 and C2 are unchanged, as the
+  mode split predicted. `CF_JVM_NO_FUSE=1` restores the pre-M2 shape for A/B
+  runs and `--stats` now reports `methods/ir/locals/fused`.
+- **JVM target memory fast path (M3)**: a whole-program provenance analysis
+  classifies 1-D scalar globals whose address never escapes and whose every
+  access has the same width and element scale as *direct arrays*. They are
+  emitted as `private static final` Java primitive arrays (`int[]`, `double[]`,
+  …) and every element access becomes a single `?aload`/`?astore`, so the
+  interpreter executes one opcode where it used to call a helper that
+  assembled the value from bytes. Everything else keeps the shadow heap.
+  `CF_JVM_BYTE_HEAP=1` restores the pre-M3 memory model for A/B and
+  `CF_JVM_BYTEBUF_HEAP=1` selects `java.nio.ByteBuffer` heap accessors (a
+  documented trade-off: 58 % faster under C2 on a heap-bound kernel, 4.5×
+  slower in the interpreter, which is why typed arrays are the default).
+  Measured against the pre-M3 memory model: `scale_i32` −70.8 % interpreter /
+  −43.9 % C2, `sum_f64` −87.2 % / −31.7 %, `copy_i64` −89.9 % / −71.7 %;
+  8-bit kernels (`sieve`, `mandelbrot`) unchanged, as a `baload` was already
+  one opcode (`sieve` also falls back: its inner loop uses a strength-reduced
+  address with two dynamic terms). The element index is recovered through
+  `COPY`/`ADD`/`SUB`/flip-flop propagation, accepting a folded index only for
+  byte arrays or an explicit `<< log2(size)`; anything else disqualifies the
+  global, so mixed programs stay correct. `tests/jvm/memory_mixed.c` covers the direct, same-width-view,
+  address-taken and cross-width cases, and `--jvm` now rejects `--link`, `-c`,
+  `--exe`, `--bare-metal` and `--verilog` with a clear diagnostic.
+
+- **Induction-variable strength reduction in LICM** (`src/ir/opt_licm.inc`).
+  For a unit-step induction variable `iv` and a loop-invariant `k`, the
+  multiply `t = k * iv` becomes an additive induction variable: `t` is
+  initialized to `k * iv_entry` in the preheader and advanced by `k` right
+  after each `iv = iv + 1`, so `t == k * iv` holds at every point of the loop
+  (uses that escape the loop are rejected). On the FFT benchmark this turns
+  `mul w9, w20, w19` into `add w9, w9, w20` and cuts the median run from
+  0.74 ms to 0.71 ms (ratio vs Clang -O3 1.11x -> 1.06x); focused A/B runs on
+  Sudoku DLX, 3-Body and World3 showed no regression, and the 19-kernel
+  corpus geomean stayed at 0.883-0.884x vs 0.880x baseline (within run noise).
+
+- **MIPS32 backend** (`--arch=mips32`): a spill-all emitter for big-endian
+  MIPS32r2 (O32 ABI) covering integer C, 64-bit integers, floating point,
+  32-bit atomics (`ll`/`sc`) and ELF32 object output (`-c`), plus a bootable
+  bare-metal image for QEMU's `malta` machine. Verified differentially under
+  `qemu-system-mips` and linked with `ld.lld -m elf32btsmip`.
+
+### Experiments
+
+- **Loop-invariant constant hoisting into a Flip-Flop slot
+  (`src/ir/opt_licm.inc`, gated by `CF_CONST_HOIST`), measured and reverted.**
+  Materializing an in-loop `OP_CONST` once in the preheader and reading the
+  pinned slot inside the loop removed two literal-pool loads from the FFT
+  inner loop (21 -> 19 instructions), but FFT run time did not improve
+  (0.74 -> 0.74 ms, ratio 1.10x-1.11x unchanged, the loop is dominated by the
+  `sincos` call), while Merge Sort regressed consistently (4.18 -> 4.72 ms,
+  ratio 1.07x -> 1.17x) from the extra live register. Correctness held
+  (40/40 native tests with the gate on), but with no win and a real
+  regression the code was removed.
+
+### Fixed
+
+- **`--verilog` testbench memory aliased sub-word data** (`src/fpga/verilog.c`):
+  a kernel that mentions a global or a string gets the external memory port, and
+  the generated testbench modelled that memory as 1024 64-bit words addressed by
+  `mem_addr[12:3]`. Two 32-bit elements at byte offsets 0 and 4 therefore hit the
+  same word, so any u32 or u8 array in such a kernel simulated incorrectly while
+  being correct natively — which made the first ring tests look like a state
+  scheduler bug. Memory is now byte-addressed, modules publish `mem_size`
+  (8/16/32/64) on every store so the testbench writes exactly the addressed
+  bytes, reads are assembled from an eight-byte little-endian window, and the
+  data arena is preloaded byte by byte.
+- **`--verilog` narrow stores into local BRAM** (`src/fpga/verilog.c`): a value
+  narrower than the cell was sliced as `w38[31:0]` on an 8-bit wire, which
+  Verilator rejects. `emit_verilog_wire_bits()` widens or narrows a wire to an
+  exact width before it enters a concatenation.
+- **`--verilog`: signed immediates in `OP_MUX_CMP_IMM`** (`src/fpga/verilog.c`):
+  the emitter printed two width prefixes on one literal (`64'sd64'd100`), which
+  is not valid Verilog, so any kernel whose control flow was if-converted into a
+  signed compare-against-immediate — a clamp, a saturating add, a branchless
+  wrap-around — could not be simulated at all. Now emits a single correct
+  prefix; `tests/backends/fpga/test_fpga_hls.py` gains a `clamp_signed_imm`
+  kernel.
+- **`long` is still 16-bit at run time on the PDP-11** (and on the Z80, 6502
+  and 8086): the type system says four bytes and storage/layout follow that,
+  but the IR carries values in 16-bit wires, so arithmetic above 65535 is not
+  computed correctly. Fixing it needs the wide-integer lowering to work with
+  16-bit limbs; the PDP-11 backend itself has all the pieces (`ADC`/`SBC`
+  chains, `MUL`'s 32-bit product, `ASHC`).
+
+- **Signed division by a constant on 16-bit targets**: the Granlund-Montgomery
+  strength reduction picked the 64-bit magic unless the target was ILP32, so
+  `x / 100` on the 8086 and PDP-11 divided by a 64-bit magic through a 16-bit
+  high-multiply and returned the wrong quotient (e.g. 2121 / 100 == 20). The
+  magic width now follows the target word size (16/32/64), and the divisor is
+  bounded to the target's signed range. Covered by a `div_const` case in
+  `tests/backends/8086/test_8086_emu.py` and `tests/backends/pdp11/test_pdp11_emu.py`.
+
+### Changed
+
+- **V frontend build time**: builtin declaration lookup now caches the
+  `vlib/builtin` file list and source text and memoizes searches, the
+  independent C header-bridge units compile concurrently, and vlib C link
+  sources are compiled in the background during code generation and
+  substituted as objects at link time. Building VTK Calc on macOS ARM64 fell
+  from 6.73 s to 0.87 s (median of 10), 3.13× faster than reference V 0.5.3 in
+  the same session. See [`docs/performance.md` §6.7](docs/performance.md#67-v-frontend-vtk-calc).
+
+### Added
+
+- **PowerPC 32-bit target (`--arch=ppc32`)**
+  (`src/arch/bitstream_ppc32.c`, `src/arch/bm_ppc32.c`, `tests/ppc32/probe.c`,
+  `tests/test_ppc32_qemu.py`, `docs/ppc32-target.md`). Compiles C to
+  big-endian PowerPC machine code with a spill-all emitter, as a bootable
+  bare-metal ELF32 (`EM_PPC`) image for QEMU's `bamboo` (PPC440EP) machine:
+  NS16550A UART console at `0xef600300`, a boot stub at `0x01000000`,
+  `r3`-`r10` argument registers (even-aligned pairs for 64-bit integers) and
+  `r31` as the frame pointer. 64-bit integers use the frontend's limb
+  lowering. A 44-line probe covering the integer subset, 64-bit integers,
+  switch tables, struct copies, `alloca` and bit intrinsics is executed under
+  `qemu-system-ppc` and compared byte for byte with the host compiler's
+  output. Floating point, object output, atomics and the in-process JIT are
+  not implemented yet.
+
+- **RISC-V 32-bit target (`--arch=rv32`)**
+  (`src/arch/bitstream_rv32.c`, `src/arch/bm_rv32.c`, `tests/rv32/probe.c`,
+  `tests/test_rv32_qemu.py`, `docs/rv32-target.md`). Compiles C to RV32IMAFD
+  (ILP32D) machine code with a spill-all emitter, as a bootable bare-metal
+  ELF32 (`EM_RISCV`) image for QEMU's RISC-V `virt` machine: NS16550A UART
+  console, a 256-byte M-mode boot stub at `0x80000000`, `a0`-`a7`/`fa0`-`fa7`
+  argument registers with even-aligned pairs for 64-bit integers, and
+  `s0` as the frame pointer. 64-bit integers reuse the frontend's
+  limb-by-limb lowering for 32-bit targets. A 72-line probe covering the
+  integer subset, 64-bit integers, switch tables, struct copies, `alloca`,
+  bit intrinsics and f32/f64 arithmetic/conversions/comparisons is executed
+  under `qemu-system-riscv32` and compared byte-for-byte with the host
+  compiler's output; `--density` adds RVC compressed instructions (-12.5% on
+  the probe). `-c` emits an ELF32 `EM_RISCV` relocatable object
+  (`src/arch/elf32_riscv.c`) with RELA relocations (`R_RISCV_HI20`/`LO12_I`,
+  `R_RISCV_JAL`, `R_RISCV_32`); a probe object is linked with
+  `riscv64-elf-ld` against a startup stub and run under QEMU. Atomics and the
+  in-process JIT are not implemented yet.
+
+- **ARM 32-bit target (`--arch=arm32`)**
+  (`src/arch/bitstream_arm32.c`, `src/arch/arm32_enc.c`, `src/arch/bm_arm32.c`,
+  `tests/arm32/probe.c`, `tests/test_arm32_enc.py`, `tests/test_arm32_qemu.py`,
+  `docs/arm32-target.md`). Compiles the integer C subset to A32 (ARM-mode)
+  machine code for ARMv7-A using the AAPCS32 calling convention, as a bootable
+  ELF32 (`EM_ARM`) image for QEMU's ARM `virt` machine: PL011 UART console,
+  8-byte-aligned stack at every public interface, register arguments `r0`-`r3`
+  with the rest on the stack, hardware `SDIV`/`UDIV` on divide-capable cores,
+  `MOVW`/`MOVT` for 32-bit constants, and position-independent inline literals
+  for string/global/core addresses. Floating point is VFPv3-D16 (f32/f64
+  arithmetic, conversions, comparisons; FP arguments in `s0`-`s15` and results
+  in `s0`/`d0`), with the startup stub enabling CPACR/FPEXC. The A32 encoders
+  (including VFP) are diff-tested against clang's ARM assembler (74/74) and a
+  72-line probe is executed under `qemu-system-arm` and compared
+  byte-for-byte with the host compiler's output, covering 64-bit integers,
+  dense switch tables, bulk struct copies, `__builtin_alloca`,
+  `popcount`/`clz`/`ctz`, and f32/f64 arithmetic, conversions and comparisons.
+  NEON/SIMD, variadic FP arguments, atomics, inline asm and the in-process
+  A32 JIT are not implemented yet, and all locals are spilled to frame slots
+  like the 68000/PDP-11 backends. `-c` emits an ELF32 `EM_ARM` relocatable
+  object (`src/arch/elf32_arm.c`) with `R_ARM_ABS32` and `R_ARM_CALL`
+  relocations, and the in-tree linker has an ARM target applier; a probe
+  object is linked with `ld.lld` against a startup stub and run under QEMU.
+  `src/arch/arm32_thumb_enc.[ch]` and `src/arch/bitstream_arm32_thumb.c` add a
+  Thumb-2 (T32) emitter selected by `--density`: the whole image is Thumb
+  (entry `0x40010001`, Thumb startup stub, `bx`/`blx` addresses tagged with
+  bit 0), covering the integer subset including 64-bit integers; floating
+  point is rejected in Thumb mode for now. The T32 encoders are diff-tested
+  against clang's Thumb assembler (82/82) and the emitter against the same
+  host-reference probe as A32. Density is modest so far (the kernel example
+  is 3.5% smaller; the wide-integer-heavy probe is larger) pending more
+  aggressive 16-bit selection.
+
+- **Digital PDP-11 target (`--arch=pdp11`)**
+  (`src/arch/bitstream_pdp11.c`, `src/arch/pdp11_enc.c`, `src/arch/bm_pdp11.c`,
+  `tests/backends/pdp11/pdp11_run.c`, `tests/backends/pdp11/test_pdp11_emu.py`, `docs/pdp11-target.md`).
+  Compiles the 16-bit integer C subset to PDP-11 machine code as a flat image
+  loaded at `01000`, with a 7-word startup stub and DL11 console I/O at
+  `177560h`-`177566h`, so images run on hardware, under SIMH, and in the
+  in-tree interpreter. The operand model is the eight PDP-11 addressing modes,
+  so most IR operations become one instruction with a memory source; EIS
+  (`MUL`/`DIV`/`ASH`/`ASHC`/`XOR`/`SOB`) is used, signed division/remainder
+  call a small emitted helper because hardware `DIV` is unsigned, and booleans
+  materialize after the branch because PDP-11 `MOV` sets `N`/`Z`, and `RTS`
+  restores its link register from the stack. `-o *.lda` writes a DEC
+  absolute-loader image that SIMH's `load` reads directly, and the startup
+  stub waits for the console transmitter to drain before `HALT`. New opt-in
+  The emitter takes the ISA's cheap encodings unconditionally: `MOV @slot,R0`
+  for a plain pointer dereference, `TST slot` before a branch, `CLR` for a
+  zero constant, `INC`/`DEC` for +/-1, which cuts 3.5-3.7% off representative
+  images. `.sav` output is an RT-11 memory image whose stub returns through `EMT 350`
+  and whose console I/O uses `EMT 340`/`341`, the monitor's `.TTYIN`/
+  `.TTYOUT`. New opt-in `make test-pdp11` (60/60 encoder vectors, 35 programs
+  at `-O2` and `-O0`, the same 35 as RT-11 images with EMT calls, and the same
+  35 on SIMH's independent `pdp11`, which caught the `MOV`, `CMP` and `RTS`
+  semantics during development). `make pdp11-mandelbrot` renders the set on a
+  VT52-class terminal in 6.6 fixed point.
+
+- **SQLite 3.55 amalgamation builds unmodified**
+  (`tests/integration/sqlite/test_sqlite.py`, `tests/integration/sqlite/smoke.c`, `docs/sqlite.md`). The
+  9.8 MB single-file `sqlite3.c` (276,609 lines, 3,390 macros) now compiles to
+  a hosted Mach-O object on macOS ARM64 with `--grow-buffers` and two VFS
+  defines, links against the system libc, and passes a differential smoke test
+  (in-memory + file-backed database, prepared statements, transactions, blobs,
+  `integrity_check`) with output identical to a clang build. The upstream
+  `shell.c` CLI also compiles with CFabric and matches a clang-built shell in a
+  scripted session (`.schema`, `.dump`, `.backup`, `.open`, integrity check).
+  New opt-in `make test-sqlite`. The amalgamation also exposed missing
+  virtual-header declarations that are now provided: `fchown`, `symlink`,
+  `gethostname`, host-width `dev_t`/`ino_t`/`nlink_t`,
+  `EBUSY`/`ENOLCK`/`ENOTSUP`/`EOPNOTSUPP`/`ENXIO`/`EOVERFLOW`,
+  `struct flock` + `F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_RDLCK`/`F_WRLCK`/`F_UNLCK`,
+  `utimes`/`futimes`, `struct rusage`/`getrusage`/`RUSAGE_*`,
+  `FILENAME_MAX`, `nanosleep`, Darwin's `__uint32_t`, and a Darwin
+  `<sys/mount.h>` (`struct statfs`, `statfs`, `fstatfs`, `MNT_*`).
+
+- **Intel 8086 / MS-DOS real-mode target (`--arch=8086`)** (`src/arch/i8086_enc.c`,
+  `src/arch/bitstream_8086.c`, `src/arch/bm_8086.c`). Emits flat `.COM` images
+  loaded at `0100h` with `CS = DS = ES = SS`, and small-model MZ `.EXE` images with
+  separate code and data/stack segments, a startup stub, 16-bit frames and pointers,
+  and `INT 21h` console calls (`putchar`, `getchar`, `exit`). Runs in
+  DOSBox/DOSBox-X/FreeDOS; tested by a real-mode QEMU boot shim
+  (`tests/backends/8086/test_8086_emu.py`, `make test-8086-emu`) and under DOSBox
+  (`tests/backends/8086/test_8086_dosbox.py`, `make test-8086-dosbox`). See
+  [`docs/dos-8086-target.md`](docs/dos-8086-target.md).
+
+- **Universal static linker (`--linker=cfabric`)** (`src/link/`). CFabric can
+  now link ELF32/ELF64 objects and `ar` archives itself instead of invoking the
+  system linker, with one target-independent core and per-target relocation
+  appliers (IA-32, AArch64, RISC-V 64). It writes static ELF executables, so it
+  replaces `ld` for Multiboot kernels and bare-metal images and works when
+  cross-linking. `--linker=system` (the default) keeps the old behaviour.
+  Archive members are pulled lazily like `ld`, and `--defsym=NAME=VALUE` plus
+  `--keep-section=NAME` cover the common linker-script needs. BeOS Lite's
+  kernel links and boots entirely through CFabric this way.
+  Covered by `tests/linker/test_linker.py`; see [`docs/linker.md`](docs/linker.md).
+
+- **IA-32 struct-by-value ABI** (`src/frontend/c/c_synth.c`,
+  `src/arch/bitstream_x86.c`). Struct arguments now follow cdecl: the caller
+  pushes the struct's bytes on the stack and the callee receives the address of
+  those bytes, so CFabric and GCC/libgcc agree in both directions (previously
+  CFabric passed the address as a single word, which only worked between two
+  CFabric-compiled functions). Covered by `tests/linker/test_struct_abi.py` for all
+  four CFabric/GCC caller/callee combinations.
 
 - **x86-64 `long double` (x87 80-bit)**
   (`src/ir/cfabric_ir.h`, `src/frontend/c/c_synth.c`,
@@ -35,21 +1066,21 @@ All notable changes to CFabric are recorded here. The format follows
   `<float.h>` now reports the x87 `LDBL_*` limits and
   `__SIZEOF_LONG_DOUBLE__` is 16. Covered by
   `tests/programs/45_long_double.c` and the native interop test in
-  `tests/test_tooling.py`.
+  `tests/integration/test_tooling.py`.
 - **x86-64 ELF object TLS** (`src/arch/object.c`, `src/arch/bitstream_x64.c`).
   `_Thread_local` definitions now emit `.tdata`/`.tbss` sections with
   `STT_TLS` symbols, and accesses use initial-exec relocations
   (`@gottpoff` plus `%fs:0`) for both defined and imported TLS. This makes
   thread-local storage work in `-c` objects, `--exe` executables and
   `-shared`/`-fPIC` libraries, isolated per thread. Covered by
-  `test_x64_object_tls` in `tests/test_tooling.py`.
+  `test_x64_object_tls` in `tests/integration/test_tooling.py`.
 - **x86-64 JIT per-thread TLS** (`src/runtime.c`,
   `src/arch/bitstream_x64.c`). Defined `_Thread_local` globals now live in a
   private per-thread block in JIT mode (one block per compilation unit,
   allocated lazily on first access and registered with a pthread key) instead
   of the shared data arena, so threads and units no longer share thread-local
   state. Covered by the pthread isolation check in `test_x64_tls` and the
-  multi-unit check in `tests/test_libcfabric.py`.
+  multi-unit check in `tests/integration/test_libcfabric.py`.
 - **x86-64 object-IR batching** (`src/arch/bitstream_x64.c`,
   `src/ir/codegen.c`). Setting `CF_OBJECT_JOBS` now batches hosted x86-64
   object compiles: each function batch is optimized, allocated and emitted
@@ -77,7 +1108,7 @@ All notable changes to CFabric are recorded here. The format follows
   arithmetic), and the default semantics are unchanged when the flag is off.
   Verified by a 1704-case boundary sweep (`INT_MIN/INT_MAX` and
   `LLONG_MIN/LLONG_MAX` pairs for add/sub/mul/div/mod/neg) and by
-  `tests/test_correctness_fixes.py`.
+  `tests/core/test_correctness_fixes.py`.
 
 - **`--timing`: static timing analysis (`src/ir/timing.c`)**. Two relaxations
   over the flat netlist between sequential boundaries report, per IP core, the
@@ -98,7 +1129,7 @@ All notable changes to CFabric are recorded here. The format follows
   `CRITPATH(hot=…,top=<family>)` root-cause tag (and a `timing` JSON field) to
   hotspots whose hot path is at least `CRITPATH_MIN` units deep, so a long
   cold path is not prioritized. Covered by
-  `tests/test_timing.py` and a `timing-arm64` golden mode. The model is
+  `tests/core/test_timing.py` and a `timing-arm64` golden mode. The model is
   relative (no clock skew or gate delays), not timing signoff.
 
 - **Integer constant rematerialization (`src/ir/pnr.c`,
@@ -151,11 +1182,28 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Fixed
 
+- **`&local` hidden behind a macro (`src/frontend/c/c_synth.c`)**. The
+  address-taken prescan only accepted `&ident`, so SQLite's
+  `getVarint32(&aKey[idx], serial_type)` -> `(u32 *)&(serial_type)` expansion
+  was invisible to it; the local stayed a Flip-Flop and synthesis rejected the
+  address-of with "cannot take address of non-memory expression". The prescan
+  now also accepts `&(x)` and `&((x))` (exactly the parenthesized identifier,
+  not `&(a+b)`), so the local is stack-allocated from the start. Covered by
+  `tests/programs/48_macro_address_of_local.c`.
+
+- **Parenthesized array declarators (`src/frontend/c/c_decl.c`,
+  `src/frontend/c/c_synth.c`)**. A declaration such as
+  `static const char *(azHelp[])` (used by the SQLite shell) failed with
+  "expected ')' after declarator name": the declarator parser stopped at the
+  `[` inside the grouping parentheses.  The array suffix is now applied to the
+  type before the closing `)`.  Covered by
+  `tests/programs/49_parenthesized_array_declarator.c`.
+
 - **RV64 `OP_MEM_BLOCK` copied 8 of every 16 bytes
   (`src/arch/bitstream_rv64.c`)**. The 16-byte loop emitted one 8-byte
   load/store pair per iteration while advancing the cursor by 16 and counting
   `size >> 4` iterations, so a block larger than 64 bytes copied only half its
-  bytes. It now emits both halves; `tests/rv64/rv64_bodies.h` gains a 128-byte
+  bytes. It now emits both halves; `tests/backends/rv64/rv64_bodies.h` gains a 128-byte
   aggregate-copy kernel (RV64 differential suite 25/25).
 
 - **`VEC_I8x16` `VADD`/`VSUB` encodings (`src/arch/bitstream_{arm64,x64}.c`)**.
@@ -235,7 +1283,7 @@ All notable changes to CFabric are recorded here. The format follows
 - Punity 2D+DSP benchmark: **1.39x -> 0.77x vs Clang -O3** (10.81 vs 14.00 ms,
   faster than Clang); corpus geometric mean 0.881x (0.908x before).
   Verified with
-  `tests/run_tests.py` (native and wasm), the IR invariant and
+  `tests/differential/run_tests.py` (native and wasm), the IR invariant and
   optimisation A/B suites, and `tools/run_suites.py`.
 
 ### Added
@@ -437,7 +1485,7 @@ All notable changes to CFabric are recorded here. The format follows
   Under the JIT that clobbers CFabric's own stack canary: the program printed the
   **correct** answer and the driver then aborted, while `-c` produced a perfectly
   correct object file - which is why nothing in the object path or the benchmark
-  suite ever noticed. Found by `tests/fuzz_diff.py` after it gained an `fp`
+  suite ever noticed. Found by `tests/fuzz/fuzz_diff.py` after it gained an `fp`
   family and a knob matrix (int family, seed 13, case 56). The frame is now
   derived from the actual layout (`s_local_mem_base + local_mem_bytes`, rounded,
   plus the variadic area) instead of a parallel sum, with a `CF_PNR_CHECK`
@@ -499,7 +1547,7 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
-- **`test_vector_spill_path` (`tests/test_tooling.py`)**. Nothing in `tests/`,
+- **`test_vector_spill_path` (`tests/integration/test_tooling.py`)**. Nothing in `tests/`,
   `tools/` or the `Makefile` referenced `CF_NO_VEC_PIN`, so the entire 128-bit
   spill path had no automated coverage - which is how the segfault survived a
   commit that claimed the path was tested. The test compiles a vector-bearing
@@ -836,13 +1884,13 @@ All notable changes to CFabric are recorded here. The format follows
   - **Register allocation (`src/pnr.c`)**: caller-saved Flip-Flop pools with topological parallel-move parameter unpacking (`bitstream_arm64.c`, `bitstream_x64.c`) keeping leaves frameless (`x1..x5`/`d3..d7` and overflow `x15..x14`/`d16..d23` on ARM64; `t3..t6`/`ft3..ft7` on RV64; `xmm4..xmm11` capped on x86-64), zero-copy ABI coalescing (`4b-abi` for `OP_RET`/`OP_ARG`/call results), `4c` cross-call callee-saved combinational allocation, and linear-scan spill-slot recycling (`spill_free_at[256]`) reducing x86-64 `raytracer` `shade()` spills from `44` to `2`.
   - **IR passes (`src/opt.c`, `src/cfabric_ir.h`, `src/c_synth.c`)**: known-bits / demanded-bits width-extension elimination (`s_val_width` + 2-pass `slot_width`), static BSS packing (`lcf_static_bss` / `.Lcf_static_bss` via `cf_layout_static_bss()` when parallel object workers are inactive), whole-TU `addr_taken` analysis (`cf_compute_global_addr_taken()`) & object/static-aware `mem_bases_disjoint()`, 4 KB (`ARCH_ARM64`) / 2 KB (`ARCH_RV64`) sliding-window global anchor hoisting in both object and JIT modes, Scalar Replacement of Aggregates (`pass_sroa()`, up to 8 int + 8 fp `FlopSlot`s), multi-round & single-callsite inlining with dead static core pruning, sibling tail-call optimization (`pass_sibling_tail_calls()`), and `pass_cfg_peephole()`.
   - **ARM64 & x86-64 lowering (`src/bitstream_arm64*.c/inc`, `src/bitstream_x64.c`)**: per-core inline FP literal pools and direct `bl` for non-weak externs in objects, `RELOC_GLOBAL_LDST` `adrp+ldr/str` folding, general logical immediates (`cf_arm64_encode_logical_imm()`), `fcmp #0.0`, `tbz`/`tbnz`/`tst` branch fusion, direct frameless `ret`, fast-path entry shrink-wrapping (`try_emit_arm64_shrink_wrap()`), sibling tail calls (`AFIX_CORE_B26` / `XFIX_CORE_REL32`), and ARM64 `cinc`, `ccmp`, and adjacent aligned `ldp`/`ldpsw`/`stp` pairing (`gb_cli.o` total instructions `-25.4%` from `12,391` to `9,240`; `adrp` `1,327` to `497`, under Clang `-O3`'s `498`).
-  - **Standalone `--parallel` executables (`src/main.c`)**: self-contained pthread `cf_run_parallel()` helper wired into `link_native()`, Linux `--exe`, and `-c` (`-lpthread`), verified in `tests/test_parallel.py`.
+  - **Standalone `--parallel` executables (`src/main.c`)**: self-contained pthread `cf_run_parallel()` helper wired into `link_native()`, Linux `--exe`, and `-c` (`-lpthread`), verified in `tests/core/test_parallel.py`.
 - **Oracle and fuzz coverage**: `make test-oracles` aggregates the Xtensa and
   RV64 encoder oracles and both bare-metal QEMU suites, treating a missing
   optional tool as a skip. A new Linux CI `oracles` job installs
   `qemu-system-misc` and LLVM, and a nightly workflow runs four 200-case fuzz
   seeds on macOS (native, x86-64 and Wasm) plus the macOS oracle and Metal
-  suites. `tests/fuzz_diff.py` now also generates structs (including by-value
+  suites. `tests/fuzz/fuzz_diff.py` now also generates structs (including by-value
   parameters/returns), bit-fields, fixed-array pointers, switch dispatch,
   block-scoped tags/typedefs/enumerators, and tentative/repeated declarations.
 - **`<float.h>` virtual header**: the C99 floating limits (`FLT_*`, `DBL_*`,
@@ -853,7 +1901,7 @@ All notable changes to CFabric are recorded here. The format follows
 - **C11 `_Static_assert` / `static_assert`**: parsed at file scope, block
   scope and inside struct/union bodies, with the failing message and source
   line in the diagnostic. `<assert.h>` now defines the lower-case
-  `static_assert` macro. Covered by `tests/test_tooling.py`.
+  `static_assert` macro. Covered by `tests/integration/test_tooling.py`.
 - **Clearer language diagnostics**: a non-constant array bound now reports
   that variable-length arrays are unsupported instead of a generic
   non-constant-expression error, and Xtensa memory operations on 64-bit
@@ -909,7 +1957,7 @@ All notable changes to CFabric are recorded here. The format follows
   `static`/non-static linkage changes, duplicate locals and parameters,
   duplicate struct/union members, and duplicate enumerators in one list.
   Legal shadowing in nested blocks and in a loop body is unchanged. New
-  `tests/test_redeclarations.py` and `tests/programs/30_declarations.c`.
+  `tests/frontends/c/test_redeclarations.py` and `tests/programs/30_declarations.c`.
 - **`<stdlib.h>` no longer declares `mkdir`**: it belongs to `<sys/stat.h>`,
   and the two declarations disagreed (`unsigned int` vs `mode_t`), so a
   translation unit including both headers failed. `<sys/stat.h>` keeps the
@@ -984,7 +2032,7 @@ All notable changes to CFabric are recorded here. The format follows
   scan) keep the linear chain, preserving first-match-in-source-order
   semantics; identical duplicate constants drop to the earliest label. New
   suites: `tests/programs/28_switch_tree.c` (differential) and
-  `tests/test_switch_dispatch.py` (fallback semantics clang cannot compile).
+  `tests/core/test_switch_dispatch.py` (fallback semantics clang cannot compile).
 - **Universal bulk block memory** (`OP_MEM_BLOCK`): `emit_struct_copy` and
   `emit_zero_stack_bytes` now emit one block node above a 64-byte threshold on
   ARM64, x86-64 and RV64 (the op previously existed only on the ARM64 object
@@ -997,7 +2045,7 @@ All notable changes to CFabric are recorded here. The format follows
   nodes. Copies of ≤ 64 bytes stay unrolled so load-CSE and store-to-load
   forwarding keep working. wasm, Verilog and GPU targets keep the per-element
   form. New suites: `tests/programs/29_bulk_memory.c` (differential) and
-  `tests/test_bulk_mem.py` (node-budget + code-size bounds).
+  `tests/core/test_bulk_mem.py` (node-budget + code-size bounds).
 - **Experimental** `--gpu=cuda|hip|metal` targets: emit PTX, HIP C or MSL from
   the netlist and launch it in-process via lazily `dlopen`ed vendor libraries
   (`cf_gpu_launch()`, `cf_hip_launch()`, `cf_metal_launch()`). Pure-C
@@ -1026,7 +2074,7 @@ All notable changes to CFabric are recorded here. The format follows
   Doom's 82 TUs link in 71 ms at 4 workers vs 158 ms sequentially on this host.
   Design and measurements: `docs/compile-parallelism.md`.
 - `make test-par` / `tools/run_suites.py`: run the independent test suites
-  concurrently (3-4x faster wall clock; `tests/run_tests.py --jobs N` alone took
+  concurrently (3-4x faster wall clock; `tests/differential/run_tests.py --jobs N` alone took
   the ARM64+x86-64 differential matrix from 12.4 s to 2.4 s).
 - `tools/golden.py` (`make golden`, `make golden-check`): freeze and diff
   netlist, `--stats`, Verilog and wasm output for the whole corpus, so compiler
@@ -1034,7 +2082,7 @@ All notable changes to CFabric are recorded here. The format follows
 - `bench/compile_stages.py`, `CF_OPT_TRACE` per-pass timing (alongside the
   existing `CF_LINK_TRACE`) and `tools/doom_triage.py --jobs` for compile-time
   work.
-- `tests/test_link_parallel.py`: serial/parallel output equality, repeatability,
+- `tests/linker/test_link_parallel.py`: serial/parallel output equality, repeatability,
   and the data-slice, relocation-table and broken-TU fallbacks.
 - `tools/doom_link.py` now applies the two throwaway source fixes that current
   doomgeneric HEAD needs (bitfields in `i_video.h`, a quoted system include), so

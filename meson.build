@@ -5,7 +5,7 @@ project('cfabric', 'c',
   meson_version: '>=1.3.0',
   default_options: [
     'c_std=c99,c11',
-    'warning_level=1',
+    'warning_level=2',
   ],
 )
 
@@ -38,8 +38,10 @@ c_args += [
   '-DCF_FRONTEND_C=1',
   '-DCF_FRONTEND_FAB=0',
   '-DCF_FRONTEND_VALA=0',
+  '-DCF_FRONTEND_V=0',
   '-DCF_FRONTEND_TS=0',
   '-DCF_FRONTEND_TYPED_FORTH=0',
+  '-DCF_FRONTEND_LISP=0',
   '-DCF_LEGACY_MICRO=0',
   '-DCF_FRONTEND_CHECKED_C=0',
 ]
@@ -47,10 +49,6 @@ if host_os in ['linux', 'android']
   c_args += '-D_GNU_SOURCE'
 endif
 c_args += cc.get_supported_arguments(
-  '-Wno-unused-parameter',
-  '-Wno-sign-compare',
-  '-Wno-unused-but-set-variable',
-  '-Wno-unused-value',
   '-Wno-format-truncation',
   '-Wno-stringop-truncation',
 )
@@ -70,6 +68,8 @@ sources = files(
   'src/ir/codegen.c',
   'src/ir/function_gc.c',
   'src/ir/types.c',
+  'src/ir/rt_caps.c',
+  'src/rt_core.c',
   'src/ir/opt.c',
   'src/ir/timing.c',
   'src/ir/pnr.c',
@@ -121,14 +121,14 @@ pkg.generate(cfabric,
 meson.override_dependency('libcfabric', cfabric_dep)
 
 if get_option('tests').allowed() and not meson.is_subproject()
-  narrow_host = static_library('narrow-host', 'tests/embed/narrow_host.c', 'tests/embed/types_host.c',
-    'tests/embed/conversions_host.c',
+  narrow_host = static_library('narrow-host', 'tests/integration/embed/narrow_host.c', 'tests/integration/embed/types_host.c',
+    'tests/integration/embed/conversions_host.c',
     override_options: ['optimization=2'],
   )
-  test_image = executable('test-image', 'tests/embed/test_image.c',
-    include_directories: include_directories('include', 'tests/embed'),
+  test_image = executable('test-image', 'tests/integration/embed/test_image.c',
+    include_directories: include_directories('include', 'tests/integration/embed'),
     link_with: [cfabric, narrow_host],
     dependencies: [dependency('threads'), libm],
   )
-  test('image', test_image, args: [meson.current_source_dir() / 'tests/embed'], timeout: 120)
+  test('image', test_image, args: [meson.current_source_dir() / 'tests/integration/embed'], timeout: 120)
 endif

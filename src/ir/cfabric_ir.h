@@ -122,6 +122,39 @@
 #define BM_RV64_STACK_TOP   0x81000000ULL
 #define BM_RV64_MAX_HARTS   8
 
+/* RV32 bare-metal fixed layout (see src/bm_rv32.c).  QEMU virt DRAM starts at
+ * 0x80000000 on both XLENs; the single-hart RV32 image keeps the RV64 map. */
+#define BM_RV32_BASE        0x80000000u   /* 256-byte M-mode boot stub */
+#define BM_RV32_CODE_BASE   0x80000100u   /* compiled code + literal pool */
+#define BM_RV32_STR_BASE    0x80180000u   /* string literal pool */
+#define BM_RV32_DATA_BASE   0x80200000u   /* global/static data arena */
+#define BM_RV32_STACK_TOP   0x81000000u
+
+/* PPC32 bare-metal layout for QEMU's `bamboo` machine (PPC440EP, big-endian).
+ * The NS16550A console sits at 0xef600300. */
+#define BM_PPC32_BASE       0x01000000u   /* 256-byte boot stub */
+#define BM_PPC32_CODE_BASE  0x01000100u   /* compiled code + literal pool */
+#define BM_PPC32_STACK_TOP  0x08000000u   /* top of the 128 MB RAM window */
+#define BM_PPC32_UART       0xef600300u
+
+/* MIPS32 bare-metal layout for QEMU's `malta` machine (big-endian, O32).
+ * The image runs in kseg0 at 0x80000000; the FPGA 16550 UART is at
+ * 0xbf000900 (physical 0x1f000900, connected to the third serial port). */
+#define BM_MIPS32_BASE       0x80100000u   /* 256-byte boot stub (phys 0x100000,
+                                            * clear of QEMU's 0x2000 argument block) */
+#define BM_MIPS32_CODE_BASE  0x80100100u   /* compiled code + literal pool */
+#define BM_MIPS32_STACK_TOP  0x88000000u   /* top of the 128 MB RAM window */
+#define BM_MIPS32_UART       0xbf000900u
+#define BM_MIPS32_UART_LSR   0x28u          /* 16550 line-status register (regshift 3) */
+
+/* OpenRISC 1000 bare-metal layout for QEMU's `or1k-sim` machine.  RAM starts
+ * at 0; the first NS16550A console is at 0x90000000. */
+#define BM_OR1K_BASE       0x00100000u   /* 256-byte boot stub */
+#define BM_OR1K_CODE_BASE  0x00100100u   /* compiled code + literal pool */
+#define BM_OR1K_STACK_TOP  0x08000000u   /* top of the 128 MB RAM window */
+#define BM_OR1K_UART       0x90000000u
+#define BM_OR1K_UART_LSR   0x05u          /* 16550 line-status register (regshift 0) */
+
 /* Xtensa bare-metal layout for QEMU `-M sim -cpu dc232b` (the known-good test
  * vehicle).  Virtual RAM is the MMU window at 0xD0000000; the reset vector is
  * ROM at 0xFE000000.  The ELF writer places a reset stub there that jumps to
@@ -133,6 +166,14 @@
 #define BM_XTENSA_STR_BASE   0xD0080000ULL
 #define BM_XTENSA_DATA_BASE  0xD0100000ULL
 #define BM_XTENSA_STACK_TOP  0xD7FFFFF0ULL
+
+/* IA-32 bare-metal layout for QEMU `-kernel` (Multiboot1 ELF32).
+ * 0x00100000 code + Multiboot header, 0x00180000 strings, 0x00400000 data,
+ * stack growing down from 0x00800000. */
+#define BM_X86_CODE_BASE    0x00100000ULL
+#define BM_X86_STR_BASE     0x00180000ULL
+#define BM_X86_DATA_BASE    0x00400000ULL
+#define BM_X86_STACK_TOP    0x00800000ULL
 
 #define JIT_BUF_SIZE      4194304   /* 4 MB executable JIT fabric slab */
 #define DATA_ARENA_SIZE   67108864  /* 64 MB lazy-paged global/static data arena
@@ -159,6 +200,22 @@
 #define ARCH_Z80          8   /* Zilog Z80: 8-bit CPU, 16-bit addressing */
 #define ARCH_6502         9   /* MOS 6502: 8-bit CPU, 16-bit addressing */
 #define ARCH_M68K         10  /* Motorola 68000: 32-bit big-endian ILP32 */
+#define ARCH_X86          11  /* Intel IA-32: 32-bit little-endian ILP32 */
+#define ARCH_I8086        12  /* Intel 8086: 16-bit real-mode MS-DOS .COM */
+#define ARCH_PDP11        13  /* Digital PDP-11: 16-bit, 64 KiB, DL11 console */
+#define ARCH_ARM32        14  /* ARM 32-bit AArch32 (ARMv7-A): 32-bit little-endian ILP32 */
+#define ARCH_RV32         15  /* RISC-V 32-bit (RV32IMAFD): 32-bit little-endian ILP32 */
+#define ARCH_PPC32        16  /* PowerPC 32-bit (G2/440, big-endian): ILP32 */
+#define ARCH_MIPS32       17  /* MIPS32 (big-endian, O32 ABI): ILP32 */
+#define ARCH_OR1K         18  /* OpenRISC 1000 (big-endian): ILP32 */
+#define ARCH_JVM          19  /* JVM: classfile v49, shadow-heap C99 subset */
+
+/* IA-32 instruction-set level.  i386 is the architectural baseline; i686 is
+ * the P6 (Pentium Pro) level, which adds cmov, bswap and fcmov.  The level is
+ * a codegen gate, not a different ABI. */
+#define CF_CPU_DEFAULT    0
+#define CF_CPU_X86_I386   1
+#define CF_CPU_X86_I686   2
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -215,11 +272,17 @@ enum CfTargetOs {
 #if CF_FRONTEND_VALA
 #define CLI_CHECKED_VIEWS (1u << 22) /* verify Vala local array views */
 #endif
+#define CLI_VERILOG_COMB_DIV (1u << 23) /* --verilog: keep single-cycle combinational / and % */
+#define CLI_VERILOG_STREAM   (1u << 24) /* --verilog: emit in_valid/in_ready/out_valid/out_ready */
 #define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 #define CLI_GC_FUNCTIONS  (1u << 25) /* discard functions unreachable from output roots */
 #define CLI_TFORTH_UNSAFE (1u << 26) /* allow raw TForth extern declarations */
-#define CLI_TFORTH_DIRECT (1u << 27) /* lower the TForth scalar subset directly */
+#define CLI_TFORTH_DIRECT (1u << 27) /* lower supported TForth words directly */
+#define CLI_RT_SYNTH      (1u << 28) /* --rt=synth: use synthesized CORE units where they exist */
+#define CLI_RT_EMBEDDED   (1u << 29) /* --rt=embedded was asked for explicitly */
+#define CLI_SHARED        (1u << 30) /* shared library with host-controlled lifetime */
+#define CF_TFORTH_RESULT_LENGTH "__tf_result_len" /* first parameter of a private owned result */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -455,6 +518,7 @@ enum NetOp {
     OP_DSP_ADD_SHL,   /* in0 + (in1 << aux) */
     OP_DSP_ADD_ASR,   /* in0 + (in1 >>s aux) */
     OP_SMULH,         /* signed high 64 bits of (in0 * in1) */
+    OP_MULHI32,       /* unsigned high 32 bits of the 32x32 product */
     OP_SHL_IMM,       /* in0 << aux */
     OP_ASR_IMM,       /* in0 >>s aux */
     OP_LSR_IMM,       /* in0 >>u aux */
@@ -559,6 +623,10 @@ enum NetOp {
     OP_MEM_BLOCK,     /* in0 = destination, in1 = source or WIRE_NONE for zero, imm = byte count */
     OP_ASM_FIXED,     /* imm = instruction bits, aux = encoded byte count */
     OP_ARM64_ASM_REG, /* imm = instruction bits with registers supplied by PnR */
+    OP_ASM_BYTES,     /* imm = string-pool offset + 1, aux = encoded byte count */
+    OP_X86_ASM_STAGE, /* in0 = value, imm = physical IA-32 register to load it into */
+    OP_X86_ASM_STORE, /* in0 = physical IA-32 register, imm = frame offset to store it to */
+    OP_RET_ADDR,      /* aux = frame level; returns the caller's return address */
     OP_X87,           /* aux = enum X87Op; x86-64 extended-precision `long double`.
                        * Arithmetic/conversions write a 16-byte result slot in
                        * in2; comparisons/truth/conversions to scalars produce
@@ -589,7 +657,8 @@ enum AtomicRmw { ATOMIC_RMW_ADD, ATOMIC_RMW_SUB, ATOMIC_RMW_AND,
 
 static inline bool cf_op_is_inline_asm(uint8_t op) {
     return op == OP_COMPILER_BARRIER || op == OP_BREAKPOINT ||
-           op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG || op == OP_ARM64_PTRAUTH;
+           op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG || op == OP_ARM64_PTRAUTH ||
+           op == OP_ASM_BYTES || op == OP_X86_ASM_STAGE || op == OP_X86_ASM_STORE;
 }
 
 /* Pointer authentication; an authentication failure traps as arm64e's does. */
@@ -725,7 +794,7 @@ typedef struct {
     uint8_t  in_static_bss;
     uint8_t  addr_taken;
     uint16_t replacement; /* object mode: canonical definition index + 1 */
-    uint8_t  alignment;   /* zero uses the natural type alignment */
+    uint16_t alignment;   /* zero uses the natural type alignment */
     uint8_t  visibility;
     bool     weak;
     bool     thread_local;
@@ -744,7 +813,11 @@ typedef struct {
     int64_t  val;
 } GlobalInit;
 
-enum VaArea { VA_STACK, VA_GR_TOP, VA_VR_TOP };
+/* VA_VARARGS is the JVM target's cursor-based va_list: the base of the
+ * argument area the caller packed, before adding the named parameters'
+ * 8-byte slots.  It is emitted last so the numeric encodings the register
+ * targets use stay put. */
+enum VaArea { VA_STACK, VA_GR_TOP, VA_VR_TOP, VA_VARARGS };
 
 typedef struct {
     char     name[CF_IDENT_SIZE];
@@ -762,6 +835,12 @@ typedef struct {
     uint32_t asm_label;         /* offset plus one into the string pool */
     void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
+
+/* One local object's extent inside a core's stack frame. */
+typedef struct {
+    uint32_t off;
+    uint32_t size;
+} CfLocalObject;
 
 typedef struct {
     char     name[CF_IDENT_SIZE];
@@ -785,6 +864,7 @@ typedef struct {
     uint32_t name_literal;    /* String pool offset plus one for __func__. */
     uint8_t  num_params;
     uint8_t  is_defined;
+    uint8_t  state;            /* CFCoreState */
     uint8_t  has_calls;
     uint8_t  has_tail_call;    /* Contains OP_CORE_TAIL: the frame layout must
                                 * survive a bare branch back to body_offset, so
@@ -795,10 +875,16 @@ typedef struct {
     bool     has_volatile_memory;
     bool     has_contract_checks;
     bool     checked_scalar_inline; /* Eligible for scalar-only inlining in a checked caller. */
-    bool     checked_thread_worker;
+    uint8_t  checked_thread_worker; /* Zero, or the checked worker's capture mode. */
     bool     checked_borrow_result;
+    bool     private_abi;     /* Skip public JIT lookup for an internal calling convention. */
     uint32_t start_node;
     uint32_t end_node;
+    /* Extents of the C local objects in this core's stack frame, recorded by
+     * the frontend so SROA can confine a leaked address to its object. */
+    uint32_t local_obj_offset;
+    uint16_t local_obj_count;
+    uint16_t local_objs_lost;
     uint32_t cold_start;       /* Start of outlined cold loop-exit blocks (0 if none) */
     uint16_t num_int_flops;    /* Integer Flip-Flop slots used */
     uint16_t num_fp_flops;     /* FP Flip-Flop slots used */
@@ -809,6 +895,7 @@ typedef struct {
     uint8_t  visibility;
     bool     no_inline;
     bool     inline_hint;
+    bool     no_profile;
     bool     no_fp_contract;  /* Keep floating-point multiply and add separately rounded. */
     bool     weak;
     FnNullability nullability;
@@ -824,6 +911,13 @@ typedef struct {
     uint8_t  par_unrolled;               /* Spatial unroll factor applied (0 = none) */
     uint32_t par_unroll_start;           /* Node range of the unrolled region */
     uint32_t par_unroll_end;
+    uint8_t  hls_kernel;                 /* #pragma cf hls kernel / #[hw] */
+    uint8_t  hls_stream;                 /* #pragma cf hls stream / #[stream] */
+    uint8_t  hls_ret_bits;               /* Return bitwidth 1..64 (0 = unspecified) */
+    uint8_t  hls_ret_unsigned;           /* 1 if unsigned return type */
+    uint8_t  hls_pipeline_ii;            /* #pragma cf hls pipeline II */
+    uint8_t  hls_param_bits[16];         /* Parameter bitwidths 1..64 (0 = unspecified) */
+    uint8_t  hls_param_unsigned[16];     /* 1 if unsigned parameter type */
 } IPCore;
 
 static inline bool cf_core_has_body(const IPCore *core) {
@@ -853,6 +947,13 @@ static inline void cf_flop_count(IPCore *core, int is_fp) {
 /* ============================================================================
  * Master Static Compiler State
  * ============================================================================ */
+typedef struct {
+    uint32_t line;
+    uint8_t  kind;
+    uint16_t value;
+    uint8_t  used;
+} CfHlsPragmaEntry;
+
 typedef struct {
     char    *pp_buf; /* Stable while tokens and the parser borrow its text. */
 
@@ -886,6 +987,8 @@ typedef struct {
     uint32_t  fn_sig_count;
     /* Translation-unit pools. Offsets survive growth while parsing. */
     CType         *param_types;
+    CfLocalObject *local_objects;
+    uint32_t  local_object_count;
     FunctionParam *body_params;
     GlobalInit    *global_inits;
     uint32_t  global_init_count;
@@ -922,8 +1025,9 @@ typedef struct {
     uint8_t   m6502_target;    /* 0=raw, 1=c64(.prg), 2=apple2(.a2), 3=apple1(.a1/.mon) */
     uint32_t  m68k_code_base;
     uint8_t   m68k_target;     /* 0=raw(.bin), 1=atari_st(.prg/.tos), 2=amiga(.adf) */
-    uint32_t  jit_slab_size;   /* mapped size of the slab (JIT_BUF_SIZE unless
-                                * a larger shared slab was planned for --link) */
+    uint16_t  i8086_code_base; /* MS-DOS .COM: first byte of compiled code */
+    uint8_t   pdp11_rt11;      /* 1 = -o *.sav: RT-11 image, EMT console I/O */
+    uint32_t  jit_slab_size;   /* requested minimum before init, mapped size afterwards */
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */
     uint32_t  data_base;       /* link mode: where this TU's data starts in data_arena */
     uint8_t  *data_arena;
@@ -936,10 +1040,13 @@ typedef struct {
      * CF_GROW_BUFFERS=1 or cf_set_buffer_growth(1) to allow heap growth. */
     bool      allow_buffer_growth;
     int       target_arch;
+    int       target_cpu;      /* ISA level within target_arch (CF_CPU_*) */
     int       target_os;       /* enum CfTargetOs; defaults to the host OS */
+    const char *target_platform; /* Explicit platform selection for frontend conditions */
     int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
     int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */
     bool      no_opt;          /* true (-O0 / CF_NO_OPT=1): skip optimization passes */
+    bool      java_assertions; /* -ea enables assert statements in Java source */
     int64_t   compile_ns;
     int64_t   parse_ns;
     int64_t   ir_gen_ns;
@@ -957,6 +1064,7 @@ typedef struct {
     bool      function_gc_prepared;
     bool      partial_object_ir;
     bool      object_batching;   /* CF_OBJECT_JOBS requested on x86-64 */
+    uint8_t   unit_state;        /* CFUnitState */
 
     /* Error Trapping for libcfabric */
     int       lib_mode;
@@ -966,6 +1074,9 @@ typedef struct {
 
     /* Bulk storage, touched as entries are used. */
     Node      nodes[MAX_NODES];
+    uint8_t   node_bits[MAX_NODES];      /* Packed HLS width (bits[6:0] | CF_BITS_UNSIGNED) */
+    CfHlsPragmaEntry hls_pragmas[256];
+    uint32_t  hls_pragma_count;
     StructDef structs[MAX_STRUCTS];
     GlobalVar globals[MAX_GLOBALS];
     ExternFn  externs[MAX_EXTERNS];
@@ -1026,16 +1137,78 @@ extern CFState g_cf;
 #define CF_PGO_TABLE(n) (n)
 #endif
 
+typedef enum {
+    CF_UNIT_RESET = 0,
+    CF_UNIT_LEXED,
+    CF_UNIT_SYNTHESIZED,
+    CF_UNIT_GC_PREPARED,
+    CF_UNIT_OPTIMIZED,
+    CF_UNIT_ALLOCATED,
+    CF_UNIT_EMITTED
+} CFUnitState;
+
+typedef enum {
+    CF_CORE_DECLARED = 0,
+    CF_CORE_SYNTHESIZED,   /* Dirty: needs local folding */
+    CF_CORE_LOCAL_CLEAN,   /* Converged under pass_const_and_sr */
+    CF_CORE_PRUNED,        /* Eliminated by function_gc */
+    CF_CORE_OPTIMIZED,     /* Finished all opt.c rounds */
+    CF_CORE_ALLOCATED,     /* Finished pnr.c */
+    CF_CORE_EMITTED        /* Machine code / Wasm / Verilog emitted */
+} CFCoreState;
+
+static inline void cf_unit_transition(CFUnitState next) {
+    g_cf.unit_state = (uint8_t)next;
+}
+
+static inline void cf_core_mark_dirty(IPCore *core) {
+    if (core && core->state != CF_CORE_PRUNED) {
+        core->state = CF_CORE_SYNTHESIZED;
+    }
+}
+
 /* Target data model.  The pointer width is selected by the ISA: every backend
  * except Xtensa is LP64 (8-byte pointers), and Xtensa is ILP32.  `long` is a
  * separate question: Windows x64 is LLP64 (4-byte `long`, 8-byte pointers and
  * `size_t`) while the POSIX 64-bit targets are LP64.  Keep those decisions in
  * one place so the type system, struct layout and ABI cannot disagree. */
 static inline bool cf_target_ilp16(void) {
-    return g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502;
+    return g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502 ||
+           g_cf.target_arch == ARCH_I8086 || g_cf.target_arch == ARCH_PDP11;
+}
+static inline bool cf_target_pdp11(void) {
+    return g_cf.target_arch == ARCH_PDP11;
+}
+static inline bool cf_target_8086(void) {
+    return g_cf.target_arch == ARCH_I8086;
 }
 static inline bool cf_target_ilp32(void) {
-    return g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K;
+    return g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K ||
+           g_cf.target_arch == ARCH_X86 || g_cf.target_arch == ARCH_ARM32 ||
+           g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_PPC32 ||
+           g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K;
+}
+/* Byte order of the target's multi-byte scalars. */
+static inline bool cf_target_big_endian(void) {
+    return g_cf.target_arch == ARCH_M68K || g_cf.target_arch == ARCH_PPC32 ||
+           g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K;
+}
+
+/* 64-bit integers on a 32-bit target: a value is the address of an 8-byte
+ * object, lowered into machine-word IR on the two halves.  The object uses
+ * the target's native word order (low word first on little-endian targets,
+ * high word first on big-endian ones) so it aliases a native 64-bit scalar. */
+static inline bool ty_is_wide_int(CType t) {
+    return (g_cf.target_arch == ARCH_X86 || g_cf.target_arch == ARCH_ARM32 ||
+            g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_PPC32 ||
+            g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K) &&
+           t.ptr_depth == 0 && !t.is_array &&
+           (t.base == TY_I64 || t.base == TY_U64);
+}
+
+/* IA-32 at the P6 level: cmov, bswap and fcmov are available. */
+static inline bool cf_x86_686(void) {
+    return g_cf.target_arch == ARCH_X86 && g_cf.target_cpu == CF_CPU_X86_I686;
 }
 static inline bool cf_target_windows(void) {
     return g_cf.target_os == CF_OS_WINDOWS;
@@ -1045,7 +1218,8 @@ static inline bool cf_target_llp64(void) {
 }
 static inline uint32_t cf_ptr_size(void) { return cf_target_ilp16() ? 2u : (cf_target_ilp32() ? 4u : 8u); }
 static inline uint32_t cf_long_size(void) {
-    return (cf_target_ilp32() || cf_target_llp64()) ? 4u : 8u;
+    return (cf_target_ilp32() || cf_target_llp64() || cf_target_8086() ||
+            cf_target_pdp11()) ? 4u : 8u;
 }
 /* As the platform's C ABI has them: Windows has a 16-bit unsigned wchar_t
  * and wint_t; AAPCS64 makes char, wchar_t and wint_t unsigned, except on
@@ -1055,12 +1229,13 @@ static inline bool cf_target_aapcs64_unsigned(void) {
     return g_cf.target_arch == ARCH_ARM64 && g_cf.target_os == CF_OS_LINUX;
 }
 static inline uint32_t cf_wchar_size(void) {
-    if (cf_target_windows() || cf_target_ilp32()) return 2u;
+    if (cf_target_windows() || cf_target_ilp32() || cf_target_8086() ||
+        cf_target_pdp11()) return 2u;
     return 4u;
 }
 static inline bool cf_wchar_is_unsigned(void) {
     if (cf_target_ilp32()) return (wchar_t)-1 > 0;
-    return cf_target_windows() || cf_target_aapcs64_unsigned();
+    return cf_target_windows() || cf_target_8086() || cf_target_aapcs64_unsigned();
 }
 static inline bool cf_wint_is_unsigned(void) {
     return g_cf.target_os != CF_OS_DARWIN;
@@ -1092,7 +1267,26 @@ static inline bool cf_bulk_mem_ok(void) {
     if (g_cf.cli_flags & (CLI_VERILOG | CLI_GPU_RUN | CLI_GPU_DUMP))
         return false;
     return g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
-           g_cf.target_arch == ARCH_RV64;
+           g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_ARM32 ||
+           g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 ||
+           g_cf.target_arch == ARCH_OR1K;
+}
+
+/* Computed goto (`&&label`, `goto *p`) needs the backend to materialise a code
+ * label address (OP_LABEL_ADDR) and an indirect jump (OP_JMP_IND). */
+static inline bool cf_computed_goto_ok(void) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    return g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
+           g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_ARM32 ||
+           g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_MIPS32 ||
+           g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_OR1K ||
+           g_cf.target_arch == ARCH_JVM;
+}
+
+static inline bool cf_jit_preinit_scalars(void) {
+    if (g_cf.cli_flags & (CLI_HOSTED | CLI_BARE_METAL | CLI_VERILOG | CLI_GPU_RUN | CLI_GPU_DUMP))
+        return false;
+    return g_cf.target_arch == HOST_ARCH;
 }
 
 static inline uint32_t cf_global_definition(uint32_t id) {
@@ -1118,6 +1312,7 @@ static inline bool cf_uses_quad(void) {
     if (cf_target_windows()) return false;
     if (g_cf.target_arch == ARCH_ARM64) return CF_NATIVE_ARM_QUAD != 0;
     if (g_cf.target_arch == ARCH_X64) return CF_NATIVE_X87_QUAD != 0;
+    if (g_cf.target_arch == ARCH_X86) return true; /* IA-32 always has the x87 FPU */
     return false;
 }
 
@@ -1220,6 +1415,7 @@ static inline bool cf_arm64_encode_logical_imm(uint64_t val, bool is64,
 
 /* --- Cross-Module Pipeline Entry Points --- */
 const char *cf_load_source(const char *path);
+char     *cf_load_source_owned(const char *path);
 char     *cf_grow_source_buffer(char *buf, const char *initial, size_t *capacity);
 int      cf_fabric_init(void);
 void     cf_fabric_write_enable(void);
@@ -1230,6 +1426,7 @@ void     cf_fabric_flush_icache(void *ptr, size_t len);
  * cursor into the slab, not its base: checking against the full slab size let
  * a second cf_compile() write up to 4 MB past the end of the mmap. */
 uint32_t cf_jit_capacity(void);
+uint32_t cf_grow_object_buffer(uint32_t used, uint32_t additional);
 
 /* --- Separate compilation / link mode (CLI_LINK) --- */
 void     cf_link_begin(void);
@@ -1267,6 +1464,7 @@ uint32_t cf_link_relocation_count(void);
 void    *cf_link_lookup(const char *name);
 void    *cf_link_lookup_body(const char *name);
 void     cf_link_record_reloc(uint32_t patch_off, const char *name);
+int      cf_link_reloc_pending(const char *name);
 void     cf_link_note_init(uint32_t jit_off);
 int      cf_link_finalize(void);
 void     cf_link_run_inits(void);
@@ -1292,6 +1490,15 @@ void     cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t c
 void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...) __attribute__((noreturn));
+
+/* Source regions that are not the user's file: a LOWERED capability is appended
+ * to the translation unit the frontend lexes, so a diagnostic inside it would
+ * otherwise name a line past the end of what the user wrote. The pipeline
+ * registers the range each body occupies and cf_die names it. */
+void     cf_diag_region_reset(void);
+void     cf_diag_region_add(const char *name, int first, int last);
+/* The region containing `line`, and its first line, or NULL. */
+const char *cf_diag_region_find(int line, int *first);
 static inline uint32_t cf_label_limit(void) {
     return g_cf.allow_buffer_growth ? MAX_LABELS : STATIC_LABELS;
 }
@@ -1305,15 +1512,38 @@ static inline uint32_t cf_new_label(int line) {
 void     cf_add_include_dir(const char *dir);
 void     cf_reset_ir(void);
 void     cf_reset_core(IPCore *core);
+void     cf_record_local_object(IPCore *core, uint32_t off, uint32_t size);
 uint32_t cf_reserve_param_types(uint8_t count);
+uint16_t cf_append_fn_sig(FnSig sig, int line);
 uint32_t cf_save_body_params(const CfStr *names, uint8_t count);
 void     cf_record_global_initializer(GlobalInit init);
 uint32_t cf_add_const(int64_t value);
+
+#define CF_BITS_UNSIGNED 0x80u
+
+static inline uint8_t cf_bits_pack(uint8_t bits, bool is_unsigned) {
+    if (bits == 0 || bits > 64) bits = 64;
+    return (uint8_t)((bits & 0x7Fu) | (is_unsigned ? CF_BITS_UNSIGNED : 0u));
+}
+
+static inline uint8_t cf_bits_width(uint8_t packed) {
+    uint8_t w = (uint8_t)(packed & 0x7Fu);
+    return w ? w : 64;
+}
+
+static inline bool cf_bits_is_unsigned(uint8_t packed) {
+    return (packed & CF_BITS_UNSIGNED) != 0;
+}
+
+static inline void cf_ir_set_node_bits(uint16_t id, uint8_t bits, bool is_unsigned) {
+    if (id < MAX_NODES) g_cf.node_bits[id] = cf_bits_pack(bits, is_unsigned);
+}
 
 static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
                                     uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
     uint16_t id = (uint16_t)g_cf.node_count++;
     g_cf.nodes[id] = (Node){op, flags, REG_NONE, aux, a, b, c, 0, imm};
+    g_cf.node_bits[id] = 0;
     return id;
 }
 /* Update a live, thread-confined 64-bit count and return the new value.
@@ -1321,13 +1551,15 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
 uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow);
 /* Test the signed 64-bit overflow of an already emitted ADD, SUB, or MUL. */
 uint16_t cf_ir_i64_overflow(uint8_t op, uint16_t left, uint16_t right, uint16_t result);
+/* Test the signed MIN / -1 and MIN % -1 cases before executing the operation. */
+uint16_t cf_ir_div_overflow(uint16_t left, uint16_t right, int64_t minimum);
 bool cf_ir_uses_arm_va_record(void);
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line);
 uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line);
 uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line);
 uint32_t cf_store_literal(const void *data, size_t length);
 uint32_t cf_reserve_literal(size_t length);
-enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u, CF_RUNTIME_GOBJECT = 2u, CF_RUNTIME_TS = 4u };
+enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u, CF_RUNTIME_GOBJECT = 2u };
 void     cf_load_host_runtime_libraries(uint32_t libraries, int line);
 void     cf_load_runtime_libraries(uint32_t libraries, int line);
 void    *cf_resolve_extern(const char *name);
@@ -1424,6 +1656,7 @@ void     cf_compute_timing(void);
 void     cf_dump_timing(void);
 uint32_t cf_timing_long(uint32_t node);
 uint32_t cf_timing_short(uint32_t node);
+uint32_t cf_timing_core_crit(const IPCore *core, double *out_fmax_mhz, uint32_t *out_work);
 void     cf_pnr_allocate(int target_arch);
 bool     cf_pnr_is_loop_header(uint32_t label, uint32_t position);
 bool     cf_pnr_arm_int_store_only(uint32_t wire);
@@ -1468,6 +1701,22 @@ enum CfX64FixKind {
     CF_X64_FIX_ABS_STRING,
     CF_X64_FIX_ABS_EXTERN
 };
+/* IA-32 fixups exported for the ELF32 object writer. */
+enum CfX86FixKind {
+    CF_X86_FIX_LBL_REL32 = 0,
+    CF_X86_FIX_CORE_REL32,
+    CF_X86_FIX_EXTERN_REL32,
+    CF_X86_FIX_ABS_DATA,
+    CF_X86_FIX_ABS_STRING,
+    CF_X86_FIX_ABS_CORE,
+    CF_X86_FIX_ABS_EXTERN,
+    CF_X86_FIX_LBL_ABS32
+};
+uint32_t cf_x86_fixup_count(void);
+void     cf_x86_fixup_get(uint32_t index, uint32_t *patch_off, uint32_t *kind, uint32_t *target);
+uint32_t cf_x86_label_offset(uint32_t id);
+bool     cf_elf32_x86_write(FILE *out);
+
 uint32_t cf_x64_fixup_count(void);
 uint32_t cf_x64_label_offset(uint32_t id);
 uint32_t cf_rv64_label_offset(uint32_t id);
@@ -1484,11 +1733,115 @@ uint32_t cf_link_init_at(uint32_t index);
 uint32_t cf_link_entry_offset(void);
 int      cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset);
 void     cf_bitstream_emit_rv64(void);
+void     cf_bitstream_emit_rv32(void);
+void     cf_bitstream_emit_ppc32(void);
+void     cf_bitstream_emit_mips32(void);
+void     cf_bitstream_emit_or1k(void);
+/* OpenRISC fixup records, consumed by the ELF32 OR1K object writer. */
+enum CfOr1kFixup {
+    CF_OR1K_FIX_BRANCH = 0, /* intra-core l.bf/l.bnf, resolved by the emitter */
+    CF_OR1K_FIX_JMP,
+    CF_OR1K_FIX_CORE_CALL,  /* l.jal to a core (R_OR1K_INSN_REL_26) */
+    CF_OR1K_FIX_STR,        /* movhi/ori pair -> string pool */
+    CF_OR1K_FIX_GLOB,       /* movhi/ori pair -> data arena */
+    CF_OR1K_FIX_CORE_ADDR,  /* movhi/ori pair -> a core's code */
+    CF_OR1K_FIX_LABEL_ADDR,
+    CF_OR1K_FIX_TEXT_ADDR,  /* movhi/ori pair -> an image offset */
+    CF_OR1K_FIX_SWITCH_ENTRY,
+    CF_OR1K_FIX_EXTERN_CALL
+};
+uint32_t cf_or1k_fixup_count(void);
+void     cf_or1k_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
+uint32_t cf_or1k_label_offset(uint32_t label);
+bool     cf_elf32_or1k_write(FILE *out);
+/* MIPS32 fixup records, consumed by the ELF32 MIPS object writer. */
+enum CfMips32Fixup {
+    CF_MIPS32_FIX_BRANCH = 0, /* intra-core beq/bne, resolved by the emitter */
+    CF_MIPS32_FIX_JMP,
+    CF_MIPS32_FIX_CORE_CALL,  /* jal to a core (R_MIPS_26) */
+    CF_MIPS32_FIX_STR,        /* lui/addiu pair -> string pool */
+    CF_MIPS32_FIX_GLOB,       /* lui/addiu pair -> data arena */
+    CF_MIPS32_FIX_CORE_ADDR,  /* lui/addiu pair -> a core's code */
+    CF_MIPS32_FIX_LABEL_ADDR,
+    CF_MIPS32_FIX_TEXT_ADDR,  /* lui/addiu pair -> an image offset */
+    CF_MIPS32_FIX_SWITCH_ENTRY,
+    CF_MIPS32_FIX_EXTERN_CALL
+};
+uint32_t cf_mips32_fixup_count(void);
+void     cf_mips32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
+uint32_t cf_mips32_label_offset(uint32_t label);
+bool     cf_elf32_mips_write(FILE *out);
+/* PPC32 fixup records, consumed by the ELF32 PPC object writer. */
+enum CfPpc32Fixup {
+    CF_PPC32_FIX_BRANCH = 0, /* intra-core bc, resolved by the emitter */
+    CF_PPC32_FIX_JMP,
+    CF_PPC32_FIX_CORE_CALL,  /* bl to a core */
+    CF_PPC32_FIX_STR,       /* LIS/ORI pair -> string pool */
+    CF_PPC32_FIX_GLOB,      /* LIS/ORI pair -> data arena */
+    CF_PPC32_FIX_CORE_ADDR, /* LIS/ORI pair -> a core's code */
+    CF_PPC32_FIX_LABEL_ADDR,
+    CF_PPC32_FIX_TEXT_ADDR, /* LIS/ORI pair -> an image offset */
+    CF_PPC32_FIX_SWITCH_ENTRY,
+    CF_PPC32_FIX_EXTERN_CALL
+};
+uint32_t cf_ppc32_fixup_count(void);
+void     cf_ppc32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
+uint32_t cf_ppc32_label_offset(uint32_t label);
+bool     cf_elf32_ppc_write(FILE *out);
+/* RV32 fixup records, consumed by the ELF32 RISC-V object writer. */
+enum CfRv32Fixup {
+    CF_RV32_FIX_BRANCH = 0,  /* intra-core B/J, resolved by the emitter */
+    CF_RV32_FIX_JMP,
+    CF_RV32_FIX_CORE_CALL,   /* JAL to a core */
+    CF_RV32_FIX_STR,        /* LUI/ADDI pair -> string pool */
+    CF_RV32_FIX_GLOB,       /* LUI/ADDI pair -> data arena */
+    CF_RV32_FIX_CORE_ADDR,  /* LUI/ADDI pair -> a core's code */
+    CF_RV32_FIX_LABEL_ADDR,
+    CF_RV32_FIX_SWITCH_ENTRY,
+    CF_RV32_FIX_EXTERN_CALL
+};
+uint32_t cf_rv32_fixup_count(void);
+void     cf_rv32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
+uint32_t cf_rv32_label_offset(uint32_t label);
+void     cf_bitstream_emit_x86(void);
 void     cf_bitstream_emit_xtensa(void);
 void     cf_bitstream_emit_z80(void);
 void     cf_bitstream_emit_6502(void);
 void     cf_bitstream_emit_68k(void);
+void     cf_bitstream_emit_8086(void);
+void     cf_bitstream_emit_pdp11(void);
+void     cf_bitstream_emit_arm32(void);
+void     cf_bitstream_emit_arm32_thumb(void);
+bool     cf_elf32_arm_write(FILE *out);
+bool     cf_elf32_rv_write(FILE *out);
+/* ARM32 relocation records, consumed by the ELF32 ARM object writer. */
+enum CfArm32Fixup {
+    CF_ARM32_FIX_BRANCH = 0, /* intra-core B/Bcc, resolved by the emitter */
+    CF_ARM32_FIX_CORE_CALL,  /* BL to a core */
+    CF_ARM32_FIX_STR,       /* literal delta to the string pool */
+    CF_ARM32_FIX_GLOB,      /* literal delta to the data arena */
+    CF_ARM32_FIX_CORE_ADDR, /* literal delta to a core's code */
+    CF_ARM32_FIX_LABEL_ADDR,
+    CF_ARM32_FIX_SWITCH_ENTRY,
+    CF_ARM32_FIX_OBJ_STR,    /* MOVW/MOVT pair against .rodata */
+    CF_ARM32_FIX_OBJ_GLOB,   /* MOVW/MOVT pair against a global */
+    CF_ARM32_FIX_OBJ_CORE,   /* MOVW/MOVT pair against a function */
+    CF_ARM32_FIX_OBJ_EXTERN, /* MOVW/MOVT pair against an extern */
+    CF_ARM32_FIX_EXTERN_CALL
+};
+uint32_t cf_arm32_fixup_count(void);
+void     cf_arm32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
+uint32_t cf_arm32_label_offset(uint32_t label);
 void     cf_bitstream_emit_wasm(void);
+/* JVM target: lower every core through the typed stack IR and write one
+ * classfile.  Strings live after the data arena in a shadow byte heap. */
+bool     cf_jvm_emit(char *err, size_t errlen);
+bool     cf_jvm_write(const char *path, char *err, size_t errlen);
+void     cf_jvm_dispose(void);
+extern uint32_t cf_jvm_stat_ins, cf_jvm_stat_locals, cf_jvm_stat_methods;
+extern uint32_t cf_jvm_stat_fused, cf_jvm_stat_bytes;
+uint32_t cf_jvm_string_base(void);
+uint32_t cf_jvm_heap_bytes(void);
 /* GPU targets: emit PTX, HIP C or Metal Shading Language from the netlist. */
 /* The generated MSL parameter signals a buffer with a 32-bit byte count followed by text. */
 #define CF_METAL_STDOUT_CAPACITY (64u * 1024u)
@@ -1559,6 +1912,21 @@ void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t
 void     cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                               uint32_t entry_off, uint32_t init_off, bool has_init,
                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_rv32_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                              uint32_t entry_off, uint32_t init_off, bool has_init,
+                              const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_ppc32_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                              uint32_t entry_off, uint32_t init_off, bool has_init,
+                              const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_mips32_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                               uint32_t entry_off, uint32_t init_off, bool has_init,
+                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_or1k_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                             uint32_t entry_off, uint32_t init_off, bool has_init,
+                             const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_x86_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                             uint32_t entry_off, uint32_t init_off, bool has_init,
+                             const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_bm_xtensa_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                                 uint32_t entry_off, uint32_t init_off, bool has_init,
                                 const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
@@ -1571,8 +1939,37 @@ void     cf_bm_6502_write(const char *out_path, const uint8_t *code, uint32_t co
 void     cf_bm_68k_write(const char *out_path, const uint8_t *code, uint32_t code_len,
                          uint32_t entry_off, uint32_t init_off, bool has_init,
                          const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32_t code_len,
+                               uint32_t entry_off, uint32_t init_off, bool has_init,
+                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_i8086_write_exe(const char *out_path, const uint8_t *code, uint32_t code_len,
+                               uint32_t entry_off, uint32_t init_off, bool has_init,
+                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_len,
+                           uint32_t entry_off, uint32_t init_off, bool has_init,
+                           const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_arm32_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                              uint32_t entry_off, uint32_t init_off, bool has_init,
+                              const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+/* The .COM writer patches string/global absolute references once the final
+ * code size fixes their bases. */
+void     cf_i8086_patch_data(uint8_t *buf, uint16_t str_base, uint16_t data_base);
+void     cf_pdp11_patch_data(uint8_t *buf, uint16_t str_base, uint16_t data_base);
+uint32_t cf_i8086_fixup_count(void);
+void     cf_i8086_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
+uint32_t cf_i8086_code_base(void);
 void     cf_verilog_emit(int out_fd);
 void     cf_verilog_emit_tb(int out_fd);
+
+enum CfHlsPragmaKind {
+    CF_HLS_PRAGMA_NONE = 0,
+    CF_HLS_PRAGMA_KERNEL,
+    CF_HLS_PRAGMA_PIPELINE,
+    CF_HLS_PRAGMA_UNROLL,
+    CF_HLS_PRAGMA_STREAM
+};
+void     cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value);
+bool     cf_hls_pragma_take(uint32_t max_line, uint8_t kind, uint16_t *out_value);
 
 /* Debug netlist dump (netlist_dump.c).  Shared by `--netlist` and by the
  * linker's per-TU hook (CF_LINK_NETLIST). */
@@ -1586,12 +1983,14 @@ int      cf_compile_generated_c(const char *src, bool check_overflow);
 int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
 void     cf_function_gc_add_root(const char *name);
 const char *cf_function_gc_root(uint32_t index);
+bool     cf_function_gc_is_explicit_root(const char *name);
 void     cf_function_gc_begin(int units);
 void     cf_function_gc_unit(int unit);
 bool     cf_function_gc_discovering(void);
 void     cf_function_gc_solve(void);
 void     cf_function_gc_end(void);
 void     cf_function_gc_prepare(bool c_initializers);
+void     cf_function_gc_prepare_batches(bool c_initializers, const Node *const *body_nodes);
 bool     cf_function_gc_init_live(uint32_t offset);
 int      cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
                                    bool (*load)(void *), void *context);

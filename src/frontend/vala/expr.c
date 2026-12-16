@@ -601,12 +601,10 @@ static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
 }
 
 static VExpr custom_index(VParser *p, VExpr receiver) {
-    const VToken *end = p->unit->tokens + p->pos;
-    for (unsigned depth = 1; depth; end++) {
-        if (end->kind == V_EOF) cf_die(vala_line(p), "Vala: expected ']' after indices");
-        if (end->kind == '[') depth++;
-        if (end->kind == ']') depth--;
-    }
+    const VToken *tokens = p->unit->tokens;
+    const VToken *end = tokens + tokens[p->pos - 1].group_end;
+    if (end->kind == V_EOF) cf_die(vala_line(p), "Vala: expected ']' after indices");
+    end++;
     bool setter = assignment_operator(end->kind);
     if (end->kind == V_INC || end->kind == V_DEC)
         cf_die(end->line, "Vala: increment and decrement require storage");
@@ -663,7 +661,9 @@ static VExpr indexed(VParser *p, VExpr value) {
     if (!collection && (vala_is_class(p, value.type) || vala_is_struct(p, value.type)))
         return custom_index(p, value);
     bool temporary = value.owned_reference;
-    if (string_index || collection) value = hold_reference(p, value);
+    /* String bytes are already stable for the whole expression; copying with
+     * g_strdup would truncate binary data at the first embedded NUL. */
+    if (collection) value = hold_reference(p, value);
     VTemporary retained;
     track_temporary(p, &retained, &value);
     VExpr index = vala_kind(p) == ':' ? vala_value(VT(TY_I32), vala_int(p, 0)) : vala_expr(p);
@@ -822,7 +822,7 @@ static bool string_search(VParser *p, VExpr receiver, CfStr name, VExpr *result)
                        .flags = character || last ? V_BIND_GLIB : 0};
     VExpr needle = args[1];
     needle.owned_reference = false;
-    VExpr inputs[] = {vala_value(pointer, start), needle, {0}};
+    VExpr inputs[3] = {vala_value(pointer, start), needle};
     if (character) {
         search.params[1] = VT(cf_ptr_size() == 4 ? TY_I32 : TY_I64);
         search.params[2] = VT(TY_U32);
@@ -1734,6 +1734,22 @@ static bool glib_constant(VParser *p, CfStr prefix, CfStr owner, CfStr name, VEx
         }
         return false;
     }
+    if (cf_str_eq(owner, CF_STR_LIT("Math"))) {
+        static const struct { const char *name; double value; } math[] = {
+            {"E", 2.7182818284590452354}, {"PI", 3.14159265358979323846},
+            {"LN2", 0.69314718055994530942}, {"LN10", 2.30258509299404568402},
+            {"PI_2", 1.57079632679489661923}, {"PI_4", 0.78539816339744830962},
+            {"SQRT2", 1.41421356237309504880}, {"LOG_2_BASE_10", 0.30102999566398119521},
+        };
+        for (size_t i = 0; i < sizeof(math) / sizeof(*math); i++) {
+            if (!cf_str_eq(name, cf_str_cstr(math[i].name))) continue;
+            VConstant constant = {.type = VT(TY_F64)};
+            memcpy(&constant.bits, &math[i].value, sizeof(math[i].value));
+            *result = vala_constant(p, constant);
+            return true;
+        }
+        return false;
+    }
     if (!cf_str_eq(owner, CF_STR_LIT("Path"))) return false;
     bool directory = cf_str_eq(name, CF_STR_LIT("DIR_SEPARATOR")) ||
                      cf_str_eq(name, CF_STR_LIT("DIR_SEPARATOR_S"));
@@ -2333,6 +2349,8 @@ static VExpr regex_literal(VParser *p) {
 
 static VExpr primary(VParser *p) {
     VToken token = vala_peek(p);
+    if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && vala_take_word(p, CF_STR_LIT("__checked_thread")))
+        return vala_checked_thread(p, token.line);
     if (token.kind == V_REGEX) return regex_literal(p);
     if (token.kind == V_INT || token.kind == V_REAL || token.kind == V_CHAR) {
         p->pos++;
@@ -2960,19 +2978,21 @@ static bool assignment_operator(int kind) {
 
 /* Find a membership operator before any operator that would split off its left operand. */
 static uint32_t first_membership(const VParser *p) {
-    unsigned depth = 0;
     for (uint32_t i = p->pos;; i++) {
-        VToken token = p->unit->tokens[i];
-        if (token.kind == V_EOF) return 0;
-        if (!depth) {
-            if (vala_word(token, CF_STR_LIT("in"))) return i;
-            if (token.kind == ')' || token.kind == ']' || token.kind == '}' || token.kind == ',' ||
-                token.kind == ';' || token.kind == ':' || token.kind == '?' || token.kind == V_COALESCE ||
-                token.kind == V_LAMBDA || token.kind == V_TEMPLATE_END || token.kind == V_OR || token.kind == V_AND ||
-                assignment_operator(token.kind)) return 0;
+        const VToken *token = &p->unit->tokens[i];
+        if (token->keyword & V_KW_IN) return i;
+        switch (token->kind) {
+        case '(': case '[': case '{': case V_TEMPLATE:
+            if (token->expression_end <= i) return 0;
+            i = token->expression_end;
+            break;
+        case V_EOF: case ')': case ']': case '}': case ',': case ';': case ':': case '?':
+        case V_COALESCE: case V_LAMBDA: case V_TEMPLATE_END: case V_OR: case V_AND:
+            return 0;
+        default:
+            if (assignment_operator(token->kind)) return 0;
+            break;
         }
-        if (token.kind == '(' || token.kind == '[' || token.kind == '{' || token.kind == V_TEMPLATE) depth++;
-        if (token.kind == ')' || token.kind == ']' || token.kind == '}' || token.kind == V_TEMPLATE_END) depth--;
     }
 }
 
@@ -3046,9 +3066,15 @@ static VExpr coalesce(VParser *p, VExpr left) {
     VType type = left.type.base == V_NULL ? right.type : left.type;
     if (!vala_is_pointer(type) || type.array || vala_is_struct(p, type))
         cf_die(vala_line(p), "Vala: fallback of ?? must be a compatible reference");
-    bool string = vala_types_equal(type, VT(V_STRING)) && (left.owned_reference || right.owned_reference);
+    bool owns = left.owned_reference || right.owned_reference;
+    bool string = vala_types_equal(type, VT(V_STRING)) && owns;
     bool delegate = vala_delegate_has_target(p, type);
-    VExpr result = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type), .managed_string = string};
+    VType storage = type;
+    bool borrow = !owns && (vala_is_class(p, type) || delegate ||
+                            vala_types_equal(type, VT(V_STRING)));
+    if (borrow) storage.unowned = true;
+    VExpr result = {.type = storage, .place = V_SLOT, .wire = vala_slot(p, storage),
+                    .managed_string = string};
     if (delegate) result.length = vala_slot(p, VP(TY_VOID));
     vala_assign(p, result, right, true);
     vala_branch(p, OP_JMP, V_NONE, end);
@@ -3056,7 +3082,9 @@ static VExpr coalesce(VParser *p, VExpr left) {
     vala_assign(p, result, left, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     result = vala_rvalue(p, result);
-    result.owned_reference = string || vala_owns_class(p, type) || vala_owns_value_box(type) || delegate;
+    result.type = type;
+    result.owned_reference = owns && (string || vala_owns_class(p, type) ||
+                                       vala_owns_value_box(type) || delegate);
     merge_string_lifetime(&result, left, right);
     return result;
 }
@@ -3083,10 +3111,9 @@ static VExpr expression(VParser *p, int minimum) {
     } else {
         left = unary(p);
     }
-    while (vala_kind(p) <= V_DOTS) {
-        int op = vala_at_word(p, CF_STR_LIT("in")) ? V_MEMBERSHIP : vala_kind(p);
-        bool is = vala_at_word(p, CF_STR_LIT("is"));
-        bool as = vala_at_word(p, CF_STR_LIT("as"));
+    for (VToken token; (token = vala_peek(p)).kind <= V_DOTS;) {
+        int op = token.keyword & V_KW_IN ? V_MEMBERSHIP : token.kind;
+        bool is = (token.keyword & V_KW_IS) != 0, as = (token.keyword & V_KW_AS) != 0;
         if ((is || as) && minimum <= operators['<'].precedence + 2) {
             p->pos++;
             VType target = vala_type(p, true);

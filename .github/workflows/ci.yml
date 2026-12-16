@@ -6,6 +6,9 @@ on:
     tags: ['**']
   pull_request:
 
+env:
+  V_REFERENCE_REVISION: 3845720b31fa49dcf02005fcbc49dd266015a93c
+
 jobs:
   # Full gate.  macOS is where the project is developed and where the whole
   # `make test` matrix (TIGR, Juggler, Cocoa hosts, Rosetta x86-64 slice,
@@ -14,6 +17,17 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
+      # test_v.py compiles V examples against a reference V standard library.
+      # Pin it (UPSTREAM.md's 0.5.3) instead of relying on whatever `v`, if any,
+      # the runner image happens to have: an older V rejects `v env VROOT`.
+      - name: Reference V standard library
+        run: |
+          git init -q "$RUNNER_TEMP/v"
+          git -C "$RUNNER_TEMP/v" remote add origin https://github.com/vlang/v
+          git -C "$RUNNER_TEMP/v" fetch -q --depth 1 origin "$V_REFERENCE_REVISION"
+          git -C "$RUNNER_TEMP/v" checkout -q FETCH_HEAD
+          echo "VLIBROOT=$RUNNER_TEMP/v/vlib" >> "$GITHUB_ENV"
 
       # The codebase is warning-clean under -Wall -Wextra -Werror; `make check`
       # rebuilds from scratch with -Werror so a new warning fails the build.
@@ -77,12 +91,12 @@ jobs:
 
       - name: Differential suites under sanitizers
         run: |
-          python3 tests/run_tests.py
-          python3 tests/test_switch_dispatch.py
-          python3 tests/test_bulk_mem.py
-          python3 tests/test_correctness_fixes.py
-          python3 tests/test_redeclarations.py
-          python3 tests/test_boundaries.py
+          python3 tests/differential/run_tests.py
+          python3 tests/core/test_switch_dispatch.py
+          python3 tests/core/test_bulk_mem.py
+          python3 tests/core/test_correctness_fixes.py
+          python3 tests/frontends/c/test_redeclarations.py
+          python3 tests/frontends/c/test_boundaries.py
 
   # The same sanitizer coverage on Linux x86-64, where the x86-64 backend is
   # the one that actually executes natively.  The macOS job runs it under
@@ -102,12 +116,12 @@ jobs:
 
       - name: Differential suites under sanitizers
         run: |
-          python3 tests/run_tests.py
-          python3 tests/test_switch_dispatch.py
-          python3 tests/test_bulk_mem.py
-          python3 tests/test_correctness_fixes.py
-          python3 tests/test_redeclarations.py
-          python3 tests/test_boundaries.py
+          python3 tests/differential/run_tests.py
+          python3 tests/core/test_switch_dispatch.py
+          python3 tests/core/test_bulk_mem.py
+          python3 tests/core/test_correctness_fixes.py
+          python3 tests/frontends/c/test_redeclarations.py
+          python3 tests/frontends/c/test_boundaries.py
 
   # Optional-target oracles.  These are the suites that need a toolchain a
   # normal build does not: the LLVM assembler for RV64C, and QEMU for the RV64
@@ -177,6 +191,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # test_v.py compiles V examples against a reference V standard library.
+      # Pin it (UPSTREAM.md's 0.5.3) instead of relying on whatever `v`, if any,
+      # the runner image happens to have: an older V rejects `v env VROOT`.
+      - name: Reference V standard library
+        run: |
+          git init -q "$RUNNER_TEMP/v"
+          git -C "$RUNNER_TEMP/v" remote add origin https://github.com/vlang/v
+          git -C "$RUNNER_TEMP/v" fetch -q --depth 1 origin "$V_REFERENCE_REVISION"
+          git -C "$RUNNER_TEMP/v" checkout -q FETCH_HEAD
+          echo "VLIBROOT=$RUNNER_TEMP/v/vlib" >> "$GITHUB_ENV"
+
       - name: Install toolchain
         run: |
           sudo apt-get update
@@ -188,12 +213,12 @@ jobs:
         run: make CC=clang check
 
       - name: Differential suite (native)
-        run: python3 tests/run_tests.py
+        run: python3 tests/differential/run_tests.py
 
       - name: Differential suite (Wasm)
         run: |
           sudo apt-get install -y --no-install-recommends nodejs
-          python3 tests/run_tests.py --wasm
+          python3 tests/differential/run_tests.py --wasm
 
       # gcc is the default toolchain on Linux and does not share clang's
       # warning set, but its binary still has to link libm for dlsym to find
@@ -204,6 +229,45 @@ jobs:
           make clean
           make CC=gcc
           make test-portable
+
+  v-upstream:
+    name: V upstream compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reference V checkout
+        run: |
+          git init -q "$RUNNER_TEMP/v"
+          git -C "$RUNNER_TEMP/v" remote add origin https://github.com/vlang/v
+          git -C "$RUNNER_TEMP/v" fetch -q --depth 1 origin "$V_REFERENCE_REVISION"
+          git -C "$RUNNER_TEMP/v" checkout -q FETCH_HEAD
+
+      - name: Run upstream V language tests
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          make -j2 test-v-upstream VROOT="$RUNNER_TEMP/v" V_TEST_REPORT_ONLY=1 \
+            V_TEST_REPORT="$RUNNER_TEMP/v-upstream.jsonl" 2>&1 | tee "$RUNNER_TEMP/v-upstream.log"
+
+      - name: Summarize V test results
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/v-upstream.log" ] &&
+            summary=$(grep '^Upstream V:' "$RUNNER_TEMP/v-upstream.log"); then
+            printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '%s\n' 'The upstream V run ended before it produced a summary.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload V test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v-upstream-results
+          path: |
+            ${{ runner.temp }}/v-upstream.jsonl
+            ${{ runner.temp }}/v-upstream.log
 
   # RISC-V 64 Linux user mode.  The compiler is cross-built for riscv64 and
   # every program it JITs runs under qemu-riscv64; this is the only place the
@@ -228,4 +292,45 @@ jobs:
       - name: Run under qemu-riscv64
         env:
           QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
-        run: python3 tests/test_rv64_linux.py
+        run: python3 tests/backends/rv64/test_rv64_linux.py
+
+  # Embeddable image library (meson.build / include/cf_image.h).
+  meson-embed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Meson and Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang meson ninja-build pkg-config
+
+      - name: Configure, build, and test embeddable library
+        env:
+          CC: clang
+        run: |
+          meson setup build-meson -Dwerror=true
+          meson compile -C build-meson
+          meson test -C build-meson --print-errorlogs
+
+  # FPGA HLS & Synthesis gate (Verilator + Yosys + nextpnr-ice40).
+  fpga-hls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FPGA and compiler toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang make python3 verilator yosys fpga-icestorm nextpnr-ice40
+
+      - name: Build with warnings as errors
+        run: make CC=clang check
+
+      - name: Run FPGA HLS, micro-language, and iCE40 synthesis suites
+        run: |
+          make test-sched
+          python3 tests/frontends/micro/test_micro_samples.py
+          python3 tests/backends/fpga/test_fpga_hls.py
+          python3 tests/backends/fpga/test_fpga_synth.py

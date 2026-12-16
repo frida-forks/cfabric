@@ -1,0 +1,158 @@
+#ifndef CF_RT_CAPS_H
+#define CF_RT_CAPS_H
+
+#include "cfabric_ir.h"
+
+/* Runtime capabilities.
+ *
+ * A capability is a function the compiler synthesizes into the circuit netlist
+ * on demand. Source never defines it: the frontend registers the symbol when it
+ * sees the name, the catalog supplies the signature, and `cf_rt_cap_emit()`
+ * writes the body. Because the body is netlist nodes rather than C text, the
+ * same implementation reaches every backend -- native emitters, WebAssembly,
+ * the JVM target and the Verilog FSMD emitter -- with no per-target code and no
+ * runtime library to link.
+ *
+ * The namespace is reserved: any identifier beginning with `cfrt_` that is not
+ * in this catalog is a compile error, never a lookup failure at run time. */
+
+#define CF_RT_MAX_PARAMS 4
+
+/* How a backend realizes a capability.
+ *
+ *   RT_INLINE  nodes in the caller (both targets)
+ *   RT_CORE    a generated function body, own frame, compiled C (native only).
+ *              Native-only by construction, so a capability an HDL kernel can
+ *              call must never be given this kind.
+ *   RT_LOWERED C source appended to the translation unit before it is parsed,
+ *              so the frontend compiles it into ordinary netlist cores: the
+ *              same body reaches native and RTL, like INLINE, but written in C
+ *              rather than as emitters. Restricted to the HLS-safe subset --
+ *              pointer-free, recursion-free, no libc.
+ *   RT_PORT    a handshake port set on every caller, plus an HDL module that
+ *              the top-level design instantiates once (RTL only; the native
+ *              implementation is still a real function)
+ *
+ * A channel is RT_PORT because waiting on another state machine's ready line is
+ * not something the netlist can express.
+ */
+typedef enum {
+    CF_RT_KIND_INLINE = 0,
+    CF_RT_KIND_CORE,
+    CF_RT_KIND_LOWERED,
+    CF_RT_KIND_PORT
+} CfRtKind;
+
+
+typedef enum {
+    CF_RT_CAP_NONE = 0,
+    CF_RT_CAP_CRC32,      /* reflected CRC-32 over the low byte of `word` */
+    CF_RT_CAP_SAT_ADD_I16,/* saturating int16 add, for DSP accumulators */
+    CF_RT_CAP_RING_INIT,  /* reset a caller-owned ring buffer */
+    CF_RT_CAP_RING_PUSH,  /* append a word, reporting whether it fit */
+    CF_RT_CAP_RING_POP,   /* remove a word */
+    CF_RT_CAP_RING_COUNT, /* occupancy */
+    CF_RT_CAP_POOL_INIT,  /* reset a caller-owned arena */
+    CF_RT_CAP_POOL_ALLOC, /* bump-allocate, 0 when exhausted */
+    CF_RT_CAP_POOL_USED,  /* bytes handed out */
+    CF_RT_CAP_POOL_RESET, /* hand it all back */
+    CF_RT_CAP_FIFO_INIT,  /* reset a channel */
+    CF_RT_CAP_FIFO_PUSH,  /* enqueue one word */
+    CF_RT_CAP_FIFO_POP,   /* dequeue one word */
+    CF_RT_CAP_FIFO_COUNT, /* occupancy */
+    CF_RT_CAP_MIX32,      /* 32-bit hash combine, the first CORE capability */
+    CF_RT_CAP_TS_STRING_RETAIN,  /* TypeScript string reference count */
+    CF_RT_CAP_TS_STRING_RELEASE,
+    CF_RT_CAP_TS_ANY_EMPTY,      /* boxed undefined / null */
+    CF_RT_CAP_TS_ANY_FROM_NUMBER,
+    CF_RT_CAP_TS_ANY_FROM_BOOL,
+    CF_RT_CAP_TS_ANY_EXPECT_NUMBER,
+    CF_RT_CAP_TS_ANY_EXPECT_BOOL,
+    CF_RT_CAP_TS_ANY_TRUTHY,
+    CF_RT_CAP_TS_ANY_RETAIN,
+    CF_RT_CAP_TS_STRING_EQUAL,
+    CF_RT_CAP_TS_ANY_ARRAY,
+    CF_RT_CAP_TS_ANY_OBJECT,
+    CF_RT_CAP_TS_ARRAY_PUSH,
+    CF_RT_CAP_TS_ANY_RELEASE,
+    CF_RT_CAP_TS_OBJECT_SET,
+    CF_RT_CAP_TS_NEW_STRING,
+    CF_RT_CAP_TS_JOIN_PARTS,
+    CF_RT_CAP_TS_ANY_FROM_STRING,
+    CF_RT_CAP_TS_ANY_EXPECT_STRING,
+    CF_RT_CAP_TS_BOX_OWNED_STRING,
+    CF_RT_CAP_TS_ANY_ADD,
+    CF_RT_CAP_TS_ANY_EQUAL,
+    CF_RT_CAP_TS_ANY_GET,
+    CF_RT_CAP_TS_LOG_PARTS,
+    CF_RT_CAP_TS_STRING_LOG,
+    CF_RT_CAP_TS_ARRAY_FILTER_BOOLEAN,
+    CF_RT_CAP_TS_STRING_INCLUDES,
+    CF_RT_CAP_TS_STRING_SLICE,
+    CF_RT_CAP_TS_STRING_TRIM,
+    CF_RT_CAP_TS_MATH_EXTREME,
+    CF_RT_CAP_TS_TYPEOF,
+    CF_RT_CAP_TS_NULLISH,
+    CF_RT_CAP_TS_ARRAY_JOIN,
+    CF_RT_CAP_TS_THROW_ERROR,
+    CF_RT_CAP_TS_JSON,
+    CF_RT_CAP_TS_FS,
+    CF_RT_CAP_TS_BIGINT,
+    CF_RT_CAP_LISP_INIT,   /* caller-owned cell heap */
+    CF_RT_CAP_LISP_EVAL,   /* read and evaluate one form */
+    CF_RT_CAP_LISP_TO_INT, /* decode a fixnum result */
+    CF_RT_CAP_LISP_PRINT,  /* format a value into the caller's buffer */
+    CF_RT_CAP_LISP_COMPILE, /* CORE: read a form and emit bytecode for the VM */
+    CF_RT_CAP_LISP_VM,     /* the evaluator as netlist: bytecode VM */
+    CF_RT_CAP_LISP_VM_CAPTURE, /* the same, plus environments (tagged dialect) */
+    CF_RT_CAP_LISP_CAPTURES,   /* whether the last compile needs the capture VM */
+    CF_RT_CAP_SCHED_NEXT,  /* which actor runs next: round-robin over readiness */
+
+    CF_RT_CAP_COUNT
+} CfRtCap;
+
+/* The exact identifier a program calls, e.g. "cfrt_crc32". */
+const char *cf_rt_cap_name(CfRtCap cap);
+
+/* Exact identifier match. Returns CF_RT_CAP_NONE when `name` is not a
+ * capability (the caller decides whether that is an error). */
+CfRtCap cf_rt_cap_lookup(CfStr name);
+
+/* The ABI the catalog promises. Fills `ret`, `params` and `nparams`. */
+bool cf_rt_cap_signature(CfRtCap cap, CType *ret, CType *params, uint8_t *nparams);
+
+/* Emit the body into `core`, whose parameter slots 0..num_params-1 already
+ * exist and whose start_node is `g_cf.node_count`. Leaves the core ended with
+ * OP_RET. */
+void cf_rt_cap_emit(IPCore *core, CfRtCap cap);
+
+/* One line per capability, in catalog order: "name(type, ...) -> type". */
+void cf_rt_cap_list(FILE *out);
+
+/* The C source of a CF_RT_KIND_CORE capability, or NULL for any other kind.
+ * The catalog owns the text; the caller compiles it, never edits it. */
+const char *cf_rt_cap_source(CfRtCap cap);
+
+/* How the capability is realized, and whether that needs a channel module. */
+CfRtKind cf_rt_cap_kind(CfRtCap cap);
+
+/* Which runtime a capability belongs to. CF_RT_GROUP_C is the catalog a C
+ * program addresses by name; CF_RT_GROUP_TS is the TypeScript runtime, whose
+ * helpers a TS program calls by their own names, so the unit is selected by
+ * language rather than by a token in the source. */
+enum { CF_RT_GROUP_C = 0, CF_RT_GROUP_TS = 1, CF_RT_GROUP_LISP = 2,
+       CF_RT_GROUP_COUNT = 3 };
+
+/* The C symbol a CORE capability's unit defines. Equals the capability name
+ * unless the runtime already owns the symbol (the TypeScript runtime's helpers
+ * are `__cf_ts_*`). NULL for any other kind. */
+const char *cf_rt_cap_symbol(CfRtCap cap);
+
+int cf_rt_cap_group(CfRtCap cap);
+
+/* Declarations every capability in a group needs (a shared type, a libc
+ * prototype), or NULL when the group's capabilities are self-contained. It is
+ * appended to a unit once, before the first capability of that group. */
+const char *cf_rt_cap_group_prelude(int group);
+
+#endif

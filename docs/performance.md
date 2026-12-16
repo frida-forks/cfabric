@@ -8,7 +8,7 @@ The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm6
 - **Compile latency**: measured **wall-to-wall and like-for-like** — one whole process per engine producing a relocatable object (`-c -o`), so exec, dynamic loading, system-header parsing and codegen are all counted for CFabric, TinyCC and Clang. CFabric's in-process `--stats` counter is not used in the tables below (it starts after the compiler is resident); where it appears elsewhere it is labelled *core pipeline* and is not comparable to wall. [`bench/compile_matrix.py`](../bench/compile_matrix.py) adds a one-time empty-program baseline for the marginal per-line rate.
 - **Toolchains**: CFabric (`cfabric` / `cfabric-x64`), TinyCC `mob` (`0.9.28rc`, built natively for ARM64 and x86-64), and Apple Clang 21 (`-O0` and `-O3`).
 
-> **RV64 note:** the RV64IMAFD backend is verified functionally (bare-metal QEMU kernel boot plus a 24-kernel differential suite against `clang -O2` in [`test_rv64_qemu.py`](../tests/test_rv64_qemu.py)), but it is **not** in the benchmark matrix below: no RISC-V hardware and no `qemu-riscv64` user-mode emulator are available here, so any RV64 timing would measure QEMU's TCG interpreter rather than the generated code. Representative RV64 code sizes from `--arch=rv64 --stats` are 392 B (`01_arith_and_unsigned`), 1040 B (`05_functions_recursion_tco`) and 4824 B (`15_simd_autovec`), between the ARM64 and x86-64 figures.
+> **RV64 note:** the RV64IMAFD backend is verified functionally (bare-metal QEMU kernel boot plus a 24-kernel differential suite against `clang -O2` in [`test_rv64_qemu.py`](../tests/backends/rv64/test_rv64_qemu.py)), but it is **not** in the benchmark matrix below: no RISC-V hardware and no `qemu-riscv64` user-mode emulator are available here, so any RV64 timing would measure QEMU's TCG interpreter rather than the generated code. Representative RV64 code sizes from `--arch=rv64 --stats` are 392 B (`01_arith_and_unsigned`), 1040 B (`05_functions_recursion_tco`) and 4824 B (`15_simd_autovec`), between the ARM64 and x86-64 figures.
 
 ---
 
@@ -324,7 +324,7 @@ new and is the only reason the scene is realtime.
 CFabric is within **1.24×** of clang on a recursive f64 renderer, and the BVH is
 **4.3×** faster than testing all 79 spheres per ray. The acceleration is
 observation-only: `--brute` and BVH produce bit-identical framebuffers, asserted
-in `tests/test_juggler.py`.
+in `tests/integration/test_juggler.py`.
 
 The 1987 comparison is the point of the exercise. The Amiga 1000 ran a 7.14 MHz
 68000; the original 24-frame loop is commonly reported at **45 minutes to an hour
@@ -495,7 +495,7 @@ when each translation unit starts. `synth` fell from **101.4 ms to 17.6 ms** and
 the 82-TU build from **256.2 ms to 172.6 ms**, again with byte-identical code
 (1,034,892 B) and all six frame hashes unchanged. The index lives in `c_synth.c`
 and costs 144 KB of static BSS; its per-TU reset has a regression test
-(`tests/test_link.py`, "symbol tables are reset between translation units"), because
+(`tests/linker/test_link.py`, "symbol tables are reset between translation units"), because
 an earlier version inferred the reset from a shrunken count and miscompiled
 real Doom when a table grew back before its next lookup.
 
@@ -525,7 +525,7 @@ That last part has a subtlety worth recording: a skipped dead line still has to
 account for lines exactly as the live path would, because diagnostics report line
 numbers into the preprocessed text. A declaration left with an open parenthesis
 spans two source lines and emits one, so the fast path tracks parentheses too;
-`tests/test_pp_lines.py` pins it by including one guarded header twice and requiring
+`tests/frontends/c/test_pp_lines.py` pins it by including one guarded header twice and requiring
 the dead pass to emit as many lines as the live one.
 
 Lexing is still the largest phase at 51.2 ms (42%), and ~70% of what it processes is
@@ -610,6 +610,50 @@ for variant in main nonull; do
 done
 git worktree remove "$bench_dir/main"
 ```
+
+### 6.7 V frontend: VTK Calc
+
+VTK Calc (`app/calc.v` in [`trufae/vtk`](https://github.com/trufae/vtk)) is a
+five-line `main` that imports the VTK toolkit, so one build lowers VTK plus the
+V standard library it uses. It is a useful stress test for the native V
+frontend because almost all of the work is in the frontend, not in the ARM64
+bitstream.
+
+Measured on macOS ARM64 with V 0.5.3 (`3845720`, the reference version the V
+frontend targets) and vtk `main` (`218811a`). Each command built an executable
+with default flags; runs were interleaved and the first two of each were
+discarded.
+
+| | median of 10 | vs reference V in the same session |
+|---|---:|---:|
+| cfabric, before | 6.73 s | 1.48× slower |
+| cfabric, after | 0.87 s | 3.13× faster |
+
+Reference V's own absolute time drifted between 2.7 s and 4.5 s across sessions
+on this host, so only the same-session ratios are comparable. The in-process
+phase split after the work is `lex 0.12 s · synth 0.28 s · opt 0.20 s ·
+pnr 0.03 s · emit 0.04 s`; the rest is the external C compiler and linker.
+
+Three changes, found by sampling the compile and measuring the child processes:
+
+1. **Builtin declaration cache.** Every unqualified name re-listed
+   `vlib/builtin` and re-read its files from disk, freeing the ones that did not
+   match so the next lookup read them again. The sorted file list and each
+   file's text now live for the whole program, and searches are memoized by
+   `(kind, name, receiver, local)`. Synth fell from 4.6 s to 0.45 s.
+2. **Concurrent header-bridge compiles.** The independent C bridge units were
+   compiled one clang invocation at a time; up to eight now run concurrently
+   before they are merged.
+3. **Overlapped link-source compiles.** The vlib C sources handed to the final
+   link were compiled after everything else. `stbi.c` alone takes 633 ms, so
+   they are now started in the background once the declaration pass has read
+   every `#flag` (before lowering), overlapping the whole lowering and code
+   generation phase, and the resulting objects are substituted at link time.
+   The flag set is hashed; if it changes later, the build falls back to
+   compiling the sources at link time.
+
+`tests/frontends/v/test_v.py` passes, and the `--app-info` output of the cfabric- and
+V-built binaries is identical.
 
 ---
 
@@ -709,7 +753,7 @@ types and the declared return type, with one import per distinct signature
 (growing linear memory above the stack), mem*/str*, qsort with a C comparator
 via the exported table, getenv/atoi/atoll and libm. Structural tail calls use
 `return_call`, so `sum_tail(100000, 0)` runs in constant stack. The whole
-32-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
+32-program differential suite runs under Wasm (`tests/differential/run_tests.py --wasm`)
 with identical stdout to clang. Frames are addressed downward inside the
 1 MiB shadow stack (each frame is `[$sp - size, $sp)`), so large locals do
 not overflow the top of linear memory; the 32-program suite includes
@@ -842,34 +886,34 @@ Punity's checksum is unchanged (bit-identical output to Clang), and the new
 multiple/remainder/short widths, the hflip fallback and overlapping in-place
 blits.
 
-### 8.4 Induction-variable strength reduction and constant hoisting (`CF_IV_SR`, `CF_CONST_HOIST`)
+### 8.4 Induction-variable strength reduction
 
-Two hoist kinds added to Pass 4b2 (`src/ir/opt.c`), both **off by default**:
-
-- `CF_IV_SR=1` rewrites `MUL(iv, invariant)` inside a loop with a unit-step
-  induction variable into an additive induction variable: `t = k*iv` is
-  initialised in the preheader and advanced as `t += k` right after the IV
-  write, so every in-loop use still sees the right value. This is the
-  transform Clang applies to FFT's `k*n`.
-- `CF_CONST_HOIST=1` materialises a loop-invariant `OP_CONST` once in the
-  preheader into a Flip-Flop slot and replaces its in-loop uses with slot
-  reads. It is subject to the existing per-loop register-pressure budget
-  (`licm_budget_ok`), and allocates an FP slot (`is_fp`/`is_f32`) for FP
-  constants.
+Pass 4b2 (`src/ir/opt_licm.inc`) rewrites `MUL(iv, invariant)` inside a loop with
+a unit-step induction variable into an additive induction variable: `t = k*iv`
+is initialised in the preheader and advanced as `t += k` right after the IV
+write, so every in-loop use still sees the right value (`t == k*iv` at every
+point). Uses that escape the loop are rejected, since `t` has already been
+advanced past the value the multiply last produced. This is the transform
+Clang applies to FFT's `k*n`, turning `mul w9, w20, w19` into
+`add w9, w9, w20`.
 
 FFT DFT N=256 medians over 3 runs (checksum identical to Clang):
 
 | Variant | FFT runtime | vs Clang `-O3` |
 | :--- | :---: | :---: |
-| default | 0.748 ms | `1.10×` |
-| `CF_IV_SR=1` | 0.718 ms | `1.07×` |
-| `CF_IV_SR=1 CF_CONST_HOIST=1` | **0.714 ms** | **`1.05×`** |
+| without IV strength reduction | 0.748 ms | `1.10×` |
+| with IV strength reduction | **0.718 ms** | **`1.07×`** |
 | Clang `-O3` | 0.673 ms | `1.00×` |
 
-The 19-kernel corpus geomean is `0.881×` by default, `0.891×` with
-`CF_IV_SR` and `0.886×` with both - within per-kernel run noise, which is why
-neither transform is enabled by default. Native tests pass 40/40 with both
-gates on.
+The 19-kernel corpus geomean stays at `0.883-0.884×` versus a `0.880×`
+baseline (within per-kernel run noise), and focused A/B runs on Sudoku DLX,
+3-Body and World3 show no regression. Native tests pass 49/49.
+
+Hoisting loop-invariant `OP_CONST` values into a Flip-Flop slot was measured
+alongside this and **removed**: it shaved two literal-pool loads off the FFT
+inner loop (21 -> 19 instructions) but FFT time did not move (it is dominated by
+the `sincos` call), while Merge Sort regressed 4.18 -> 4.72 ms (`1.07×` ->
+`1.17×`) from the extra live register.
 
 ### 8.5 Byte-sum SIMD widening (`OP_VPADAL`)
 
@@ -932,7 +976,7 @@ blocks.
 While doing this, the RV64 loop turned out to be copying only half its bytes: it
 emitted one 8-byte `ld`/`sd` pair per iteration but advanced the cursor by 16 and
 counted `size >> 4` iterations, so a 128-byte block copied 64. It now emits both
-halves. `tests/rv64/rv64_bodies.h` gained a 128-byte aggregate-copy kernel so the
+halves. `tests/backends/rv64/rv64_bodies.h` gained a 128-byte aggregate-copy kernel so the
 differential suite would catch a regression; it passes 25/25 checksums against
 `clang -O2`.
 

@@ -140,8 +140,14 @@ static uint32_t s_epi_lbl;
 static const uint8_t ARM_INT_PIN[10] = { 19,20,21,22,23,24,25,26,27,28 };
 static const uint8_t ARM_FP_PIN[8]   = { 8,9,10,11,12,13,14,15 };
 
+static inline void arm64_reserve_output(uint32_t bytes, const char *failure) {
+    if (s_off <= s_end && bytes <= s_end - s_off) return;
+    s_end = cf_grow_object_buffer(s_off, bytes);
+    if (s_off > s_end || bytes > s_end - s_off) cf_die(0, "%s", failure);
+}
+
 static inline void emit32(uint32_t insn) {
-    if (s_off + 4 > s_end) cf_die(0, "ARM64 JIT buffer overflow");
+    arm64_reserve_output(4, "ARM64 JIT buffer overflow");
     memcpy(g_cf.jit_buf + s_off, &insn, 4);
     s_off += 4;
 }
@@ -1219,6 +1225,58 @@ static CF_SCRATCH(uint8_t, s_cmp_flags_only, MAX_NODES);
 static CF_SCRATCH(uint8_t, s_arm_frame_fold, MAX_NODES);
 static CF_SCRATCH(int32_t, s_arm_frame_off, MAX_NODES);
 
+static void a_jit_addr(uint32_t rd, uint64_t addr) {
+#ifndef CF_EMBED
+    uint64_t pc = (uint64_t)(uintptr_t)(g_cf.jit_buf + s_off);
+    int64_t page_delta = (int64_t)(addr & ~4095ULL) - (int64_t)(pc & ~4095ULL);
+    if (page_delta >= -0x80000000LL && page_delta <= 0x7FFFF000LL) {
+        int64_t imm_pages = page_delta >> 12;
+        uint32_t immlo = (uint32_t)(imm_pages & 3LL);
+        uint32_t immhi = (uint32_t)((imm_pages >> 2) & 0x7FFFFLL);
+        emit32(0x90000000u | (immlo << 29) | (immhi << 5) | rd); /* adrp rd, #page */
+        uint32_t po = (uint32_t)(addr & 4095ULL);
+        if (po) emit32(0x91000000u | (po << 10) | (rd << 5) | rd); /* add rd, rd, #off */
+        return;
+    }
+#endif
+    a_mov_imm64(rd, addr);
+}
+
+static int32_t a_jit_fold_addr(uint32_t rd, uint32_t data_off) {
+    uint64_t addr = (uint64_t)(uintptr_t)cf_jit_data_ptr() + data_off;
+#ifndef CF_EMBED
+    uint64_t pc = (uint64_t)(uintptr_t)(g_cf.jit_buf + s_off);
+    int64_t page_delta = (int64_t)(addr & ~4095ULL) - (int64_t)(pc & ~4095ULL);
+    if (page_delta >= -0x80000000LL && page_delta <= 0x7FFFF000LL) {
+        int64_t imm_pages = page_delta >> 12;
+        uint32_t immlo = (uint32_t)(imm_pages & 3LL);
+        uint32_t immhi = (uint32_t)((imm_pages >> 2) & 0x7FFFFLL);
+        emit32(0x90000000u | (immlo << 29) | (immhi << 5) | rd);
+        return (int32_t)(addr & 4095ULL);
+    }
+#endif
+    a_mov_imm64(rd, addr);
+    return 0;
+}
+
+static void arm64_emit_link_call(ExternFn *ef) {
+    if (!ef->resolved_addr) {
+        ef->resolved_addr = cf_link_lookup(ef->name);
+        if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
+    }
+    if (ef->resolved_addr) {
+#ifndef CF_EMBED
+        intptr_t delta = (intptr_t)ef->resolved_addr - (intptr_t)(g_cf.jit_buf + s_off);
+        if (delta >= -0x08000000LL && delta < 0x08000000LL && (delta & 3) == 0) {
+            emit32(0x94000000u | (((uint32_t)delta >> 2) & 0x03FFFFFFu));
+            return;
+        }
+#endif
+    }
+    cf_link_record_reloc(s_off, ef->name);
+    emit32(0x94000000u); /* bl rel26 (patched by cf_link_finalize or via veneer) */
+}
+
 static void emit_one_core_arm64(IPCore *core) {
     uint32_t core_idx = (uint32_t)(core - g_cf.cores);
     if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
@@ -1530,6 +1588,11 @@ static void emit_one_core_arm64(IPCore *core) {
     uint8_t last_emitted_op = OP_NOP;
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+    bool jit_glob_fold = !object && !is_bm && !(g_cf.cli_flags & CLI_HOSTED);
+    bool fold_glob = object || jit_glob_fold;
+    /* LDR literals have a signed 1 MiB reach. A batched JIT unit can
+     * grow far beyond that, so use the same local pools as object files. */
+    bool local_pool = object || g_cf.object_ir_batched;
     uint32_t core_fp_start  = s_fp_pool_cnt;
     uint32_t core_fix_start = s_fix_cnt;
 
@@ -1540,7 +1603,7 @@ static void emit_one_core_arm64(IPCore *core) {
         s_cinc_cmp[k]       = WIRE_NONE;
         s_inv_cinc_cmp[k]   = WIRE_NONE;
         s_cmp_flags_only[k] = 0;
-        if (object) s_glob_fold_gid[k] = UINT32_MAX;
+        if (fold_glob) s_glob_fold_gid[k] = UINT32_MAX;
     }
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         const Node *kn = &g_cf.nodes[k];
@@ -1552,19 +1615,27 @@ static void emit_one_core_arm64(IPCore *core) {
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         const Node *kn = &g_cf.nodes[k];
         if (kn->flags & FLAG_DEAD) continue;
-        if (object && (kn->op == OP_MEM_LD || kn->op == OP_MEM_ST) && kn->in1 == WIRE_NONE &&
+        if (fold_glob && (kn->op == OP_MEM_LD || kn->op == OP_MEM_ST) && kn->in1 == WIRE_NONE &&
             kn->imm == 0 && kn->in0 != WIRE_NONE && kn->in0 >= core->start_node &&
             kn->in2 != kn->in0 && s_core_wire_uses[kn->in0] == 1) {
             const Node *gn = &g_cf.nodes[kn->in0];
             if (gn->op == OP_GLOB_ADDR && !(gn->flags & FLAG_DEAD)) {
-                uint32_t gid = global_id_at_offset((uint32_t)gn->imm);
-                const GlobalVar *gv = &g_cf.globals[gid];
-                uint32_t align = gv->alignment ? (uint32_t)gv->alignment : cf_type_align(gv->type);
                 uint32_t width = cf_mem_width(MEM_AUX_KIND(kn->aux));
-                if (!gv->thread_local && (gv->is_static || gv->visibility > VIS_DEFAULT) &&
-                    align >= width) {
-                    s_glob_fold_gid[kn->in0] = gid;
-                    s_glob_fold_gid[k] = gid;
+                if (object) {
+                    uint32_t gid = global_id_at_offset((uint32_t)gn->imm);
+                    const GlobalVar *gv = &g_cf.globals[gid];
+                    uint32_t align = gv->alignment ? (uint32_t)gv->alignment : cf_type_align(gv->type);
+                    if (!gv->thread_local && (gv->is_static || gv->visibility > VIS_DEFAULT) &&
+                        align >= width) {
+                        s_glob_fold_gid[kn->in0] = gid;
+                        s_glob_fold_gid[k] = gid;
+                    }
+                } else {
+                    uint64_t addr = (uint64_t)(uintptr_t)cf_jit_data_ptr() + (uint32_t)gn->imm;
+                    if ((addr & (uint64_t)(width - 1u)) == 0) {
+                        s_glob_fold_gid[kn->in0] = (uint32_t)gn->imm;
+                        s_glob_fold_gid[k] = (uint32_t)gn->imm;
+                    }
                 }
             }
         }
@@ -1746,11 +1817,8 @@ static void emit_one_core_arm64(IPCore *core) {
 
     uint32_t pgo_cid = (uint32_t)(core - g_cf.cores);
     uint32_t pgo_br_ord = 0;
-    if (g_cf_pgo_gen_path[0]) {
-        if (pgo_cid < MAX_CORES) {
-            arm64_emit_pgo_inc(&g_cf_pgo_core_counts[pgo_cid]);
-        }
-    }
+    bool profile = g_cf_pgo_gen_path[0] && !core->no_profile;
+    if (profile && pgo_cid < MAX_CORES) arm64_emit_pgo_inc(&g_cf_pgo_core_counts[pgo_cid]);
 
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
@@ -1786,10 +1854,10 @@ static void emit_one_core_arm64(IPCore *core) {
                     uint32_t ft = is_f32 ? 0u : 1u;
                     emit32(0x1E201000u | (ft << 22) | (imm8 << 13) | dd);
                 } else if (getenv("CF_NO_FP_POOL") == NULL &&
-                           (!object || (s_off - core->jit_offset) < 512u * 1024u) &&
+                           (!local_pool || (s_off - core->jit_offset) < 512u * 1024u) &&
                            s_fp_pool_cnt < ARM_FP_POOL_MAX) {
                     /* 1-insn PC-relative literal pool load: ldr dd/sd, [pc, #off] */
-                    uint32_t pidx = arm64_add_fp_pool(val, object ? core_fp_start : 0u);
+                    uint32_t pidx = arm64_add_fp_pool(val, local_pool ? core_fp_start : 0u);
                     add_fixup(AFIX_FP_POOL19, pidx);
                     emit32((is_f32 ? 0x1C000000u : 0x5C000000u) | dd);
                 } else {
@@ -2346,16 +2414,17 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_GLOB_ADDR: {
-            if (object && s_glob_fold_gid[i] != UINT32_MAX) break; /* folded into MEM_LD/ST */
+            if (fold_glob && s_glob_fold_gid[i] != UINT32_MAX) break; /* folded into MEM_LD/ST */
             uint32_t rd = dst_int_reg(n, 8);
             if (object) {
                 a_reloc(rd, RELOC_GLOBAL, global_id_at_offset((uint32_t)n->imm));
             } else if (g_cf.cli_flags & CLI_HOSTED_EXE) {
                 a_reloc(rd, RELOC_DATA, (uint32_t)n->imm);
+            } else if (is_bm) {
+                a_mov_imm64(rd, 0x41000000ULL + (uint32_t)n->imm);
             } else {
-                uint64_t base = is_bm ? 0x41000000ULL
-                                      : (uint64_t)(uintptr_t)cf_jit_data_ptr();
-                a_mov_imm64(rd, base + (uint32_t)n->imm);
+                uint64_t base = (uint64_t)(uintptr_t)cf_jit_data_ptr();
+                a_jit_addr(rd, base + (uint32_t)n->imm);
             }
             store_int_dst(n, rd);
             break;
@@ -2372,7 +2441,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_reloc(rd, RELOC_STRING, (uint32_t)n->imm);
             } else {
                 uint64_t addr = (uint64_t)(uintptr_t)cf_jit_strings_ptr() + (uint64_t)(uint32_t)n->imm;
-                a_mov_imm64(rd, addr);
+                a_jit_addr(rd, addr);
             }
             store_int_dst(n, rd);
             break;
@@ -2409,7 +2478,7 @@ static void emit_one_core_arm64(IPCore *core) {
                     cf_die(0, "unresolved external symbol '%s' (not available for this target)",
                            ef->name);
                 }
-                a_mov_imm64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
+                a_jit_addr(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
             } else {
                 add_fixup(AFIX_CORE_MOV64, (uint32_t)n->imm);
                 a_mov64_placeholder(rd);
@@ -2498,18 +2567,23 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_MEM_LD: {
             uint8_t mk = MEM_AUX_KIND(n->aux);
             uint8_t sc = MEM_AUX_SCALE(n->aux);
-            if (object && s_glob_fold_gid[i] != UINT32_MAX) {
-                uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
-                                 (mk == MEM_I16 || mk == MEM_U16) ? 1u :
-                                 (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
-                a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
+            if (fold_glob && s_glob_fold_gid[i] != UINT32_MAX) {
+                int32_t fold_off = 0;
+                if (object) {
+                    uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
+                                     (mk == MEM_I16 || mk == MEM_U16) ? 1u :
+                                     (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+                    a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
+                } else {
+                    fold_off = a_jit_fold_addr(16u, s_glob_fold_gid[i]);
+                }
                 if (mk == MEM_F32 || mk == MEM_F64) {
                     uint32_t dd = dst_fp_reg(n, 0);
-                    emit_arm_mem_op(false, mk, dd, 16u, WIRE_NONE, 0, 0);
+                    emit_arm_mem_op(false, mk, dd, 16u, WIRE_NONE, 0, fold_off);
                     store_fp_dst(n, dd);
                 } else {
                     uint32_t rd = dst_int_reg(n, 8);
-                    emit_arm_mem_op(false, mk, rd, 16u, WIRE_NONE, 0, 0);
+                    emit_arm_mem_op(false, mk, rd, 16u, WIRE_NONE, 0, fold_off);
                     store_int_dst(n, rd);
                 }
                 break;
@@ -2523,7 +2597,7 @@ static void emit_one_core_arm64(IPCore *core) {
                                          ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
                                          : (n2->in0 == n->in0);
                     if (n2->op == OP_MEM_LD && n2->in1 == WIRE_NONE && same_base && !cf_mem_is_volatile(n2) &&
-                        !(object && s_glob_fold_gid[j] != UINT32_MAX) &&
+                        !(fold_glob && s_glob_fold_gid[j] != UINT32_MAX) &&
                         MEM_AUX_KIND(n2->aux) == mk &&
                         n->reg != REG_NONE && n->reg != REG_SPILLED &&
                         n2->reg != REG_NONE && n2->reg != REG_SPILLED) {
@@ -2568,10 +2642,8 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_MEM_ST: {
             uint8_t mk = MEM_AUX_KIND(n->aux);
             uint8_t sc = MEM_AUX_SCALE(n->aux);
-            if (object && s_glob_fold_gid[i] != UINT32_MAX) {
-                uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
-                                 (mk == MEM_I16 || mk == MEM_U16) ? 1u :
-                                 (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+            if (fold_glob && s_glob_fold_gid[i] != UINT32_MAX) {
+                int32_t fold_off = 0;
                 uint32_t val_r;
                 if (mk == MEM_F32 || mk == MEM_F64) {
                     val_r = load_fp_op(n->in2, 0);
@@ -2582,8 +2654,15 @@ static void emit_one_core_arm64(IPCore *core) {
                 } else {
                     val_r = load_int_op(n->in2, 7);
                 }
-                a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
-                emit_arm_mem_op(true, mk, val_r, 16u, WIRE_NONE, 0, 0);
+                if (object) {
+                    uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
+                                     (mk == MEM_I16 || mk == MEM_U16) ? 1u :
+                                     (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+                    a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
+                } else {
+                    fold_off = a_jit_fold_addr(16u, s_glob_fold_gid[i]);
+                }
+                emit_arm_mem_op(true, mk, val_r, 16u, WIRE_NONE, 0, fold_off);
                 break;
             }
             if (n->in1 == WIRE_NONE && !cf_mem_is_volatile(n) &&
@@ -2598,7 +2677,7 @@ static void emit_one_core_arm64(IPCore *core) {
                         ((s_arm_frame_fold[i] || s_arm_frame_fold[j])
                              ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
                              : (n2->in0 == n->in0)) &&
-                        !(object && s_glob_fold_gid[j] != UINT32_MAX) && same_kind) {
+                        !(fold_glob && s_glob_fold_gid[j] != UINT32_MAX) && same_kind) {
                         int64_t stride = (mk == MEM_I64 || mk == MEM_F64) ? 8 : 4;
                         int64_t o1 = s_arm_frame_fold[i] ? (int64_t)s_arm_frame_off[i] : (int64_t)n->imm;
                         int64_t o2 = s_arm_frame_fold[j] ? (int64_t)s_arm_frame_off[j] : (int64_t)n2->imm;
@@ -2681,7 +2760,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 while ((s_off & 15u) != 0) emit32(0xD503201Fu); /* nop */
             }
             s_lbl_off[n->imm] = s_off;
-            if (g_cf_pgo_gen_path[0] && n->imm >= 0 && n->imm < MAX_LABELS &&
+            if (profile && n->imm >= 0 && n->imm < MAX_LABELS &&
                 cf_pnr_is_loop_header((uint32_t)n->imm, i)) {
                 a_mov_imm64(17u, (uint64_t)(uintptr_t)&g_cf_pgo_lbl_counts[n->imm]);
                 emit32(0xF9400230u); /* ldr x16, [x17] */
@@ -2737,7 +2816,7 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BRZ: case OP_BRNZ: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             if (n->in0 != WIRE_NONE && n->in0 >= core->start_node && s_arm_skip_emit[n->in0]) {
                 const Node *wn = &g_cf.nodes[n->in0];
@@ -2796,14 +2875,14 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BR_CMP: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rm = load_int_op(n->in1, 16);
             emit32(0xEB00001Fu | (rm << 16) | (rn << 5));
             uint32_t cc1 = arm64_int_cc(n->aux);
             uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
-            if (!g_cf_pgo_gen_path[0] && j < core->end_node) {
+            if (!profile && j < core->end_node) {
                 const Node *n2 = &g_cf.nodes[j];
                 if (n2->imm == n->imm &&
                     (n2->op == OP_BR_CMP || (n2->op == OP_BR_CMP_IMM && (uint32_t)n2->next <= 31u))) {
@@ -2832,7 +2911,7 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BR_CMP_IMM: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t imm = (uint32_t)n->next;
@@ -2840,7 +2919,7 @@ static void emit_one_core_arm64(IPCore *core) {
             else              emit32(0xF140001Fu | (((imm >> 12) & 0xFFFu) << 10) | (rn << 5));
             uint32_t cc1 = arm64_int_cc(n->aux);
             uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
-            if (!g_cf_pgo_gen_path[0] && j < core->end_node) {
+            if (!profile && j < core->end_node) {
                 const Node *n2 = &g_cf.nodes[j];
                 if (n2->imm == n->imm &&
                     (n2->op == OP_BR_CMP || (n2->op == OP_BR_CMP_IMM && (uint32_t)n2->next <= 31u))) {
@@ -2869,7 +2948,7 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BR_FCMP: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             uint32_t ft = is_f32 ? 0u : 1u;
             uint32_t cc;
@@ -3029,17 +3108,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 if (g_cf.cli_flags & CLI_HOSTED) {
                     a_reloc(0, RELOC_CALL_EXTERN, sc_eid);
                 } else if (cf_link_active()) {
-                    if (!sc_ef->resolved_addr) {
-                        sc_ef->resolved_addr = cf_link_lookup(sc_ef->name);
-                        if (!sc_ef->resolved_addr) sc_ef->resolved_addr = cf_resolve_extern_quiet(sc_ef->name);
-                    }
-                    if (sc_ef->resolved_addr) {
-                        a_mov_imm64(16, (uint64_t)(uintptr_t)sc_ef->resolved_addr);
-                    } else {
-                        cf_link_record_reloc(s_off, sc_ef->name);
-                        a_mov64_placeholder(16);
-                    }
-                    emit32(0xD63F0200u); /* blr x16 */
+                    arm64_emit_link_call(sc_ef);
                 } else {
                     if (!sc_ef->resolved_addr) sc_ef->resolved_addr = cf_resolve_extern(sc_ef->name);
                     if (!sc_ef->resolved_addr) {
@@ -3071,17 +3140,7 @@ static void emit_one_core_arm64(IPCore *core) {
                     a_reloc(0, RELOC_CALL_EXTERN, (uint32_t)n->imm);
                 }
             } else if (cf_link_active()) {
-                if (!ef->resolved_addr) {
-                    ef->resolved_addr = cf_link_lookup(ef->name);
-                    if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
-                }
-                if (ef->resolved_addr) {
-                    a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
-                } else {
-                    cf_link_record_reloc(s_off, ef->name);
-                    a_mov64_placeholder(16);
-                }
-                emit32(0xD63F0200u); /* blr x16 */
+                arm64_emit_link_call(ef);
             } else {
                 if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
                 if (!ef->resolved_addr) {
@@ -3339,16 +3398,62 @@ static void emit_one_core_arm64(IPCore *core) {
     s_lbl_off[s_epi_lbl] = s_off;
 
     if (epi_referenced || (last_emitted_op != OP_CORE_TAIL && last_emitted_op != OP_JMP)) {
-        if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
-        emit32(!arm_frameless && ARM_PTRAUTH() ? 0xD65F0FFFu : 0xD65F03C0u); /* retab / ret */
+        static struct {
+            uint8_t  gpr_pairs, fp_pairs;
+            uint16_t frame_size;
+            uint32_t off;
+        } s_epi_stubs[128];
+        static uint32_t s_epi_stub_cnt = 0;
+        static uint8_t *s_epi_buf = NULL;
+        static uint32_t s_epi_last_off = 0;
+        if (s_epi_buf != g_cf.jit_buf || s_off < s_epi_last_off) {
+            s_epi_stub_cnt = 0;
+            s_epi_buf = g_cf.jit_buf;
+        }
+        s_epi_last_off = s_off;
+
+        bool can_share_epi = cf_link_active() &&
+                             !(g_cf.cli_flags & (CLI_HOSTED | CLI_BARE_METAL)) &&
+                             !arm_frameless && arm_merged && !s_dynamic_stack &&
+                             !s_win_split && !s_win_va_home && !ARM_PTRAUTH() &&
+                             (s_gpr_pairs + s_fp_pairs) >= 1 &&
+                             s_frame_size <= UINT16_MAX;
+        uint32_t found_off = UINT32_MAX;
+        if (can_share_epi) {
+            for (uint32_t e = 0; e < s_epi_stub_cnt; e++) {
+                if (s_epi_stubs[e].gpr_pairs == (uint8_t)s_gpr_pairs &&
+                    s_epi_stubs[e].fp_pairs == (uint8_t)s_fp_pairs &&
+                    s_epi_stubs[e].frame_size == (uint16_t)s_frame_size &&
+                    s_off > s_epi_stubs[e].off &&
+                    (s_off - s_epi_stubs[e].off) < 0x07ffffffu) {
+                    found_off = s_epi_stubs[e].off;
+                    break;
+                }
+            }
+        }
+        if (found_off != UINT32_MAX) {
+            int32_t rel = (int32_t)found_off - (int32_t)s_off;
+            emit32(0x14000000u | (((uint32_t)(rel >> 2)) & 0x03FFFFFFu)); /* b shared_epilogue */
+        } else {
+            uint32_t stub_off = s_off;
+            if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
+            emit32(!arm_frameless && ARM_PTRAUTH() ? 0xD65F0FFFu : 0xD65F03C0u); /* retab / ret */
+            if (can_share_epi && s_epi_stub_cnt < 128) {
+                s_epi_stubs[s_epi_stub_cnt].gpr_pairs  = (uint8_t)s_gpr_pairs;
+                s_epi_stubs[s_epi_stub_cnt].fp_pairs   = (uint8_t)s_fp_pairs;
+                s_epi_stubs[s_epi_stub_cnt].frame_size = (uint16_t)s_frame_size;
+                s_epi_stubs[s_epi_stub_cnt].off        = stub_off;
+                s_epi_stub_cnt++;
+            }
+        }
     }
 
-    /* Flush and locally patch per-core inline FP literal pool in object mode */
-    if (object && s_fp_pool_cnt > core_fp_start) {
+    /* Place the function's literals after its return. */
+    if (local_pool && s_fp_pool_cnt > core_fp_start) {
         if (s_off & 4u) emit32(0xD503201Fu); /* nop to 8-byte align */
         uint32_t fp_base = s_off;
         uint32_t n_lit = s_fp_pool_cnt - core_fp_start;
-        if (s_off + n_lit * 8u > s_end) cf_die(0, "ARM64 object FP pool overflow");
+        arm64_reserve_output(n_lit * 8u, "ARM64 local FP pool overflow");
         memcpy(g_cf.jit_buf + s_off, s_fp_pool + core_fp_start, (size_t)n_lit * 8u);
         s_off += n_lit * 8u;
         uint32_t out_fix = core_fix_start;
@@ -3410,11 +3515,28 @@ static void patch_arm_branch(const ArmFixup *fixup, uint32_t target) {
             cf_die(0, "ARM64 tbz/tbnz branch offset out of range (%d)", delta);
         insn |= ((uint32_t)delta & 0x3FFFu) << 5;
     } else if (fixup->kind == AFIX_LBL_COND19 || fixup->kind == AFIX_FP_POOL19) {
+        if (delta < -262144 || delta >= 262144)
+            cf_die(0, "ARM64 19-bit PC-relative offset out of range (%d)", delta);
         insn |= ((uint32_t)delta & 0x7FFFFu) << 5;
     } else {
         insn |= ((uint32_t)delta & 0x03FFFFFFu);
     }
     memcpy(g_cf.jit_buf + fixup->patch_off, &insn, 4);
+}
+
+/* Offsets are relative to the table, so placement of a complete batch
+ * leaves them intact. Worker labels must resolve inside that batch. */
+static bool patch_switch_table(const ArmFixup *fixup) {
+    uint32_t tid = fixup->target_id;
+    uint32_t start = g_cf.switch_tables[tid].entry_offset;
+    uint32_t count = g_cf.switch_tables[tid].count;
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t target = s_lbl_off[g_cf.switch_labels[start + k]];
+        if (target >= s_off) return false;
+        int32_t rel = (int32_t)(target - fixup->patch_off);
+        memcpy(g_cf.jit_buf + fixup->patch_off + k * 4u, &rel, 4);
+    }
+    return true;
 }
 
 void cf_arm64_emit_finish(void) {
@@ -3424,7 +3546,7 @@ void cf_arm64_emit_finish(void) {
     if (s_fp_pool_cnt > 0) {
         if (s_off & 4u) emit32(0xD503201Fu); /* nop to 8-byte align */
         fp_pool_base = s_off;
-        if (s_off + s_fp_pool_cnt * 8u > s_end) cf_die(0, "ARM64 JIT FP pool overflow");
+        arm64_reserve_output(s_fp_pool_cnt * 8u, "ARM64 JIT FP pool overflow");
         memcpy(g_cf.jit_buf + s_off, s_fp_pool, (size_t)s_fp_pool_cnt * 8u);
         s_off += s_fp_pool_cnt * 8u;
     }
@@ -3433,14 +3555,7 @@ void cf_arm64_emit_finish(void) {
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
         if (s_fixups[i].kind == AFIX_SWITCH_TBL) {
-            uint32_t tid = s_fixups[i].target_id;
-            uint32_t off = g_cf.switch_tables[tid].entry_offset;
-            uint32_t cnt = g_cf.switch_tables[tid].count;
-            for (uint32_t k = 0; k < cnt; k++) {
-                uint32_t lbl = g_cf.switch_labels[off + k];
-                int32_t rel = (int32_t)(s_lbl_off[lbl] - poff);
-                memcpy(g_cf.jit_buf + poff + k * 4u, &rel, 4);
-            }
+            if (!patch_switch_table(&s_fixups[i])) cf_die(0, "unresolved switch table entry");
             continue;
         }
         if (s_fixups[i].kind == AFIX_CORE_MOV64 || s_fixups[i].kind == AFIX_LBL_MOV64) {

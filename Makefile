@@ -6,48 +6,69 @@ UNAME_M := $(shell uname -m)
 
 CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
-CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Iinclude -MMD -MP
+CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Isrc/link -Iinclude -MMD -MP
 
-FRONTENDS ?= c fab vala ts tforth
+FRONTENDS ?= c fab vala v ts tforth lisp
 LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
 CHECKED_C ?= $(if $(filter c,$(FRONTENDS)),1,0)
 
 ifeq ($(strip $(FRONTENDS)),)
-    $(error FRONTENDS must select at least one of c, fab, vala, ts, tforth)
+    $(error FRONTENDS must select at least one of c, fab, vala, v, ts, tforth, lisp)
 endif
-ifneq ($(filter-out c fab vala ts tforth,$(FRONTENDS)),)
+ifneq ($(filter-out c fab vala v ts tforth lisp,$(FRONTENDS)),)
     $(error unknown frontend in FRONTENDS=$(FRONTENDS))
 endif
 ifeq ($(filter c,$(FRONTENDS)),)
-    ifneq ($(filter fab tforth,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
-        $(error Fab, Typed Forth, the legacy micro-languages, and checked C require the C frontend)
+    ifneq ($(filter fab tforth lisp,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
+        $(error Fab, Typed Forth, Lisp, the legacy micro-languages, and checked C require the C frontend)
     endif
 endif
 
 FRONTEND_FLAGS := -DCF_FRONTEND_C=$(if $(filter c,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_FAB=$(if $(filter fab,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_VALA=$(if $(filter vala,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_V=$(if $(filter v,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_TS=$(if $(filter ts,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_TYPED_FORTH=$(if $(filter tforth,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_LISP=$(if $(filter lisp,$(FRONTENDS)),1,0) \
                   -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0) \
                   -DCF_FRONTEND_CHECKED_C=$(if $(filter 1,$(CHECKED_C)),1,0)
+# ts_json.c is the input of tools/gen_ts_json_unit.py: JSON reaches programs as
+# catalog text, not as a linked object.
 FRONTEND_SRCS := src/frontend/frontend.c src/frontend/assembly.c \
                  $(foreach lang,$(sort $(FRONTENDS)),$(wildcard src/frontend/$(lang)/*.c)) \
                  $(if $(filter 1,$(LEGACY_MICRO)),$(wildcard src/micro/micro_*.c))
+FRONTEND_SRCS := $(filter-out src/frontend/ts/ts_json.c,$(FRONTEND_SRCS))
 ifneq ($(CHECKED_C),1)
     FRONTEND_SRCS := $(filter-out src/frontend/c/c_checked.c,$(FRONTEND_SRCS))
 endif
 
 CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
+             src/link/link_core.c src/link/link_elf.c src/link/link_image.c src/link/link_targets.c \
              src/ir/builder.c src/ir/codegen.c src/ir/function_gc.c src/ir/types.c \
+             src/ir/rt_caps.c src/rt_core.c \
              $(if $(filter 1,$(CHECKED_C)),src/ir/checked.c) \
              src/ir/opt.c \
              src/ir/timing.c \
              src/ir/pnr.c \
              src/arch/bitstream_arm64.c \
              src/arch/bitstream_x64.c \
+             src/arch/bitstream_x86.c \
+             src/arch/elf32_x86.c \
              src/arch/bitstream_rv64.c \
              src/arch/rv64_enc.c \
+             src/arch/bitstream_rv32.c \
+             src/arch/bm_rv32.c \
+             src/arch/bitstream_ppc32.c \
+             src/arch/bm_ppc32.c \
+             src/arch/elf32_ppc.c \
+             src/arch/bitstream_mips32.c \
+             src/arch/bm_mips32.c \
+             src/arch/elf32_mips.c \
+             src/arch/bitstream_or1k.c \
+             src/arch/bm_or1k.c \
+             src/arch/elf32_or1k.c \
+             src/arch/elf32_riscv.c \
              src/arch/bitstream_xtensa.c \
              src/arch/xtensa_enc.c \
              src/arch/bitstream_z80.c \
@@ -56,7 +77,17 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/m6502_enc.c \
              src/arch/bitstream_68k.c \
              src/arch/m68k_enc.c \
+             src/arch/bitstream_8086.c \
+             src/arch/i8086_enc.c \
+             src/arch/bitstream_pdp11.c \
+             src/arch/pdp11_enc.c \
+             src/arch/bitstream_arm32.c \
+             src/arch/arm32_enc.c \
+             src/arch/arm32_thumb_enc.c \
+             src/arch/bitstream_arm32_thumb.c \
+             src/arch/elf32_arm.c \
              src/arch/bitstream_wasm.c \
+             src/arch/jvm_classfile.c \
              src/arch/object.c \
              src/arch/coff_x64.c \
              src/arch/pe_x64.c \
@@ -66,13 +97,19 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/gpu/gpu_autoloop.c \
              src/arch/bm_arm64.c \
              src/arch/bm_x64.c \
+             src/arch/bm_x86.c \
              src/arch/bm_rv64.c \
              src/arch/bm_xtensa.c \
              src/arch/bm_z80.c \
              src/arch/bm_6502.c \
              src/arch/bm_68k.c \
+             src/arch/bm_8086.c \
+             src/arch/bm_pdp11.c \
+             src/arch/bm_arm32.c \
              src/fpga/verilog.c \
              src/ir/netlist_dump.c \
+             src/ir/stack_verify.c \
+             src/ir/stack_lower.c \
              src/binopt/arm64_dec.c \
              src/binopt/binopt_arm64.c
 
@@ -104,10 +141,16 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-ts test-tforth test-checked check asan size fuzz install uninstall \
+.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-v test-v-upstream test-ts test-tforth test-checked check asan size fuzz install uninstall test-jvm test-jvm-diff bench-jvm test-fifo test-sched test-fpga-hls test-lisp \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
-        test-windows \
+        test-arm32 test-arm32-enc test-arm32-thumb-enc test-arm32-qemu test-arm32-object \
+        test-rv32-qemu test-rv32-object test-ppc32-qemu test-ppc32-object \
+        test-mips32-qemu test-mips32-object test-or1k-qemu \
+        test-coverage test-coverage-run \
+        test-pdp11 test-pdp11-enc test-pdp11-emu test-pdp11-sav test-pdp11-simh \
+        pdp11-example pdp11-mandelbrot pdp11-screenshot \
+        test-windows test-sqlite test-8086 test-8086-emu test-8086-dosbox 8086-example \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -138,44 +181,6 @@ build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -Ibuild -c -o $@ $<
 
-ifneq ($(filter ts,$(FRONTENDS)),)
-TS_RUNTIME := build/libcf_ts_runtime.a
-TS_RUNTIME_OBJS := build/ts_runtime_standalone.o build/ts_json_standalone.o
-TS_ARCHIVE_BYTES = LC_ALL=C od -An -v -tu1 $< | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}'
-
-$(TS_RUNTIME_OBJS): build/%_standalone.o: src/frontend/ts/%.c build/.cflags | build
-	$(CC) $(CPPFLAGS) $(filter-out -fsanitize% -fprofile% -fcoverage% -flto%,$(CFLAGS)) -c -o $@ $<
-
--include $(TS_RUNTIME_OBJS:.o=.d)
-
-$(TS_RUNTIME): $(TS_RUNTIME_OBJS)
-	$(AR) rcs $@.tmp $^
-	mv $@.tmp $@
-
-# The CLI ships its small standalone runtime inside the compiler binary.
-build/cf_ts_runtime.inc: $(TS_RUNTIME)
-	$(TS_ARCHIVE_BYTES) > $@.tmp
-	mv $@.tmp $@
-
-build/main.o: build/cf_ts_runtime.inc
-ifeq ($(UNAME_S),Darwin)
-X64_TS_RUNTIME_OBJS := $(patsubst build/%,build_x64/%,$(TS_RUNTIME_OBJS))
-$(X64_TS_RUNTIME_OBJS): build_x64/%_standalone.o: src/frontend/ts/%.c build_x64/.cflags | build_x64
-	$(CC) $(CPPFLAGS) $(filter-out -fsanitize% -fprofile% -fcoverage% -flto%,$(X64_CFLAGS)) -c -o $@ $<
-
--include $(X64_TS_RUNTIME_OBJS:.o=.d)
-
-build_x64/libcf_ts_runtime.a: $(X64_TS_RUNTIME_OBJS)
-	$(AR) rcs $@.tmp $^
-	mv $@.tmp $@
-
-build_x64/cf_ts_runtime.inc: build_x64/libcf_ts_runtime.a
-	$(TS_ARCHIVE_BYTES) > $@.tmp
-	mv $@.tmp $@
-
-build_x64/main.o: build_x64/cf_ts_runtime.inc
-endif
-endif
 
 # -MMD -MP (see CFLAGS) keeps a .d beside every .o, so a header edit rebuilds
 # whatever includes it -- including headers added later, which the previous
@@ -214,38 +219,42 @@ endif
 # x64 is part of the test matrix on Apple Silicon; build it so the x86-64 slice
 # under Rosetta never runs stale code.
 test: all x64
-	python3 tests/test_gpu_targets.py
-	python3 tests/run_tests.py --wasm
-	python3 tests/test_libcfabric.py
+	python3 tests/backends/gpu/test_gpu_targets.py
+	python3 tests/differential/run_tests.py --wasm
+	python3 tests/integration/test_libcfabric.py
 	$(MAKE) test-checked
-	python3 tests/test_vala.py
-	python3 tests/test_ts.py
-	$(if $(filter tforth,$(FRONTENDS)),python3 tests/test_tforth.py)
-	python3 tests/test_pkgconfig.py
-	python3 tests/test_verilog_and_bm.py
-	python3 tests/test_rv64_qemu.py
-	python3 tests/test_tigr.py
-	python3 tests/test_juggler.py
-	python3 tests/test_2d_arrays.py
-	python3 tests/test_ffi_surface.py
-	python3 tests/test_wasm.py
-	python3 tests/test_gameboy.py
-	python3 tests/test_gameboy_web.py
-	python3 tests/test_include_limits.py
-	python3 tests/test_pp_lines.py
-	python3 tests/test_many_locals.py
-	python3 tests/test_hosted.py
-	python3 tests/test_boundaries.py
-	python3 tests/test_correctness_fixes.py
-	python3 tests/test_timing.py
-	python3 tests/test_redeclarations.py
-	python3 tests/test_switch_dispatch.py
-	python3 tests/test_tooling.py
-	python3 tests/test_parallel.py
-	python3 tests/test_varargs.py
-	python3 tests/test_link.py
-	python3 tests/test_link_parallel.py
-	python3 tests/fuzz_diff.py --cases 6 --seed 20261129 --targets native,wasm
+	python3 tests/frontends/vala/test_vala.py
+	$(if $(filter v,$(FRONTENDS)),python3 tests/frontends/v/test_v.py)
+	python3 tests/frontends/ts/test_ts.py
+	$(if $(filter 1,$(LEGACY_MICRO)),python3 tests/frontends/micro/test_micro_java.py)
+	$(if $(filter tforth,$(FRONTENDS)),python3 tests/frontends/tforth/test_tforth.py)
+	$(if $(filter lisp,$(FRONTENDS)),python3 tests/frontends/lisp/test_lisp.py)
+	python3 tests/integration/test_pkgconfig.py
+	python3 tests/backends/fpga/test_verilog_and_bm.py
+	python3 tests/backends/rv64/test_rv64_qemu.py
+	python3 tests/integration/test_tigr.py
+	python3 tests/integration/test_juggler.py
+	python3 tests/frontends/c/test_2d_arrays.py
+	python3 tests/integration/test_ffi_surface.py
+	python3 tests/backends/test_wasm.py
+	python3 tests/integration/gameboy/test_gameboy.py
+	python3 tests/integration/gameboy/test_gameboy_web.py
+	python3 tests/frontends/c/test_include_limits.py
+	python3 tests/frontends/c/test_pp_lines.py
+	python3 tests/frontends/c/test_many_locals.py
+	python3 tests/integration/test_hosted.py
+	python3 tests/frontends/c/test_boundaries.py
+	python3 tests/core/test_correctness_fixes.py
+	python3 tests/core/test_sroa_objects.py
+	python3 tests/core/test_timing.py
+	python3 tests/frontends/c/test_redeclarations.py
+	python3 tests/core/test_switch_dispatch.py
+	python3 tests/integration/test_tooling.py
+	python3 tests/core/test_parallel.py
+	python3 tests/linker/test_varargs.py
+	python3 tests/linker/test_link.py
+	python3 tests/linker/test_link_parallel.py
+	python3 tests/fuzz/fuzz_diff.py --cases 6 --seed 20261129 --targets native,wasm
 
 # Same suites as `test`, but independent ones run concurrently.  Every suite
 # uses its own temp directory; this is the fast local gate.
@@ -266,11 +275,11 @@ golden-check:
 # dependency: without it the test skips (exit 77).  Point XTENSA_TOOLCHAIN at an
 # install of `xtensa-esp-elf` to run it.
 test-xtensa-enc:
-	@python3 tests/test_xtensa_enc.py; rc=$$?; \
+	@python3 tests/backends/xtensa/test_xtensa_enc.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 test-z80-enc:
-	@python3 tests/test_z80_enc.py
+	@python3 tests/backends/z80/test_z80_enc.py
 
 z80-mandelbrot: $(TARGET)
 	@mkdir -p build/z80
@@ -284,10 +293,10 @@ gb-mandelbrot: $(TARGET)
 	$(CC) -O2 -std=c99 examples/c/gameboy/gb_cli.c -o build/gb/gb_cli
 
 test-6502-enc:
-	@python3 tests/test_6502_enc.py
+	@python3 tests/backends/6502/test_6502_enc.py
 
 test-6502-emu: $(TARGET)
-	@python3 tests/test_6502_emu.py
+	@python3 tests/backends/6502/test_6502_emu.py
 
 6502-mandelbrot: $(TARGET)
 	@mkdir -p build/6502
@@ -297,10 +306,124 @@ test-6502-emu: $(TARGET)
 	./$(TARGET) --arch=6502 -o build/6502/mandel_apple1.mon examples/mandelbrot_6502_apple1.c
 
 test-68k-enc:
-	@python3 tests/test_68k_enc.py
+	@python3 tests/backends/68k/test_68k_enc.py
 
 test-68k-emu: $(TARGET)
-	@python3 tests/test_68k_emu.py
+	@python3 tests/backends/68k/test_68k_emu.py
+
+# ARM32 (AArch32 ARMv7-A): A32 encoder diff against clang's assembler and the
+# bare-metal differential probe under qemu-system-arm.  Missing tools skip (77).
+test-arm32-enc:
+	@python3 tests/test_arm32_enc.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-arm32-thumb-enc:
+	@python3 tests/test_arm32_thumb_enc.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-arm32-qemu: $(TARGET)
+	@python3 tests/test_arm32_qemu.py
+
+test-rv32-qemu: $(TARGET)
+	@python3 tests/test_rv32_qemu.py
+
+test-rv32-object: $(TARGET)
+	@python3 tests/test_rv32_object.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-ppc32-qemu: $(TARGET)
+	@python3 tests/test_ppc32_qemu.py
+
+test-ppc32-object: $(TARGET)
+	@python3 tests/test_ppc32_object.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-mips32-qemu: $(TARGET)
+	@python3 tests/test_mips32_qemu.py
+
+test-mips32-object: $(TARGET)
+	@python3 tests/test_mips32_object.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-or1k-qemu: $(TARGET)
+	@python3 tests/test_or1k_qemu.py
+
+test-or1k-object: $(TARGET)
+	@python3 tests/test_or1k_object.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-arm32-object: $(TARGET)
+	@python3 tests/test_arm32_object.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-arm32: test-arm32-enc test-arm32-thumb-enc test-arm32-qemu test-arm32-object
+
+# Cross-target coverage matrix (tests/coverage/target_matrix.py): compile every
+# tests/programs program on every 32-bit target, or run them under QEMU with
+# the bare-metal runtime.
+test-coverage: $(TARGET)
+	@python3 tests/coverage/target_matrix.py
+
+test-coverage-run: $(TARGET)
+	@python3 tests/coverage/target_matrix.py --run
+
+# Digital PDP-11: encoder golden vectors plus the integer C subset running in
+# the in-tree interpreter (no external emulator required).
+test-pdp11-enc:
+	@python3 tests/backends/pdp11/test_pdp11_enc.py
+
+test-pdp11-emu: $(TARGET)
+	@python3 tests/backends/pdp11/test_pdp11_emu.py
+
+# RT-11 memory images (`-o *.sav`): the container, the RT-11 stub and the
+# EMT 340/341/350 console calls, run in the in-tree interpreter.
+test-pdp11-sav: $(TARGET)
+	@python3 tests/backends/pdp11/test_pdp11_sav.py
+
+# The same images on SIMH's pdp11, an independent implementation.  SIMH is not
+# a build dependency: skips (77) when `pdp11` is not installed.  Point
+# SIMH_PDP11 at a build outside PATH.
+test-pdp11-simh: $(TARGET)
+	@python3 tests/backends/pdp11/test_pdp11_simh.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-pdp11: test-pdp11-enc test-pdp11-emu test-pdp11-sav test-pdp11-simh
+
+pdp11-example: $(TARGET)
+	@mkdir -p build/pdp11
+	./$(TARGET) --arch=pdp11 -o build/pdp11/hello.bin examples/hello_pdp11.c
+	./$(TARGET) --arch=pdp11 -o build/pdp11/hello.lda examples/hello_pdp11.c
+	./$(TARGET) --arch=pdp11 -o build/pdp11/hello.sav examples/hello_pdp11.c
+
+pdp11-mandelbrot: $(TARGET)
+	@mkdir -p build/pdp11
+	./$(TARGET) --arch=pdp11 -o build/pdp11/mandel.bin examples/mandelbrot_pdp11.c
+	./$(TARGET) --arch=pdp11 -o build/pdp11/mandel.sav examples/mandelbrot_pdp11.c
+
+# Render the demo's real terminal output to docs/img/mandel_pdp11.png.
+# Needs Pillow (`python3 -m pip install pillow`).
+pdp11-screenshot:
+	@python3 tools/pdp11_screenshot.py
+
+# Intel 8086 / MS-DOS real-mode .COM images, executed in QEMU's real mode via
+# a boot shim with a minimal INT 21h.  Needs nasm + qemu-system-i386; skips
+# (77) without them.
+test-8086-emu: $(TARGET)
+	@python3 tests/backends/8086/test_8086_emu.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+# The same .COM images under DOSBox with real MS-DOS INT 21h.  Skips (77)
+# when dosbox is not installed.
+test-8086-dosbox: $(TARGET)
+	@python3 tests/backends/8086/test_8086_dosbox.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-8086: test-8086-emu test-8086-dosbox
+
+8086-example: $(TARGET)
+	@mkdir -p build/8086
+	./$(TARGET) --arch=8086 -o build/8086/hello.com examples/hello_8086.c
+	./$(TARGET) --arch=8086 -o build/8086/hello.exe examples/hello_8086.c
 
 68k-mandelbrot: $(TARGET)
 	@mkdir -p build/68k
@@ -310,7 +433,7 @@ test-68k-emu: $(TARGET)
 # End-to-end ESP32/Xtensa images under QEMU's `sim` machine.  QEMU is not a
 # build dependency; without it (or before building) the test skips (77).
 test-xtensa-qemu: all
-	@python3 tests/test_xtensa_qemu.py; rc=$$?; \
+	@python3 tests/backends/xtensa/test_xtensa_qemu.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 # Before/after code size for every target that honours --density.
@@ -320,12 +443,12 @@ density-report: all
 # RV64 Linux user-mode under qemu-riscv64.  Needs a riscv64 build of cfabric
 # (make CC=riscv64-linux-gnu-gcc) and qemu-user, so it skips (77) elsewhere.
 test-rv64-linux:
-	@python3 tests/test_rv64_linux.py; rc=$$?; \
+	@python3 tests/backends/rv64/test_rv64_linux.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 # RV64C encoders vs LLVM's assembler (skips 77 without llvm-mc).
 test-rv64-enc:
-	@python3 tests/test_rv64_enc.py; rc=$$?; \
+	@python3 tests/backends/rv64/test_rv64_enc.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 # Every optional-tool oracle in one target: both encoder oracles and both
@@ -334,8 +457,10 @@ test-rv64-enc:
 # every compact-encoding target is exercised too.
 test-oracles: all
 	@rc=0; \
-	for t in tests/test_xtensa_enc.py tests/test_rv64_enc.py \
-	         tests/test_rv64_qemu.py tests/test_xtensa_qemu.py; do \
+	for t in tests/backends/xtensa/test_xtensa_enc.py tests/backends/rv64/test_rv64_enc.py \
+	         tests/backends/rv64/test_rv64_qemu.py tests/backends/xtensa/test_xtensa_qemu.py \
+	         tests/backends/8086/test_8086_emu.py \
+	         tests/test_arm32_enc.py tests/test_arm32_qemu.py; do \
 	    python3 $$t; r=$$?; \
 	    if [ $$r -ne 0 ] && [ $$r -ne 77 ]; then rc=$$r; break; fi; \
 	done; \
@@ -344,7 +469,7 @@ test-oracles: all
 	@echo "oracle suites passed (optional tools may have skipped)"
 
 test-gpu: all
-	python3 tests/test_gpu_targets.py
+	python3 tests/backends/gpu/test_gpu_targets.py
 
 bench-gpu: all
 	python3 bench/gpu_vs_cpu.py
@@ -449,52 +574,117 @@ bench-gpu-all-kernels: all
 # without macOS-only hosts or optional tools (QEMU, Verilator, Chromium, SDL2).
 # This is the Linux CI gate; `make test` is the full macOS matrix.
 test-vala: all
-	python3 tests/test_vala.py
+	python3 tests/frontends/vala/test_vala.py
+
+test-v: all
+	python3 tests/frontends/v/test_v.py
+
+V_TEST_TIMEOUT ?= 15
+V_TEST_REPORT ?= build/v-upstream.jsonl
+V_TEST_REPORT_ONLY ?= 0
+test-v-upstream: $(TARGET)
+	$(if $(filter v,$(FRONTENDS)),,$(error test-v-upstream requires the V frontend in FRONTENDS))
+	$(if $(strip $(VROOT)),,$(error set VROOT to a V source checkout))
+	python3 tests/frontends/v/run_upstream.py --compiler "./$(TARGET)" --vroot "$(VROOT)" \
+		$(if $(filter 1,$(V_TEST_REPORT_ONLY)),--report-only) \
+		--timeout "$(V_TEST_TIMEOUT)" --report "$(V_TEST_REPORT)"
 
 test-ts: all
-	python3 tests/test_ts.py
+	python3 tests/frontends/ts/test_ts.py
+
+# Synthesized runtime capabilities (src/ir/rt_caps.c): catalog, native JIT, and
+# the same nodes through Verilator when it is installed.
+test-rt: all
+	python3 tests/rt/test_rt_caps.py
+
+# Phase D: a channel between two FSMDs (port capability + cf_fifo module).
+test-fifo: all
+	python3 tests/backends/fpga/test_fifo.py
+
+# Phase G: the scheduler's decision over three queues, four native threads and RTL.
+test-sched: all
+	python3 tests/backends/fpga/test_sched.py
+
+# Kernel-level HLS: C through --verilog and Verilator, plus synthesis numbers.
+test-fpga-hls: all
+	python3 tests/backends/fpga/test_fpga_hls.py
 
 test-tforth: all
-	python3 tests/test_tforth.py
+	python3 tests/frontends/tforth/test_tforth.py
+
+# Lisp source through the compiler: compile-time reader, native JIT, Verilog HLS.
+test-lisp: all
+	python3 tests/frontends/lisp/test_lisp.py
 
 CHECKED_TEST_OBJS := $(if $(filter 1,$(CHECKED_C)),,build/ir/checked.o)
-build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows build/test_checked_heap: build/%: tests/%.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
+build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows build/test_checked_heap: build/%: tests/core/checked/%.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(CHECKED_TEST_OBJS) ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
 
 test-checked: build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows build/test_checked_heap $(TARGET)
-	python3 tests/test_checked_ir.py build/test_checked_ir --cleanup-fixture build/test_checked_cleanup --heap-fixture build/test_checked_heap --compiler ./$(TARGET) $(if $(filter 1,$(CHECKED_C)),,--disabled)
+	python3 tests/core/checked/test_checked_ir.py build/test_checked_ir --cleanup-fixture build/test_checked_cleanup --heap-fixture build/test_checked_heap --compiler ./$(TARGET) $(if $(filter 1,$(CHECKED_C)),,--disabled)
 	env -u CF_NO_OPT ./build/test_checked_borrows
 	CF_NO_OPT=1 ./build/test_checked_borrows
 
+test-jvm: all
+	python3 tests/test_jvm_target.py
+
+# The differential corpus through --jvm vs clang.  Prints the supported count
+# and groups the unsupported programs by the feature they need.  The same
+# corpus then runs again through the method splitter at a tiny budget, which
+# is the only way the state-array trampoline sees every construct.
+test-jvm-diff: all
+	python3 tests/jvm_diff.py
+	python3 tests/jvm_diff.py --split=64
+
+# JVM target benchmark: CFabric --jvm vs javac vs the native JIT vs clang.
+# Needs a JDK (JAVA_HOME or a Homebrew openjdk); see bench/jvm/run.py.
+bench-jvm: all
+	python3 bench/jvm/run.py
+
 test-portable: all
 	$(MAKE) test-checked
-	python3 tests/test_vala.py
-	python3 tests/test_ts.py
-	$(if $(filter tforth,$(FRONTENDS)),python3 tests/test_tforth.py)
-	python3 tests/test_pkgconfig.py
-	python3 tests/test_gpu_targets.py
-	python3 tests/run_tests.py
-	python3 tests/test_boundaries.py
-	python3 tests/test_correctness_fixes.py
-	python3 tests/test_timing.py
-	python3 tests/test_redeclarations.py
-	python3 tests/test_switch_dispatch.py
-	python3 tests/test_2d_arrays.py
-	python3 tests/test_ffi_surface.py
-	python3 tests/test_include_limits.py
-	python3 tests/test_pp_lines.py
-	python3 tests/test_many_locals.py
-	python3 tests/test_parallel.py
-	python3 tests/test_gameboy.py
-	python3 tests/test_juggler.py
-	python3 tests/test_tooling.py
-	python3 tests/test_link.py
-	python3 tests/test_link_parallel.py
+	$(MAKE) test-rt
+	$(MAKE) test-sched
+	python3 tests/test_jvm_target.py
+	python3 tests/jvm_diff.py
+	python3 tests/frontends/vala/test_vala.py
+	$(if $(filter v,$(FRONTENDS)),python3 tests/frontends/v/test_v.py)
+	python3 tests/frontends/ts/test_ts.py
+	$(if $(filter 1,$(LEGACY_MICRO)),python3 tests/frontends/micro/test_micro_java.py)
+	$(if $(filter tforth,$(FRONTENDS)),python3 tests/frontends/tforth/test_tforth.py)
+	$(if $(filter lisp,$(FRONTENDS)),python3 tests/frontends/lisp/test_lisp.py)
+	python3 tests/integration/test_pkgconfig.py
+	python3 tests/backends/gpu/test_gpu_targets.py
+	python3 tests/differential/run_tests.py
+	python3 tests/frontends/c/test_boundaries.py
+	python3 tests/core/test_correctness_fixes.py
+	python3 tests/core/test_sroa_objects.py
+	python3 tests/core/test_timing.py
+	python3 tests/frontends/c/test_redeclarations.py
+	python3 tests/core/test_switch_dispatch.py
+	python3 tests/frontends/c/test_2d_arrays.py
+	python3 tests/integration/test_ffi_surface.py
+	python3 tests/frontends/c/test_include_limits.py
+	python3 tests/frontends/c/test_pp_lines.py
+	python3 tests/frontends/c/test_many_locals.py
+	python3 tests/core/test_parallel.py
+	python3 tests/integration/gameboy/test_gameboy.py
+	python3 tests/integration/test_juggler.py
+	python3 tests/integration/test_tooling.py
+	python3 tests/linker/test_link.py
+	python3 tests/linker/test_link_parallel.py
 
 # Windows x64 cross-target: PE32+/COFF generation, Win64 ABI probes and, when
 # Wine is installed, native execution of the generated executables.
 test-windows: all
-	python3 tests/test_windows_target.py
+	python3 tests/linker/test_windows_target.py
+
+# Opt-in: build the upstream SQLite amalgamation with CFabric and run a
+# differential smoke test.  Downloads a pinned zip into build/sqlite/ on first
+# use; exit 77 (no network) is reported as a skip.
+test-sqlite: all
+	@python3 tests/integration/sqlite/test_sqlite.py; rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "test-sqlite: skipped (no network)"; exit 0; fi; exit $$rc
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).
 #   make fuzz                                  # 16 cases, native + wasm
@@ -503,7 +693,7 @@ FUZZ_CASES   ?= 16
 FUZZ_SEED    ?= 1
 FUZZ_TARGETS ?= native,wasm
 fuzz: all x64
-	python3 tests/fuzz_diff.py --cases $(FUZZ_CASES) --seed $(FUZZ_SEED) \
+	python3 tests/fuzz/fuzz_diff.py --cases $(FUZZ_CASES) --seed $(FUZZ_SEED) \
 	                           --targets $(FUZZ_TARGETS)
 
 bench: all
@@ -772,18 +962,18 @@ install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/lib/pkgconfig
 	$(INSTALL) -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
 	$(INSTALL) -m 644 include/cfabric.h $(DESTDIR)$(PREFIX)/include/cfabric.h
+	$(INSTALL) -m 644 include/cfabric-ts.h $(DESTDIR)$(PREFIX)/include/cfabric-ts.h
 	$(INSTALL) -m 644 include/cfabric-native.d.ts $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts
 	$(INSTALL) -m 644 $(LIB_TARGET) $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET)
 ifneq ($(TS_RUNTIME),)
-	$(INSTALL) -m 644 $(TS_RUNTIME) $(DESTDIR)$(PREFIX)/lib/libcf_ts_runtime.a
 endif
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: cfabric\nDescription: CFabric C99 compiler and embeddable micro-JIT\nVersion: %s\nLibs: -L$${libdir} -lcfabric\nCflags: -I$${includedir}\n' \
 	  '$(PREFIX)' '$(CFABRIC_VERSION)' > $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/lib/libcf_ts_runtime.a
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) \
 	      $(DESTDIR)$(PREFIX)/include/cfabric.h \
+	      $(DESTDIR)$(PREFIX)/include/cfabric-ts.h \
 	      $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts \
 	      $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET) \
 	      $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc

@@ -1,0 +1,358 @@
+/* ============================================================================
+ * CFabric - CORE runtime capabilities
+ *
+ * A CORE capability is C source in the catalog (src/ir/rt_caps.c) that the
+ * compiler compiles with its own frontend, instead of emitting netlist nodes. It
+ * is the path for runtimes that are too large and too pointer-shaped for nodes,
+ * and it is native-only: without a link step (--verilog) there is nowhere for
+ * the body to go.
+ *
+ * Three hosts compile the unit:
+ *
+ *   JIT     cf_rt_core_prepare() compiles the unit into a fresh slice at the top
+ *           of the JIT slab, advances the cursor past it, and registers each
+ *           entry point with cf_add_symbol(), which the resolver consults before
+ *           anything else. The program's own code -- emitted from offset 0 --
+ *           cannot overwrite it.
+ *
+ *   --exe   the unit is one more object on the host toolchain's link line, so
+ *           binding stays the linker's job.
+ *
+ *   --link  the unit is one more translation unit in the in-process link. Its
+ *           references are already recorded as relocations, so it can be
+ *           compiled last and cf_link_finalize() resolves it.
+ * ============================================================================ */
+#include "cfabric_ir.h"
+#include "frontend/frontend.h"
+#include "ir/rt_caps.h"
+#include "rt_core.h"
+
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Every CORE capability's source, concatenated, has to fit in one buffer. The
+ * catalog is ours, so a real overflow is a compiler bug and not a user error. */
+#define RT_CORE_SOURCE_MAX (512 * 1024)
+
+#ifndef CF_EMBED
+/* -1 = decide from the target alone; the driver sets 0 or 1 when it knows the
+ * output kind, because on Mach-O --exe is compiled as an object and the flags
+ * no longer distinguish it from -c. */
+static int s_core_supported = -1;
+
+/* Time spent compiling runtime units in this invocation. --stats adds it to the
+ * program's own compile time, which is otherwise a flattering number. */
+static int64_t s_unit_ns;
+int64_t cf_rt_core_ns(void) { return s_unit_ns; }
+
+void cf_rt_core_set_supported(int on) { s_core_supported = on ? 1 : 0; }
+
+int cf_rt_core_available(void) {
+    /* Compiling CORE source needs the native pipeline and a host to run on:
+     * the RTL, bare-metal and bytecode targets have no link step to bind a
+     * compiled function into. */
+    if (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL | CLI_EMIT_ONLY))
+        return 0;
+    if (g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) return 0;
+    if (s_core_supported >= 0) return s_core_supported;
+    return 1;
+}
+
+#endif
+
+/* A capability counts as used when its name appears as an identifier. A false
+ * positive only compiles a unit nobody calls, so the scan stays deliberately
+ * simple -- string literals and comments included. A false negative (a call
+ * produced by a macro in an included header) is loud rather than silent: the
+ * extern is registered, the unit is not compiled, and emission reports the
+ * unresolved symbol by name. */
+static bool source_mentions(const char *source, const char *name) {
+    size_t len = strlen(name);
+    for (const char *p = source; (p = strstr(p, name)) != NULL; p += len) {
+        bool starts_word = p == source ||
+            !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+        bool ends_word = !(isalnum((unsigned char)p[len]) || p[len] == '_');
+        if (starts_word && ends_word) return true;
+    }
+    return false;
+}
+
+static size_t append_text(char *text, size_t used, const char *body) {
+    size_t len = body ? strlen(body) : 0;
+    if (!len) return used;
+    if (used + len + 2 > RT_CORE_SOURCE_MAX)
+        cf_die(0, "CORE runtime source exceeds %u bytes", (unsigned)RT_CORE_SOURCE_MAX);
+    memcpy(text + used, body, len);
+    used += len;
+    text[used++] = '\n';
+    text[used]   = '\0';
+    return used;
+}
+
+#ifndef CF_EMBED
+/* The unit is one translation unit, so a group's shared prelude goes in once,
+ * before its first capability. */
+static size_t append_cap(char *text, size_t used, CfRtCap cap, bool *prelude_done) {
+    int group = cf_rt_cap_group(cap);
+    if (prelude_done && !prelude_done[group] && cf_rt_cap_group_prelude(group)) {
+        used = append_text(text, used, cf_rt_cap_group_prelude(group));
+        prelude_done[group] = true;
+    }
+    return append_text(text, used, cf_rt_cap_source(cap));
+}
+
+#endif
+
+/* Appended capability bodies, so a diagnostic inside one names the capability
+ * instead of a line number the user cannot find. */
+#define CF_DIAG_REGIONS 16
+static struct {
+    const char *name;
+    int first, last;
+} s_diag_regions[CF_DIAG_REGIONS];
+static int s_diag_region_count;
+
+void cf_diag_region_reset(void) { s_diag_region_count = 0; }
+
+void cf_diag_region_add(const char *name, int first, int last) {
+    if (!name || s_diag_region_count >= CF_DIAG_REGIONS) return;
+    s_diag_regions[s_diag_region_count].name  = name;
+    s_diag_regions[s_diag_region_count].first = first;
+    s_diag_regions[s_diag_region_count].last  = last;
+    s_diag_region_count++;
+}
+
+const char *cf_diag_region_find(int line, int *first) {
+    for (int i = 0; i < s_diag_region_count; i++) {
+        if (line >= s_diag_regions[i].first && line <= s_diag_regions[i].last) {
+            if (first) *first = s_diag_regions[i].first;
+            return s_diag_regions[i].name;
+        }
+    }
+    return NULL;
+}
+
+/* LOWERED bodies are appended to the program's own translation unit, so each
+ * must be self-contained: no includes, and static helpers named per capability.
+ * `start_line` is where the appended text begins in the translation unit the
+ * frontend will lex; each body's range is registered so a diagnostic inside one
+ * names the capability rather than a line past the user's file. */
+char *cf_rt_cap_lowered_text(const char *source, int start_line) {
+    if (!source) return NULL;
+    char *text = malloc(RT_CORE_SOURCE_MAX);
+    if (!text) cf_die(0, "cannot allocate lowered capability source");
+    size_t used = 0;
+    int line = start_line;
+    text[0] = '\0';
+    cf_diag_region_reset();
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        CfRtCap cap = (CfRtCap)i;
+        if (cf_rt_cap_kind(cap) != CF_RT_KIND_LOWERED) continue;
+        const char *name = cf_rt_cap_name(cap);
+        if (!name || !source_mentions(source, name)) continue;
+        const char *body = cf_rt_cap_source(cap);
+        int lines = 0;
+        for (const char *p = body; *p; p++) if (*p == '\n') lines++;
+        if (lines > 0) cf_diag_region_add(name, line, line + lines - 1);
+        line += lines;
+        used = append_text(text, used, body);
+    }
+    if (used == 0) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+#ifndef CF_EMBED
+char *cf_rt_core_unit_text(const char *source) {
+    if (!source) return NULL;
+    char *text = malloc(RT_CORE_SOURCE_MAX);
+    if (!text) cf_die(0, "cannot allocate CORE runtime source");
+    size_t used = 0;
+    bool prelude_done[CF_RT_GROUP_COUNT] = { false };
+    bool group_used[CF_RT_GROUP_COUNT] = { false };
+    text[0] = '\0';
+    /* A unit is a group: naming one capability of a runtime brings its unit, the
+     * same way the TypeScript and Lisp groups are selected by language. */
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        CfRtCap cap = (CfRtCap)i;
+        if (cf_rt_cap_kind(cap) != CF_RT_KIND_CORE) continue;
+        const char *name = cf_rt_cap_name(cap);
+        if (name && source_mentions(source, name)) group_used[cf_rt_cap_group(cap)] = true;
+    }
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        CfRtCap cap = (CfRtCap)i;
+        if (cf_rt_cap_kind(cap) != CF_RT_KIND_CORE) continue;
+        if (!group_used[cf_rt_cap_group(cap)]) continue;
+        used = append_cap(text, used, cap, prelude_done);
+    }
+    if (used == 0) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+char *cf_rt_core_link_text(void) {
+    /* One unit per group: if anything in a group is still unresolved, the whole
+     * group goes in. A capability is a fragment of one runtime, and its
+     * functions call each other -- the JSON unit alone defines two entry
+     * points, and including one by name would leave the other undefined. */
+    bool need[CF_RT_GROUP_COUNT] = { false };
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        CfRtCap cap = (CfRtCap)i;
+        if (cf_rt_cap_kind(cap) != CF_RT_KIND_CORE) continue;
+        const char *symbol = cf_rt_cap_symbol(cap);
+        if (!symbol) continue;
+        if (cf_link_lookup(symbol)) continue;          /* the program defines it */
+        if (cf_link_reloc_pending(symbol)) need[cf_rt_cap_group(cap)] = true;
+    }
+    if (!need[CF_RT_GROUP_C] && !need[CF_RT_GROUP_TS]) return NULL;
+
+    char *text = malloc(RT_CORE_SOURCE_MAX);
+    if (!text) cf_die(0, "cannot allocate CORE runtime source");
+    size_t used = 0;
+    bool prelude_done[CF_RT_GROUP_COUNT] = { false };
+    text[0] = '\0';
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        CfRtCap cap = (CfRtCap)i;
+        if (cf_rt_cap_kind(cap) != CF_RT_KIND_CORE) continue;
+        int group = cf_rt_cap_group(cap);
+        if (!need[group]) continue;
+        const char *symbol = cf_rt_cap_symbol(cap);
+        if (symbol && cf_link_lookup(symbol)) continue;
+        used = append_cap(text, used, cap, prelude_done);
+    }
+    if (used == 0) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+int cf_rt_core_used(const char *source) {
+    if (!source) return 0;
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        CfRtCap cap = (CfRtCap)i;
+        if (cf_rt_cap_kind(cap) != CF_RT_KIND_CORE) continue;
+        const char *name = cf_rt_cap_name(cap);
+        if (name && source_mentions(source, name)) return 1;
+    }
+    return 0;
+}
+
+static void bind_unit_symbols(const uint8_t *base) {
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->is_static || core->jit_offset == UINT32_MAX) continue;
+        if (cf_add_symbol(core->name, (void *)(uintptr_t)(base + core->jit_offset)) != 0)
+            cf_die(0, "too many bound symbols for CORE capability '%s'", core->name);
+        if (getenv("CF_RT_CORE_TRACE"))
+            fprintf(stderr, "[rt-core] %s @ slab+%u\n", core->name, (unsigned)core->jit_offset);
+    }
+}
+
+char *cf_rt_core_group_text(int group) {
+    char *text = malloc(RT_CORE_SOURCE_MAX);
+    if (!text) cf_die(0, "cannot allocate CORE runtime source");
+    size_t used = 0;
+    bool prelude_done[CF_RT_GROUP_COUNT] = { false };
+    text[0] = '\0';
+    for (int i = CF_RT_CAP_NONE + 1; i < CF_RT_CAP_COUNT; i++) {
+        CfRtCap cap = (CfRtCap)i;
+        if (cf_rt_cap_kind(cap) != CF_RT_KIND_CORE || cf_rt_cap_group(cap) != group) continue;
+        used = append_cap(text, used, cap, prelude_done);
+    }
+    if (used == 0) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+static int compile_unit(char *text, const char *unit_name) {
+    if (cf_fabric_init() != 0) cf_die(0, "failed to initialize JIT fabric for a CORE capability");
+
+    /* Save what the caller owns; a CORE unit is a nested compile. */
+    uint32_t saved_flags = g_cf.cli_flags;
+    int      saved_lib   = g_cf.lib_mode;
+    uint8_t *saved_unit  = g_cf.jit_unit_data;
+    int      saved_data0 = g_cf.data_base;
+    uint8_t *saved_buf   = g_cf.jit_buf;
+    jmp_buf  saved_jmp;
+    memcpy(&saved_jmp, &g_cf.err_jmpbuf, sizeof(jmp_buf));
+
+    /* The unit is catalog text, so a diagnostic here means a compiler bug. It
+     * must still not longjmp into the caller with this frame's state live. */
+    if (setjmp(g_cf.err_jmpbuf) != 0) {
+        if (getenv("CF_RT_CORE_TRACE"))
+            fprintf(stderr, "[rt-core] unit error: '%s'\n", g_cf.last_err);
+        g_cf.jit_buf       = saved_buf;
+        g_cf.jit_unit_data = saved_unit;
+        g_cf.lib_mode      = saved_lib;
+        g_cf.cli_flags     = saved_flags;
+        g_cf.data_base     = saved_data0;
+        memcpy(&g_cf.err_jmpbuf, &saved_jmp, sizeof(jmp_buf));
+        cf_die(0, "the CORE runtime unit does not compile: %s",
+               g_cf.last_err[0] ? g_cf.last_err : "syntax error");
+    }
+
+    g_cf.jit_buf       = g_cf.jit_slab_cur;
+    g_cf.jit_len       = 0;
+    g_cf.jit_unit_data = NULL;
+    g_cf.lib_mode      = 1;            /* per-unit data block, as cf_compile() does */
+    g_cf.data_base     = 0;
+    /* Callers are compiled later. Keep every exported runtime symbol until
+     * those callers can bind it, even when pruning the user's own program. */
+    g_cf.cli_flags    &= ~(CLI_VERILOG | CLI_BARE_METAL | CLI_HOSTED |
+                           CLI_EMIT_ONLY | CLI_GPU_DUMP | CLI_GC_FUNCTIONS);
+
+    if (getenv("CF_RT_CORE_DUMP")) {
+        FILE *dump = fopen(getenv("CF_RT_CORE_DUMP"), "w");
+        if (dump) { fputs(text, dump); fclose(dump); }
+    }
+    int64_t unit_t0 = cf_now_ns();
+    cf_frontend_compile(CF_LANG_C, text, unit_name);
+    int64_t unit_ms = cf_now_ns() - unit_t0;
+    s_unit_ns += unit_ms;
+    free(text);
+    cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+    bind_unit_symbols(g_cf.jit_buf);
+
+    if (getenv("CF_RT_CORE_TRACE"))
+        fprintf(stderr, "[rt-core] unit %s: %u bytes, %.2f ms\n",
+                unit_name ? unit_name : "<program>", (unsigned)g_cf.jit_len,
+                (double)unit_ms / 1e6);
+    else if (g_cf.cli_flags & CLI_DUMP_STATS)
+        /* --stats is the number a reader has without setting an env var. */
+        fprintf(stderr, "[CFabric runtime] unit %s: %u bytes, %.2f ms\n",
+                unit_name ? unit_name : "<program>", (unsigned)g_cf.jit_len,
+                (double)unit_ms / 1e6);
+
+    /* Advance the slab past the unit: the program compiles there next. */
+    uint32_t adv = (g_cf.jit_len + 15u) & ~15u;
+    g_cf.jit_slab_cur = g_cf.jit_buf + adv;
+    g_cf.jit_buf      = g_cf.jit_slab_cur;
+    g_cf.jit_len      = 0;
+    g_cf.jit_unit_data = saved_unit;
+    g_cf.lib_mode      = saved_lib;
+    g_cf.cli_flags     = saved_flags;
+    g_cf.data_base     = saved_data0;
+    memcpy(&g_cf.err_jmpbuf, &saved_jmp, sizeof(jmp_buf));
+    return 1;
+}
+
+int cf_rt_core_prepare(const char *source, const char *unit_name) {
+    char *text = cf_rt_core_unit_text(source);
+    return text ? compile_unit(text, unit_name) : 0;
+}
+
+int cf_rt_core_prepare_group(int group, const char *unit_name) {
+    char *text = cf_rt_core_group_text(group);
+    return text ? compile_unit(text, unit_name) : 0;
+}
+#endif

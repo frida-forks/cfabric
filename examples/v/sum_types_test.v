@@ -1,0 +1,118 @@
+struct Separator {
+	integer string = ' '
+	decimal string = '.'
+}
+
+@[markused]
+type SeparatorOptions = string | Separator
+
+enum SeparatorPreset {
+	compact
+	readable
+}
+
+type SeparatorModel = SeparatorPreset | Separator
+
+const compact_model = SeparatorModel(SeparatorPreset.compact)
+const custom_model = SeparatorModel(Separator{integer: '_'})
+
+struct Formatting {
+	separator SeparatorOptions
+}
+
+fn normalize(options SeparatorOptions) Separator {
+	return match options {
+		string { Separator{ integer: options } }
+		Separator { options }
+	}
+}
+
+fn choose(custom bool) SeparatorOptions {
+	if custom {
+		return Separator{ integer: '.', decimal: ',' }
+	}
+	return ','
+}
+
+fn test_sum_type_variants() {
+	assert normalize(',').integer == ','
+	assert normalize(choose(true)).decimal == ','
+
+	mut value := choose(false)
+	before := value
+	value = Separator{ integer: '_' }
+	assert normalize(before).integer == ','
+	assert normalize(value).integer == '_'
+
+	box := Formatting{ separator: SeparatorOptions('-') }
+	assert normalize(box.separator).integer == '-'
+	assert normalize(Formatting{}.separator).integer == ''
+}
+
+fn describe_model(model SeparatorModel) string {
+	return match model {
+		SeparatorPreset {
+			if model == .compact { 'compact' } else { 'readable' }
+		}
+		Separator { model.integer + model.decimal }
+	}
+}
+
+fn test_sum_type_constants() {
+	assert describe_model(compact_model) == 'compact'
+	assert describe_model(custom_model) == '_.'
+}
+
+fn separator_text(value SeparatorOptions) string {
+	if value !is Separator {
+		return value as string
+	} else {
+		return value.decimal
+	}
+}
+
+fn test_sum_type_guards() {
+	grouping := choose(true)
+	assert grouping is Separator && grouping.integer == '.'
+	assert separator_text(grouping) == ','
+	assert separator_text(choose(false)) == ','
+	assert (grouping as Separator).decimal == ','
+}
+
+struct NarrowEntry {
+	count int
+	items []int
+}
+
+struct WideEntry {
+	padding [3]i64
+	count   int
+mut:
+	items []int
+}
+
+type Entry = NarrowEntry | WideEntry
+
+struct ExtendedEntry {
+	count int
+	items []int
+}
+
+type EntryGroup = Entry | ExtendedEntry
+
+fn test_sum_type_common_fields() {
+	mut entry := Entry(WideEntry{count: 3, items: [7, 8]})
+	before := entry
+	entry.count++
+	assert before.count == 3 && entry.count == 4
+	assert typeof(entry.count).name == 'int'
+	assert entry.items == [7, 8]
+
+	entry = NarrowEntry{count: 9, items: [5]}
+	assert entry.count == 9 && entry.items == [5]
+	mut entries := [EntryGroup(entry), EntryGroup(ExtendedEntry{count: 12, items: [6]})]
+	entries[0].count += 2
+	entries[1].count = 21
+	assert entries[0].count == 11 && entries[0].items == [5]
+	assert entries[1].count == 21 && entries[1].items == [6]
+}

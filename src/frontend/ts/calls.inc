@@ -1,0 +1,719 @@
+/* Member access, function calls and argument defaults. */
+static TsValue call_arguments(TsParser *p, TsToken name, uint8_t kind, int id, const TsValue *receiver);
+
+static TsValue throwing_builtin(TsParser *p, CfStr helper, uint8_t type, TsValue *args, uint8_t count) {
+    begin_throwing_call(p);
+    TsValue result = call_builtin(p, helper, type, args, count);
+    end_throwing_call(p);
+    return result;
+}
+
+#include "globals.inc"
+#include "array_callbacks.inc"
+#include "collections.inc"
+#include "regexp.inc"
+
+static TsValue call_property(TsParser *p, TsValue receiver, TsToken method) {
+    TsValue key = coerce(p, method.line, TS_TYPE_ANY, ascii_literal(p, method.text));
+    TsValue lookup[] = {receiver, key};
+    TsValue fn = runtime_call(p, CF_STR_LIT("__cf_ts_any_get"), TS_TYPE_ANY, lookup, 2);
+    release_value(p, key);
+    TsValue invoke[] = {fn, receiver, argument_array(p)};
+    return throwing_builtin(p, CF_STR_LIT("__cf_ts_invoke"), TS_TYPE_ANY, invoke, 3);
+}
+
+static TsValue numeric_method_argument(TsParser *p, int line) {
+    TsValue arg = p->lex.token.kind == ')' ? number_value(p, 0) : expression(p, 1);
+    if (arg.type != TY_F64) {
+        arg = coerce(p, line, TS_TYPE_ANY, arg);
+        arg = call_builtin(p, CF_STR_LIT("__cf_ts_number"), TY_F64, &arg, 1);
+    }
+    take(p, ',');
+    expect(p, ')', "')' after numeric argument");
+    return arg;
+}
+
+static TsValue call_method(TsParser *p, TsValue receiver, TsToken method) {
+    if (receiver.class_id) {
+        int id = class_method(receiver.class_id, method.text);
+        TsValue event;
+        if (id < 0 && (has_field(receiver.class_id, method.text) || js_class_file(files[p->file].path))) return call_property(p, receiver, method);
+        if (id < 0 && is_dirent_class(receiver.class_id) && file_type_method(p, receiver, method, &event)) return event;
+        if (id < 0 && is_emitter_class(receiver.class_id) && event_method(p, receiver, method, &event)) return event;
+        if (id < 0 && is_collection_class(receiver.class_id) &&
+            collection_method(p, receiver, method, &event, true)) return event;
+        if (id < 0) cf_die(method.line, "TypeScript: unknown instance method '%.*s'", CF_STR_FMT(method.text));
+        if (cf_str_eq(method.text, CF_STR_LIT("constructor")))
+            cf_die(method.line, "TypeScript: use new to invoke a constructor");
+        if (p->lex.token.kind == TS_SPREAD) return call_property(p, receiver, method);
+        return call_arguments(p, method, OP_CORE_CALL, id, &receiver);
+    }
+    TsValue args[3];
+    CfStr helper;
+    uint8_t count = 1, result = TS_TYPE_STRING;
+    TsValue event;
+    if (cf_str_eq(method.text, CF_STR_LIT("then")) || cf_str_eq(method.text, CF_STR_LIT("catch")) ||
+        cf_str_eq(method.text, CF_STR_LIT("finally"))) {
+        TsValue chain[] = {coerce(p, method.line, TS_TYPE_ANY, receiver), ascii_literal(p, method.text), argument_array(p)};
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_promise_chain"), TS_TYPE_ANY, chain, 3);
+    }
+    if (cf_str_eq(method.text, CF_STR_LIT("bind"))) {
+        TsValue fn[] = {coerce(p, method.line, TS_TYPE_ANY, receiver), argument_array(p)};
+        return call_builtin(p, CF_STR_LIT("__cf_ts_bind"), TS_TYPE_ANY, fn, 2);
+    }
+    bool apply = cf_str_eq(method.text, CF_STR_LIT("apply"));
+    if (receiver.type == TS_TYPE_ANY && (apply || cf_str_eq(method.text, CF_STR_LIT("call")))) {
+        args[0] = receiver;
+        args[1] = p->lex.token.kind == ')' ? empty_value(p, false) : coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        if (p->lex.token.kind != ')') expect(p, ',', "',' after this argument");
+        if (apply && p->lex.token.kind != ')') {
+            args[2] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+            take(p, ',');
+            expect(p, ')', "')' after apply arguments");
+            return throwing_builtin(p, CF_STR_LIT("__cf_ts_apply_arguments"), TS_TYPE_ANY, args, 3);
+        }
+        args[2] = argument_array(p);
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_invoke"), TS_TYPE_ANY, args, 3);
+    }
+    if (receiver.type == TS_TYPE_STRING && cf_str_eq(method.text, CF_STR_LIT("repeat"))) {
+        args[0] = receiver;
+        args[1] = numeric_method_argument(p, method.line);
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_string_repeat"), TS_TYPE_STRING, args, 2);
+    }
+    if (text_method(p, receiver, method, &event)) return event;
+    if (dirent_class && file_type_method(p, receiver, method, &event)) return event;
+    if (collection_method(p, receiver, method, &event, false)) return event;
+    if (array_callback(p, receiver, method, &event)) return event;
+    if ((emitter_class || uses_process) && event_method(p, receiver, method, &event)) return event;
+    if (cf_str_eq(method.text, CF_STR_LIT("on"))) return child_listener(p, receiver, method.line);
+    if (cf_str_eq(method.text, CF_STR_LIT("end")) && p->lex.token.kind == ')') {
+        expect(p, ')', "')' after child stdin.end");
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        return call_builtin(p, CF_STR_LIT("__cf_ts_child_end"), TY_VOID, args, 1);
+    }
+    if (cf_str_eq(method.text, CF_STR_LIT("toString"))) {
+        if (p->lex.token.kind == TS_STRING) return buffer_to_string(p, receiver, method.line);
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        if (take(p, ')')) return throwing_builtin(p, CF_STR_LIT("__cf_ts_value_text"), TS_TYPE_STRING, args, 1);
+        args[1] = coerce(p, method.line, TY_F64, expression(p, 1));
+        take(p, ',');
+        expect(p, ')', "')' after radix");
+        CfStr text = receiver.type == TS_TYPE_ANY ? CF_STR_LIT("__cf_ts_value_text_arg") :
+                                                    CF_STR_LIT("__cf_ts_bigint_text");
+        return throwing_builtin(p, text, TS_TYPE_STRING, args, 2);
+    }
+    if (cf_str_eq(method.text, CF_STR_LIT("flat"))) {
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        args[count++] = p->lex.token.kind == ')' ? number_value(p, 1)
+            : coerce(p, method.line, TY_F64, expression(p, 1));
+        helper = CF_STR_LIT("__cf_ts_flat");
+        result = TS_TYPE_ANY;
+    } else if (receiver.type == TS_TYPE_ANY && cf_str_eq(method.text, CF_STR_LIT("includes"))) {
+        args[0] = receiver;
+        args[count++] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        args[count++] = take(p, ',') && p->lex.token.kind != ')'
+            ? coerce(p, method.line, TY_F64, expression(p, 1)) : number_value(p, 0);
+        helper = CF_STR_LIT("__cf_ts_includes");
+        result = TY_BOOL;
+    } else if (cf_str_eq(method.text, CF_STR_LIT("indexOf"))) {
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        args[count++] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        args[count++] = take(p, ',') && p->lex.token.kind != ')'
+            ? coerce(p, method.line, TY_F64, expression(p, 1)) : number_value(p, 0);
+        helper = CF_STR_LIT("__cf_ts_index_of");
+        result = TY_F64;
+    } else if (cf_str_eq(method.text, CF_STR_LIT("compare"))) {
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        args[count++] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        helper = CF_STR_LIT("__cf_ts_buffer_compare");
+        result = TY_F64;
+    } else if (cf_str_eq(method.text, CF_STR_LIT("slice")) ||
+               cf_str_eq(method.text, CF_STR_LIT("subarray"))) {
+        bool subarray = cf_str_eq(method.text, CF_STR_LIT("subarray"));
+        if (subarray || receiver.type == TS_TYPE_ANY) result = TS_TYPE_ANY;
+        args[0] = coerce(p, method.line, result, receiver);
+        args[count++] = p->lex.token.kind == ')' ? number_value(p, 0)
+            : coerce(p, method.line, TY_F64, expression(p, 1));
+        args[count++] = take(p, ',') && p->lex.token.kind != ')'
+            ? coerce(p, method.line, TY_F64, expression(p, 1)) : number_value(p, DBL_MAX);
+        helper = subarray ? CF_STR_LIT("__cf_ts_buffer_subarray") :
+                 result == TS_TYPE_ANY ? CF_STR_LIT("__cf_ts_any_slice") : CF_STR_LIT("__cf_ts_string_slice");
+    } else if (cf_str_eq(method.text, CF_STR_LIT("at")) && p->lex.token.kind != TS_SPREAD) {
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        args[1] = numeric_method_argument(p, method.line);
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_at"), TS_TYPE_ANY, args, 2);
+    } else if (receiver.type == TS_TYPE_ANY && cf_str_eq(method.text, CF_STR_LIT("reverse")) && take(p, ')')) {
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_reverse"), TS_TYPE_ANY, &receiver, 1);
+    } else if (receiver.type == TS_TYPE_ANY && p->lex.token.kind == ')' &&
+               (cf_str_eq(method.text, CF_STR_LIT("pop")) || cf_str_eq(method.text, CF_STR_LIT("shift")))) {
+        args[0] = receiver;
+        args[1] = ts_value(TY_BOOL, constant(p, FLAG_NONNEG | FLAG_BOOL, cf_str_eq(method.text, CF_STR_LIT("shift"))));
+        take(p, ')');
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_array_take"), TS_TYPE_ANY, args, 2);
+    } else if (receiver.type == TS_TYPE_ANY && (cf_str_eq(method.text, CF_STR_LIT("unshift")) ||
+                                                cf_str_eq(method.text, CF_STR_LIT("splice")))) {
+        args[0] = receiver;
+        args[1] = argument_array(p);
+        CfStr insert = cf_str_eq(method.text, CF_STR_LIT("splice")) ? CF_STR_LIT("__cf_ts_splice") :
+                                                                      CF_STR_LIT("__cf_ts_unshift_items");
+        return throwing_builtin(p, insert, TS_TYPE_ANY, args, 2);
+    } else if (cf_str_eq(method.text, CF_STR_LIT("push"))) {
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        args[1] = argument_array(p);
+        return call_builtin(p, CF_STR_LIT("__cf_ts_push_items"), TY_F64, args, 2);
+    } else if (cf_str_eq(method.text, CF_STR_LIT("join"))) {
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        args[count++] = p->lex.token.kind == ')' ? ascii_literal(p, CF_STR_LIT(","))
+            : coerce(p, method.line, TS_TYPE_STRING, expression(p, 1));
+        helper = CF_STR_LIT("__cf_ts_array_join");
+    } else if (cf_str_eq(method.text, CF_STR_LIT("filter"))) {
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, receiver);
+        if (variable(p, CF_STR_LIT("Boolean")) || find_binding(p->file, CF_STR_LIT("Boolean")) ||
+            !take_word(p, CF_STR_LIT("Boolean")))
+            cf_die(method.line, "TypeScript: only filter(Boolean) is supported");
+        helper = CF_STR_LIT("__cf_ts_array_filter_boolean");
+        result = TS_TYPE_ANY;
+    } else if (cf_str_eq(method.text, CF_STR_LIT("toLowerCase")) ||
+               cf_str_eq(method.text, CF_STR_LIT("toUpperCase"))) {
+        args[0] = coerce(p, method.line, TS_TYPE_STRING, receiver);
+        args[count++] = ts_value(TY_BOOL, constant(p, FLAG_NONNEG | FLAG_BOOL,
+            cf_str_eq(method.text, CF_STR_LIT("toUpperCase"))));
+        helper = CF_STR_LIT("__cf_ts_ascii_case");
+    } else if (receiver.type == TS_TYPE_ANY && !cf_str_eq(method.text, CF_STR_LIT("trim"))) {
+        return call_property(p, receiver, method);
+    } else {
+        args[0] = coerce(p, method.line, TS_TYPE_STRING, receiver);
+        if (cf_str_eq(method.text, CF_STR_LIT("includes"))) {
+            args[count++] = coerce(p, method.line, TS_TYPE_STRING, expression(p, 1));
+            helper = CF_STR_LIT("__cf_ts_string_includes");
+            result = TY_BOOL;
+        } else if (cf_str_eq(method.text, CF_STR_LIT("trim"))) {
+            helper = CF_STR_LIT("__cf_ts_string_trim");
+        } else {
+            cf_die(method.line, "TypeScript: unsupported method '%.*s'", CF_STR_FMT(method.text));
+        }
+    }
+    if (count > 1 || result == TS_TYPE_ANY) take(p, ',');
+    expect(p, ')', "')' after method arguments");
+    return call_builtin(p, helper, result, args, count);
+}
+
+/* Accessors take the same hidden receiver as methods. Consume the receiver
+ * and, for a setter, the assigned value before propagating a thrown error. */
+static TsValue call_accessor(TsParser *p, int id, TsValue receiver, TsValue value, int line) {
+    id = method_for_receiver(p, id, receiver.class_id);
+    TsSignature sig = call_signature(OP_CORE_CALL, id);
+    TsValue args[] = {receiver, value};
+    if (sig.count == 2)
+        args[1] = coerce(p, line, g_cf.param_types[sig.param_offset + 1].base, value);
+    begin_throwing_call(p);
+    TsValue result = emit_call(p, OP_CORE_CALL, id, sig, args);
+    for (unsigned i = 0; i < sig.count; i++) release_value(p, args[i]);
+    end_throwing_call(p);
+    return result;
+}
+
+static bool last_member(TsParser *p, int prefix) {
+    int k = p->lex.token.kind;
+    return prefix && k != '.' && k != '[' && k != TS_OPTIONAL && k != '(';
+}
+
+static TsValue member_access(TsParser *p, TsValue value, bool assign, int prefix) {
+    uint16_t result = WIRE_NONE;
+    uint32_t end = 0;
+    for (;;) {
+        if (take(p, '!')) continue; /* non-null assertion */
+        TsToken access = p->lex.token;
+        bool optional = take(p, TS_OPTIONAL);
+        if (optional) {
+            /* A nullish receiver skips the entire remaining chain, including
+             * computed keys and method arguments. Parentheses start a new one. */
+            if (result == WIRE_NONE) {
+                result = slot(p, TS_TYPE_ANY);
+                end = label(p);
+            }
+            value = coerce(p, access.line, TS_TYPE_ANY, value);
+            TsValue missing = runtime_call(p, CF_STR_LIT("__cf_ts_nullish"), TY_BOOL, &value, 1);
+            uint32_t present = label(p);
+            branch(p, OP_BRZ, missing.wire, present);
+            release_value(p, value);
+            write_slot(p, empty_value(p, false), result);
+            branch(p, OP_JMP, WIRE_NONE, end);
+            branch(p, OP_LABEL, WIRE_NONE, present);
+        }
+        if (take(p, '(')) {
+            TsValue invoke[] = {coerce(p, access.line, TS_TYPE_ANY, value), empty_value(p, false), argument_array(p)};
+            value = throwing_builtin(p, CF_STR_LIT("__cf_ts_invoke"), TS_TYPE_ANY, invoke, 3);
+            continue;
+        }
+        TsValue key;
+        if (take(p, '[')) {
+            key = sequence_expression(p);
+            int line = p->lex.token.line;
+            expect(p, ']', "']' after property index");
+            if (take(p, '(')) {
+                TsValue self = coerce(p, line, TS_TYPE_ANY, value);
+                TsValue lookup[] = {retain_value(p, self), coerce(p, line, TS_TYPE_ANY, key)};
+                TsValue fn = call_builtin(p, CF_STR_LIT("__cf_ts_any_get"), TS_TYPE_ANY, lookup, 2);
+                TsValue invoke[] = {fn, self, argument_array(p)};
+                value = throwing_builtin(p, CF_STR_LIT("__cf_ts_invoke"), TS_TYPE_ANY, invoke, 3);
+                continue;
+            }
+            if (result == WIRE_NONE && (is_update(p->lex.token, line, assign) ||
+                (prefix != TS_DELETE && last_member(p, prefix))))
+                return update_property(p, value, (TsToken){.line = line}, key, prefix);
+        } else if (optional || take(p, '.')) {
+            TsToken name = p->lex.token;
+            if (name.kind != TS_NAME && !name_start(*name.text.ptr))
+                cf_die(name.line, "TypeScript: expected a property name after '.'");
+            advance(&p->lex);
+            if (take(p, '(')) {
+                value = call_method(p, value, name);
+                continue;
+            }
+            if (result == WIRE_NONE && (is_update(p->lex.token, name.line, assign) ||
+                (prefix != TS_DELETE && last_member(p, prefix))))
+                return update_property(p, value, name, ascii_literal(p, name.text), prefix);
+            int getter = class_member(value.class_id, name.text, TS_GETTER);
+            if (getter >= 0) {
+                value = call_accessor(p, getter, value, ts_value(TY_VOID, WIRE_NONE), name.line);
+                continue;
+            }
+            key = ascii_literal(p, name.text);
+        } else break;
+        TsValue args[2];
+        args[0] = coerce(p, access.line, TS_TYPE_ANY, value);
+        args[1] = coerce(p, access.line, TS_TYPE_ANY, key);
+        if (prefix == TS_DELETE && last_member(p, prefix)) {
+            value = throwing_builtin(p, CF_STR_LIT("__cf_ts_delete"), TY_BOOL, args, 2);
+            prefix = 0;
+            break;
+        }
+        value = call_builtin(p, CF_STR_LIT("__cf_ts_any_get"), TS_TYPE_ANY, args, 2);
+    }
+    if (prefix) cf_die(p->lex.token.line, "TypeScript: invalid update target");
+    if (result != WIRE_NONE) {
+        write_slot(p, coerce(p, p->lex.token.line, TS_TYPE_ANY, value), result);
+        branch(p, OP_LABEL, WIRE_NONE, end);
+        return ts_value(TS_TYPE_ANY, read_slot(p, TS_TYPE_ANY, result));
+    }
+    return value;
+}
+
+static TsValue parse_json_call(TsParser *p) {
+    TsToken method = name_token(p);
+    CfStr helper;
+    uint8_t input;
+    if (cf_str_eq(method.text, CF_STR_LIT("parse"))) {
+        helper = CF_STR_LIT("__cf_ts_json_parse");
+        input = TS_TYPE_STRING;
+    } else if (cf_str_eq(method.text, CF_STR_LIT("stringify"))) {
+        helper = CF_STR_LIT("__cf_ts_json_stringify");
+        input = TS_TYPE_ANY;
+    } else {
+        cf_die(method.line, "TypeScript: JSON supports parse() and stringify()");
+    }
+    expect(p, '(', "'(' before JSON argument");
+    TsValue arg = coerce(p, method.line, input, expression(p, 1));
+    take(p, ',');
+    expect(p, ')', "')' after the JSON argument");
+    TsValue result = runtime_call(p, helper, TS_TYPE_ANY, &arg, 1);
+    release_value(p, arg);
+    return result;
+}
+
+/* Preserve the native signature. An omitted argument is supplied by the
+ * caller. An explicitly passed boxed value defaults only for undefined. */
+static TsValue default_value(TsParser *p, TsDefault fallback, const TsValue *earlier) {
+    if (fallback.initializer) {
+        uint32_t id = fallback.initializer - 1;
+        begin_throwing_call(p);
+        TsValue value = emit_call(p, OP_CORE_CALL, id, call_signature(OP_CORE_CALL, id), earlier);
+        end_throwing_call(p);
+        return value;
+    }
+    if (fallback.token.kind == TS_NAME) return retain_value(p, earlier[fallback.parameter]);
+    return literal_value(p, fallback.token);
+}
+
+static TsValue apply_default(TsParser *p, TsValue arg, TsDefault fallback, const TsValue *earlier) {
+    if (arg.type != TS_TYPE_ANY || (!fallback.initializer && fallback.token.kind == TS_UNDEFINED)) return arg;
+    TsValue args[] = {arg, empty_value(p, false)};
+    TsValue missing = runtime_call(p, CF_STR_LIT("__cf_ts_any_equal"), TY_BOOL, args, 2);
+    release_value(p, args[1]);
+    uint16_t index = slot(p, TS_TYPE_ANY);
+    uint32_t end = label(p);
+    write_slot(p, arg, index);
+    branch(p, OP_BRZ, missing.wire, end);
+    release_value(p, arg);
+    write_slot(p, coerce(p, fallback.token.line, TS_TYPE_ANY, default_value(p, fallback, earlier)), index);
+    branch(p, OP_LABEL, WIRE_NONE, end);
+    return ts_value(TS_TYPE_ANY, read_slot(p, TS_TYPE_ANY, index));
+}
+
+static TsValue parse_math_call(TsParser *p) {
+    TsToken method = name_token(p);
+    if (cf_str_eq(method.text, CF_STR_LIT("random"))) {
+        expect(p, '(', "'(' after Math.random");
+        expect(p, ')', "')' after Math.random(");
+        return runtime_call(p, CF_STR_LIT("__cf_ts_random"), TY_F64, NULL, 0);
+    }
+    bool absolute = cf_str_eq(method.text, CF_STR_LIT("abs"));
+    bool ceil = cf_str_eq(method.text, CF_STR_LIT("ceil"));
+    if (absolute || ceil || cf_str_eq(method.text, CF_STR_LIT("floor"))) {
+        if (!ceil && (p->lex.token.kind != '(' || peek_kind(p) == TS_SPREAD))
+            return intrinsic_value(p, method.text);
+        expect(p, '(', "'(' after Math method");
+        if (take(p, ')')) return number_value(p, NAN);
+        TsValue arg = expression(p, 1);
+        while (take(p, ',') && p->lex.token.kind != ')')
+            release_value(p, materialize(p, expression(p, 1)));
+        expect(p, ')', "')' after Math argument");
+        if (arg.type != TY_F64) {
+            arg = coerce(p, method.line, TS_TYPE_ANY, arg);
+            arg = call_builtin(p, CF_STR_LIT("__cf_ts_number"), TY_F64, &arg, 1);
+        }
+        /* ceil(x) = -floor(-x), including both signs of zero. */
+        uint16_t x = ceil ? op(p, OP_FNEG, FLAG_FLOAT, arg.wire, WIRE_NONE) : arg.wire;
+        x = op(p, absolute ? OP_FABS : OP_FFLOOR, FLAG_FLOAT, x, WIRE_NONE);
+        return ts_value(TY_F64, ceil ? op(p, OP_FNEG, FLAG_FLOAT, x, WIRE_NONE) : x);
+    }
+    bool maximum = cf_str_eq(method.text, CF_STR_LIT("max"));
+    if (!maximum && !cf_str_eq(method.text, CF_STR_LIT("min")))
+        cf_die(method.line, "TypeScript: unsupported Math method");
+    expect(p, '(', "'(' after Math method");
+    TsValue direction = ts_value(TY_BOOL, constant(p, FLAG_BOOL | FLAG_NONNEG, maximum));
+    TsValue result = number_value(p, maximum ? -INFINITY : INFINITY);
+    bool first = true;
+    while (p->lex.token.kind != ')') {
+        /* Keep scalar arguments on the numeric ABI. Only a spread needs
+         * a list for the remaining arguments, whose length is dynamic. */
+        if (p->lex.token.kind == TS_SPREAD) {
+            TsValue args[] = {result, argument_array(p), direction};
+            return call_builtin(p, CF_STR_LIT("__cf_ts_math_list"), TY_F64, args, 3);
+        }
+        TsValue arg = coerce(p, method.line, TY_F64, expression(p, 1));
+        TsValue args[] = {result, arg, direction};
+        result = first ? arg : call_builtin(p, CF_STR_LIT("__cf_ts_math_extreme"), TY_F64, args, 3);
+        first = false;
+        if (!take(p, ',')) break;
+    }
+    expect(p, ')', "')' after Math arguments");
+    return result;
+}
+
+/* For a class method the first ABI argument is the instance. The caller
+ * keeps it for a constructor. Only explicit arguments consume expressions. */
+static TsValue call_arguments(TsParser *p, TsToken name, uint8_t kind, int id, const TsValue *receiver) {
+    if (receiver) id = method_for_receiver(p, id, receiver->class_id);
+    TsSignature sig = call_signature(kind, id);
+    const TsFunction *fn = kind == OP_CORE_CALL ? &functions[id] : NULL;
+    unsigned required = fn ? fn->required : sig.count;
+    bool rest = fn && fn->rest;
+    unsigned fixed = sig.count - rest;
+    TsValue args[TS_MAX_PARAMS] = {0};
+    unsigned count = 0;
+    if (receiver) args[count++] = *receiver;
+    if (rest) args[fixed] = runtime_call(p, CF_STR_LIT("__cf_ts_any_array"), TS_TYPE_ANY, NULL, 0);
+    if (!take(p, ')')) {
+        do {
+            if (rest && count == fixed) {
+                if (take(p, TS_SPREAD)) copy_items(p, args[fixed], true, name.line);
+                else append_array_item(p, args[fixed], expression(p, 1), name.line);
+                continue;
+            }
+            if (count == sig.count)
+                cf_die(name.line, "TypeScript: too many arguments to '%.*s'", CF_STR_FMT(name.text));
+            TsValue arg = expression(p, 1);
+            uint8_t type = g_cf.param_types[sig.param_offset + count].base;
+            args[count] = count >= required ? materialize(p, arg)
+                : coerce(p, name.line, type == TY_I32 ? TY_F64 : type, arg);
+            count++;
+        } while (take(p, ',') && p->lex.token.kind != ')');
+        expect(p, ')', "')' after arguments");
+    }
+    if (count < required && fn && js_class_file(files[fn->file].path)) {
+        while (count < required && g_cf.param_types[sig.param_offset + count].base == TS_TYPE_ANY)
+            args[count++] = empty_value(p, false);
+    }
+    if (count < required)
+        cf_die(name.line, "TypeScript: too few arguments to '%.*s'", CF_STR_FMT(name.text));
+    /* Evaluate all explicit arguments before any default expressions. */
+    for (unsigned i = required; i < count; i++) {
+        TsValue arg = apply_default(p, args[i], defaults[fn->first_default + i - required],
+                                    args + (receiver != NULL));
+        args[i] = coerce(p, name.line, g_cf.param_types[sig.param_offset + i].base, arg);
+    }
+    for (; count < fixed; count++) {
+        TsDefault fallback = defaults[fn->first_default + count - required];
+        uint8_t type = g_cf.param_types[sig.param_offset + count].base;
+        args[count] = coerce(p, name.line, type, default_value(p, fallback, args + (receiver != NULL)));
+    }
+    if (fn && fn->async) {
+        runtime_call(p, CF_STR_LIT("__cf_ts_guard"), TY_VOID, NULL, 0);
+    } else if (kind == OP_CORE_CALL) begin_throwing_call(p);
+    TsValue result = emit_call(p, kind, id, sig, args);
+    if (fn) result.class_id = fn->result_class;
+    bool constructor = receiver && cf_str_eq(fn->name, CF_STR_LIT("constructor"));
+    for (unsigned i = constructor ? 1 : 0; i < sig.count; i++) release_value(p, args[i]);
+    if (fn && fn->async)
+        return runtime_call(p, CF_STR_LIT("__cf_ts_finish_async"), TS_TYPE_ANY, &result, 1);
+    if (kind == OP_CORE_CALL) end_throwing_call(p);
+    return result;
+}
+
+static TsValue number_member(TsParser *p) {
+    TsToken method = name_token(p);
+    if (cf_str_eq(method.text, CF_STR_LIT("POSITIVE_INFINITY"))) return number_value(p, INFINITY);
+    if (cf_str_eq(method.text, CF_STR_LIT("NEGATIVE_INFINITY"))) return number_value(p, -INFINITY);
+    if (cf_str_eq(method.text, CF_STR_LIT("MAX_SAFE_INTEGER"))) return number_value(p, 9007199254740991.0);
+    if (cf_str_eq(method.text, CF_STR_LIT("MIN_SAFE_INTEGER"))) return number_value(p, -9007199254740991.0);
+    if (cf_str_eq(method.text, CF_STR_LIT("NaN"))) return number_value(p, NAN);
+    bool safe = cf_str_eq(method.text, CF_STR_LIT("isSafeInteger"));
+    bool finite = cf_str_eq(method.text, CF_STR_LIT("isFinite"));
+    bool nan = cf_str_eq(method.text, CF_STR_LIT("isNaN"));
+    if (!safe && !finite && !nan && !cf_str_eq(method.text, CF_STR_LIT("isInteger")))
+        cf_die(method.line, "TypeScript: unsupported Number member '%.*s'", CF_STR_FMT(method.text));
+    expect(p, '(', "'(' after Number method");
+    TsValue args[2];
+    args[0] = p->lex.token.kind == ')' ? empty_value(p, false) : expression(p, 1);
+    take(p, ',');
+    expect(p, ')', "')' after Number method");
+    if (args[0].type == TY_F64) {
+        /* floor(x) <= x for finite doubles. Use ordered comparisons so
+         * NaN and infinities fail without an out-of-range integer cast. */
+        uint16_t x = args[0].wire;
+        if (nan) {
+            uint16_t ordered = emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, CC_GE, x, x, 0);
+            return ts_value(TY_BOOL, op(p, OP_LNOT, FLAG_BOOL, ordered, WIRE_NONE));
+        }
+        uint16_t magnitude = op(p, OP_FABS, FLAG_FLOAT, x, WIRE_NONE);
+        TsValue limit = number_value(p, safe ? 9007199254740991.0 : DBL_MAX);
+        uint16_t bounded = emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, CC_GE, limit.wire, magnitude, 0);
+        if (finite) return ts_value(TY_BOOL, boolean_bit(p, bounded));
+        uint16_t floor = op(p, OP_FFLOOR, FLAG_FLOAT, x, WIRE_NONE);
+        uint16_t whole = emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, CC_GE, floor, x, 0);
+        return ts_value(TY_BOOL, op(p, OP_AND, FLAG_BOOL, whole, bounded));
+    }
+    if (args[0].type != TS_TYPE_ANY) {
+        release_value(p, args[0]);
+        return ts_value(TY_BOOL, constant(p, FLAG_NONNEG | FLAG_BOOL, 0));
+    }
+    if (finite || nan) {
+        args[1] = ts_value(TY_BOOL, constant(p, FLAG_NONNEG | FLAG_BOOL, nan));
+        return call_builtin(p, CF_STR_LIT("__cf_ts_number_test"), TY_BOOL, args, 2);
+    }
+    args[1] = ts_value(TY_BOOL, constant(p, FLAG_NONNEG | FLAG_BOOL, safe));
+    return call_builtin(p, CF_STR_LIT("__cf_ts_is_integer"), TY_BOOL, args, 2);
+}
+
+static TsValue object_method(TsParser *p) {
+    TsToken method = name_token(p);
+    if (cf_str_eq(method.text, CF_STR_LIT("prototype")))
+        return runtime_call(p, CF_STR_LIT("__cf_ts_object_prototype"), TS_TYPE_ANY, NULL, 0);
+    if (p->lex.token.kind != '(' &&
+        (cf_str_eq(method.text, CF_STR_LIT("assign")) || cf_str_eq(method.text, CF_STR_LIT("create")) ||
+         cf_str_eq(method.text, CF_STR_LIT("defineProperty")) ||
+         cf_str_eq(method.text, CF_STR_LIT("getOwnPropertyDescriptor"))))
+        return intrinsic_value(p, method.text);
+    if (cf_str_eq(method.text, CF_STR_LIT("hasOwn")) || cf_str_eq(method.text, CF_STR_LIT("getOwnPropertyNames")))
+        return intrinsic_value(p, method.text);
+    bool create = cf_str_eq(method.text, CF_STR_LIT("create"));
+    bool define = cf_str_eq(method.text, CF_STR_LIT("defineProperty"));
+    bool define_many = cf_str_eq(method.text, CF_STR_LIT("defineProperties"));
+    bool descriptor = cf_str_eq(method.text, CF_STR_LIT("getOwnPropertyDescriptor"));
+    bool parent = cf_str_eq(method.text, CF_STR_LIT("getPrototypeOf"));
+    if (create || define || define_many || descriptor || parent) {
+        expect(p, '(', "'(' after Object method");
+        TsValue args[3];
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        if (!parent) {
+            if (create && (p->lex.token.kind == ')' || (p->lex.token.kind == ',' && peek_kind(p) == ')'))) {
+                args[1] = empty_value(p, false);
+            } else {
+                expect(p, ',', "',' before Object argument");
+                args[1] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+            }
+        }
+        if (define) {
+            expect(p, ',', "',' before property descriptor");
+            args[2] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        }
+        take(p, ',');
+        expect(p, ')', "')' after Object arguments");
+        CfStr helper = create ? CF_STR_LIT("__cf_ts_create") : define ? CF_STR_LIT("__cf_ts_define") :
+            descriptor ? CF_STR_LIT("__cf_ts_descriptor") : parent ? CF_STR_LIT("__cf_ts_prototype_of") :
+            CF_STR_LIT("__cf_ts_define_many");
+        return throwing_builtin(p, helper, TS_TYPE_ANY, args, parent ? 1 : define ? 3 : 2);
+    }
+    int mode = cf_str_eq(method.text, CF_STR_LIT("keys")) ? 1 :
+               cf_str_eq(method.text, CF_STR_LIT("values")) ? 2 :
+               cf_str_eq(method.text, CF_STR_LIT("entries")) ? 3 : 0;
+    bool from = cf_str_eq(method.text, CF_STR_LIT("fromEntries"));
+    if (mode || from) {
+        expect(p, '(', "'(' after Object method");
+        TsValue args[2];
+        args[0] = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        args[1] = ts_value(TY_I64, constant(p, FLAG_NONNEG, mode));
+        take(p, ',');
+        expect(p, ')', "')' after Object argument");
+        if (from) return throwing_builtin(p, CF_STR_LIT("__cf_ts_from_entries"), TS_TYPE_ANY, args, 1);
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_object_items"), TS_TYPE_ANY, args, 2);
+    }
+    if (cf_str_eq(method.text, CF_STR_LIT("assign"))) {
+        expect(p, '(', "'(' after Object.assign");
+        TsValue target = coerce(p, method.line, TS_TYPE_ANY, expression(p, 1));
+        while (take(p, ',') && p->lex.token.kind != ')') copy_items(p, target, false, method.line);
+        expect(p, ')', "')' after Object.assign arguments");
+        return target;
+    }
+    bool query = cf_str_eq(method.text, CF_STR_LIT("isFrozen"));
+    if (!query && !cf_str_eq(method.text, CF_STR_LIT("freeze")))
+        cf_die(method.line, "TypeScript: unsupported Object method '%.*s'", CF_STR_FMT(method.text));
+    expect(p, '(', "'(' after Object method");
+    TsValue arg = p->lex.token.kind == ')' ? empty_value(p, false) : materialize(p, expression(p, 1));
+    take(p, ',');
+    expect(p, ')', "')' after Object method");
+    if (query) {
+        arg = coerce(p, method.line, TS_TYPE_ANY, arg);
+        return call_builtin(p, CF_STR_LIT("__cf_ts_is_frozen"), TY_BOOL, &arg, 1);
+    }
+    if (arg.type == TS_TYPE_ANY) runtime_call(p, CF_STR_LIT("__cf_ts_freeze"), TY_VOID, &arg, 1);
+    return arg;
+}
+
+static TsValue bigint_width(TsParser *p) {
+    TsToken method = name_token(p);
+    bool is_signed = cf_str_eq(method.text, CF_STR_LIT("asIntN"));
+    if (!is_signed && !cf_str_eq(method.text, CF_STR_LIT("asUintN")))
+        cf_die(method.line, "TypeScript: expected BigInt.asIntN or BigInt.asUintN");
+    expect(p, '(', "'(' after BigInt method");
+    TsValue args[3];
+    args[0] = coerce(p, method.line, TY_F64, expression(p, 1));
+    expect(p, ',', "',' after bit width");
+    args[1] = expression(p, 1);
+    if (args[1].type != TS_TYPE_BIGINT) args[1] = coerce(p, method.line, TS_TYPE_ANY, args[1]);
+    take(p, ',');
+    expect(p, ')', "')' after BigInt value");
+    const CfTsBigInt *b = bigint_constant(args[1]);
+    if (b && g_cf.nodes[args[0].wire].op == OP_CONST) {
+        double width;
+        memcpy(&width, &g_cf.consts[g_cf.nodes[args[0].wire].imm], sizeof(width));
+        if (width >= 0 && width <= TS_FOLD_WORDS * 32) {
+            fold_used = 0;
+            return folded_bigint(p, bi_width(b, (uint64_t)width, is_signed));
+        }
+    }
+    args[2] = ts_value(TY_BOOL, constant(p, FLAG_NONNEG | FLAG_BOOL, is_signed));
+    return throwing_builtin(p, CF_STR_LIT("__cf_ts_bigint_width"), TS_TYPE_BIGINT, args, 3);
+}
+
+static TsValue error_value(TsParser *p, TsToken name) {
+    expect(p, '(', "'(' after error constructor");
+    TsValue message = p->lex.token.kind == ')' ? ascii_literal(p, CF_STR_LIT("")) :
+        coerce(p, name.line, TS_TYPE_STRING, expression(p, 1));
+    take(p, ',');
+    expect(p, ')', "')' after error message");
+    TsValue kind = ascii_literal(p, name.text);
+    TsValue out = call_builtin(p, CF_STR_LIT("__cf_ts_error_object"), TS_TYPE_ANY, &kind, 1);
+    set_property(p, out, ascii_literal(p, CF_STR_LIT("name")), ascii_literal(p, name.text), name.line);
+    set_property(p, out, ascii_literal(p, CF_STR_LIT("message")), message, name.line);
+    return out;
+}
+
+static TsValue class_reference(TsParser *p, uint32_t owner) {
+    if (p->lex.token.kind == '.') {
+        TsLexer look = p->lex;
+        advance(&look);
+        TsToken key = look.token;
+        int id = class_member(owner, key.text, TS_STATIC_METHOD);
+        if (id >= 0) {
+            p->lex = look;
+            advance(&p->lex);
+            if (take(p, '(')) return call_arguments(p, key, OP_CORE_CALL, id, NULL);
+            return function_value(p, id);
+        }
+    }
+    return class_value(p, owner);
+}
+
+static TsValue parse_call(TsParser *p, TsToken name) {
+    check_runtime_binding(p, name);
+    uint8_t kind = OP_CORE_CALL;
+    int id;
+    const TsBinding *binding = find_binding(p->file, name.text);
+    if (!binding && error_name(name.text)) return error_value(p, name);
+    if (!binding && cf_str_eq(name.text, CF_STR_LIT("BigInt")) && take(p, '.')) return bigint_width(p);
+    if (!binding && p->lex.token.kind == '(' &&
+        (cf_str_eq(name.text, CF_STR_LIT("BigInt")) || cf_str_eq(name.text, CF_STR_LIT("Number")))) {
+        bool big = cf_str_eq(name.text, CF_STR_LIT("BigInt"));
+        advance(&p->lex);
+        if (!big && take(p, ')')) return number_value(p, 0);
+        TsValue arg = p->lex.token.kind == ')' ? empty_value(p, false) : coerce(p, name.line, TS_TYPE_ANY, expression(p, 1));
+        take(p, ',');
+        expect(p, ')', "')' after conversion argument");
+        if (big) return throwing_builtin(p, CF_STR_LIT("__cf_ts_bigint"), TS_TYPE_BIGINT, &arg, 1);
+        return call_builtin(p, CF_STR_LIT("__cf_ts_number"), TY_F64, &arg, 1);
+    }
+    if (binding && binding->kind == TS_BUILTIN) return binding->lower(p, binding->id, name.line);
+    if (binding && binding->kind == TS_CLASS_DECL) {
+        if (p->lex.token.kind == '.') {
+            TsLexer next = p->lex;
+            advance(&next);
+            if (cf_str_eq(next.token.text, CF_STR_LIT("call")) && p->method_class) {
+                p->lex = next;
+                return base_constructor_call(p, name, binding->id);
+            }
+        }
+        return class_reference(p, binding->id);
+    }
+    if (binding && (binding->kind == TS_NAMESPACE || binding->kind == TS_FORWARD_NAMESPACE) && take(p, '.')) {
+        TsToken member;
+        const TsBinding *item = binding;
+        do {
+            member = p->lex.token;
+            if (!take(p, TS_DEFAULT)) member = name_token(p);
+            bool forward = item->kind == TS_FORWARD_NAMESPACE;
+            activate_namespace(item->id);
+            item = find_export(item->id, member.text);
+            /* Function declarations are available after registration. Values
+             * and calls in module initializers need runtime cycle handling. */
+            if (forward && item && (item->kind != TS_FUNC ||
+                (g_cf.main_core_id >= 0 && p->core == &g_cf.cores[g_cf.main_core_id])))
+                cf_die(member.line, "TypeScript: circular namespace import requires a deferred function call");
+            if (!item) cf_die(member.line, "TypeScript: '%.*s' is not exported by '%.*s'",
+                              CF_STR_FMT(member.text), CF_STR_FMT(name.text));
+        } while (item->kind == TS_NAMESPACE && take(p, '.'));
+        if (item->kind == TS_CLASS_DECL) return class_reference(p, item->id);
+        if (item->kind == TS_BUILTIN) return item->lower(p, item->id, member.line);
+        if (global_binding(item))
+            return retain_value(p, global_value(p, item->id));
+        if (item->kind != TS_FUNC) cf_die(member.line, "TypeScript: expected an exported function or constant");
+        if (p->lex.token.kind != '(') return function_value(p, item->id);
+        name = member;
+        id = (int)item->id;
+    } else if (take(p, '.')) {
+        const TsModule *module = find_module(p->file, name.text);
+        if (!binding && cf_str_eq(name.text, CF_STR_LIT("Buffer"))) return parse_buffer_call(p);
+        if (!binding && cf_str_eq(name.text, CF_STR_LIT("Number"))) return number_member(p);
+        if (!binding && cf_str_eq(name.text, CF_STR_LIT("Promise"))) return promise_method(p);
+        if (!binding && cf_str_eq(name.text, CF_STR_LIT("Array"))) return array_static_method(p);
+        if (!binding && cf_str_eq(name.text, CF_STR_LIT("Object"))) return object_method(p);
+        if (!module && cf_str_eq(name.text, CF_STR_LIT("JSON"))) return parse_json_call(p);
+        if (!module && cf_str_eq(name.text, CF_STR_LIT("Math"))) return parse_math_call(p);
+        if (!module) cf_die(name.line, "TypeScript: unknown native module '%.*s'", CF_STR_FMT(name.text));
+        name = name_token(p);
+        id = find_method(module, name);
+        if (id < 0) cf_die(name.line, "TypeScript: unknown native method '%.*s'", CF_STR_FMT(name.text));
+        kind = OP_EXTERN_CALL;
+    } else {
+        id = find_function(p->file, name.text);
+        if (id < 0) cf_die(name.line, "TypeScript: unknown function '%.*s'", CF_STR_FMT(name.text));
+    }
+    expect(p, '(', "'(' before arguments");
+    if (kind == OP_CORE_CALL && functions[id].dynamic) {
+        TsValue args[] = {function_value(p, id), empty_value(p, false), argument_array(p)};
+        return throwing_builtin(p, CF_STR_LIT("__cf_ts_invoke"), TS_TYPE_ANY, args, 3);
+    }
+    return call_arguments(p, name, kind, id, NULL);
+}

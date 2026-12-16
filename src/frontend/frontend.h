@@ -2,6 +2,7 @@
 #define CF_FRONTEND_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include "config.h"
 
 typedef enum {
@@ -35,6 +36,7 @@ typedef enum {
     CF_LANG_V,
     CF_LANG_TS,
     CF_LANG_TYPED_FORTH,
+    CF_LANG_LISP,
     CF_LANG_ASM
 } CfLanguage;
 
@@ -58,14 +60,29 @@ void vala_compile_files(const char *const *paths, int count);
 void vala_clear_inputs(void);
 void vala_prepare_bindings(bool posix);
 #endif
+#if CF_FRONTEND_V
+bool v_is_source_directory(const char *path);
+void v_set_output_path(const char *path, bool object);
+char *const *v_link_artifacts(size_t *count);
+char *const *v_source_cflags(size_t *count);
+void v_start_link_source_compiles(void);
+bool v_wait_link_source_compiles(void);
+const char *v_link_source_object(const char *source);
+void v_cleanup_link_source_compiles(void);
+void v_compile_pipeline(const char *source, const char *path);
+#endif
 #if CF_FRONTEND_TS
+void ts_parse_file(const char *source, const char *path);
 void ts_compile_pipeline(const char *source, const char *path);
 #endif
 #if CF_FRONTEND_TYPED_FORTH
 void typed_forth_compile_pipeline(const char *source, const char *path);
 #endif
+#if CF_FRONTEND_LISP
+void lisp_compile_pipeline(const char *source, const char *path);
+#endif
 #if CF_LEGACY_MICRO
-void micro_compile(CfLanguage language, const char *source);
+void micro_compile(CfLanguage language, const char *source, const char *path);
 #endif
 
 #endif

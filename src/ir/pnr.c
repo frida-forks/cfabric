@@ -16,13 +16,19 @@
 #include <string.h>
 #include <stdlib.h>
 
+#ifdef CF_EMBED
 CF_SCRATCH(uint8_t, g_cf_remat, MAX_NODES);
+#else
+/* A tentative definition lets Mach-O infer common-symbol alignment from the array size. */
+uint8_t g_cf_remat[MAX_NODES] = {0};
+#endif
 
 static CF_SCRATCH(uint32_t, s_last_use, MAX_NODES);
 static CF_SCRATCH(uint32_t, s_first_use, MAX_NODES);
 static CF_SCRATCH(uint32_t, s_first_flop_write, MAX_NODES);
 static CF_SCRATCH(uint8_t, s_arm_other_use, MAX_NODES);
 static CF_SCRATCH(uint32_t, s_last_hot_branch, MAX_LABELS);
+static CF_SCRATCH(uint8_t, s_fp_raw, MAX_NODES);
 
 static CF_SCRATCH(uint32_t, s_call_pref, MAX_NODES);
 static CF_SCRATCH(uint8_t, s_in_call_loop, MAX_NODES);
@@ -138,6 +144,57 @@ static const uint8_t RV64_FP_COMB[9]    = { 32+3, 32+4, 32+5, 32+6, 32+7, 32+28,
 static const uint8_t XTENSA_INT_PIN[4]  = { 12, 13, 14, 15 };
 static const uint8_t XTENSA_INT_COMB[4] = { 8, 9, 10, 11 };
 
+/* OpenRISC 1000: r14..r31 are callee-saved, so a wire parked in one survives
+ * every call and needs no call-crossing tier.  r3..r8/r10..r13 are emitter
+ * scratch (and the argument/result registers), r1/r2 are the stack and frame
+ * pointers, r9 is the link register: none of those are ever allocated.
+ * Slots pin first; whatever is left over serves short-lived combinational
+ * wires.  FP slots spill for now (the FPU shares the GPR file). */
+static const uint8_t OR1K_INT_PIN[18] = { 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                                          23, 24, 25, 26, 27, 28, 29, 30, 31 };
+static const uint8_t OR1K_INT_COMB[18] = { 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                                           23, 24, 25, 26, 27, 28, 29, 30, 31 };
+
+/* MIPS32 (O32): $s0..$s7 = r16..r23 are callee-saved.  $a0-$a3/$v0-$v1/$t0-$t9
+ * are argument, result and emitter scratch; $sp/$fp/$ra are reserved and
+ * $gp/$k0/$k1 belong to the ABI/kernel. */
+static const uint8_t MIPS32_INT_PIN[8]  = { 16, 17, 18, 19, 20, 21, 22, 23 };
+static const uint8_t MIPS32_INT_COMB[8] = { 16, 17, 18, 19, 20, 21, 22, 23 };
+
+/* PowerPC 32 (SysV): r14..r30 are callee-saved; r31 is the emitter's frame
+ * pointer, r1 the stack pointer, r2 the TOC and r13 the thread pointer. */
+static const uint8_t PPC32_INT_PIN[17]  = { 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                                           23, 24, 25, 26, 27, 28, 29, 30 };
+static const uint8_t PPC32_INT_COMB[17] = { 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                                           23, 24, 25, 26, 27, 28, 29, 30 };
+/* f14..f31 are the callee-saved floating-point registers (f1-f8 are arguments). */
+static const uint8_t PPC32_FP_PIN[18] = { 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                                         23, 24, 25, 26, 27, 28, 29, 30, 31 };
+
+/* RISC-V 32 (ILP32): s0 (x8) is the emitter's frame pointer, s1 (x9) and
+ * s2-s11 (x18-x27) are callee-saved.  t0-t2, a0-a7 and t3-t5 are scratch. */
+static const uint8_t RV32_INT_PIN[11]  = { 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+static const uint8_t RV32_INT_COMB[11] = { 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+/* fs0/fs1 (f8/f9) and fs2-fs11 (f18-f27) are callee-saved. */
+static const uint8_t RV32_FP_PIN[12] = { 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+
+/* ARM32 (AAPCS32): r4 is the emitter's frame pointer and r5-r11 are
+ * callee-saved.  r9 is the platform register and stays reserved. */
+static const uint8_t ARM32_INT_PIN[6]  = { 5, 6, 7, 8, 10, 11 };
+/* The Thumb prologue saves with 16-bit PUSH/POP, which only reach r0-r7, so
+ * only r5..r7 are usable there. */
+static const uint8_t THUMB_INT_PIN[3]  = { 5, 6, 7 };
+static const uint8_t ARM32_INT_COMB[6] = { 5, 6, 7, 8, 10, 11 };
+/* VFP s16-s31 (d8-d15) are callee-saved; s0-s15 carry arguments and scratch. */
+static const uint8_t ARM32_FP_PIN[16] = { 16, 17, 18, 19, 20, 21, 22, 23,
+                                         24, 25, 26, 27, 28, 29, 30, 31 };
+
+/* IA-32 physical reg IDs: 0=eax,1=ecx,2=edx,3=ebx,4=esp,5=ebp,6=esi,7=edi.
+ * ebx/esi/edi are callee-saved; eax is the only combinational wire.  ecx and
+ * edx are emitter scratch and are deliberately never allocated. */
+static const uint8_t X86_INT_PIN[3] = { 3, 6, 7 };
+
+
 /* x86-64 physical reg IDs: 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15 */
 static const uint8_t X64_CALLEE_INT[5] = { 3, 12, 13, 14, 15 };
 static const uint8_t X64_CALLER_INT[3] = { 8, 9, 10 };
@@ -210,9 +267,6 @@ static bool is_branch_op(uint8_t op) {
 static void pnr_mark_remat(uint32_t i) {
     if (getenv("CF_NO_REMAT")) return;
     const Node *n = &g_cf.nodes[i];
-    /* x86-64 currently only re-materialises integer constants: the emitter has
-     * no stack-load remat path, so a marked MEM_LD would read a stale slot. */
-    if (g_cf.target_arch == ARCH_X64 && n->op != OP_CONST) return;
     /* A constant has no liveness: re-materialising it at each use is never
      * stale and always cheaper than a spill round-trip.  FP constants are left
      * alone because their materialisation goes through the literal pool. */
@@ -220,6 +274,9 @@ static void pnr_mark_remat(uint32_t i) {
         if (!(n->flags & FLAG_FLOAT)) g_cf_remat[i] = 1;
         return;
     }
+    /* Only the ARM64 emitter can fold a stack load into its consumer (address
+     * and memory kind included); the others would read a stale slot. */
+    if (g_cf.target_arch != ARCH_ARM64) return;
     uint8_t mk = MEM_AUX_KIND(n->aux);
     if (mk != MEM_I32 && mk != MEM_U32 && mk != MEM_I64) return;
     if (n->op != OP_MEM_LD || n->in1 != WIRE_NONE || n->in0 == WIRE_NONE || n->in0 >= i) return;
@@ -233,13 +290,36 @@ static void pnr_mark_remat(uint32_t i) {
     }
 }
 
+/* Is `reg` preserved across a call on this target?  used_callee_fp_mask only
+ * records which FP registers have a home: on x86-64 SysV none of them is
+ * callee-saved (only xmm6-15 on Win64). */
+static bool pnr_reg_callee_saved(const IPCore *core, int target_arch, uint8_t reg) {
+    if (REG_IS_FP(reg)) {
+        if (target_arch == ARCH_X64)
+            return cf_target_windows() && REG_FP_NUM(reg) >= 6;
+        return (core->used_callee_fp_mask & (1u << REG_FP_NUM(reg))) != 0;
+    }
+    return reg < 32u && (core->used_callee_mask & (1u << reg)) != 0;
+}
+
 static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
                                   uint32_t s_first, uint32_t s_last,
                                   const uint32_t *slot_first, const uint32_t *slot_last,
                                   const uint8_t *slot_used) {
     for (uint16_t o = 0; o < core->num_locals; o++) {
-        if (!slot_used[o] || core->slots[o].phys != reg) continue;
-        if (slot_first[o] <= s_last && s_first <= slot_last[o]) return false;
+        if (!slot_used[o]) continue;
+        uint8_t p = core->slots[o].phys;
+        bool hit = (p == reg);
+        /* A double occupies two consecutive registers: its even home and the
+         * odd partner.  The partner is not a slot of its own, so check it
+         * here - otherwise an integer slot can take the odd half of a live
+         * double (or a second double can overlap the first's partner). */
+        if (!hit && core->slots[o].is_fp && !core->slots[o].is_f32 && !core->slots[o].is_vec) {
+            uint8_t partner = REG_IS_FP(p) ? REG_MAKE_FP(REG_FP_NUM(p) + 1u)
+                                          : (uint8_t)(p + 1u);
+            hit = (partner == reg);
+        }
+        if (hit && slot_first[o] <= s_last && s_first <= slot_last[o]) return false;
     }
     return true;
 }
@@ -352,6 +432,81 @@ static inline void pnr_note_loop_use(uint16_t wire, uint32_t start,
         s_last_use[wire] = back_edge;
 }
 
+/* Colour Flip-Flops into callee-saved pools (first-fit by live interval), then
+ * hand every integer register nobody pinned to the combinational pass.  `fp_pin`
+ * is optional: without it FP/vector slots spill.  FP *wires* always spill for
+ * now - several emitters use a value's frame slot as multi-word scratch.
+ * The caller's emitter saves exactly the registers recorded in
+ * used_callee_mask / used_callee_fp_mask. */
+static void pnr_pin_pools(IPCore *core, const uint16_t *slot_order,
+                          const uint32_t *slot_first, const uint32_t *slot_last,
+                          const uint8_t *slot_used,
+                          const uint8_t *pin, int pin_n,
+                          const uint8_t *comb, int comb_n,
+                          const uint8_t *fp_pin, int fp_pin_n,
+                          bool fp_pairs, bool fp_shared_gpr,
+                          uint8_t *active_comb, int *n_active_comb) {
+    uint32_t pinned = 0;
+    for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+        uint16_t s = slot_order[idx];
+        if (!slot_used[s]) continue;
+        if (core->slots[s].is_fp && !core->slots[s].is_vec && fp_pin) {
+            /* A double needs an even/odd pair on every FP file: a dedicated
+             * 64-bit register file counts it as one even register (fp_pairs),
+             * a shared GPR file as two consecutive words (fp_shared_gpr). */
+            bool pair = !core->slots[s].is_f32 && (fp_pairs || fp_shared_gpr);
+            bool assigned = false;
+            for (int k = 0; k < fp_pin_n; k++) {
+                uint8_t num = fp_pin[k];
+                if (pair && (num & 1u)) continue;
+                uint8_t r  = fp_shared_gpr ? num : REG_MAKE_FP(num);
+                uint8_t r2 = fp_shared_gpr ? (uint8_t)(num + 1u) : REG_MAKE_FP(num + 1u);
+                if (!pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                           slot_first, slot_last, slot_used)) continue;
+                if (pair &&
+                    !pnr_reg_free_for_slot(core, r2, slot_first[s], slot_last[s],
+                                           slot_first, slot_last, slot_used))
+                    continue;
+                core->slots[s].phys = r;
+                if (fp_shared_gpr) { core->used_callee_mask |= (1u << num); pinned |= (1u << num); }
+                else               core->used_callee_fp_mask |= (1u << num);
+                if (pair) {
+                    if (fp_shared_gpr) { core->used_callee_mask |= (1u << (num + 1u));
+                                         pinned |= (1u << (num + 1u)); }
+                    else               core->used_callee_fp_mask |= (1u << (num + 1u));
+                }
+                assigned = true;
+                break;
+            }
+            if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
+            continue;
+        }
+        if (core->slots[s].is_fp || core->slots[s].is_vec) {
+            core->slots[s].spill_idx = core->num_extra_flops++;
+            continue;
+        }
+        bool assigned = false;
+        for (int k = 0; k < pin_n; k++) {
+            uint8_t r = pin[k];
+            if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                      slot_first, slot_last, slot_used)) {
+                core->slots[s].phys = r;
+                core->used_callee_mask |= (1u << r);
+                pinned |= (1u << r);
+                assigned = true;
+                break;
+            }
+        }
+        if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
+    }
+    core->num_int_flops = (uint16_t)__builtin_popcount(pinned);
+    core->num_fp_flops  = 0;
+    for (int k = 0; k < comb_n; k++) {
+        uint8_t cand = comb[k];
+        if (!(pinned & (1u << cand))) active_comb[(*n_active_comb)++] = cand;
+    }
+}
+
 static void pnr_one_core(IPCore *core, int target_arch) {
     uint32_t start    = core->start_node;
     uint32_t end      = core->end_node;
@@ -367,10 +522,13 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     core->used_callee_fp_mask = 0;
     bool has_mem_block     = false;
     bool has_atomic_or_asm = false;
+    uint32_t asm_first     = UINT32_MAX;
+    uint32_t asm_last      = 0;
     bool has_any_tail      = core->has_tail_call != 0;
 
     for (uint32_t i = start; i < end; i++) {
         g_cf_remat[i] = 0;
+        s_fp_raw[i] = 0;
         s_last_use[i]     = i;
         s_first_use[i]    = i;
         s_first_flop_write[i] = 0;
@@ -407,8 +565,48 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (n->op == OP_MEM_BLOCK) has_mem_block = true;
             if (n->op == OP_CORE_TAIL) has_any_tail = true;
             if (cf_op_is_atomic(n->op) || cf_op_is_inline_asm(n->op)) has_atomic_or_asm = true;
+            if (cf_op_is_inline_asm(n->op)) {
+                if (i < asm_first) asm_first = i;
+                asm_last = i;
+            }
         }
         s_call_pref[i] = call_cnt;
+    }
+
+    /* FP values whose frame slot the emitter uses as multi-word scratch (and
+     * their operands) must stay in memory.  Only PPC32/RV32 allocate FP wires
+     * today, and a double is a single FPR on both. */
+    if (target_arch == ARCH_PPC32 || target_arch == ARCH_RV32) {
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            bool raw = false;
+            if (target_arch == ARCH_PPC32) {
+                switch (n->op) {
+                case OP_CONST: case OP_FFLOOR: case OP_ITOF: case OP_UTOF:
+                case OP_FTOI: case OP_FTOU: raw = true; break;
+                case OP_MEM_ST:
+                    if (MEM_AUX_KIND(n->aux) == MEM_F32 || MEM_AUX_KIND(n->aux) == MEM_F64)
+                        raw = true;
+                    break;
+                default: break;
+                }
+            } else {
+                switch (n->op) {
+                case OP_CONST: case OP_FFLOOR: raw = true; break;
+                case OP_MEM_ST:
+                    if (MEM_AUX_KIND(n->aux) == MEM_F32 || MEM_AUX_KIND(n->aux) == MEM_F64)
+                        raw = true;
+                    break;
+                default: break;
+                }
+            }
+            if (!raw) continue;
+            s_fp_raw[i] = 1;
+            if (n->in0 != WIRE_NONE) s_fp_raw[n->in0] = 1;
+            if (n->in1 != WIRE_NONE) s_fp_raw[n->in1] = 1;
+            if (n->in2 != WIRE_NONE) s_fp_raw[n->in2] = 1;
+        }
     }
 
     /* Mark hot loops and keep live-in wires available on each iteration. */
@@ -723,11 +921,14 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
     /* Step 3: Interval-coloring Flip-Flop physical register assignment
      * Non-overlapping Flip-Flops share hardware registers, eliminating spills in multi-phase functions! */
-    uint8_t active_int_comb[14];
+    /* Sized for the widest pool (OpenRISC: 18) with slack so that a
+     * vectorised scan of the active list cannot read past the object. */
+    enum { PNR_COMB_MAX = 32 };
+    uint8_t active_int_comb[PNR_COMB_MAX];
     int     n_active_int_comb = 0;
     int     n_arm_base_int_comb = 0;
     uint32_t arm_tail_arg_start = end;
-    uint8_t active_fp_comb[16];
+    uint8_t active_fp_comb[PNR_COMB_MAX];
     int     n_active_fp_comb  = 0;
 
     for (uint16_t s = 0; s < core->num_locals; s++) {
@@ -1109,8 +1310,93 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         core->num_int_flops = (uint16_t)max_int_used;
         core->num_fp_flops  = 0;
         for (int k = 0; k < 4; k++) active_int_comb[n_active_int_comb++] = XTENSA_INT_COMB[k];
-    } else if (target_arch == ARCH_Z80 || target_arch == ARCH_6502 || target_arch == ARCH_M68K) {
-        /* 8-bit targets (Z80/6502) and M68K: spill all locals to frame slots. */
+    } else if (target_arch == ARCH_X86) {
+        /* IA-32 (cdecl): callee-saved ebx/esi/edi are the Flip-Flops.  eax,
+         * ecx and edx are emitter scratch and are never allocated: the
+         * two-address encoder freely overwrites them for materialised
+         * constants, address temporaries and fixed-register sequences.
+         * ebp/esp are reserved (frame and stack pointer).  FP slots spill
+         * until x87 lowering lands. */
+        int max_int_used = 0;
+        for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+            uint16_t s = slot_order[idx];
+            if (!slot_used[s]) continue;
+            if (core->slots[s].is_fp || core->slots[s].is_vec) {
+                core->slots[s].spill_idx = core->num_extra_flops++;
+                continue;
+            }
+            /* An inline asm can clobber every GPR (its operands pin esi/edi/
+             * ecx, and eax/ecx/edx are scratch), and the asm bytes are
+             * opaque to the allocator.  A flop live across one must live in
+             * memory: its register home is not preserved by the template. */
+            if (asm_first != UINT32_MAX &&
+                slot_first[s] <= asm_last && slot_last[s] >= asm_first) {
+                core->slots[s].spill_idx = core->num_extra_flops++;
+                continue;
+            }
+            bool assigned = false;
+            for (int k = 0; k < 3; k++) {
+                uint8_t r = X86_INT_PIN[k];
+                if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                          slot_first, slot_last, slot_used)) {
+                    core->slots[s].phys = r;
+                    core->used_callee_mask |= (1u << r);
+                    if (k + 1 > max_int_used) max_int_used = k + 1;
+                    assigned = true;
+                    break;
+                }
+            }
+            if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
+        }
+        core->num_int_flops = (uint16_t)max_int_used;
+        core->num_fp_flops  = 0;
+    } else if (target_arch == ARCH_OR1K && !getenv("CF_NO_REGALLOC")) {
+        /* OpenRISC: colour integer Flip-Flops into the callee-saved file
+         * r14..r31 by live interval, then hand the registers nobody pinned to
+         * the combinational pass.  FP/vector slots spill (the FPU shares the
+         * GPR file, so a double needs an even pair - a later milestone). */
+        pnr_pin_pools(core, slot_order, slot_first, slot_last, slot_used,
+                      OR1K_INT_PIN, 18, OR1K_INT_COMB, 18, OR1K_INT_PIN, 18, false, true,
+                      active_int_comb, &n_active_int_comb);
+    } else if (target_arch == ARCH_MIPS32 && !getenv("CF_NO_REGALLOC")) {
+        /* MIPS32: same scheme with the eight callee-saved $s registers. */
+        pnr_pin_pools(core, slot_order, slot_first, slot_last, slot_used,
+                      MIPS32_INT_PIN, 8, MIPS32_INT_COMB, 8, MIPS32_INT_PIN, 8, false, true,
+                      active_int_comb, &n_active_int_comb);
+    } else if (target_arch == ARCH_RV32 && !getenv("CF_NO_REGALLOC")) {
+        /* RISC-V 32: eleven callee-saved registers beside the s0 frame pointer. */
+        pnr_pin_pools(core, slot_order, slot_first, slot_last, slot_used,
+                      RV32_INT_PIN, 11, RV32_INT_COMB, 11, RV32_FP_PIN, 12, false, false,
+                      active_int_comb, &n_active_int_comb);
+    } else if (target_arch == ARCH_PPC32 && !getenv("CF_NO_REGALLOC")) {
+        /* PowerPC 32: seventeen callee-saved registers r14..r30. */
+        pnr_pin_pools(core, slot_order, slot_first, slot_last, slot_used,
+                      PPC32_INT_PIN, 17, PPC32_INT_COMB, 17,
+                      PPC32_FP_PIN, 18, false, false, active_int_comb, &n_active_int_comb);
+    } else if (target_arch == ARCH_ARM32 && !getenv("CF_NO_REGALLOC")) {
+        /* ARM32: six callee-saved registers above the r4 frame pointer.  The
+         * Thumb (--density) emitter shares the lowering but can only save
+         * r5..r7 with 16-bit PUSH/POP, and has no FP register file. */
+        bool thumb = (g_cf.cli_flags & CLI_DENSITY) != 0;
+        pnr_pin_pools(core, slot_order, slot_first, slot_last, slot_used,
+                      thumb ? THUMB_INT_PIN : ARM32_INT_PIN, thumb ? 3 : 6,
+                      thumb ? THUMB_INT_PIN : ARM32_INT_COMB, thumb ? 3 : 6,
+                      ARM32_FP_PIN, 16, true, false,
+                      active_int_comb, &n_active_int_comb);
+        /* Whatever VFP register no Flip-Flop took is available to FP wires.
+         * All of s16..s31 are callee-saved, so call-crossing wires are safe. */
+        for (int k = 0; k < 16; k++) {
+            uint8_t r = ARM32_FP_PIN[k];
+            if (!(core->used_callee_fp_mask & (1u << r)))
+                active_fp_comb[n_active_fp_comb++] = REG_MAKE_FP(r);
+        }
+    } else if (target_arch == ARCH_Z80 || target_arch == ARCH_6502 || target_arch == ARCH_M68K ||
+               target_arch == ARCH_I8086 || target_arch == ARCH_PDP11 ||
+               target_arch == ARCH_ARM32 || target_arch == ARCH_RV32 ||
+               target_arch == ARCH_PPC32 || target_arch == ARCH_MIPS32 ||
+               target_arch == ARCH_OR1K) {
+        /* 8-bit targets (Z80/6502), M68K, 8086, PDP-11 and the first ARM32 and
+         * RV32 milestones: spill all locals to frame slots. */
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
@@ -1234,16 +1520,18 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         }
     }
 
-    int32_t int_free_at[14];
-    int32_t fp_free_at[16];
-    int32_t int_owner[14];
-    int32_t fp_owner[16];
-    for (int r = 0; r < 14; r++) { int_free_at[r] = -1; int_owner[r] = -1; }
-    for (int r = 0; r < 16; r++) { fp_free_at[r]  = -1; fp_owner[r]  = -1; }
+    int32_t int_free_at[PNR_COMB_MAX];
+    int32_t fp_free_at[PNR_COMB_MAX];
+    int32_t int_owner[PNR_COMB_MAX];
+    int32_t fp_owner[PNR_COMB_MAX];
+    for (int r = 0; r < PNR_COMB_MAX; r++) {
+        int_free_at[r] = -1; int_owner[r] = -1;
+        fp_free_at[r]  = -1; fp_owner[r]  = -1;
+    }
 
-    int32_t cal_int_free_at[12];
-    int32_t cal_fp_free_at[12];
-    for (int k = 0; k < 12; k++) {
+    int32_t cal_int_free_at[PNR_COMB_MAX];
+    int32_t cal_fp_free_at[PNR_COMB_MAX];
+    for (int k = 0; k < PNR_COMB_MAX; k++) {
         cal_int_free_at[k] = -1;
         cal_fp_free_at[k]  = -1;
     }
@@ -1269,11 +1557,36 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         uint32_t end_use = s_last_use[i];
         bool is_fp = (n->flags & FLAG_FLOAT) != 0;
 
+        /* The PPC32 emitter materialises an FP->int conversion through the
+         * destination's own frame slot, so that result must stay in memory. */
+        if (target_arch == ARCH_PPC32 && (n->op == OP_FTOI || n->op == OP_FTOU))
+            goto ppc_spill_only;
+        /* ARM32 returns a wide-int handle from a 64-bit load by storing the
+         * loaded object in the destination slot. */
+        if (target_arch == ARCH_ARM32 && n->op == OP_MEM_LD &&
+            MEM_AUX_KIND(n->aux) == MEM_I64)
+            goto ppc_spill_only;
+
+        /* A shared GPR file (OpenRISC, MIPS32) only allocates single-precision
+         * FP wires: a double wire would need a reserved pair.  Marked values
+         * stay in memory on every target. */
+        bool fp_shared_file = (target_arch == ARCH_OR1K || target_arch == ARCH_MIPS32);
+        bool ppc_fp_wire = is_fp && (s_fp_raw[i] ||
+                                     (fp_shared_file && !(n->flags & FLAG_F32)));
+        /* On a shared file the comb pool is the integer pool, so a raw FP
+         * value would otherwise be handed a GPR its emitter does not fill. */
+        if (is_fp && fp_shared_file && ppc_fp_wire) goto ppc_spill_only;
+
         /* 4a. Zero-cost Flip-Flop Pinning (with swap-safety check) */
-        if (n->op == OP_FFLOP_RD) {
+        if (!ppc_fp_wire && n->op == OP_FFLOP_RD) {
             int slot = n->imm;
             uint8_t preg = core->slots[slot].phys;
-            if (preg != REG_SPILLED && preg != REG_NONE) {
+            /* Only pin when the flop itself dies here on 2-address targets
+             * (IA-32/x64 can overwrite input registers in-place).  3-address
+             * ARM64 and RV64 never clobber input operands on read. */
+            if (target_arch != ARCH_ARM64 && target_arch != ARCH_RV64 &&
+                slot_last[slot] > (uint32_t)end_use) preg = REG_NONE;
+            if (preg != REG_SPILLED && preg != REG_NONE && live_until[preg] <= i) {
                 bool clobbered = false;
                 for (uint32_t k = i + 1; k < end_use; k++) {
                     Node *kn = &g_cf.nodes[k];
@@ -1283,6 +1596,9 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         break;
                     }
                 }
+                if (!clobbered && s_call_pref[end_use] > s_call_pref[i] &&
+                    !pnr_reg_callee_saved(core, target_arch, preg))
+                    clobbered = true;
                 if (!clobbered) {
                     n->reg = preg;
                     n->flags |= FLAG_PINNED;
@@ -1294,7 +1610,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         /* 4b. Direct Flip-Flop Destination Coalescing
          * Handles single-use FFLOP_WR, multi-use rotated loops (i+1 -> FFLOP_WR + BR_CMP_IMM),
          * AND 2-address unary-chain coalescing on x86-64 (e.g. MUL -> ASR_IMM -> FFLOP_WR)! */
-        if (end_use > i) {
+        if (!ppc_fp_wire && end_use > i) {
             uint32_t coal_wr_idx = s_first_flop_write[i];
             uint32_t coal_end = end_use;
             int coal_slot = coal_wr_idx ? g_cf.nodes[coal_wr_idx].imm : -1;
@@ -1316,12 +1632,9 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 if (preg != REG_SPILLED && preg != REG_NONE) {
                     bool safe = live_until[preg] <= i;
                     /* Never coalesce across a call into a caller-saved register! */
-                    if (s_call_pref[coal_end] > s_call_pref[i]) {
-                        bool is_callee_saved =
-                            (!REG_IS_FP(preg) && (core->used_callee_mask & (1u << preg))) ||
-                            (REG_IS_FP(preg) && (core->used_callee_fp_mask & (1u << REG_FP_NUM(preg))));
-                        if (!is_callee_saved) safe = false;
-                    }
+                    if (s_call_pref[coal_end] > s_call_pref[i] &&
+                        !pnr_reg_callee_saved(core, target_arch, preg))
+                        safe = false;
                     /* Between i+1..coal_end: allow only the single FFLOP_WR at coal_wr_idx,
                      * and no other read/write of coal_slot or control flow before coal_end. */
                     for (uint32_t k = i + 1; safe && k <= coal_end; k++) {
@@ -1397,8 +1710,12 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
 
-        /* 4c. Cross-call combinational wires: allocate into unused callee-saved regs before spilling */
-        if (s_call_pref[end_use] > s_call_pref[i]) {
+        /* 4c. Cross-call combinational wires: allocate into unused callee-saved regs before spilling.
+         * OpenRISC's whole comb pool is callee-saved, so 4d already handles these safely. */
+        if (s_call_pref[end_use] > s_call_pref[i] &&
+            target_arch != ARCH_OR1K && target_arch != ARCH_MIPS32 &&
+            target_arch != ARCH_ARM32 && target_arch != ARCH_PPC32 &&
+            target_arch != ARCH_RV32) {
             bool cal_got = false;
             bool is_vec = (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                            n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
@@ -1458,7 +1775,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             uint16_t sp_slot = 0;
             bool reused = false;
             for (uint16_t sp = 0; sp_need == 1u && sp < num_spills && sp < 256u; sp++) {
-                if (spill_free_at[sp] > (int32_t)i) continue;
+                /* `>= i`, not `> i`: at i == free_at the previous occupant is
+                 * still live inside this node's operand list, so reusing the
+                 * slot would overwrite it while its last consumer still needs
+                 * it (a MEM_LD feeding SXTW/ADD in the same node). */
+                if (spill_free_at[sp] >= (int32_t)i) continue;
                 if (i >= main_end) {
                     uint32_t orig = s_cold_origin[i];
                     bool clash = false;
@@ -1483,7 +1804,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 num_spills = (uint16_t)(num_spills + sp_need);
             }
             if (sp_slot < 256u) {
-                spill_free_at[sp_slot] = (int32_t)end_use;
+                if ((int32_t)end_use > spill_free_at[sp_slot])
+                    spill_free_at[sp_slot] = (int32_t)end_use;
                 if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;
             }
             n->reg  = REG_SPILLED;
@@ -1528,6 +1850,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         if (active_int_comb[r] == preg) { pool = r; break; }
                 }
                 if (pool >= 0 && (is_fp ? fp_free_at[pool] : int_free_at[pool]) <= (int32_t)i) {
+                    /* The tied register carries the destination past any call
+                     * in the interval: only a callee-saved one survives. */
+                    if (s_call_pref[end_use] > s_call_pref[i] &&
+                        !pnr_reg_callee_saved(core, target_arch, preg))
+                        continue;
                     if (i >= main_end) {
                         uint32_t orig = s_cold_origin[i];
                         bool clash = false;
@@ -1553,9 +1880,38 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
 
-        /* 4d. Allocate from appropriate combinational register pool */
+        /* 4d. Allocate from appropriate combinational register pool.  On a
+         * shared GPR file an FP wire competes for the same registers as an
+         * integer wire, so it must use the integer pool's occupancy state. */
         bool got = false;
-        if (is_fp) {
+        /* A double on the VFP file occupies an even register and its odd
+         * partner for the whole live range. */
+        bool fp_pair_wire = is_fp && target_arch == ARCH_ARM32 && !(n->flags & FLAG_F32);
+        if (fp_pair_wire) {
+            for (int r = 0; r < n_active_fp_comb && !got; r++) {
+                uint8_t cand = active_fp_comb[r];
+                if ((REG_FP_NUM(cand) & 1u) || fp_free_at[r] > (int32_t)i) continue;
+                int pr = -1;
+                for (int q = 0; q < n_active_fp_comb; q++)
+                    if (active_fp_comb[q] == cand + 1u) { pr = q; break; }
+                if (pr < 0 || fp_free_at[pr] > (int32_t)i) continue;
+                if (i >= main_end) {
+                    uint32_t orig = s_cold_origin[i];
+                    bool clash = false;
+                    for (uint32_t k = start; k < orig; k++) {
+                        const Node *kn = &g_cf.nodes[k];
+                        if (!(kn->flags & FLAG_DEAD) && (kn->reg == cand || kn->reg == cand + 1u) &&
+                            s_last_use[k] > orig) { clash = true; break; }
+                    }
+                    if (clash) continue;
+                }
+                fp_free_at[r]  = (int32_t)end_use;
+                fp_free_at[pr] = (int32_t)end_use;
+                fp_owner[r]    = (int32_t)i;
+                n->reg = cand;
+                got = true;
+            }
+        } else if (is_fp && !fp_shared_file) {
             for (int r = 0; r < n_active_fp_comb; r++) {
                 if (fp_free_at[r] <= (int32_t)i) {
                     uint8_t cand = active_fp_comb[r];
@@ -1603,11 +1959,12 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
         /* 4e: Belady farthest-use eviction in hot loops when all combinational regs are full */
-        if (!got && i < main_end && g_cf_node_heat[i] >= 10u && !pnr_op_is_vec(n->op)) {
-            int32_t *f_arr = is_fp ? fp_free_at : int_free_at;
-            int32_t *o_arr = is_fp ? fp_owner   : int_owner;
-            const uint8_t *c_arr = is_fp ? active_fp_comb : active_int_comb;
-            int n_act = is_fp ? n_active_fp_comb : n_active_int_comb;
+        if (!got && !fp_pair_wire && i < main_end && g_cf_node_heat[i] >= 10u && !pnr_op_is_vec(n->op)) {
+            bool fp_arrays = is_fp && !fp_shared_file;
+            int32_t *f_arr = fp_arrays ? fp_free_at : int_free_at;
+            int32_t *o_arr = fp_arrays ? fp_owner   : int_owner;
+            const uint8_t *c_arr = fp_arrays ? active_fp_comb : active_int_comb;
+            int n_act = fp_arrays ? n_active_fp_comb : n_active_int_comb;
             int victim = -1;
             int32_t best_end = (int32_t)end_use;
             for (int r = 0; r < n_act; r++) {
@@ -1636,7 +1993,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 uint16_t sp_slot = 0;
                 bool reused = false;
                 for (uint16_t sp = 0; sp < num_spills && sp < 256u; sp++) {
-                    if (spill_free_at[sp] <= ow) { sp_slot = sp; reused = true; break; }
+                    /* Same off-by-one as the fresh-slot path: at ow == free_at
+                     * the slot is still holding a live value, so it may not be
+                     * handed out for the spill we are about to write. */
+                    if (spill_free_at[sp] >= ow) continue;
+                    sp_slot = sp; reused = true; break;
                 }
                 if (!reused) {
                     sp_slot = num_spills++;
@@ -1654,11 +2015,16 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
         if (!got) {
+ppc_spill_only:;
             const uint16_t sp_need = pnr_op_is_vec(n->op) ? 2u : 1u;
             uint16_t sp_slot = 0;
             bool reused = false;
             for (uint16_t sp = 0; sp_need == 1u && sp < num_spills && sp < 256u; sp++) {
-                if (spill_free_at[sp] > (int32_t)i) continue;
+                /* `>= i`, not `> i`: at i == free_at the previous occupant is
+                 * still live inside this node's operand list, so reusing the
+                 * slot would overwrite it while its last consumer still needs
+                 * it (a MEM_LD feeding SXTW/ADD in the same node). */
+                if (spill_free_at[sp] >= (int32_t)i) continue;
                 if (i >= main_end) {
                     uint32_t orig = s_cold_origin[i];
                     bool clash = false;
@@ -1683,16 +2049,45 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 num_spills = (uint16_t)(num_spills + sp_need);
             }
             if (sp_slot < 256u) {
-                spill_free_at[sp_slot] = (int32_t)end_use;
+                if ((int32_t)end_use > spill_free_at[sp_slot])
+                    spill_free_at[sp_slot] = (int32_t)end_use;
                 if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;
             }
             n->reg  = REG_SPILLED;
             n->next = sp_slot;
-            if (target_arch == ARCH_ARM64 || target_arch == ARCH_X64) pnr_mark_remat(i);
+            if (target_arch == ARCH_ARM64 || target_arch == ARCH_X64 ||
+                target_arch == ARCH_PPC32 || target_arch == ARCH_RV32)
+                pnr_mark_remat(i);
         }
     }
 
     core->num_spills = num_spills;
+    if (target_arch == ARCH_OR1K || target_arch == ARCH_MIPS32 ||
+        target_arch == ARCH_ARM32 || target_arch == ARCH_PPC32 ||
+        target_arch == ARCH_RV32) {
+        /* Every register the emitter hands out must be saved in the prologue,
+         * including the combinational ones 4d assigned after the slot pass.
+         * Registers outside the callee-saved pool are never assigned to wires
+         * on these targets, so the mask needs no range filter here; each
+         * emitter intersects it with the registers it actually pushes. */
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (REG_IS_FP(n->reg)) core->used_callee_fp_mask |= (1u << REG_FP_NUM(n->reg));
+            else if (n->reg < 32u) core->used_callee_mask |= (1u << n->reg);
+        }
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            uint8_t r = core->slots[s].phys;
+            if (!slot_used[s]) continue;
+            if (REG_IS_FP(r)) core->used_callee_fp_mask |= (1u << REG_FP_NUM(r));
+            else if (r < 32u) core->used_callee_mask |= (1u << r);
+        }
+        if (getenv("CF_PNR_CHECK")) {
+            fprintf(stderr, "[pnr] %-20s callee-saved=0x%08x fp=0x%08x spills=%u\n",
+                    core->name, core->used_callee_mask,
+                    core->used_callee_fp_mask, (unsigned)num_spills);
+        }
+    }
     if (target_arch == ARCH_ARM64 && getenv("CF_PNR_CHECK")) {
         for (uint16_t s = 0; s < core->num_locals; s++) {
             if (!slot_used[s] || core->slots[s].phys != REG_SPILLED) continue;
@@ -1759,8 +2154,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 void cf_pnr_allocate(int target_arch) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (cf_core_has_body(core)) pnr_one_core(core, target_arch);
+        if (core->state == CF_CORE_PRUNED || !cf_core_has_body(core)) continue;
+        pnr_one_core(core, target_arch);
+        core->state = CF_CORE_ALLOCATED;
     }
+    cf_unit_transition(CF_UNIT_ALLOCATED);
 }
 
 /* The emitters use the same live operands and back-edges as PnR. */
@@ -1779,6 +2177,7 @@ const CfScratch cf_scratch_pnr[] = {
     CF_SCRATCH_ENTRY(s_first_use),
     CF_SCRATCH_ENTRY(s_first_flop_write),
     CF_SCRATCH_ENTRY(s_arm_other_use),
+    CF_SCRATCH_ENTRY(s_fp_raw),
     CF_SCRATCH_ENTRY(s_last_hot_branch),
     CF_SCRATCH_ENTRY(s_call_pref),
     CF_SCRATCH_ENTRY(s_in_call_loop),

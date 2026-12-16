@@ -1,0 +1,936 @@
+# Synthesized Runtime Capabilities
+
+CFabric can emit the runtime a program needs instead of linking one. A
+**capability** is a function the compiler writes into the circuit netlist on
+demand: the program names it, the catalog supplies the signature, and one
+emitter produces the body as `Node`s. Because the body is netlist rather than C
+text or a static library, the same implementation reaches every backend —
+ARM64, x86-64, RV64, wasm32, the JVM target and the Verilog FSMD emitter — with
+no per-target code.
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    unsigned crc = 0;
+    crc = cfrt_crc32(crc, 0x61u);   /* no declaration, no header, no library */
+    crc = cfrt_crc32(crc, 0x62u);
+    printf("%u\n", crc);
+    return 0;
+}
+```
+
+```sh
+./cfabric --rt-list
+./cfabric program.c
+./cfabric --verilog --tb -o program.v program.c
+```
+
+## The reserved namespace
+
+Any identifier beginning with `cfrt_` belongs to the compiler. The frontend
+scans the token stream after Pass A; a name in the catalog becomes a *defined*
+core, and a name that is not is a compile error:
+
+```
+cfabric: line 3: unknown runtime capability 'cfrt_nope' (see --rt-list)
+```
+
+There is nothing to declare and nothing to link. Because the synthesized core
+has internal linkage, each translation unit that calls a capability carries its
+own copy — a multi-TU link never sees two definitions.
+
+### The bump allocator
+
+`cfrt_pool_*` is the allocation primitive for a language that needs a heap. The
+caller owns the arena, so there is a bound the frontend can state and the
+hardware can size:
+
+```c
+unsigned pool[64];                 /* 2 header words + 62 words of storage */
+unsigned *node;
+cfrt_pool_init(pool, 240);
+node = cfrt_pool_alloc(pool, 16);  /* 0 when full */
+```
+
+| Word | Meaning |
+| :--- | :--- |
+| `pool[0]` | capacity in bytes |
+| `pool[1]` | bytes used |
+| `pool[2..]` | storage, four-byte aligned |
+
+There is no `free` by design. A bump allocator plus a reset point is what makes
+`cfrt_pool` synthesizable — a real allocator needs free lists, and a free list
+needs a shape the frontend cannot bound. For a Lisp reader, a request scope, or
+a per-frame arena that is exactly the right lifetime: allocate until done, then
+reset. The capacity is rounded down to a multiple of four, and an allocation is
+rounded up, so `init(pool, 7)` yields 4 usable bytes.
+
+`cfrt_pool_alloc` returns a pointer rather than an offset so the caller needs no
+base arithmetic, and returns `0` on exhaustion so a failure is a compare rather
+than a trap.
+
+### The channel
+
+`cfrt_fifo_*` is the one capability that is **not** a circuit. Waiting on another
+state machine's ready line is not something the netlist can express, so a
+channel is a `RT_PORT` capability: natively it is a bounded queue over the
+caller's array, and in RTL the kernel that pushes it grows handshake ports
+instead of a body. Up to four kernels may push one channel; one consumes it.
+
+```c
+unsigned chan[20];                  /* 4 header words + 16 slots: a global */
+
+unsigned producer(void) {
+    unsigned i;
+    for (i = 1; i <= N; i++) while (!cfrt_fifo_push(chan, i)) { }
+}
+
+unsigned consumer(void) {
+    unsigned i, v;
+    for (i = 0; i < N; i++) {
+        while (cfrt_fifo_count(chan) == 0) { }
+        v = cfrt_fifo_pop(chan);
+    }
+}
+```
+
+The consumer loops a **known count**, not `while (count)` — see the rule at the
+end of this section.
+
+Natively the channel does **not** reuse the ring. The ring keeps an explicit
+occupancy word, and both ends would write it. The channel instead owns two
+monotonic counters, one per side, so occupancy is derived (`head - tail`,
+wrap-safe) and no word is ever written by both ends; the address is
+`counter % depth`, which keeps the capacity exact and does not require a
+power-of-two depth. The data write happens before the index is published with a
+**release** store, and a consumer **acquires** the index before reading the data.
+
+The fourth header word is the **producer lock**. With more than one producer the
+head update is a read-modify-write, so `push` takes a try-lock there first; a
+caller that loses reports exactly what a full channel reports, and its retry loop
+is the same backpressure contract. A single-producer program never observes
+contention, but the exchange is still executed — this is why the channel is no
+longer described as lock-free on the write side. The consumer side is unchanged
+and never locks.
+
+The **global array is the declaration**. Its name becomes the channel name, the
+port prefix and the instance name; its size (`4 + depth` words) gives the depth.
+A port capability is never inlined, because inlining would erase the call that
+the emitter turns into port drives.
+
+| Side | Ports |
+| :--- | :--- |
+| producer (each) | `chan_we`, `chan_wdata[31:0]`, `chan_full` |
+| consumer | `chan_re`, `chan_rdata[31:0]`, `chan_count` |
+
+In RTL the `cf_fifo_<name>` module grows one write port per producer (`we_0`,
+`wdata_0`, `full_0`, …). It grants one writer per cycle, scanning one-hot masks
+from the last winner so the grants rotate; a producer that asked and did not win
+sees `full`, which is the same signal a full channel gives. The kernels need no
+change: their existing `while (!push)` loop is the arbitration protocol.
+
+| Design | LUTs | BRAM |
+| :--- | ---: | ---: |
+| one producer (SPSC) | 280 | 2 |
+| two producers | 355 | 2 |
+| three producers | 511 | 2 |
+
+The storage is one ring in every case; the growth is the arbiter and the wider
+write mux, which is why BRAM stays flat while LUTs climb.
+
+**Fan-out needs no mechanism.** A subscriber gets its own channel and the
+producer writes each one, so the delivery guarantee is the storage — no consumer
+can take a message meant for another — and backpressure is per subscriber, which
+is what a slow queue should do:
+
+```c
+unsigned chan_a[12], chan_b[12];
+
+unsigned producer(void) {
+    for (i = 1; i <= 64; i++) {
+        while (!cfrt_fifo_push(chan_a, v)) { }
+        while (!cfrt_fifo_push(chan_b, v)) { }
+    }
+}
+```
+
+One producer, two subscribers, verified natively and in Verilator (64 items each,
+507 LUTs and 4 BRAM for the pair). A kernel already supports several channels,
+so this is a pattern rather than a new kind.
+
+### The scheduler: which actor next
+
+An actor is a queue plus a piece of code, and a queue that is not empty is an
+actor that is ready. What was missing was the *decision*: with several ready,
+which one runs? That is `cfrt_sched_next`, and it is a `LOWERED` capability
+rather than a new kind — a loop and a shift, which the HLS subset covers exactly:
+
+```c
+unsigned cfrt_sched_next(unsigned ready, unsigned start);
+```
+
+It returns the first ready bit at or after `start`, wrapping once, and
+`0xFFFFFFFF` when nothing is ready. The caller advances `start` past each grant,
+and that is the whole of round-robin: no actor is starved by a busier neighbour,
+and no priority has to be configured to prove it.
+
+```c
+unsigned cursor = 0, done = 0;
+while (done < 24u) {
+    unsigned ready = (cfrt_fifo_count(q0) > 0u ? 1u : 0u) |
+                     (cfrt_fifo_count(q1) > 0u ? 2u : 0u) |
+                     (cfrt_fifo_count(q2) > 0u ? 4u : 0u);
+    if (ready != 0u) {
+        unsigned i = cfrt_sched_next(ready, cursor);
+        cursor = (i + 1u) & 31u;
+        handle(i);              /* pop one message, do the actor's work */
+        done = done + 1u;
+    }
+}
+```
+
+That loop **is** the scheduler: the FSMD is the program's own `while`, and there
+is no context to save because each actor is a `case`, not a separate machine.
+What it is not: preemptive, time-sliced, or a place where two actors share a
+datapath. Those need a stack per actor and a switch, and nothing in the runtime
+needs them yet.
+
+`tests/backends/fpga/test_sched.py` runs three producers and one scheduler:
+twenty-four items over three queues, eight each. The scheduler returns the grants
+per queue as digits — **888** — which is fairness checked as a number, natively
+with four pthreads and in Verilator, and the three-actor design synthesizes to
+**790 LUTs and 0 BRAM** including the channels.
+
+`tests/rt/test_rt_caps.py` checks the decision itself, without channels: the
+wraparound, the sparse mask, and the idle answer.
+
+`--verilog` emits a `cf_top` for a design that uses channels: one
+`cf_fifo_<name>` module per channel, every participating kernel instantiated,
+and the sides wired together. All kernels start together and `done` is latched
+per kernel — each kernel's own `done` is a one-cycle pulse, so the top reports
+completion only after it has seen all of them. `--tb` then emits `tb_cf_top`,
+which starts the design and prints the sum of the kernels' return values.
+
+A kernel may be producer or consumer of a channel, not both, and the channel
+global may not be touched directly. A channel has **one consumer and up to four
+producers**; more producers is a compile error rather than a silently starved
+kernel. Pipeline kernels take no parameters and use
+no external memory: concurrent machines sharing one memory bus would have no
+defined arbitration, so that is a hard error rather than a silent race.
+
+A consumer must loop a known count or poll a flag. A consumer that exits when
+the channel is empty races its producer, and that is a property of the program,
+not of the channel.
+
+### A boolean in a wide context
+
+The push result is `!full`, and it was first emitted as `~full`. On a 1-bit wire
+inside a wide assignment, `~` yields `0xFFFFFFFE` — truthy — so a full channel
+looked writable, one item was dropped per full-channel pass, and the consumer
+waited for it forever. The failure looked size-dependent (a depth-16 channel
+deadlocked above 46 items, depth 20 was fine) only because it needs the producer
+to evaluate a push on a cycle where the channel happens to be full; with a
+deeper channel the timing rarely lines up.
+
+`tests/backends/fpga/test_fifo.py` now pushes 128 items through a depth-16
+channel, so it is full most of the time.
+
+### Cost of a channel
+
+A two-kernel pipeline with one depth-16 channel synthesizes to **280 LUTs and
+2 block RAMs** on iCE40 (`synth_ice40`, `nextpnr-ice40` semantics), measured by
+`tests/backends/fpga/test_fifo.py` alongside the simulation. That file also
+drives the capacity edges — exactly full and one past it — and checks that the
+design elaborates without latches: every channel output is driven in the
+combinational default, because a signal assigned only inside one state infers a
+latch that Yosys rejects.
+
+### LOWERED: a C body that becomes a circuit
+
+`CORE` compiles C for the host; `INLINE` is hand-written emitters. Between them
+there was a gap: a body that is *C* and also *a circuit*. `LOWERED` closes it, and
+it needs no new emission machinery — only a different place to put the source.
+
+The pipeline scans the program for `cfrt_` names *before lexing*, appends the
+bodies it finds to the end of the program's own translation unit, and compiles
+one TU. The frontend then sees ordinary functions, so calls resolve with no new
+call convention, and the HLS emitter sees one netlist.
+
+```c
+printf("%u\n", cfrt_lisp_vm(code, 6));   /* 7 natively, 7 in Verilator */
+```
+
+The rules a body must follow are the HLS subset, and the emitters already report
+violations: pointer-free arithmetic on the caller's words, no recursion, no
+libc, static helpers named per capability (everything is one TU). What it costs
+on native is a real number, not an adverb: the Lisp VM is 476 nodes and compiles
+in about half a millisecond, against one call for the `CORE` version.
+
+`cfrt_lisp_vm` is the first capability on this path. Its instruction set is
+`src/runtime/lisp/lisp_isa.h`, which `tools/gen_core_unit.py` inlines into *both*
+generated units — the compiler in `lisp_core.c` writes these words and the
+evaluator reads them, one table and no convention to drift:
+
+| opcode | meaning | opcode | meaning |
+| :--- | :--- | :--- | :--- |
+| 0 `NUM` | push a constant | 6 `JMP` | jump |
+| 1 `ADD` | pop two, push one | 7 `HALT` | stop; result is the top |
+| 2 `SUB` | | 8 `LOAD` | push a slot |
+| 3 `MUL` | | 9 `STORE` | pop into a slot |
+| 4 `LT` | | 10 `CALL` | push a return address, open a frame |
+| 5 `JZ` | jump if the popped value is zero | 11 `RET` | return, leaving the result |
+| | | 12 `DIV` | quotient; zero when the divisor is zero |
+| | | 13 `MOD` | remainder |
+| | | 14 `POP` | drop the top value |
+| | | 15 `CALLABLE` | clear a value's closure marker |
+| | | 16 `ENV_OF` | shift a closure value down to its environment |
+| | | 17 `CAPTURE` | pop one value into the environment |
+| | | 18 `CLOSURE` | build the value naming the environment just captured |
+| | | 19 `ENV_LOAD` | push an environment word |
+
+The instruction word is five opcode bits and a 27-bit payload. Opcodes 15–19
+exist only in the capture evaluator described below; the base evaluator stops at
+14, which is part of why it is cheaper.
+
+The base evaluator's values are raw 32-bit fixnums, so its comparisons and
+division are **signed**: `(< -1 0)` has to be true, and `(/ -7 2)` has to be `-3`.
+Two details follow from that and from the 27-bit payload: `NUM` sign-extends what
+it pushes, and `LT` compares signed. Division by zero is defined as zero rather
+than left to whatever the hardware does, so the host evaluator and the circuit
+answer the same thing.
+
+`DIV` and `MOD` share **one** divide: the remainder is the dividend minus the
+quotient times the divisor, so both opcodes cost one pass through the sequential
+divider. A program that never divides still pays for the divider, because the
+opcodes are in the interpreter.
+
+`POP` exists for one case: a call through a value where the value names no
+function, so the arguments it pushed have to go before the expression answers
+zero.
+
+A slot below eight names the current call's frame — its parameters, stored by the
+prologue — and a slot at or above it names a program global. A call pushes its
+arguments on the value stack; the callee's prologue pops them into slots, so the
+convention needs no register ABI. Every bound is a compile-time number the arrays
+are declared from: 8 parameter slots, 16 globals, call depth 8, 16 values. The
+compiler's own limits are 16 forms and 8 functions per program; a program outside
+them returns zero instructions and the `CORE` evaluator answers instead.
+
+The split is the honest one for hardware: **reading needs text and recursion, so
+the reader and the compiler stay on the host** (`cfrt_lisp_compile`, a `CORE`
+capability, emits bytecode from a program), and **the evaluator is the circuit**.
+A program can therefore do the whole thing, with bindings and calls:
+
+```c
+define fact (lambda (n) (if (< n 2) 1 (* n (fact (- n 1)))))
+n = cfrt_lisp_compile(heap, text, code, 64);
+printf("%u\n", cfrt_lisp_vm(code, n));      /* 120 for (fact 5), natively and in Verilator */
+```
+
+`define` of a lambda becomes a global slot and a `JMP` over the body; parameters
+become frame slots; a call is an address with a compile-time arity check.
+Recursion works because the name is a binding rather than a value.
+
+**A function is a value: its index.** Writing a function's name where a value was
+expected emits `NUM <index>` instead of failing, and a call whose operator is a
+parameter or a variable becomes a **dispatch**: the compiler tests the value
+against each function of the right arity and puts a direct `CALL` in each arm,
+with `POP`s and a zero when nothing matches.
+
+```lisp
+(define sq    (lambda (n) (* n n)))
+(define twice (lambda (f x) (f (f x))))
+(twice sq 3)                                    ; 81, native and in Verilator
+```
+
+That is why the machine has no indirect call: eight functions is a short enough
+list to test, and the tests are bytecode, not hardware. A dispatch needs one spare
+frame slot to hold the callee; a program that has none falls back to the `CORE`
+evaluator like any other out-of-subset form.
+
+**A closure is a value with an environment.** A lambda that reads an enclosing
+frame becomes a second evaluator, because capture needs a representation that
+numbers do not have. The capture machine tags the low bit of every value: a
+fixnum is `n << 1`, so it is even, and a closure is
+`(environment << 9) | (function << 1) | 1`, so it is odd. A number can never be
+mistaken for a captured frame. Constant shifts are wiring on the circuit, but the
+tags and the environment are not free — the price table below is why capture is a
+separate capability:
+
+```lisp
+(define make-adder (lambda (x) (lambda (y) (+ x y))))
+(define add3 (make-adder 3))
+(define add4 (make-adder 4))
+(+ (add3 1) (add4 1))                           ; 9: two environments, not 8
+```
+
+The environments live in a 16-word bump-allocated array inside the VM. At a
+creation site the compiler pushes each captured name and emits one `CAPTURE` per
+value; `CLOSURE` then pushes the word that names the start of the record. A call
+carries an environment word, `CALL` saves it with the return address, and
+`ENV_LOAD` reads the callee's frame. So two live closures from the same creation
+site keep two different frames, a closure passed to another function still finds
+its own environment, and a closure in a closure works. Running out of the 16
+words yields `0`, which dispatches to nothing, rather than a truncated
+environment. `set!` through a captured binding is not in the subset and is
+reported as such.
+
+The compiler picks the dialect after it has collected every lambda's free names:
+one capturing lambda selects the tagged machine for the whole program.
+`cfrt_lisp_captures` reports that choice, and the `.lisp` frontend — or a C
+program driving the compiler — calls `cfrt_lisp_vm_capture` instead of
+`cfrt_lisp_vm`. A program that never closes over a frame never mentions the
+capture capability, so it never synthesizes it.
+
+### The `.lisp` frontend
+
+The machine was there; what was missing was the join. cfabric now reads Lisp
+directly:
+
+```sh
+cfabric examples/lisp/fact.lisp                  # 120, through the JIT
+cfabric --verilog --tb examples/lisp/fact.lisp   # PRINTF=120, RESULT=120 in Verilator
+```
+
+The reader and the bytecode compiler run **inside cfabric, at compile time**:
+`src/frontend/lisp/lisp_frontend.c` includes `src/runtime/lisp/lisp_core.c` under
+renamed entry points, compiles the forms into words, and emits a C program whose
+only runtime dependency is `cfrt_lisp_vm` — or `cfrt_lisp_vm_capture` when the
+program closes over a frame. The capability scan sees which call it made and
+appends that LOWERED body, so `--verilog` synthesizes exactly the evaluator the
+native run used, and a program without closures does not carry the capture
+machinery. The frontend itself is host code and spends no LUTs.
+
+The words are emitted as assignments, not as a static initializer. A C array
+with an initializer does not become an initialized memory in the netlist, so the
+VM reads zeroes -- a plausible-looking wrong answer, which is the one kind to
+refuse. The generated program prints its value and returns it, so the host's
+stdout and the testbench's `RESULT=` say the same number.
+
+A form outside the bytecode subset is a compile error that names the form,
+rather than a zero at run time:
+
+```
+cfabric: examples/lisp/unsupported.lisp:1: lisp: form '(define pair (lambda (x) (quote (1 2))))' is outside the bytecode subset
+```
+
+Comments (`;` to the end of the line) are the reader's. `make test-lisp` runs
+`fact`, a call through a value, two live closures, a nested closure, an inline
+program, one Verilog design per dialect, and the refusal above; it is part of
+`make test-portable`.
+
+`let` and `set!` cost no opcode at all. A `let` binding is a frame slot the
+compiler allocates — inits are emitted in the enclosing scope and the names enter
+the slot table only afterwards, so bindings are parallel and an inner `let`
+shadows a parameter; the slot ends with the body. Assignment is a `STORE`
+followed by the `LOAD` that makes the expression worth its value. Widening the
+frame from four slots to eight, which is what gives `let` room, measured **one
+LUT** more on the same design — the arrays are register files, and the address
+width was already there.
+
+### The price of each capability
+
+Choosing a capability should be an informed decision, so the price is measured
+rather than described. `make rt-area` (`tools/rt_area.py`) compiles one small
+complete kernel per capability with `--verilog` and synthesizes it with Yosys
+`synth_ice40`; the `empty` row is the harness itself, a loop with no capability,
+and the last column subtracts it from the single-kernel rows. The Lisp rows are a
+whole `.lisp` program, including the array of words and the loop that loads them.
+
+| capability | kind | LUTs | BRAM | over empty |
+| :--- | :--- | ---: | ---: | ---: |
+| `empty` | the harness: a loop, no capability | 103 | 0 | +0 |
+| `cfrt_crc32` | INLINE | 152 | 0 | +49 |
+| `cfrt_sat_add_i16` | INLINE | 180 | 0 | +77 |
+| `cfrt_ring_*` | INLINE, four entry points | 700 | 0 | +597 |
+| `cfrt_pool_*` | INLINE, four entry points | 287 | 0 | +184 |
+| `cfrt_sched_next` | LOWERED | 193 | 0 | +90 |
+| `cfrt_fifo_*` | PORT: two kernels + one module | 283 | 2 | n/a |
+| `cfrt_lisp_vm (2 words)` | LOWERED, a literal | 4,499 | 0 | +4,396 |
+| `cfrt_lisp_vm (fact 5)` | LOWERED, recursion | 4,584 | 0 | +4,481 |
+| `cfrt_lisp_vm (fib 8)` | LOWERED, the largest base program | 4,555 | 0 | +4,452 |
+| `cfrt_lisp_vm_capture (two adders)` | LOWERED, tagged + environments | 6,666 | 0 | +6,563 |
+
+Measured with Yosys 0.71+post on the kernels in `tools/rt_area.py`; the last
+digit moves with the tool, the shape does not. Four readings matter:
+
+- **The base Lisp VM is 4.5k LUTs**, about 85% of an iCE40 UP5K (5,280). A user
+  who only needs a hash or a channel should see that before choosing it;
+  `--rt-list` says what a capability does, this table says what it costs.
+- **Capture is a second capability, not a tax on the first.** The tagged
+  evaluator is **6,666 LUTs**, about 2,100 more than the base one, and it is
+  synthesized only when the program closes over a frame. On a 5k part that is the
+  difference between fitting and not; on an 8k part it is a choice. This is why
+  `cfrt_lisp_captures` exists: the compiler reports the dialect, so the program
+  names the machine it actually needs.
+- **The machine is mostly not the arithmetic.** The `(fib 8)` design measured
+  3,524 LUTs before the divider existed, so the divider and the exact-width
+  multipliers are roughly 1,000 LUTs of the total -- paid by every program,
+  because the opcodes live in the interpreter.
+- **A channel is cheaper than a ring in the same kernel** (283 LUTs and 2 BRAM
+  for two kernels and the module, against 597 LUTs for the inlined ring). The
+  PORT kind moves the queue out of the caller's logic into a block RAM module;
+  that is what a port is for.
+
+`CORE` capabilities have no RTL form and no row: `--rt-list` marks them
+`[native only: compiled C]`.
+
+`make test-rt` compiles eleven expressions and thirteen programs — `fact`, `fib`,
+a global read from inside a function, `let` with shadowing, `set!` on a global
+across calls, `set!` on a local, `gcd`, a negative division, two calls through a
+value, two live closures, a closure passed to another function, and a capture of
+a `let` binding — embeds the emitted words in a program that *only* calls the
+lowered VM for the dialect the compiler chose, and compares three answers: the
+`CORE` evaluator on the source, the lowered VM natively, and the lowered VM in
+Verilator.
+
+A body's text is appended after the user's file, so a diagnostic inside one would
+otherwise name a line the user cannot find. The pipeline registers each body's
+line range as it appends it, and `cf_die` names the capability instead:
+`cfabric: cfrt_lisp_vm:82: unexpected token in expression`. The number counts
+into the capability's generated text, header included.
+
+## Why netlist, not generated C
+
+Generating C and compiling it as a **separate** translation unit would need a
+second pipeline run and a link step that does not exist on `--verilog`. Emitting
+nodes instead means:
+
+- the optimizer sees the runtime like any other code, so it is scheduled,
+  inlined and register-allocated with the program;
+- the Verilog emitter turns a capability into an ordinary module through the
+  `OP_CORE_CALL` instantiation path;
+- there is no ABI boundary and no symbol to resolve, so the same code works on
+  bare metal and in the JIT.
+
+`CORE` is the deliberate exception, and the objections above are its price: it
+*is* a second translation unit, a second pipeline run and a symbol resolved
+through the host. That is acceptable only because it is native-only — a
+capability that a hardware kernel could call may never take that path.
+
+`LOWERED` takes the third route: the source is *appended to the program's own
+translation unit* before it is lexed, so there is no second unit and no link
+step. The objections above do not apply, which is why the same body reaches
+every backend. The cost moves instead to the subset — pointer-free,
+recursion-free, no libc — and to the fact that the body is compiled with the
+program rather than ahead of time.
+
+## The catalog
+
+| Capability | Signature | Notes |
+| :--- | :--- | :--- |
+| `cfrt_crc32` | `u32(u32 crc, u32 word)` | Incremental CRC-32 over one byte, zlib-compatible: `cfrt_crc32(0, 'a')` is `0xE8B7BE43` and results chain. Eight rounds unrolled, no memory, no state. |
+| `cfrt_sat_add_i16` | `i32(i32 a, i32 b)` | Saturating 16-bit add clamped to `[-32768, 32767]`, branch-free (`OP_MUX`). |
+| `cfrt_ring_init` | `u32(u32 *ring, u32 cap)` | Resets a ring over `ring[0..]` and returns `cap`. |
+| `cfrt_ring_push` | `u32(u32 *ring, u32 value)` | Appends one word; `1` stored, `0` when full. |
+| `cfrt_ring_pop` | `u32(u32 *ring)` | Removes one word; `0` when empty, so check `cfrt_ring_count` first. |
+| `cfrt_ring_count` | `u32(u32 *ring)` | Words currently buffered. |
+| `cfrt_pool_init` | `u32(u32 *pool, u32 bytes)` | Resets an arena over `pool[0..]`, returns its byte capacity (rounded down to 4). |
+| `cfrt_pool_alloc` | `u32 *(u32 *pool, u32 bytes)` | Bump-allocates `bytes`, four-byte aligned; `0` when full. |
+| `cfrt_pool_used` | `u32(u32 *pool)` | Bytes handed out since `init`/`reset`. |
+| `cfrt_pool_reset` | `u32(u32 *pool)` | Hands every allocation back; returns the capacity. |
+| `cfrt_fifo_init` | `u32(u32 *chan, u32 depth)` | Resets a channel; returns its depth. |
+| `cfrt_fifo_push` | `u32(u32 *chan, u32 value)` | Enqueues one word; `1` stored, `0` when full. |
+| `cfrt_fifo_pop` | `u32(u32 *chan)` | Dequeues one word; check `cfrt_fifo_count` first. |
+| `cfrt_fifo_count` | `u32(u32 *chan)` | Words currently buffered. |
+| `cfrt_sched_next` | `u32(u32 ready, u32 start)` | Round-robin: the first ready bit at or after `start`, wrapping once; `0xFFFFFFFF` when nothing is ready. **LOWERED** (`src/runtime/sched.c`). |
+| `cfrt_lisp_init` | `u32(u32 *heap, u32 cells)` | Resets a caller-owned Lisp cell heap. **CORE**. |
+| `cfrt_lisp_eval` | `u32(u32 *heap, void *text)` | Reads and evaluates one form in the heap. **CORE**. |
+| `cfrt_lisp_compile` | `u32(u32 *heap, void *text, u32 *code, u32 cap)` | Reads a program and emits bytecode; returns the word count, or 0 outside the subset. **CORE**. |
+| `cfrt_lisp_captures` | `u32(void)` | Whether the last `cfrt_lisp_compile` needs the capture evaluator. **CORE**. |
+| `cfrt_lisp_to_int` | `i32(u32 value)` | Decodes a fixnum result; `0` for any other value. **CORE**. |
+| `cfrt_lisp_print` | `u32(u32 *heap, u32 value, void *out, u32 cap)` | Formats a value into the caller's buffer. **CORE**. |
+| `cfrt_lisp_vm` | `u32(u32 *code, u32 count)` | Evaluates a bytecode program in the untagged dialect. **LOWERED**. |
+| `cfrt_lisp_vm_capture` | `u32(u32 *code, u32 count)` | The same, with tagged values and 16 captured words. **LOWERED**. |
+| `cfrt_mix32` | `u32(u32 a, u32 b)` | 32-bit hash combine. **CORE**: implemented as C in the catalog, compiled and bound by the compiler. |
+
+`--rt-list` prints them.
+
+### The ring buffer
+
+`cfrt_ring_*` is the first capability with state, and it takes the state from
+the caller: an array of 32-bit words that the program declares.
+
+```c
+unsigned ring[16];                     /* 4 header words + 12 slots */
+cfrt_ring_init(ring, 12);
+cfrt_ring_push(ring, packet);
+while (cfrt_ring_count(ring)) use(cfrt_ring_pop(ring));
+```
+
+| Word | Meaning |
+| :--- | :--- |
+| `ring[0]` | capacity |
+| `ring[1]` | write index |
+| `ring[2]` | read index |
+| `ring[3]` | occupancy |
+| `ring[4..]` | data |
+
+The explicit occupancy word is why the ring holds exactly `cap` words; a
+head/tail-only ring can distinguish full from empty only by wasting a slot.
+Keeping the header in the array is also what makes it synthesizable: the
+capability owns no static state, so a kernel that declares the array keeps the
+whole ring in local BRAM.
+
+## Adding a capability
+
+Three edits, all in one place plus its callers' expectations:
+
+1. An id in `src/ir/rt_caps.h`.
+2. An entry in `s_caps[]` in `src/ir/rt_caps.c`: name, return/parameter base
+   types, and a summary.
+3. An emitter in `src/ir/rt_caps.c`. Start from the helpers `rt_param(slot)`,
+   `rt_const(v)`, `rt_bin(op, a, b, bits, unsigned)` and finish with `OP_RET` on
+   the result wire.
+
+A `CORE` capability replaces step 3: the entry sets `kind = CF_RT_KIND_CORE` and
+carries the C source in `.source`, and nothing is emitted. The frontend registers
+the signature as an ordinary prototype and the unit's code is bound to it by
+address.
+
+The registration in `src/frontend/c/c_synth.c` is generic: it reads the
+signature, allocates one Flip-Flop per parameter (parameters occupy slots
+`0..n-1`, the same convention every frontend uses), sets the HLS widths, and
+calls the emitter. Nothing else needs to know the capability exists.
+
+Rules the emitters follow:
+
+- Read parameters with `OP_FFLOP_RD` and the parameter index.
+- Mask incoming integers to their declared width; the ABI may leave junk above
+  it.
+- Prefer `OP_CMP` against a constant wire over `OP_CMP_IMM`; negative immediates
+  are not encodable by every backend's compare-immediate form.
+- Set `cf_ir_set_node_bits()` on results so the RTL stays narrow.
+
+## Target policy
+
+A capability declares whether it has an RTL form. A capability without one is
+reported rather than silently miscompiled when a Verilog kernel requests it, and
+the same rule keeps a tracing collector off the retro targets. Nothing in the
+catalog so far is native-only.
+
+## CORE: capabilities the netlist cannot carry
+
+Everything above is `INLINE`, `LOWERED` or `PORT`: netlist, one body, every
+backend.
+Some runtimes cannot be nodes at all — the TypeScript runtime is 821 lines of C
+that allocates, reference-counts and builds hash tables. `CORE` is the third
+realization: **the catalog holds C source, the compiler compiles it with its own
+frontend, and the result is bound into the image.**
+
+```c
+printf("%u\n", cfrt_mix32(1u, 2u));   /* still no header and no library */
+```
+
+```sh
+CF_RT_CORE_TRACE=1 ./cfabric program.c
+[rt-core] cfrt_mix32 @ slab+0
+[rt-core] unit program.c: 96 bytes
+```
+
+Three hosts compile that unit, because all three already have somewhere to put
+the code:
+
+| Output | How the unit is bound |
+| :--- | :--- |
+| JIT | `cf_rt_core_prepare()` compiles it into a fresh slice at the top of the slab, advances the cursor, and registers each entry point with `cf_add_symbol()` — the table the resolver consults first. |
+| `--exe` | it is a second object on the host link line (`cf_rt_core.o`), so the linker binds it. |
+| `--link` | it is one more translation unit in the in-process link; the references are already recorded as relocations, so the unit can be compiled last and `cf_link_finalize()` resolves it. |
+
+The scan reads the source, not the preprocessed text: a call produced by a macro
+in an included header is reported as an unresolved symbol rather than guessed at.
+
+It is **native-only by construction**, and that is the rule to keep:
+
+> A capability that a hardware kernel can call must be `INLINE`, `LOWERED` or
+> `PORT`. `CORE` is for what has no circuit.
+
+`-c` is the one native mode that cannot carry it — one object is one unit, and a
+CORE capability is a second one — and `--verilog` has no link step at all. Both
+say so at the call site rather than leaving a symbol for a backend to trip over:
+
+```
+cfabric: line 3: runtime capability 'cfrt_mix32' is CORE: it is compiled C with
+no netlist body, so it needs a native link step (JIT, --exe or --link); not -c
+or --verilog
+```
+
+`cfrt_mix32` is the first capability on this path. It is deliberately small: the
+mechanism is what is being proven, and the bytes are the measurement — 96 bytes
+of machine code for the unit, with no archive staged and no `-l` on any link
+line. The TypeScript runtime is next; see [`rt-roadmap.md`](rt-roadmap.md).
+
+### One runtime, compiled on demand
+
+The TypeScript runtime is entirely catalog text now. There is no archive, no
+`.inc` of object bytes, and no resolver table: a TS program's runtime is
+compiled by the compiler, for that program, before the program is compiled.
+
+26 capabilities, **17,816 bytes** of machine code, **4.7 ms** to compile:
+
+```
+CF_RT_CORE_TRACE=1 ./cfabric program.ts
+[rt-core] __cf_ts_string_retain @ slab+0
+[rt-core] __cf_ts_string_release @ slab+28
+[rt-core] __cf_ts_any_empty @ slab+100
+...
+[rt-core] unit <ts runtime>: 17816 bytes, 4.71 ms
+```
+
+`CF_RT_CORE_DUMP=<path>` writes the exact unit the compiler compiled, which is
+what a diagnostic inside it refers to.
+
+The unit reaches every host that links:
+
+| Output | How the unit is bound |
+| :--- | :--- |
+| JIT | compiled into a fresh slice at the top of the slab, entry points bound by address |
+| `--exe` | a second object (`cf_rt_core.o`) on the host link line when lowering uses TypeScript runtime helpers |
+| `--link` | one more translation unit; its references are recorded as relocations and the finalizer resolves them |
+| `-c` | emits a single object for units without TypeScript runtime calls. Otherwise the diagnostic names the first required helper |
+
+`--rt` still exists and still names the two forms, but only one exists for
+TypeScript: `--rt=synth` is the path, and `--rt=embedded` says *this build has no
+embedded TypeScript runtime*. C programs and the micro-language frontends are
+unaffected: their capabilities are `INLINE` (netlist nodes) or compiled `CORE`
+by name, and they never had an archive to embed.
+
+Three things the port found, each of which only a real program could expose:
+
+- **`? :` did not apply the integer promotions** (C99 6.5.15). The branching
+  form stored the true arm at its own type, so `at < n ? table[at] : -1` with a
+  `uint16_t` table produced 65535 for the `-1`. The JSON parser is built on that
+  idiom. Fixed in `c_synth_expr.inc` and pinned by
+  `tests/programs/51_ternary_integer_promotion.c`.
+- **A unit cannot name `stdout`.** On Mach-O the symbol is `__stdoutp`, reached
+  through a macro in `<stdio.h>`. Output goes through `fflush(0)` and fd 1
+  (`write`, or `_write` guarded for a Windows host), which also keeps a native
+  import's `printf` in order with `console.log`.
+- **The formatter is shared with the compiler.** `ts.c` folds constant string
+  conversions at compile time, so `cf_ts_format_number` lives in
+  `src/frontend/ts/ts_number.h`; the generator embeds the same text in the unit.
+  One implementation, two hosts.
+
+JSON is embedded whole rather than ported function by function:
+`tools/gen_ts_json_unit.py` turns `ts_json.c` into the unit text, applying the
+one edit that compiling without a locale requires — `strtod_l` with a
+`newlocale` C locale becomes plain `strtod`, which is the C locale unless a
+program calls `setlocale` (this runtime never does).
+
+### A second runtime: Lisp
+
+The TypeScript runtime is ported; Lisp is *authored*. It is ordinary C in
+`src/runtime/lisp/lisp_core.c`, generated into the unit by
+`tools/gen_core_unit.py`, and it needs no prelude at all — no libc, no
+allocation, only the caller's cells:
+
+```c
+unsigned heap[64];
+cfrt_lisp_init(heap, 30);
+printf("%d\n", cfrt_lisp_to_int(cfrt_lisp_eval(heap, "(+ 1 (* 2 3))")));  /* 7 */
+```
+
+A value is one 32-bit tagged word: fixnum, cons cell index, symbol, or nil/true.
+The heap is the program's array (`heap[0]` capacity, `heap[1]` used, `heap[2]`
+the global environment, then car/cdr pairs), so nothing is allocated and nothing
+needs freeing; `cfrt_lisp_init` is the reset point.
+
+The language is `+ - * <`, `if`, `quote`, `define` and `lambda`, with closures
+and recursion:
+
+```c
+(def("(define sq (lambda (n) (* n n)))");   /* 49 */
+ev("(define fact (lambda (n) (if (< n 2) 1 (* n (fact (- n 1))))))");
+ev("(fact 5)");                             /* 120 */
+ev("(define twice (lambda (f x) (f (f x))))");
+ev("(twice sq 3)");                         /* 81 */
+```
+
+An environment is an association list of `(symbol . value)` conses, and a
+closure is a cons whose car is its defining environment and whose cdr is
+`(params . body)` — no extra tag needed. A symbol resolves lexically first and
+then in the global list, which is what lets a recursive `define` see its own
+name without a mutation pass.
+
+**User symbols live in the heap.** The fixed operators have small ids, but any
+other name is a cell holding `(length . characters)`, and lookup compares names
+structurally. There is no interning table and no state outside the caller's
+cells — the price is that reading a name allocates a few cells per occurrence,
+and lookup costs a walk. For a runtime that must stay pointer-free, that is the
+right trade, and the printer uses the same representation.
+
+The printer **formats into the caller's buffer** (`cfrt_lisp_print(heap, value,
+buf, cap)`, snprintf-like) instead of calling `write`: the unit stays
+freestanding, and the caller decides where characters go. Lists, dotted pairs,
+symbols and negative numbers all print from the heap alone.
+
+### The shape a circuit can run
+
+A tree-walk recurses and an FSMD cannot, so the hardware-safe shape of the
+evaluator is a **bytecode VM**: a program counter, a stack in a program array,
+and jumps. `NUM/ADD/SUB/MUL/LT/JZ/JMP/HALT` is enough for the same expressions the
+CORE runtime evaluates, and it is written in the HLS-safe C subset — no
+recursion, no pointers, no external memory — so `--verilog` turns it into an
+FSMD.
+
+`make test-rt` checks it three ways, because two implementations agreeing is a
+port and three is a differential:
+
+```
+CORE Lisp (native) == bytecode VM (native) == bytecode VM (Verilator)
+```
+
+Six expressions including `if` with a jump, at **2,529 LUTs and 0 BRAM** on
+iCE40 — the measurement that motivated `LOWERED`, taken while the VM was still a
+test program. The BRAM count is zero because the instruction and stack arrays are
+small enough that Yosys maps them to LUTs and muxes; a larger program would infer
+BRAM.
+
+What that measurement could not claim, and what `LOWERED` then built: the VM was
+a *program*, not a capability. A capability was either native compiled C
+(`CORE`, no circuit) or netlist nodes (`INLINE`) hand-written as `rt_*` emitters.
+Making the VM the third thing — a C body the compiler lowers into the netlist —
+is the feature described at the top of this section, and it now ships:
+`cfrt_lisp_vm` with frames, calls and recursion measured **3,520 LUTs and
+0 BRAM** before the divider and the capture split; the base evaluator now
+measures **4,499 LUTs** for a two-word program and **4,555** for `(fib 8)`
+(the price table above is the current number), and `cfrt_lisp_compile` puts
+source in front of it.
+
+Three things follow from that shape, and they are why it was chosen:
+
+- the runtime is **portable integer arithmetic**, so it runs wherever the
+  compiler does and a synthesizable evaluator remains possible;
+- it is **3 capabilities, 2,768 bytes, 1.4 ms** — smaller than any single
+  TypeScript slice, because there is nothing to port;
+- it proves the authoring path: writing a runtime is now writing C, and the
+  generated unit is checked for staleness by `make test-rt`.
+
+## Values that cross state boundaries
+
+The RTL below is verified in Verilator: one capability call, two sequential
+pushes, a push loop, a round trip, a push loop followed by a pop loop, chained
+calls over a variable, and u32 arrays with conditional stores in a kernel that
+also prints.
+
+Getting there needed one compiler fix. `slot = v; ...; slot` inside one basic
+block must yield `v`; the native emitters execute the two in order, but the
+Verilog emitter clocks the write (`next_ff_N`) and reads the current register, so
+a read in the same state observed the *previous* value. An inlined call produces
+exactly that shape — the caller writes an argument into the callee's parameter
+slot and the body reads it immediately — which is why every stateful capability
+was affected and why the same programs failed in plain C. `verilog.c` now emits
+such a read as the value being written earlier in the same state. The rule lives
+in the backend that needs it: doing the same forwarding in `opt.c` fixed these
+programs too, but grew a >64 KiB computed-goto method past the JVM splitter's
+budget, so the shared IR keeps its program-order form.
+
+## The testbench memory model
+
+A kernel that mentions a global or a string (a `printf` format, for instance)
+gets the external memory port instead of local BRAM, and until recently the
+generated testbench modelled that memory as 1024 64-bit words addressed by
+`mem_addr[12:3]`. Two 32-bit elements at byte offsets 0 and 4 therefore aliased
+to the same word, and any u32 or u8 array in such a kernel produced wrong
+results in simulation while being correct natively — which is what made the
+first ring tests look like a scheduler bug.
+
+The model is now byte-addressed (`reg [7:0] mem [0:8191]`) and the module
+publishes `mem_size` (0 = 8, 1 = 16, 2 = 32, 3 = 64 bits) on every store so the
+testbench writes exactly the addressed bytes. Reads are assembled from the
+eight-byte little-endian window at `mem_addr`, so sub-word reads need no width.
+The data arena is preloaded byte by byte.
+
+Back-to-back memory operations also had to become width-correct: a narrow value
+stored into a 32-bit local BRAM cell used to be sliced as `w38[31:0]` on an
+8-bit wire, which Verilator rejects. `emit_verilog_wire_bits()` now widens or
+narrows a wire to an exact width before it enters a concatenation.
+
+## Related fix
+
+`OP_MUX_CMP_IMM` used to emit `64'sd64'd100` — two width prefixes on one
+literal — which is not valid Verilog, so any kernel whose control flow was
+if-converted into a signed compare-against-immediate could not even be
+simulated. The ring was the first caller to hit it (the branchless wrap-around
+compare). `src/fpga/verilog.c` now emits a single correct prefix, and
+`tests/backends/fpga/test_fpga_hls.py` has a `clamp_signed_imm` kernel covering
+it.
+
+## The width of a product
+
+One backend defect came out of the division work, and it is fixed. The Verilog
+emitter infers each wire's width from the widths of its operands, which is
+Verilog's own truncating rule — for `*`, the result is `max(a, b)` bits wide. C
+says the product of two `int`s is an `int`. Those disagree as soon as small
+constants are involved:
+
+```c
+static int pack(int a, int b) {
+    int q = a / b, r = a % b;
+    return q * 10 + r;          /* 14 * 10 + 2, folded to constants */
+}
+pack(100, 7)                    /* 142 natively, -114 in Verilator */
+```
+
+The frontend folds the division into constants, inlining turns them into
+constant wires, and `q * 10` at eight bits cannot hold 140: the result read back
+as `$signed(8'h8c)` = -116. `compute_core_widths` now computes the *exact* width
+of a product (the sum of the factors' widths, plus one for a fused addend) and
+caps it at the width C would truncate to anyway — 32 bits for `int`, 64 once an
+operand is wider. A sum gets one extra bit, for the same reason. The existing
+kernels measured identically (672 LUTs for `control_gcd`, no change in the
+synthesis report): the cap leaves 32-bit code exactly where it was.
+
+`tests/backends/fpga/test_fpga_hls.py` covers both shapes — a division folded
+through an inlined callee, and a product that needs nine bits.
+
+### Speculation and the divide
+
+The other defect the runtime found is a *host* one, and it stayed hidden for the
+same reason a lot of things hide: two architectures disagree about what a bad
+divide does.
+
+```c
+int f(int a, int d) { return d ? a / d : 7; }
+```
+
+A ternary whose arms are side-effect free is lowered as **both arms, then a
+select** — good for hardware, where a branch costs states. So the division is
+evaluated even when `d` is zero. On arm64 `sdiv` by zero yields 0 and the select
+throws it away, so the program works; on x86-64 `idiv` raises **SIGFPE**, and the
+process dies with no diagnostic at all. The same source, two answers, and the
+difference is invisible on the machine the code was written on.
+
+The IR-level if-conversion already refused to speculate a division. The
+frontend's branchless ternary did not. `expr_tokens_are_pure` now rejects `/` and
+`%`, so such a ternary takes the branching path: the netlist shows `BRNZ` before
+`SDIV`, and the divide only runs when the divisor allows it. The runtime writes
+its own divide as a statement for the same reason, as belt and braces.
+
+This is the bug that failed the Linux CI job on `test-rt`: the `CORE` evaluator
+answers `(/ 5 0)` through a ternary, and the job died compiling the driver — no
+message, exit 2, which is what a signal looks like from a test harness.
+
+## Tests
+
+```sh
+make test-rt            # the catalog, native JIT and Verilator
+make test-fifo          # channels: SPSC, fan-in, fan-out, synthesis
+make test-sched         # the scheduler over three queues, four threads
+make test-fpga-hls      # kernels, including the two width regressions
+```
+
+`test-rt` checks the arithmetic against an independent Python reference, the
+reserved-namespace error path, determinism of the synthesized netlist, that a
+program using no capability is unchanged, the ring's wrap-around and full/empty
+behaviour, the Lisp differential (eleven expressions and eight programs, three
+ways each), the scheduler's decision, and — when `verilator` is installed — that
+the same code produces the same values in RTL as in the JIT.
+
+## Where this is going
+
+This page is the record. What comes next — `RT_CORE` for runtimes that are too
+large and too pointer-shaped to be nodes, and the languages that need it — is
+[`rt-roadmap.md`](rt-roadmap.md), which also defines the gate a port has to pass
+before anyone calls it done.

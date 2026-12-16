@@ -85,7 +85,7 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs);
 bool cf_is_type_start(uint32_t pos);
 CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs);
 CType cf_parse_type_name(void);
-CfStr cf_parse_declarator_name(void);
+CfStr cf_parse_declarator_name(CType *type, bool parameter);
 void cf_parse_pointer_stars(CType *type);
 bool cf_parse_array_dimensions(CType *type, bool parameter);
 bool cf_decl_has_volatile_types(void);
@@ -145,6 +145,13 @@ static inline void reject_unsupported_long_double(CType t, const char *construct
                construct, cf_unsupported_long_double_format());
 }
 
+/* The C machine word integer type (`long`, `size_t`, `ptrdiff_t`).  On ILP32
+ * targets that is 32 bits even though 64-bit integers exist. */
+static inline CType word_int_type(bool is_unsigned) {
+    if (cf_target_ilp32()) return make_type(is_unsigned ? TY_U32 : TY_I32);
+    return make_type(is_unsigned ? TY_U64 : TY_I64);
+}
+
 static inline bool atomic_object(CType type) {
     return (!type.is_array || type.ptr_to_arr) && type.atomic_level == type.ptr_depth + 1;
 }
@@ -153,8 +160,9 @@ static inline void qualify_atomic(CType *type) {
     if (type->atomic_level || type->is_array ||
         (!type->ptr_depth && (type->base == TY_VOID || type->base >= TY_F32)))
         cf_die((int)cur_line(), "_Atomic requires a single qualifier on an integer or pointer type");
-    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) || (g_cf.cli_flags & CLI_VERILOG))
-        cf_die((int)cur_line(), "atomic objects require ARM64 or x86-64");
+    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
+         g_cf.target_arch != ARCH_X86) || (g_cf.cli_flags & CLI_VERILOG))
+        cf_die((int)cur_line(), "atomic objects require ARM64, x86-64 or IA-32");
     type->atomic_level = type->ptr_depth + 1;
 }
 

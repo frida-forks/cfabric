@@ -129,24 +129,21 @@ char *cf_grow_source_buffer(char *buf, const char *initial, size_t *capacity) {
     return grown;
 }
 
-/* The returned text is valid until the next file is loaded. */
-const char *cf_load_source(const char *path) {
-    static char initial[SRC_BUF_INITIAL_SIZE];
-    static char *buf;
-    static size_t capacity = sizeof(initial);
-    if (!buf) buf = initial;
-
+static int open_source(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: cannot open '%s'", path);
-        return NULL;
     }
+    return fd;
+}
 
+/* Read into either the compiler's scratch buffer or a caller-owned buffer. */
+static bool read_source(int fd, const char *path, char **buf, const char *initial, size_t *capacity) {
     size_t len = 0;
     const char *error = NULL;
     for (;;) {
-        size_t room = capacity - len;
-        ssize_t n = read(fd, buf + len, room < sizeof(initial) ? room : sizeof(initial));
+        size_t room = *capacity - len;
+        ssize_t n = read(fd, *buf + len, room < SRC_BUF_INITIAL_SIZE ? room : SRC_BUF_INITIAL_SIZE);
         if (n < 0) {
             if (errno == EINTR) continue;
             error = "cannot read";
@@ -154,23 +151,59 @@ const char *cf_load_source(const char *path) {
         }
         if (n == 0) break;
         len += (size_t)n;
-        if (len == capacity) {
-            char *grown = cf_grow_source_buffer(buf, initial, &capacity);
+        if (len == *capacity) {
+            char *grown;
+            if (*capacity < SRC_BUF_INITIAL_SIZE) {
+                grown = realloc(*buf, SRC_BUF_INITIAL_SIZE);
+                if (grown) *capacity = SRC_BUF_INITIAL_SIZE;
+            } else {
+                grown = cf_grow_source_buffer(*buf, initial, capacity);
+            }
             if (!grown) {
-                error = g_cf.allow_buffer_growth
+                error = g_cf.allow_buffer_growth || *capacity < SRC_BUF_INITIAL_SIZE
                       ? "cannot grow source buffer while reading"
                       : "source exceeds the 1 MiB static buffer (use --grow-buffers)";
                 break;
             }
-            buf = grown;
+            *buf = grown;
         }
     }
-    close(fd);
     if (error) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s '%s'", error, path);
-        return NULL;
+        return false;
     }
-    buf[len] = '\0';
+    (*buf)[len] = '\0';
+    return true;
+}
+
+char *cf_load_source_owned(const char *path) {
+    int fd = open_source(path);
+    if (fd < 0) return NULL;
+    struct stat status;
+    size_t capacity = SRC_BUF_INITIAL_SIZE;
+    if (fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_size >= 0 &&
+        (uintmax_t)status.st_size < SIZE_MAX &&
+        ((uintmax_t)status.st_size < capacity || g_cf.allow_buffer_growth))
+        capacity = (size_t)status.st_size + 1;
+    char *buf = malloc(capacity);
+    if (!buf) snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: cannot allocate source '%s'", path);
+    bool ok = buf && read_source(fd, path, &buf, NULL, &capacity);
+    close(fd);
+    if (ok) return buf;
+    free(buf);
+    return NULL;
+}
+
+/* The returned text is valid until the next file is loaded. */
+const char *cf_load_source(const char *path) {
+    static char initial[SRC_BUF_INITIAL_SIZE];
+    static char *buf = initial;
+    static size_t capacity = sizeof(initial);
+    int fd = open_source(path);
+    if (fd < 0) return NULL;
+    bool ok = read_source(fd, path, &buf, initial, &capacity);
+    close(fd);
+    if (!ok) return NULL;
 
     /* Resolve quoted includes relative to the translation unit first. */
     const char *slash = strrchr(path, '/');
@@ -229,6 +262,7 @@ int cf_fabric_init(void) {
 
     int slab_shared = 0;
     size_t slab_size = cf_planned_slab_size(&slab_shared);
+    if (g_cf.jit_slab_size > slab_size) slab_size = g_cf.jit_slab_size;
 
 #if CF_ABI_DARWIN
     /* Are we ourselves JIT-compiled (a self-hosted CFabric)?
@@ -248,7 +282,7 @@ int cf_fabric_init(void) {
 #endif
 
     /* 1. Allocate the executable JIT fabric slab.  A parallel link reserves one
-     * fixed code slice per TU; every other mode keeps the 4 MB slab. */
+     * fixed code slice per TU. Other clients can specify a minimum size. */
 #if CF_ABI_DARWIN
     void *jit = mmap(NULL, slab_size,
                      s_slab_is_mapjit ? (PROT_READ | PROT_WRITE | PROT_EXEC)
@@ -399,6 +433,33 @@ uint32_t cf_jit_capacity(void) {
     return (uint32_t)((size_t)slab_size - off);
 }
 
+uint32_t cf_grow_object_buffer(uint32_t used, uint32_t additional) {
+    uint32_t capacity = cf_jit_capacity();
+    uint64_t required = (uint64_t)used + additional;
+    if (required <= capacity) return capacity;
+    if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) || g_cf.lib_mode || cf_link_active() ||
+        s_slab_shared || !g_cf.jit_slab_base || g_cf.jit_buf != g_cf.jit_slab_base ||
+        g_cf.jit_slab_cur != g_cf.jit_slab_base || used > capacity || required > INT32_MAX)
+        return capacity;
+
+    uint32_t next = capacity;
+    while (next < required) next = next <= INT32_MAX / 2 ? next * 2 : INT32_MAX;
+    /* Standalone object instructions carry relocations and can move as bytes. */
+    void *buffer = mmap(NULL, next, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (buffer == MAP_FAILED) return capacity;
+    memcpy(buffer, g_cf.jit_buf, used);
+    munmap(g_cf.jit_slab_base, g_cf.jit_slab_size);
+#if CF_ABI_DARWIN
+    if (s_slab_is_mapjit) {
+        pthread_jit_write_protect_np(1);
+        s_slab_is_mapjit = 0;
+    }
+#endif
+    g_cf.jit_slab_base = g_cf.jit_slab_cur = g_cf.jit_buf = buffer;
+    g_cf.jit_slab_size = next;
+    return next;
+}
+
 int64_t cf_now_ns(void) {
 #if defined(__APPLE__)
     uint64_t t = mach_absolute_time();
@@ -509,9 +570,17 @@ void cf_die(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     if (line > 0) {
-        int n = g_cf.diagnostic_file ?
-            snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s:%d: ", g_cf.diagnostic_file, line) :
-            snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: line %d: ", line);
+        int first = 0;
+        const char *region = g_cf.diagnostic_file ? NULL : cf_diag_region_find(line, &first);
+        int n;
+        if (region) {
+            n = snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s:%d: ",
+                         region, line - first + 1);
+        } else {
+            n = g_cf.diagnostic_file ?
+                snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s:%d: ", g_cf.diagnostic_file, line) :
+                snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: line %d: ", line);
+        }
         if (n < 0) n = 0;
         if ((size_t)n < sizeof(g_cf.last_err)) {
             vsnprintf(g_cf.last_err + n, sizeof(g_cf.last_err) - (size_t)n, fmt, ap);
@@ -594,6 +663,25 @@ void cf_load_runtime_libraries(uint32_t libraries, int line) {
     cf_load_host_runtime_libraries(libraries, line);
 }
 
+/* Host symbol bindings. The resolver below consults this table first, so a
+ * symbol registered here shadows libc and dlsym. The compiler itself uses it to
+ * bind a CORE capability's compiled code by name; a library user can bind any
+ * function pointer. */
+int cf_add_symbol(const char *name, void *addr) {
+    if (!name || !addr || strlen(name) >= CF_IDENT_SIZE) return -1;
+    for (uint32_t i = 0; i < g_cf.user_sym_count; i++) {
+        if (strcmp(g_cf.user_syms[i].name, name) == 0) {
+            g_cf.user_syms[i].addr = addr;
+            return 0;
+        }
+    }
+    if (g_cf.user_sym_count >= MAX_USER_SYMS) return -1;
+    strcpy(g_cf.user_syms[g_cf.user_sym_count].name, name);
+    g_cf.user_syms[g_cf.user_sym_count].addr = addr;
+    g_cf.user_sym_count++;
+    return 0;
+}
+
 static void *cf_resolve_internal(const char *name, int loud) {
     /* 0. Link mode: only the program's *own* symbols may bind at emit time.
      *
@@ -650,14 +738,8 @@ static void *cf_resolve_internal(const char *name, int loud) {
     if (strcmp(name, "readdir")  == 0) return (void *)(uintptr_t)&readdir;
     if (strcmp(name, "signal")   == 0) return (void *)(uintptr_t)&signal;
     if (strcmp(name, "exit")     == 0) return (void *)(uintptr_t)&exit;
+    if (strcmp(name, "atexit")   == 0) return (void *)(uintptr_t)&atexit;
     if (strcmp(name, "cf_run_parallel") == 0) return (void *)(uintptr_t)&cf_run_parallel;
-#if CF_FRONTEND_TS
-    if (strncmp(name, "__cf_ts_", sizeof("__cf_ts_") - 1) == 0) {
-        void *address = cf_ts_resolve_runtime(name);
-        if (address) return address;
-    }
-#endif
-
     /* 3. Dynamic lookup in host libc/libSystem/libm via dlsym */
     void *sym = dlsym(RTLD_DEFAULT, name);
     if (sym != NULL) {
@@ -801,6 +883,15 @@ static int link_find(const char *name, int code_only) {
     return found;
 }
 
+/* 1 when a recorded relocation still names `name`: the multi-TU link has a
+ * reference to a symbol that nothing has defined yet. CORE capabilities are
+ * compiled from that signal, so they cost nothing when unused. */
+int cf_link_reloc_pending(const char *name) {
+    for (uint32_t i = 0; i < s_link.reloc_count; i++)
+        if (strcmp(s_link.relocs[i].name, name) == 0) return 1;
+    return 0;
+}
+
 void *cf_link_lookup(const char *name) {
     int i = link_find(name, 0);
     if (i < 0) return NULL;
@@ -895,6 +986,11 @@ int cf_link_resolving(void) { return s_link_resolving; }
 int cf_link_finalize(void) {
     int64_t fin_t0 = cf_now_ns();
     int unresolved = 0;
+    struct { uint64_t addr; uint32_t off; } veneers[512];
+    uint32_t veneer_cnt = 0;
+    if (g_cf.target_arch == ARCH_ARM64 && s_link.reloc_count > 0) {
+        cf_fabric_write_enable();
+    }
     s_link_resolving = 1;   /* allow the host fallback for libc symbols */
     for (uint32_t i = 0; i < s_link.reloc_count; i++) {
         CfLinkReloc *r = &s_link.relocs[i];
@@ -911,7 +1007,43 @@ int cf_link_finalize(void) {
              * absolute imm64 for x86-64, the literal loaded by auipc+ld on RV64. */
             memcpy(g_cf.jit_buf + r->patch_off, &value, sizeof(value));
         } else {
-            link_patch_mov64(r->patch_off, value);
+            uint32_t insn0 = 0;
+            memcpy(&insn0, g_cf.jit_buf + r->patch_off, 4);
+            if ((insn0 & 0xFC000000u) == 0x94000000u) {
+                intptr_t delta = (intptr_t)value - (intptr_t)(g_cf.jit_buf + r->patch_off);
+                if (delta < -0x08000000LL || delta >= 0x08000000LL || (delta & 3) != 0) {
+                    uint32_t voff = UINT32_MAX;
+                    for (uint32_t v = 0; v < veneer_cnt; v++) {
+                        if (veneers[v].addr == value) { voff = veneers[v].off; break; }
+                    }
+                    if (voff == UINT32_MAX) {
+                        if (g_cf.jit_len + 20u > cf_jit_capacity()) {
+                            cf_die(0, "ARM64 link veneer overflow");
+                        }
+                        voff = g_cf.jit_len;
+                        for (int k = 0; k < 4; k++) {
+                            uint32_t mov = (k == 0 ? 0xD2800010u : 0xF2800010u) |
+                                           ((uint32_t)k << 21) |
+                                           (((uint32_t)(value >> (k * 16)) & 0xFFFFu) << 5);
+                            memcpy(g_cf.jit_buf + g_cf.jit_len, &mov, 4);
+                            g_cf.jit_len += 4;
+                        }
+                        uint32_t br = 0xD61F0200u; /* br x16 */
+                        memcpy(g_cf.jit_buf + g_cf.jit_len, &br, 4);
+                        g_cf.jit_len += 4;
+                        if (veneer_cnt < 512) {
+                            veneers[veneer_cnt].addr = value;
+                            veneers[veneer_cnt].off  = voff;
+                            veneer_cnt++;
+                        }
+                    }
+                    delta = (intptr_t)(g_cf.jit_buf + voff) - (intptr_t)(g_cf.jit_buf + r->patch_off);
+                }
+                uint32_t bl = 0x94000000u | (((uint32_t)delta >> 2) & 0x03FFFFFFu);
+                memcpy(g_cf.jit_buf + r->patch_off, &bl, 4);
+            } else {
+                link_patch_mov64(r->patch_off, value);
+            }
         }
     }
     s_link_resolving = 0;

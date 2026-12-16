@@ -56,7 +56,7 @@ const char *cf_function_gc_root(uint32_t index) {
     return index < s_root_count ? s_roots[index] : NULL;
 }
 
-static bool explicit_root(const char *name) {
+bool cf_function_gc_is_explicit_root(const char *name) {
     for (uint32_t i = 0; i < s_root_count; i++)
         if (!strcmp(name, s_roots[i])) return true;
     return false;
@@ -171,7 +171,7 @@ static void add_external(const GcUnit *unit, uint32_t source, uint32_t id, bool 
 
 static CF_SCRATCH(bool, s_extern_seen, MAX_EXTERNS);
 
-static void collect_unit(bool c_initializers) {
+static void collect_unit(bool c_initializers, const Node *const *body_nodes) {
     GcUnit *unit = &s_units[s_unit];
     unit->first = (uint32_t)s_vertex_count;
     unit->globals = unit->first + g_cf.core_count;
@@ -191,8 +191,9 @@ static void collect_unit(bool c_initializers) {
     for (uint32_t id = 0; id < g_cf.core_count; id++) {
         const IPCore *core = &g_cf.cores[id];
         if (!core->is_defined) continue;
+        const Node *nodes = body_nodes ? body_nodes[id] : g_cf.nodes;
         for (uint32_t i = core->start_node; i < core->end_node; i++) {
-            const Node *node = &g_cf.nodes[i];
+            const Node *node = &nodes[i];
             if (node->op == OP_LABEL && (uint32_t)node->imm < g_cf.label_count)
                 labels[node->imm] = unit->first + id + 1;
         }
@@ -202,12 +203,13 @@ static void collect_unit(bool c_initializers) {
         if (!core->is_defined) continue;
         uint32_t source = unit->first + id;
         if (id == (uint32_t)g_cf.main_core_id || id == (uint32_t)g_cf.init_core_id ||
-            (module && !core->is_static) || explicit_root(core->name))
+            (module && !core->is_static) || cf_function_gc_is_explicit_root(core->name))
             s_vertices[source].live = true;
         if (s_unit_count > 1 && !core->is_static)
             add_symbol(&s_definitions, &s_def_capacity, &s_def_count, core->name, source);
+        const Node *nodes = body_nodes ? body_nodes[id] : g_cf.nodes;
         for (uint32_t i = core->start_node; i < core->end_node; i++) {
-            const Node *node = &g_cf.nodes[i];
+            const Node *node = &nodes[i];
             uint32_t target = (uint32_t)node->imm;
             if (node->flags & FLAG_DEAD) continue;
             switch (node->op) {
@@ -319,21 +321,32 @@ void cf_function_gc_solve(void) {
 }
 
 void cf_function_gc_prepare(bool c_initializers) {
+    cf_function_gc_prepare_batches(c_initializers, NULL);
+}
+
+/* A batched frontend supplies the backing node array for each core. Walk
+ * all bodies before emitting any batch so cross-batch calls remain live. */
+void cf_function_gc_prepare_batches(bool c_initializers, const Node *const *body_nodes) {
     if (g_cf.function_gc_prepared || !(g_cf.cli_flags & CLI_GC_FUNCTIONS) ||
         (g_cf.cli_flags & CLI_HOSTED_OBJ) || cf_target_gpu()) return;
     g_cf.function_gc_prepared = true;
     index_globals();
     bool single = !s_units;
     if (single) cf_function_gc_begin(1);
-    if (s_discovering) collect_unit(c_initializers);
+    if (s_discovering) collect_unit(c_initializers, body_nodes);
     if (single) cf_function_gc_solve();
     if (s_discovering) return;
     const GcUnit *unit = &s_units[s_unit];
-    for (uint32_t id = 0; id < g_cf.core_count; id++)
-        if (!s_vertices[unit->first + id].live) g_cf.cores[id].is_defined = false;
+    for (uint32_t id = 0; id < g_cf.core_count; id++) {
+        if (!s_vertices[unit->first + id].live) {
+            g_cf.cores[id].is_defined = false;
+            g_cf.cores[id].state = CF_CORE_PRUNED;
+        }
+    }
     for (uint32_t id = 0; id < g_cf.global_count; id++)
         s_live_globals[id] = s_vertices[unit->globals + id].live;
     if (single) cf_function_gc_end();
+    cf_unit_transition(CF_UNIT_GC_PREPARED);
 }
 
 bool cf_function_gc_init_live(uint32_t offset) {

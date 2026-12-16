@@ -1,3 +1,7 @@
+/* Compiled into the catalog, not linked: tools/gen_ts_json_unit.py turns this
+ * file into src/ir/ts_json_unit.inc (dropping the includes and the locale
+ * machinery), and the compiler compiles that text on demand. Edit this file and
+ * regenerate; the generator asserts the text it rewrites. */
 #include "ts_value.h"
 
 #include <locale.h>
@@ -105,6 +109,22 @@ static uint16_t parse_escape(JsonParser *p) {
 
 static CfTsString *parse_string(JsonParser *p) {
     expect(p, '"');
+    /* Most object keys and values need no unescaping. Copy a plain span
+     * once, without growing or filling the escape scratch buffer. */
+    const uint16_t *units = p->source->text;
+    size_t start = p->at;
+    size_t end = start;
+    while (end < p->source->length) {
+        uint16_t c = units[end];
+        if (c == '"') {
+            CfTsString *text = cf_ts_new_string(end - start);
+            if (end != start) memcpy(text->text, units + start, (end - start) * sizeof(*units));
+            p->at = end + 1;
+            return text;
+        }
+        if (c == '\\' || c < 0x20) break;
+        end++;
+    }
     p->scratch.length = 0;
     while (!take(p, '"')) {
         int c = peek(p);
@@ -122,8 +142,22 @@ static void parse_digits(JsonParser *p) {
 
 static CfTsAny *parse_number(JsonParser *p) {
     size_t start = p->at;
-    take(p, '-');
-    if (!take(p, '0')) parse_digits(p);
+    bool negative = take(p, '-');
+    size_t digits = p->at;
+    /* Up to 15 digits always fit exactly in a double. Keep strtod for
+     * fractions, exponents and long integers, including rounding ties. */
+    uint64_t integer = 0;
+    if (!take(p, '0')) {
+        if (!digit(peek(p))) invalid_json(p);
+        do {
+            integer = integer * 10 + (p->source->text[p->at++] - '0');
+        } while (digit(peek(p)));
+    }
+    int next = peek(p);
+    if (p->at - digits <= 15 && next != '.' && next != 'e' && next != 'E') {
+        double n = (double)integer;
+        return __cf_ts_any_from_number(negative ? -n : n);
+    }
     if (take(p, '.')) parse_digits(p);
     if (take(p, 'e') || take(p, 'E')) {
         if (!take(p, '+')) take(p, '-');
@@ -237,39 +271,38 @@ static void append_quoted(JsonText *out, const CfTsString *string) {
 
 static void stringify_value(JsonText *out, const CfTsAny *value, unsigned depth);
 
-static void stringify_property(JsonText *out, const CfTsProperty *entry, unsigned depth, bool *first) {
-    if (entry->value->tag == CF_TS_UNDEFINED) return;
-    if (!*first) append_unit(out, ',');
-    *first = false;
-    append_quoted(out, entry->key);
-    append_unit(out, ':');
-    stringify_value(out, entry->value, depth);
-}
-
-static int compare_indices(const void *a, const void *b) {
-    uint32_t left = (*(const CfTsProperty *const *)a)->index;
-    uint32_t right = (*(const CfTsProperty *const *)b)->index;
-    return (left > right) - (left < right);
-}
-
-static void stringify_object(JsonText *out, const CfTsCollection *object, unsigned depth) {
-    size_t indexed_count = 0;
-    for (size_t i = 0; i < object->length; i++)
-        if (object->entries[i].index != UINT32_MAX) indexed_count++;
+static void stringify_object(JsonText *out, const CfTsAny *object, unsigned depth) {
+    /* Scalar data properties cannot run getters that mutate the object.
+     * Nested objects still need a snapshot, as do sorted integer keys. */
+    const CfTsCollection *fields = object->as.collection;
+    size_t count = fields->length;
+    CfTsAny *keys = NULL;
+    for (size_t i = 0; i < count; i++) {
+        const CfTsProperty *field = &fields->entries[i];
+        if (field->flags || field->index != 0xffffffffu ||
+            field->value->tag >= CF_TS_ARRAY || ((const TsAggregate *)object)->table) {
+            keys = __cf_ts_object_items((CfTsAny *)object, 1);
+            count = keys->as.collection->length;
+            break;
+        }
+    }
     bool first = true;
     append_unit(out, '{');
-    if (indexed_count) {
-        const CfTsProperty **indexed = malloc(indexed_count * sizeof(*indexed));
-        if (!indexed) abort();
-        size_t used = 0;
-        for (size_t i = 0; i < object->length; i++)
-            if (object->entries[i].index != UINT32_MAX) indexed[used++] = &object->entries[i];
-        qsort(indexed, indexed_count, sizeof(*indexed), compare_indices);
-        for (size_t i = 0; i < indexed_count; i++) stringify_property(out, indexed[i], depth, &first);
-        free(indexed);
+    for (size_t i = 0; i < count; i++) {
+        CfTsAny *key = keys ? keys->as.collection->entries[i].value : NULL;
+        CfTsAny *value = keys ? __cf_ts_any_get(object, key) : fields->entries[i].value;
+        if (!value) break;
+        if (value->tag != CF_TS_UNDEFINED &&
+            !(value->tag == CF_TS_OBJECT && ((TsAggregate *)value)->callback)) {
+            if (!first) append_unit(out, ',');
+            first = false;
+            append_quoted(out, keys ? key->as.string : fields->entries[i].key);
+            append_unit(out, ':');
+            stringify_value(out, value, depth);
+        }
+        if (keys) __cf_ts_any_release(value);
     }
-    for (size_t i = 0; i < object->length; i++)
-        if (object->entries[i].index == UINT32_MAX) stringify_property(out, &object->entries[i], depth, &first);
+    if (keys) __cf_ts_any_release(keys);
     append_unit(out, '}');
 }
 
@@ -294,11 +327,29 @@ static void stringify_value(JsonText *out, const CfTsAny *value, unsigned depth)
     case CF_TS_STRING:
         append_quoted(out, value->as.string);
         break;
+    case CF_TS_PROMISE:
+        append_ascii(out, "{}", 2);
+        break;
+    case CF_TS_BIGINT:
+        cf_ts_runtime_error("JSON.stringify cannot serialize a BigInt");
+        return;
+    case CF_TS_BUFFER: {
+        const unsigned char *bytes = (const unsigned char *)(value + 1);
+        append_ascii(out, "{\"type\":\"Buffer\",\"data\":[", 25);
+        for (size_t i = 0; i < value->as.byte_length; i++) {
+            char number[CF_TS_NUMBER_TEXT];
+            size_t length = cf_ts_format_number(bytes[i], number);
+            if (i) append_unit(out, ',');
+            append_ascii(out, number, length);
+        }
+        append_ascii(out, "]}", 2);
+        break;
+    }
     case CF_TS_ARRAY: case CF_TS_OBJECT: {
         if (depth == JSON_MAX_DEPTH) cf_ts_runtime_error("JSON.stringify: nesting limit exceeded");
         const CfTsCollection *collection = value->as.collection;
         if (value->tag == CF_TS_OBJECT) {
-            stringify_object(out, collection, depth + 1);
+            stringify_object(out, value, depth + 1);
             break;
         }
         append_unit(out, '[');

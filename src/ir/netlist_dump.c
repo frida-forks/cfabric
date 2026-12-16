@@ -7,7 +7,7 @@
  * (`CF_LINK_NETLIST=<path>`, see src/link_api.c), which is what
  * tools/netlist_graph.py needs to draw a whole linked program like Doom.
  *
- * The format is a de-facto interface (tests/test_tooling.py and the tools parse
+ * The format is a de-facto interface (tests/integration/test_tooling.py and the tools parse
  * it), so keep it byte-compatible with the original.
  * ============================================================================ */
 #include "cfabric_ir.h"
@@ -20,7 +20,7 @@ const char *cf_op_name(uint8_t op) {
         "NOP","CONST","COPY","ADD","SUB","MUL","SDIV","SMOD","UDIV","UMOD",
         "AND","OR","XOR","SHL","ASR","LSR","NEG","BITNOT","LNOT","ABS","POPCNT","CTZ","CMP",
         "SXTB","SXTH","SXTW","UXTB","UXTH","UXTW",
-        "MUX","MUX_CMP_IMM","MUX_TST1","DSP_MADD","DSP_MSUB","DSP_ADD_SHL","DSP_ADD_ASR","SMULH",
+        "MUX","MUX_CMP_IMM","MUX_TST1","DSP_MADD","DSP_MSUB","DSP_ADD_SHL","DSP_ADD_ASR","SMULH","MULHI32",
         "SHL_IMM","ASR_IMM","LSR_IMM","AND_IMM","ADD_IMM","SUB_IMM","CMP_IMM",
         "FADD","FSUB","FMUL","FDIV","FNEG","FABS","FSQRT","FFLOOR","FMIN","FMAX","FCMP",
         "DSP_FMADD","DSP_FMSUB","ITOF","UTOF","FTOI","FTOU","F32_TO_F64","F64_TO_F32",
@@ -32,6 +32,7 @@ const char *cf_op_name(uint8_t op) {
         "INB","OUTB","OUTW","TIMER_TICKS","TIMER_FREQ","WFI","POWEROFF",
         "LABEL_ADDR","JMP_IND","SWITCH_TBL","ATOMIC_LD","ATOMIC_ST","ATOMIC_ADD","COMPILER_BARRIER","BREAKPOINT","CLZ","ALLOCA",
         "ATOMIC_RMW","ATOMIC_CAS","ATOMIC_FENCE","TLS_ADDR","MEM_BLOCK","ASM_FIXED","ARM64_ASM_REG",
+        "ASM_BYTES","X86_ASM_STAGE","X86_ASM_STORE","RET_ADDR",
         "X87","ARM64_PTRAUTH"
     };
     /* A positional table silently misattributes every name after a missing

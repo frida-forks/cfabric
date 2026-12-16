@@ -12,12 +12,28 @@ enum VTokenKind {
     V_TEMPLATE, V_TEMPLATE_VALUE, V_TEMPLATE_BOUNDARY, V_TEMPLATE_END, V_VERBATIM, V_REGEX, V_MEMBERSHIP
 };
 
+enum {
+    MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16,
+    MOD_VIRTUAL = 32, MOD_ABSTRACT = 64, MOD_OVERRIDE = 128,
+    MOD_INTERNAL = 256, MOD_SEALED = 512, MOD_NEW = 1024, MOD_INLINE = 2048, MOD_ASYNC = 4096,
+    MOD_CLASS = 8192, MOD_LOCAL_FUNCTION = 16384,
+    MOD_ACCESS = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED | MOD_INTERNAL,
+};
+
+enum {
+    V_KW_DECLARATION = 1u << 16, V_KW_RECORD = 1u << 17, V_KW_EXPRESSION = 1u << 18,
+    V_KW_UNOWNED = 1u << 19, V_KW_IN = 1u << 20, V_KW_IS = 1u << 21,
+    V_KW_AS = 1u << 22, V_KW_REGEX_PREFIX = 1u << 23,
+};
+
 typedef struct {
     CfStr text;
     int kind;
     int line;
     uint32_t source;
-    uint32_t regex_flags, regex_cache;
+    union { uint32_t regex_flags, group_end; };
+    union { uint32_t regex_cache, expression_end; };
+    uint32_t keyword; /* Modifier bits and contextual uses of identifiers. */
 } VToken;
 
 static inline unsigned vala_array_rank(const VToken *token) {
@@ -55,6 +71,7 @@ typedef struct {
 #define V_MAX_ARRAY_RANK 16
 /* Imported VAPI functions occupy declarations without requiring an IR core. */
 #define V_MAX_FUNCTIONS (MAX_CORES + MAX_EXTERNS)
+enum { V_FUNCTION_BUCKETS = 512 };
 #define V_STACK_ARRAY_LIMIT (16u * 1024)
 
 typedef struct {
@@ -398,6 +415,8 @@ typedef struct {
     size_t contract_call_count, contract_call_capacity;
     VRecord records[MAX_STRUCTS];
     VFunction functions[V_MAX_FUNCTIONS];
+    uint16_t function_head[V_FUNCTION_BUCKETS], function_tail[V_FUNCTION_BUCKETS];
+    uint16_t function_next[V_MAX_FUNCTIONS]; /* One-based IDs in declaration order. */
     VGeneric generics[MAX_STRUCTS];
     VSpecialization *specializations;
     size_t specialization_count, specialization_capacity;
@@ -417,7 +436,7 @@ typedef struct {
     uint16_t namespace_count;
     uint16_t record_count, function_count, delegate_count;
     int retain_core, release_core, closure_release_core;
-    uint16_t collection_retain, collection_release, thread_pool_worker;
+    uint16_t collection_retain, collection_release, thread_pool_worker, checked_worker;
     uint16_t fundamental_ref, fundamental_unref, fundamental_value_cores[6];
     VCapture *captures;
     VSignalClosure *closures;
@@ -590,6 +609,9 @@ static inline void *vala_reserve_scratch(void *data, size_t *capacity, size_t co
 void vala_lex(VUnit *unit, const char *source, const char *path);
 void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...);
 void vala_check_views(VParser *p);
+const VFunction *vala_checked_worker(VParser *p, int line);
+VExpr vala_checked_thread(VParser *p, int line);
+void vala_emit_checked_worker(VParser *p);
 void vala_note_assignment(VParser *p, VExpr value, enum VAssignmentKind kind);
 void vala_check_assignments(VParser *p);
 void vala_note_fallthrough(VParser *p);
@@ -638,6 +660,7 @@ bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
 bool vala_can_call(VParser *p, const VFunction *fn);
 CfStr vala_qualified_space(const VParser *p, CfStr space);
 uint16_t vala_enclosing_record(const VParser *p, uint16_t record);
+VFunction *vala_add_function(VParser *p, VFunction signature);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VFunction *vala_class_function(VParser *p, uint16_t record, CfStr name);
 bool vala_record_is_a(VParser *p, uint16_t record, uint16_t parent);
@@ -785,6 +808,8 @@ VExpr vala_async_resume_value(VParser *p);
 CfStr vala_async_owner(const VParser *p);
 unsigned vala_async_callback_tokens(const VToken *token, CfStr owner);
 VExpr vala_captured_async_callback(VParser *p);
+bool vala_take_checked_idle(VParser *p, const VFunction *fn);
+void vala_async_checked_idle(VParser *p);
 void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);
 void vala_emit_async_callback(VParser *p);
@@ -1017,6 +1042,7 @@ static inline bool vala_take(VParser *p, int kind) {
     p->pos++;
     return true;
 }
+static inline uint16_t vala_modifier(VToken token) { return (uint16_t)token.keyword; }
 static inline bool vala_word(VToken token, CfStr word) {
     return token.kind == V_ID && cf_str_eq(token.text, word);
 }
