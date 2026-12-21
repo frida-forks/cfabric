@@ -2,8 +2,7 @@
 static CfStr import_path(TsParser *p) {
     expect_word(p, "from");
     CfStr path = string_text(p, "a module path");
-    if (p->syntax_only) syntax_end(p);
-    else expect(p, ';', "';' after import");
+    syntax_end(p);
     return path;
 }
 
@@ -22,30 +21,30 @@ static uint32_t load_module(TsParser *p, CfStr spec, int line, enum TsImportKind
     uint32_t builtin = load_builtin(p, spec, line);
     if (builtin) return builtin;
     if (spec.len >= 5 && !memcmp(spec.ptr, "node:", 5))
-        cf_die(line, "TypeScript: unsupported built-in module '%.*s'", CF_STR_FMT(spec));
+        ts_die(line, "unsupported built-in module '%.*s'", CF_STR_FMT(spec));
     resolve_module(p, spec, line, path, kind == TS_REQUIRE ? CF_STR_LIT("require") : CF_STR_LIT("import"));
     for (uint32_t i = 0; i < file_count; i++) {
         if (!files[i].path || strcmp(files[i].path, path)) continue;
         if (files[i].loading && !(i != p->file && (kind == TS_ES_NAMESPACE ||
                                                    (kind == TS_REQUIRE && files[i].commonjs))))
-            cf_die(line, "TypeScript: circular import of '%s'", path);
+            ts_die(line, "circular import of '%s'", path);
         return i;
     }
-    if (file_count == TS_MAX_FILES) cf_die(line, "TypeScript: too many imported files");
+    if (file_count == TS_MAX_FILES) ts_die(line, "too many imported files");
     size_t size = strlen(path) + 1;
-    if (size >= sizeof(import_text) - import_used) cf_die(line, "TypeScript: import buffer full");
+    if (size >= sizeof(import_text) - import_used) ts_die(line, "import buffer full");
     uint32_t id = file_count++;
     files[id].path = memcpy(import_text + import_used, path, size);
     import_used += size;
     FILE *input = fopen(path, "rb");
-    if (!input) cf_die(line, "TypeScript: cannot open module '%s'", path);
+    if (!input) ts_die(line, "cannot open module '%s'", path);
     char *text = import_text + import_used;
     size_t available = sizeof(import_text) - import_used;
     size_t length = fread(text, 1, available, input);
     bool failed = ferror(input);
     fclose(input);
-    if (failed || memchr(text, 0, length)) cf_die(line, "TypeScript: cannot read module '%s'", path);
-    if (length == available) cf_die(line, "TypeScript: import buffer full at '%s'", path);
+    if (failed || memchr(text, 0, length)) ts_die(line, "cannot read module '%s'", path);
+    if (length == available) ts_die(line, "import buffer full at '%s'", path);
     text[length] = 0;
     import_used += length + 1;
     enter(p);
@@ -63,7 +62,7 @@ static void import_binding(TsParser *p, uint32_t module, CfStr spec, TsToken ori
     }
     const TsBinding *binding = find_export(module, original.text);
     if (!binding)
-        cf_die(original.line, "TypeScript: '%.*s' is not exported by '%.*s'",
+        ts_die(original.line, "'%.*s' is not exported by '%.*s'",
                CF_STR_FMT(original.text), CF_STR_FMT(spec));
     bind_alias(p, local, binding, false);
 }
@@ -119,7 +118,7 @@ static void register_import(TsParser *p) {
         TsToken name = original;
         if (take_word(p, CF_STR_LIT("as"))) name = name_token(p);
         else if (original.kind == TS_DEFAULT)
-            cf_die(original.line, "TypeScript: default import requires a local name");
+            ts_die(original.line, "default import requires a local name");
         if (!p->syntax_only) {
             const TsBinding *type = erased && module ? find_export(module, original.text) : NULL;
             if (type && type->kind == TS_TYPE) bind_alias(p, name, type, false);
@@ -133,7 +132,7 @@ static void register_import(TsParser *p) {
 
 static void add_export(TsParser *p, uint32_t source, TsToken local, TsToken name) {
     if (export_count == sizeof(exports) / sizeof(*exports))
-        cf_die(local.line, "TypeScript: too many exports");
+        ts_die(local.line, "too many exports");
     exports[export_count++] = (TsExport){p->file, source, local, name, NULL, false};
 }
 
@@ -166,6 +165,81 @@ static void export_list(TsParser *p, bool type_only) {
             for (uint32_t i = first; i < last; i++) exports[i].source = source;
         }
     }
-    if (p->syntax_only) syntax_end(p);
-    else expect(p, ';', "';' after exports");
+    syntax_end(p);
+}
+
+/* A star forwards names without declaring them in the importing scope.
+ * Defer the merge until all explicit exports (including later ones) exist. */
+static bool export_clause(TsParser *p) {
+    bool erased = p->lex.token.kind == TS_NAME && (peek_kind(p) == '{' || peek_kind(p) == '*') &&
+                  take_word(p, CF_STR_LIT("type"));
+    if (take(p, '{')) {
+        export_list(p, erased);
+        return true;
+    }
+    TsToken star = p->lex.token;
+    if (!take(p, '*')) return false;
+    TsToken name = {0};
+    if (take_word(p, CF_STR_LIT("as"))) {
+        name = p->lex.token;
+        if (!take(p, TS_DEFAULT)) name_token(p);
+    }
+    CfStr spec = import_path(p);
+    if (p->syntax_only) return true;
+    if (erased) {
+        if (name.kind) {
+            add_export(p, UINT32_MAX, star, name);
+            exports[export_count-1].type_only = true;
+        }
+        return true;
+    }
+    uint32_t source = load_module(p, spec, star.line, TS_ES_IMPORT);
+    if (name.kind) {
+        namespace_exports[source] = (TsBinding){.kind = TS_NAMESPACE, .id = source};
+        files[source].namespace_object = true;
+        if (!files[source].exports_slot) files[source].exports_slot = allocate_global(star.line) + 1;
+        add_export(p, source, star, name);
+    } else {
+        if (star_count == MAX_CORES) ts_die(star.line, "too many star exports");
+        star_sources[star_count++] = source;
+    }
+    return true;
+}
+
+static void forward_export(TsParser *p, uint32_t first, uint32_t source, TsToken name,
+                           const TsBinding *binding) {
+    if (cf_str_eq(name.text, CF_STR_LIT("default"))) return;
+    const TsBinding *local = own_binding(p->file, name.text);
+    if (local && local->exported) return;
+    for (uint32_t i = 0; i < export_count; i++) {
+        TsExport *item = &exports[i];
+        if (item->file != p->file || !cf_str_eq(item->name.text, name.text)) continue;
+        if (i < first) return;
+        /* Two paths to the same binding are fine. Keep ambiguous names
+         * unavailable, even when another barrel forwards them again. */
+        const TsBinding *prev = item->binding;
+        if (prev && (!binding || prev->id != binding->id || prev->lower != binding->lower ||
+                     (prev->kind != binding->kind && !(global_binding(prev) && global_binding(binding)))))
+            item->binding = NULL;
+        return;
+    }
+    add_export(p, source, name, name);
+    exports[export_count-1].binding = binding;
+}
+
+static void resolve_stars(TsParser *p, uint32_t start) {
+    uint32_t first = export_count;
+    for (uint32_t s = start; s < star_count; s++) {
+        uint32_t source = star_sources[s];
+        for (uint32_t i = 0; i < binding_count; i++) {
+            const TsBinding *item = &bindings[i];
+            if (item->file == source && item->exported)
+                forward_export(p, first, source, (TsToken){item->name, TS_NAME, 1}, item);
+        }
+        for (uint32_t i = 0; i < first; i++) {
+            const TsExport *item = &exports[i];
+            if (item->file == source) forward_export(p, first, source, item->name, item->binding);
+        }
+    }
+    star_count = start;
 }

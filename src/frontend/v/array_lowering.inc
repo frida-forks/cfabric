@@ -124,6 +124,76 @@ static void extend_array_range(VParser *p, VValue array, VValue source, VValue c
     mark(p, done);
 }
 
+/* Evaluate the source once and materialize converted elements before the
+ * destination grows. This also keeps self-insertion and slices independent
+ * of any movement of the destination's backing store. */
+static VValue convert_array_elements(VParser *p, VType type, VValue source, int at) {
+    VType element = array_of(type).element;
+    VValue count = array_length(p, source);
+    p->array_scope_used = true;
+    uint32_t fixed = array_of(type).length;
+    if (fixed) {
+        VValue required = constant(p, VT_INT, fixed);
+        guard_or_panic(p, compare(p, CC_GE, count, required).wire, "array too short for fixed array cast");
+        count = required;
+    }
+    VValue converted = fixed ? reserve_array_literal(p, type, fixed)
+                             : allocate_array(p, type, count, count, p->array_scope);
+    uint16_t counter = typed_slot(p, VT_INT);
+    uint32_t loop = label(p), done = label(p);
+    write_slot(p, counter, constant(p, VT_INT, 0));
+    mark(p, loop);
+    VValue index = read_slot(p, VT_INT, counter);
+    branch(p, OP_BRNZ, compare(p, CC_GE, index, count).wire, done);
+    VValue item = coerce(p, element, load_element(p, source, index), at, false);
+    store_field(p, element_address(p, converted, index), &(VField){.type = element}, item);
+    write_slot(p, counter, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
+    jump(p, loop);
+    mark(p, done);
+    return converted;
+}
+
+static VValue array_growth_argument(VParser *p, VType element, int at) {
+    bool spread = take(p, V_INCLUSIVE);
+    if (kind(p) == '[' && peek(p) != ']' && (array_type(element) || sum_type(element))) {
+        VLexer after = p->lex;
+        if (v_skip_group(&after, '[') && ends_expression(after.token.kind)) {
+            unsigned depth = empty_array_depth(p->lex);
+            for (VType inner = element; depth && array_type(inner); inner = array_of(inner).element)
+                depth--;
+            /* One extra dimension supplies a batch of elements. */
+            bool batch = array_type(element) && depth == 1;
+            if (sum_type(element) && !option_type(element)) {
+                const VRecord *sum = record_of(element);
+                batch = true;
+                for (uint32_t i = 0; i < sum->field_count; i++)
+                    if (array_type(sum->fields[i].type)) batch = false;
+            }
+            if (batch) {
+                enter(p);
+                VValue values = array_literal(p, array_tag(element, 0, at));
+                p->depth--;
+                return values;
+            }
+        }
+    }
+    /* A nonempty literal may supply one row or a batch of rows. Infer its
+     * dimensions before deciding which form of append to use. */
+    bool infer = array_type(element) && kind(p) == '[' && peek(p) != ']' && !empty_array_depth(p->lex);
+    VValue source = infer ? expression(p, 1) : typed_expression(p, 1, element);
+    if (!array_type(source.type)) return source;
+    VArrayType input = array_of(source.type);
+    if (!input.length && underlying(input.element) == underlying(element)) return source;
+    if (!spread) {
+        if (interface_type(element)) {
+            if (!record_of(element)->field_count) return source;
+        } else if (sum_type(element) && !option_type(element)) {
+            if (sum_variant_index(record_of(element), source.type, (CfStr){0}) >= 0) return source;
+        } else return source;
+    }
+    return convert_array_elements(p, array_tag(element, 0, at), source, at);
+}
+
 static void extend_array_at(VParser *p, VValue array, VValue item, VValue owner, uint16_t owns_data,
                             VValue index, int at) {
     VType element = array_of(array.type).element;
@@ -163,16 +233,23 @@ static VValue array_binding_owner(VParser *p, VValue binding) {
     return owner;
 }
 
-static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, int at) {
+static VValue ensure_array_capacity(VParser *p, VValue array, VToken method) {
+    int at = method.line;
+    bool length = cf_str_eq(method.text, CF_STR_LIT("grow_len"));
+    bool additional = cf_str_eq(method.text, CF_STR_LIT("grow_cap"));
+    if (length && !p->unsafe) cf_die(at, "V: array.grow_len requires unsafe");
     VValue required = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
     expect(p, ')', "')' after capacity argument");
 
-    array = array_method_binding(p, array, additional ? "grow_cap" : "ensure_cap", at);
+    array = array_method_binding(p, array, length ? "grow_len" : additional ? "grow_cap" : "ensure_cap", at);
     VValue capacity = array_capacity(p, array);
-    if (additional) {
-        VValue remaining = int_op(p, OP_SUB, constant(p, VT_INT, INT32_MAX), capacity);
+    if (length || additional) {
+        VValue base = length ? array_length(p, array) : capacity;
+        VValue remaining = int_op(p, OP_SUB, constant(p, VT_INT, INT32_MAX), base);
         guard_or_panic(p, compare(p, CC_LE, required, remaining).wire, "array capacity is too large");
-        required = int_op(p, OP_ADD, capacity, required);
+        required = int_op(p, OP_ADD, base, required);
+        if (length)
+            guard_or_panic(p, compare(p, CC_GE, required, constant(p, VT_INT, 0)).wire, "negative array length");
     }
     uint32_t done = label(p);
     branch(p, OP_BRNZ, compare(p, CC_LE, required, capacity).wire, done);
@@ -199,7 +276,18 @@ static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, i
     replace_array_storage(p, array, array_length(p, array), capacity, array_binding_owner(p, array), flags);
     store_field(p, array, &array_field_writer, array);
     mark(p, done);
+    if (length) store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, required);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
+static VValue array_method_item(VParser *p, VType element, int at) {
+    if (record_type(element) && word_token(token(p)) && peek(p) == ':')
+        return record_init(p, record_of(element), ')', at);
+    VValue item = array_growth_argument(p, element, at);
+    if (array_type(item.type) && array_of(item.type).length &&
+        underlying(array_of(item.type).element) == underlying(element))
+        item.type = array_tag(element, 0, at);
+    return item;
 }
 
 static VValue insert_array_elements(VParser *p, VValue array, int at) {
@@ -207,7 +295,7 @@ static VValue insert_array_elements(VParser *p, VValue array, int at) {
     VValue index = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
     expect(p, ',', "',' before the insertion value");
     VType element = array_of(array.type).element;
-    VValue item = typed_expression(p, 1, element);
+    VValue item = array_method_item(p, element, at);
     expect(p, ')', "')' after insert arguments");
     VValue length = array_length(p, array);
     uint16_t low = compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire;
@@ -323,11 +411,46 @@ static VValue trim_array(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static VValue reverse_array(VParser *p, VValue array) {
-    expect(p, ')', "')' after reverse");
+static VValue reverse_in_place(VParser *p, VValue array, int at) {
+    expect(p, ')', "')' after reverse_in_place");
+    array = array_method_binding(p, array, "reverse_in_place", at);
+    uint32_t size = element_stride(array_of(array.type).element);
+    VValue tmp = stack_value(p, VT_POINTER, reserve_stack(p, size, 8));
+    VValue one = constant(p, VT_INT, 1);
+    VValue last = int_op(p, OP_SUB, array_length(p, array), one);
+    uint16_t cursor = typed_slot(p, VT_INT);
+    uint32_t next = label(p), done = label(p);
+    write_slot(p, cursor, constant(p, VT_INT, 0));
+    mark(p, next);
+    VValue left = read_slot(p, VT_INT, cursor), right = int_op(p, OP_SUB, last, left);
+    branch(p, OP_BRNZ, compare(p, CC_GE, left, right).wire, done);
+    VValue a = element_address(p, array, left), b = element_address(p, array, right);
+    copy_bytes(p, tmp, a, size);
+    copy_bytes(p, a, b, size);
+    copy_bytes(p, b, tmp, size);
+    write_slot(p, cursor, int_op(p, OP_ADD, left, one));
+    jump(p, next);
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
+static VValue copy_array_ordered(VParser *p, VValue array, VToken method, bool repeat) {
+    VValue count = {0};
+    if (repeat) {
+        count = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), method.line, false);
+        guard_or_panic(p, compare(p, CC_GE, count, constant(p, VT_INT, 0)).wire, "array.repeat: count is negative");
+    }
+    expect(p, ')', "')' after array method");
     VType element = array_of(array.type).element;
     VValue length = array_length(p, array);
-    VValue reversed = allocate_array(p, array.type, length, array_capacity(p, array), p->array_scope);
+    VValue size = length;
+    if (repeat) {
+        count.type = VT_I64;
+        size = int_op(p, OP_MUL, count, length);
+        guard_or_panic(p, compare(p, CC_LE, size, constant(p, VT_I64, INT32_MAX)).wire, "array.repeat: length overflow");
+        size.type = VT_INT;
+    }
+    VValue result = allocate_array(p, array.type, size, repeat ? size : array_capacity(p, array), p->array_scope);
     p->array_scope_used = true;
     uint16_t cursor = typed_slot(p, VT_INT);
     VValue one = constant(p, VT_INT, 1);
@@ -336,17 +459,48 @@ static VValue reverse_array(VParser *p, VValue array) {
     write_slot(p, cursor, constant(p, VT_INT, 0));
     mark(p, next);
     VValue index = read_slot(p, VT_INT, cursor);
-    branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, done);
-    VValue item = load_element(p, array, int_op(p, OP_SUB, last, index));
+    branch(p, OP_BRNZ, compare(p, CC_GE, index, size).wire, done);
+    VValue source = repeat ? int_op(p, OP_SMOD, index, length) : int_op(p, OP_SUB, last, index);
+    VValue item = load_element(p, array, source);
     if (borrows_array(element)) item = transfer_array_value(p, item, p->array_scope);
-    store_field(p, element_address(p, reversed, index), &(VField){.type = element}, item);
+    store_field(p, element_address(p, result, index), &(VField){.type = element}, item);
     write_slot(p, cursor, int_op(p, OP_ADD, index, one));
     jump(p, next);
     mark(p, done);
-    return reversed;
+    return result;
 }
 
 static VValue array_end(VParser *p, VValue array, VToken method) {
+    bool drop = cf_str_eq(method.text, CF_STR_LIT("drop"));
+    bool pop_left = cf_str_eq(method.text, CF_STR_LIT("pop_left"));
+    if (drop || pop_left) {
+        array = array_method_binding(p, array, drop ? "drop" : "pop_left", method.line);
+        VValue count = drop ? coerce(p, VT_INT, typed_expression(p, 1, VT_INT), method.line, false)
+                            : constant(p, VT_INT, 1);
+        expect(p, ')', "')' after array method");
+        VValue length = array_length(p, array);
+        VValue zero = constant(p, VT_INT, 0);
+        VValue item = {.type = VT_VOID, .wire = WIRE_NONE};
+        if (drop) {
+            uint16_t positive = compare(p, CC_GT, count, zero).wire;
+            count.wire = emit(p, OP_MUX, FLAG_PURE, 0, count.wire, zero.wire, positive, 0);
+            uint16_t fits = compare(p, CC_LE, count, length).wire;
+            count.wire = emit(p, OP_MUX, FLAG_PURE, 0, count.wire, length.wire, fits, 0);
+        } else {
+            guard_or_panic(p, compare(p, CC_GT, length, zero).wire, "array.pop_left: array is empty");
+            item = load_element(p, array, zero);
+            if (record_type(item.type)) item = snapshot_record(p, item);
+            item.writable = false;
+        }
+        /* Advance this descriptor only. Existing slices keep their original data. */
+        VValue stride = constant(p, VT_USIZE, element_stride(array_of(array.type).element));
+        VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)};
+        uint16_t data = op(p, OP_ADD, array_data(p, array), bytes.wire);
+        VValue offset = int_op(p, OP_ADD, load_field(p, array, &array_offset_field), bytes);
+        VValue capacity = int_op(p, OP_SUB, array_capacity(p, array), count);
+        init_array_capacity(p, array, data, int_op(p, OP_SUB, length, count), capacity, offset, array_flags(p, array));
+        return item;
+    }
     expect(p, ')', "')' after array method");
     bool pop = cf_str_eq(method.text, CF_STR_LIT("pop"));
     bool delete_last = cf_str_eq(method.text, CF_STR_LIT("delete_last"));

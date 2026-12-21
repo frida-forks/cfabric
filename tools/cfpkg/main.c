@@ -1,0 +1,158 @@
+#include "cfpkg.h"
+#include "commands.h"
+#include "import_cargo.h"
+#include "import_pyproject.h"
+#include "import_requirements.h"
+#include "provider.h"
+#include "provider_python.h"
+#include "provider_rust.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static void print_help(FILE *out) {
+    fputs("Usage: cfpkg <command> [options]\n"
+          "\n"
+          "Commands:\n"
+          "  new <path>       Create a new binary package\n"
+          "  init [path]      Create a package in an existing directory\n"
+          "  build, b         Build the package\n"
+          "  run, r           Build and run the executable\n"
+          "  check, c         Type-check the package without building an artifact\n"
+          "  test, t          Build and run the package's tests\n"
+          "  clean            Remove the package's target directory\n"
+          "  tree             Show the dependency tree\n"
+          "  metadata         Print package metadata as JSON\n"
+          "  add              Add a path dependency to cfabric.toml\n"
+          "  remove           Remove a dependency from cfabric.toml\n"
+          "  package          Create a source archive for a standalone package\n"
+          "  install          Build and install package binaries\n"
+          "  import-cargo     Convert a Cargo.toml manifest to cfabric.toml\n"
+          "  import-pyproject Convert a pyproject.toml manifest to cfabric.toml\n"
+          "  import-requirements Fetch PyPI deps from requirements.txt into vendor/\n"
+          "  help             Show this help\n"
+          "  version          Print the cfpkg version\n"
+          "\n"
+          "Options:\n"
+          "  -h, --help       Show this help\n"
+          "  -V, --version    Print the cfpkg version\n"
+          "\n"
+          "cfpkg is the cfabric package and build tool.\n",
+          out);
+}
+
+static const char *command_name(const char *arg) {
+    if (!strcmp(arg, "b")) return "build";
+    if (!strcmp(arg, "r")) return "run";
+    if (!strcmp(arg, "c")) return "check";
+    if (!strcmp(arg, "t")) return "test";
+    return arg;
+}
+
+static int extra_argument(const char *command, int argc, char **argv) {
+    if (argc <= 2) return 0;
+    fprintf(stderr, "cfpkg: error: unexpected argument '%s' for '%s'\n",
+            argv[2], command);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    cfpkg_provider_registry_reset();
+    cfpkg_provider_register(&cfpkg_provider_rust);
+    cfpkg_provider_register(&cfpkg_provider_python);
+
+    if (argc < 2) {
+        print_help(stderr);
+        return 2;
+    }
+    const char *arg = command_name(argv[1]);
+    if (!strcmp(arg, "help")) {
+        if (argc == 2) {
+            print_help(stdout);
+            return 0;
+        }
+        if (argc != 3) {
+            fprintf(stderr, "cfpkg: error: unexpected argument '%s' for 'help'\n",
+                    argv[3]);
+            return 2;
+        }
+        const char *cmd = command_name(argv[2]);
+        if (!strcmp(cmd, "help")) {
+            print_help(stdout);
+            return 0;
+        }
+        if (!strcmp(cmd, "version")) {
+            printf("%s %s\n", CFPKG_NAME, CFPKG_VERSION);
+            return 0;
+        }
+        char *sub_argv[4] = {argv[0], (char *)cmd, (char *)"--help", NULL};
+        int sub_argc = 3;
+        if (!strcmp(cmd, "new")) return cfpkg_cmd_new(sub_argc, sub_argv);
+        if (!strcmp(cmd, "init")) return cfpkg_cmd_init(sub_argc, sub_argv);
+        if (!strcmp(cmd, "build"))
+            return cfpkg_cmd_build(sub_argc, sub_argv, argv[0]);
+        if (!strcmp(cmd, "run"))
+            return cfpkg_cmd_run(sub_argc, sub_argv, argv[0]);
+        if (!strcmp(cmd, "check"))
+            return cfpkg_cmd_check(sub_argc, sub_argv, argv[0]);
+        if (!strcmp(cmd, "test"))
+            return cfpkg_cmd_test(sub_argc, sub_argv, argv[0]);
+        if (!strcmp(cmd, "clean")) return cfpkg_cmd_clean(sub_argc, sub_argv);
+        if (!strcmp(cmd, "tree")) return cfpkg_cmd_tree(sub_argc, sub_argv);
+        if (!strcmp(cmd, "metadata"))
+            return cfpkg_cmd_metadata(sub_argc, sub_argv);
+        if (!strcmp(cmd, "add")) return cfpkg_cmd_add(sub_argc, sub_argv);
+        if (!strcmp(cmd, "remove")) return cfpkg_cmd_remove(sub_argc, sub_argv);
+        if (!strcmp(cmd, "package"))
+            return cfpkg_cmd_package(sub_argc, sub_argv);
+        if (!strcmp(cmd, "install"))
+            return cfpkg_cmd_install(sub_argc, sub_argv, argv[0]);
+        if (!strcmp(cmd, "import-cargo"))
+            return cfpkg_cmd_import_cargo(sub_argc, sub_argv);
+        if (!strcmp(cmd, "import-pyproject"))
+            return cfpkg_cmd_import_pyproject(sub_argc, sub_argv);
+        if (!strcmp(cmd, "import-requirements"))
+            return cfpkg_cmd_import_requirements(sub_argc, sub_argv);
+        fprintf(stderr, "cfpkg: error: unknown command '%s'\n"
+                        "Try 'cfpkg --help'.\n",
+                cmd);
+        return 2;
+    }
+    if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+        if (extra_argument(arg, argc, argv)) return 2;
+        print_help(stdout);
+        return 0;
+    }
+    if (!strcmp(arg, "version") || !strcmp(arg, "-V") ||
+        !strcmp(arg, "--version")) {
+        if (extra_argument(arg, argc, argv)) return 2;
+        printf("%s %s\n", CFPKG_NAME, CFPKG_VERSION);
+        return 0;
+    }
+    if (!strcmp(arg, "new")) return cfpkg_cmd_new(argc, argv);
+    if (!strcmp(arg, "init")) return cfpkg_cmd_init(argc, argv);
+    if (!strcmp(arg, "build")) return cfpkg_cmd_build(argc, argv, argv[0]);
+    if (!strcmp(arg, "run")) return cfpkg_cmd_run(argc, argv, argv[0]);
+    if (!strcmp(arg, "check")) return cfpkg_cmd_check(argc, argv, argv[0]);
+    if (!strcmp(arg, "test")) return cfpkg_cmd_test(argc, argv, argv[0]);
+    if (!strcmp(arg, "clean")) return cfpkg_cmd_clean(argc, argv);
+    if (!strcmp(arg, "tree")) return cfpkg_cmd_tree(argc, argv);
+    if (!strcmp(arg, "metadata")) return cfpkg_cmd_metadata(argc, argv);
+    if (!strcmp(arg, "add")) return cfpkg_cmd_add(argc, argv);
+    if (!strcmp(arg, "remove")) return cfpkg_cmd_remove(argc, argv);
+    if (!strcmp(arg, "package")) return cfpkg_cmd_package(argc, argv);
+    if (!strcmp(arg, "install")) return cfpkg_cmd_install(argc, argv, argv[0]);
+    if (!strcmp(arg, "import-cargo")) return cfpkg_cmd_import_cargo(argc, argv);
+    if (!strcmp(arg, "import-pyproject")) return cfpkg_cmd_import_pyproject(argc, argv);
+    if (!strcmp(arg, "import-requirements")) return cfpkg_cmd_import_requirements(argc, argv);
+    if (arg[0] == '-') {
+        fprintf(stderr, "cfpkg: error: unknown option '%s'\n"
+                        "Try 'cfpkg --help'.\n",
+                arg);
+    } else {
+        fprintf(stderr, "cfpkg: error: unknown command '%s'\n"
+                        "Try 'cfpkg --help'.\n",
+                arg);
+    }
+    return 2;
+}

@@ -62,7 +62,8 @@ message expression runs only when the assertion fails.
   `test` flag, and boolean operators. A custom `name ?` query and source
   variants such as `_d_name.v` use the shared `-D name` option.
 - Fallible functions return `!T` or `!`. Calls can use `or` fallbacks or
-  `!` propagation. Scalar and scalar-only struct payloads use caller-owned
+  `!` propagation. Comparing a result with `== none` tests for failure and
+  `!= none` tests for success. Scalar and scalar-only struct payloads use caller-owned
   storage, and `error(message)` supplies the message exposed by `err.msg()`.
 - Option types `?T` can be used in fields and function signatures, including
   optional `IError` values. Tagged errors retain their concrete struct
@@ -72,6 +73,9 @@ message expression runs only when the assertion fails.
   comparisons with `none`, and `?` propagation to an option-returning function.
   An empty `?T{}` yields `none`. A populated struct or array initializer wraps
   the initialized value in the option.
+  Forwarding an option or result converts the successful payload to the
+  destination type and preserves `none` or the original error. A sum with
+  an explicit option variant stores that option intact.
   Pointers to options, such as `&?rune`, can read or update the option in
   place. Writes through the pointer require `unsafe`.
 - An `if value := call()` guard binds an option or result payload in the
@@ -105,8 +109,13 @@ Floating-point elements use the default interpolation precision, and string
 elements follow C string handling.
 `dump(expr)` evaluates the expression once, writes its source location, text,
 and formatted value to standard error, and returns the original value.
+String interpolation accepts minimum widths such as `${name:10s}` and
+`${name:-10}`. Width counts UTF-8 runes. Combining sequences and wide
+characters can differ from V's grapheme display widths.
 Numeric interpolation accepts width and padding such as `${hour:02}` and
-floating-point precision such as `${value:.3f}`. Integers support `:b` and
+floating-point precision such as `${value:.3f}`. With the V standard library
+available, default float interpolation uses the builtin `str()` methods for
+short decimals, signed zero and scientific notation. Integers support `:b` and
 `:x` for binary and hexadecimal and `:c` for a UTF-8 character.
 `:p` formats a reference as an address. Function values display their
 signature in print, interpolation, `dump`, and `.str()`.
@@ -122,12 +131,18 @@ NUL bytes when the operand lengths are tracked.
 owns these runtime strings until its entry point returns, so ordinary
 functions can return them without a garbage collector.
 
-Pass an application directory to compile its V files together. The nearest
+Pass an application directory to compile its V files together. Passing
+`main.v` with an explicit `module main` also loads ordinary files from the
+same module in that directory. The usual target, define and test file
+filters apply. Other non-test file inputs remain standalone. The nearest
 `v.mod` defines the root for local imports. An empty `v.mod` marks that root
 without declaring a package. Qualified calls and selective imports respect
 module visibility. `alias.v` can redirect
 an import through `@VMODROOT`, including for nested modules.
 `@VMOD_FILE` embeds the contents of the nearest `v.mod` for its source file.
+`@VMODROOT` in strings and native build directives uses the declaring
+module's nearest manifest, including in dependencies with their own `v.mod`.
+`@BACKEND` is `'native'`, including in `$if` equality and inequality checks.
 `@VEXEROOT` expands to the discovered V installation root. Constant string
 expressions can concatenate it with a relative path.
 Before a program or test entry point, CFabric starts each module after its
@@ -139,11 +154,18 @@ CFabric checks the project root and the importing file's directory before
 searching the installed V standard library. If those lookups fail, it
 checks the importing directory's ancestors within its nearest project.
 It uses `VLIBROOT` if set, then `VROOT/vlib` if `VROOT` is set. By default
-it locates the checkout with `v env VROOT` when an import needs it.
+it looks beside the first `v` on PATH, following symlinks. It runs `v env VROOT`
+for launch scripts and installations without a neighboring `vlib/builtin/builtin.v`.
 Imported function declarations are registered up front. Function bodies are
 lowered when reached through a call or function value, or required for module
 initialization, C exports, or `@[markused]`.
 Run `cfabric --help-v` for V frontend options.
+
+Use `-O0` for faster development builds. This skips optional IR passes for V
+inputs, including V inputs to `--link`. Generated programs can be larger and
+slower. The default pipeline still runs without `-O0` or when a later
+optimization flag such as `-O2` overrides it.
+
 Use `-Dname=value` to override a scalar `$d('name', default)` value.
 Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
@@ -161,7 +183,8 @@ and variadic declarations call separately linked C symbols.
 Missing C function declarations can resolve from the installed
 `vlib/builtin/cfns.c.v`. The lookup selects compile-time branches for the
 target. An explicit declaration takes precedence.
-`@[noalloc]` on a C declaration is accepted as metadata.
+`@[noalloc]` and `@[nosuspend]` on C declarations are accepted as metadata.
+V functions with suspension contracts still require call graph checks.
 A direct C call can pass a local C struct's address to a parameter of the
 matching pointer type.
 Unsafe code can take the address of a runtime-initialized struct constant
@@ -179,10 +202,12 @@ as its default. The literal is evaluated in the declaring module whenever
 construction omits the field. Struct literals enforce `@[required]` fields,
 including those in implicitly constructed nested structs. JSON field
 annotations can appear without affecting native layout.
-Arrays can be passed to functions and stored in local structs. Array slices
+Fixed array assignments copy the elements into the destination, including
+when the source is a field of a loop variable. Array slices
 borrow the original elements. Local array literals
-use the creating frame for storage. Returning an array or an array-bearing
-value copies the active data into storage owned by the caller. The caller
+use the creating frame for storage. A returned flat dynamic array or slice
+keeps its backing storage when the caller already owns it, including inside
+a returned struct. Callee-owned data is copied into the caller's scope. The caller
 releases that storage at function exit after its defers. This also applies
 to options, results, and calls through V function values. Mutable arrays
 support indexed writes. A `mut` array parameter or slice borrows the caller's
@@ -206,11 +231,15 @@ compile-time integer expressions and are part of the type.
 The array type table grows on demand as code introduces new element types
 and fixed lengths.
 Constant fixed arrays support `[N]T{}` and `[N]T{init: value}` when `value`
-is a compile-time constant.
+is a compile-time constant. A string literal's `.bytes()` can initialize a
+constant byte array. Interpolated strings and slices of named values can
+initialize runtime constants.
 Runtime array constructors evaluate `init` once for each element. The `index`
 binding is the zero-based position in the array being initialized.
 Fixed and dynamic array aliases support brace constructors and preserve
 their alias type. Array equality accepts an alias and its underlying type.
+Fixed float arrays compare stored bits, so signed zeros differ and identical
+NaN bit patterns compare equal. Dynamic float arrays use numeric equality.
 References made with array constructors retain their storage until
 application exit.
 Zero-initialized fixed global arrays provide stable storage for word-sized
@@ -229,7 +258,10 @@ when shifting would overwrite a slice or an overlapping input.
 `filter` returns a dynamic array of the matching elements in their original
 order. It accepts a Boolean expression with scoped `it` or a function that
 takes one element and returns `bool`. Nested arrays in the result transfer
-to the result's allocation owner.
+to the result's allocation owner. The `map`, `filter`, `count`, `any`, and
+`all` methods also accept a single named parameter, as in
+`values.map(|x| x + offset)`. Nested lambdas can reuse a parameter name
+without changing the enclosing binding.
 Dereferencing an array reference with `*` yields the array value, including
 the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte
@@ -262,6 +294,9 @@ array.
 least the current capacity plus `n`. Both preserve the array length, update
 the live header through typed array references, and retain the old
 backing for existing views until the allocation owner exits.
+`drop(n)` and `pop_left()` advance the data pointer and byte offset while
+reducing length and capacity. Unsafe `grow_len(n)` reserves space for the
+new length before updating it.
 Unsafe code can assign a mutable dynamic array's `.len` within `0..cap`
 after initializing any newly visible elements through its backing pointer.
 Unsafe `push_many` appends numeric or boolean elements from a pointer.
@@ -279,11 +314,15 @@ arrays into dynamic arrays. `sort()` and `sorted()` accept a comparison
 expression such as `a.score > b.score` or a boolean comparator lambda.
 The `_with_compare` variants accept a function or lambda that takes references
 to two elements and returns an integer ordering.
-Scalar globals have writable storage. In applications and tests, runtime
+Scalar globals have writable storage. Taking the address of a numeric or
+boolean global yields a typed pointer that observes subsequent writes.
+In applications and tests, runtime
 initializers for scalars and records without borrowed arrays run after the
 module's constants and before its `init()`.
 Globals with option types can start at `none`, including a typed initializer
 such as `?&Driver(none)`.
+Global maps can use a typed constructor such as `map[string]Handler{}`.
+Reference constants can start at `&Driver(unsafe { nil })`.
 Scalar-only structs support value returns into caller-owned storage.
 Named unions support scalar, pointer, non-borrowing struct, and inline fixed-array
 fields that share storage.
@@ -293,18 +332,37 @@ Passing and returning unions preserves their stored bits.
 Packed structs use the declared alignment cap. Fixed array fields with scalar
 or struct elements store their elements inline. Arrays use native element
 sizes instead of reserving a full word for every scalar.
+
+Use `@[size: N]` on a struct for an exact byte size and `@[offset: N]` on
+a field for its byte position. Either can appear alone. Explicit layouts
+require a non-empty, non-generic V struct with primitive fields. Offsets
+must preserve field order, avoid overlap and respect field alignment
+unless the struct is packed. The size must include all fields and be a
+multiple of the struct alignment, including any `@[aligned: N]` increase.
+Padding changes array stride without adding fields to literals or reflection.
+Use fixed-width types for portable layouts. In an explicit layout, `int`
+uses 64-bit storage on both supported targets, while `i32` uses four bytes.
+
+`i128` and `u128` occupy 16 bytes with 16-byte alignment. The frontend
+supports zero initialization, widening from machine integers, copying and
+equality. Arithmetic and formatting of 128-bit values remain unsupported.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
 Scalar field defaults can reference typed `C` constants defined in a header.
 Construction reads the constant through the same bridge as a direct `C` reference.
 Struct pointer types work in globals, function signatures, and struct fields,
 including pointers to the containing type. Pointer field defaults can use
-`unsafe { nil }`.
+`unsafe { nil }`. A bare `nil` default is accepted for `voidptr` and for
+pointer fields in `.c.v` files.
 Mutable parameters and receivers borrow structs from callers. They can update
 individual fields while preserving borrowed array storage.
 Mutable map parameters can update values through `for key, mut value in map`
 and replace the whole map. Replacement data belongs to the destination's
 function scope. Returning a map makes a copy in the caller's scope.
-Anonymous embedded structs promote their fields. The built-in empty `Error`
+Anonymous embedded structs promote their fields. Explicit promoted fields
+override only their part of an embedded default, including nested defaults.
+A sum field can use a concrete variant literal as its default. Field defaults
+can also call a static method on an imported type.
+The built-in empty `Error`
 struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar, array, and struct types support explicit conversions and methods.
@@ -325,8 +383,14 @@ including receiver and implicit return storage when present.
 Comparison methods can define `==` and `<` with two values or two struct
 references of the same type. The frontend derives `!=`, `>`, `<=`, and
 `>=` from those methods.
+Pointers to the same V struct type compare pointee values after checking
+for equal addresses and nil. An explicit address of a variable or a
+parameter declared as `&T` requests pointer identity. A custom `==`
+method takes precedence. Cast both operands to `voidptr` to compare
+addresses directly.
 Named arrays can be borrowed method receivers. Array references such as
-`&[]u8` share the existing buffer and allow indexing in `unsafe` blocks.
+`&[]u8` share the existing buffer. Indexed reads check for nil and enforce
+array bounds without requiring an `unsafe` block.
 Taking the address of an already borrowed array uses its existing header
 for reference comparisons.
 An element of an array parameter can be borrowed with `&values[index]`.
@@ -340,10 +404,19 @@ Structs with a `next() ?T` method can drive `for` loops. The loop advances a
 private copy of the value until `next()` returns `none`.
 Struct aliases reuse the original layout and can call methods on the original
 type. The frontend accepts `vtk.Cell` as an alias of `render.Cell`.
+Arithmetic expressions and compound assignments look up overloaded
+`+`, `-`, `*`, `/`, and `%` methods before converting aliases to their
+underlying types. This includes aliases of scalars and arrays. A struct
+alias can override an operator inherited from the original struct.
 Empty interfaces store a concrete type tag and an inline scalar or pointer.
 They work in parameter, return, and option types, and support `is`, `!is`,
 and checked `as` expressions. Interfaces with methods accept structs with
 matching signatures and dispatch through native function pointers.
+Generic interfaces specialize method signatures using their type arguments.
+An explicit `implements` list on a struct or union checks its fields and
+methods against each named interface, including generic specializations.
+Converting a generic struct to an interface also specializes methods whose
+type parameters are supplied by the receiver.
 Converting a struct value to an interface copies it into application-owned
 storage. Nested managed arrays are copied to the same owner. Converting a
 struct pointer keeps the original receiver and its lifetime.
@@ -352,10 +425,17 @@ methods they provide. Converted values keep the concrete receiver.
 Mutable methods require a mutable interface receiver. Interface type tests
 narrow the checked value in guarded branches and short-circuit expressions.
 Methods defined directly on an interface can call through its method table.
-Interface fields still need support.
+Interface fields refer to the corresponding storage in the concrete receiver.
+Mutable fields require a mutable implementation field of the same type.
+Projecting to an embedded interface preserves these references. Reads through
+a typed nil pointer return the field type's default value.
+Interface equality compares concrete type tags first, then compares values
+of the same type. This also applies to array equality and searches.
 Sum types store a tag and the active variant inline. A variant converts to
 its sum type at a typed parameter, field, or return, or through an explicit
-conversion such as `SeparatorOptions(',')`. A `match` on a local sum value
+conversion such as `SeparatorOptions(',')`. An explicit `&Tree(Leaf{42})`
+keeps the tagged value alive after the constructing function returns.
+A `match` on a local sum value
 narrows that local in single-variant arms. Construction and matching require
 variant types that the frontend can distinguish, such as `string | Separator`.
 `is` and `!is` narrow a checked sum value in guarded branches. `as` checks
@@ -364,11 +444,16 @@ Fields with the same name and type in every variant can be read through the
 sum, including through nested sums and promoted struct fields. A mutable
 sum can update a common field when every variant uses the same storage
 layout for that field.
-Generic struct declarations acquire a layout when used with concrete type
-arguments, such as `Pair[string, int]`. Generic functions accept explicit
+Generic structs and sum types acquire a layout when used with concrete type
+arguments, such as `Pair[string, int]`. A generic sum can contain a type
+parameter directly or a variant such as `Some[T]`. Generic aliases such as
+`type Transform[T] = fn (T) T` resolve their target with the type arguments
+of each specialization. Generic functions accept explicit
 type arguments. Inference can use a literal, typed variable, field, array
 element, or nested generic call. It can infer element types from dynamic
 and fixed array literals and key and value types from map literals.
+It also matches a specialized argument against a parameter such as
+`Pair[B, A]`, binding the type parameters in their declared positions.
 An expected optional result type can determine the type of an untyped
 numeric argument when no typed argument fixes the parameter.
 Inference also checks parenthesized, arithmetic, comparison, and string
@@ -376,7 +461,8 @@ concatenation arguments.
 Methods can use the concrete receiver's type arguments and declare
 additional ones, as shown in `examples/v/generics_test.v`.
 Sum-type constraints such as `[T Number]` limit specialization to the
-variants of the named sum, including variants of nested sums.
+variants of the named sum, including variants of nested sums. Interface
+constraints check the required fields and methods of the concrete type.
 Generic `$if` branches can compare bound types and local types with `is`
 and `!is`, check type groups such as `$array_dynamic`, and match a
 method interface. The `.unaliased_typ` property unwraps aliases while
@@ -384,6 +470,11 @@ preserving enum types. The `.pointee_type` property removes one pointer
 level in compile-time type tests and matches.
 Type-based `$match` accepts a generic type, a variable's type, or a reflected
 field type. It compiles the first matching arm and can yield a value.
+Compile-time loops over `T.methods` expose method names and attributes.
+A loop can select methods by name or return type with `$if` and invoke
+the current method with `value.$method()`. Generic calls can infer their
+argument type from a reflected call. Method parameters and runtime
+dispatch by arity still need support.
 Compile-time loops over generic or concrete struct fields expose field
 names, types, attributes, and embedding.
 `value.$(field.name)` reads or updates the corresponding member.
@@ -424,16 +515,31 @@ leaves the map intact, and deleting an entry preserves the order of the rest.
 Local mutable arrays can be reassigned to another array of the same type.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.
+A `comptime fn` returning `type` can supply an alias target, field
+type, parameter type, or return type through `$comptime(function(args))`.
+The older `@[comptime]` spelling is also accepted.
+Arguments must be compile-time values. Type functions can select named or
+generic types using conditions and calls to other type functions. Return
+`struct { ... }` for a fixed layout, or populate a `$struct()` builder with
+`add_field(name, type)` while iterating over a compile-time array or integer
+range. See `examples/v/comptime_types_test.v`.
 Platform conditions and C directives recognize the OS names used by module
 file selection, including `dragonfly`, `termux`, and `solaris`. Each
 condition evaluates against the compilation target.
-Function values can reference named functions and function literals. A
-capturing literal snapshots its variables into application-owned storage.
+Function values can reference named functions, function literals, and
+methods. A method value such as `gauge.read` captures the receiver once.
+Value receivers keep a copy. Reference and mutable receivers use the
+original storage. Interface method values keep the concrete receiver
+and its method, including the offset of an embedded receiver.
+An unbound method such as `Gauge.read` takes the receiver as its first
+argument. A capturing literal snapshots its variables into application-owned storage.
 A `mut` capture can change its private value across calls. Native callback
 signatures preserve `mut` parameters and require matching `mut` arguments
 at the call site. C callbacks use noncapturing functions. Function-valued
 fields can default to noncapturing literals and can be called directly on
-the struct.
+the struct. When a function argument or struct field supplies the callback
+signature, noncapturing shorthand lambdas such as `|x, y| x + y` and
+`|| 42` infer their parameter types and can omit unused trailing parameters.
 Variadic V functions and methods receive their final `...T` parameter as an
 array. Calls can supply individual elements or forward an array with
 `...values`.
@@ -441,22 +547,37 @@ Functions can return tuples, including tuple payloads in options and results.
 Assignments can unpack those tuples into multiple variables.
 Channels support typed handles, `chan T{cap: n}`, blocking sends and receives,
 buffered FIFO delivery, and handoffs between threads on unbuffered channels.
-The supported members are `cap`, `len`, `closed`, and `close()`. Receives drain
+Channel members include `cap`, `len`, `closed`, `str()` and `close()`. Receives drain
 buffered values after close and can use `or` when no value remains. A send
 copies array storage, including arrays nested in structs, into application
 storage so it can outlive the sender's frame. Reclaiming that storage after
 the receiver is done with it remains open.
-A `select` statement handles send and receive arms, waits on buffered
-channels, and polls open channels when it has an `else` arm.
+A `select` statement handles send and receive arms and polls open channels
+when it has an `else` arm. Duration arms use a monotonic clock. A single
+blocking receive can wait on an unbuffered channel with or without a
+timeout. Blocking sends and multi-channel waits require buffered channels.
 `try_push` and `try_pop` report the operation's
 `ChanState`. A successful `try_pop` assigns the received value, including
 queued values from a closed channel.
-On macOS and Linux, `spawn fn_name(args)` starts a detached worker for a
-named void function. Workers accept channels, strings, scalar values, and
-structs composed of those values. String arguments are copied before launch.
-If a worker is still running when the application returns, process exit
-reclaims shared storage. Thread handles, joining, and worker arguments
-containing arrays or references remain open.
+On macOS and Linux, a standalone `spawn fn_name(args)` detaches the worker.
+Workers can call generic functions, anonymous functions, local callbacks
+and callbacks selected from arrays or maps. Each worker receives its own
+copy of the callable, including its closure context pointer.
+Shared locals, struct fields and parameters use application-owned storage and pthread
+read/write locks. Explicit `lock` and `rlock` blocks and expressions acquire
+multiple locks in address order and release them on control-flow exits.
+Assignments to a shared local also acquire a write lock outside those blocks.
+Use explicit locks for reads, method calls and multi-statement updates.
+Struct copies preserve shared field identity. Locks accept field selectors.
+Arrays of shared values and shared interface conversions are still incomplete.
+
+In expressions, `spawn` produces a typed thread handle. A handle's `.wait()`
+returns the worker's value. Waiting on an array of handles joins every
+worker in order and collects the values. Optional workers propagate
+`none`, and result workers propagate the first error in array order.
+Worker stacks default to 8 MiB. Arguments can include channels, strings,
+arrays, options, scalars and structs. Returned data is retained in
+application storage. Reclaiming it sooner remains open.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
 Conditional function attributes such as `@[if debug ?]` omit disabled
@@ -469,7 +590,9 @@ released on return from the entry point, or before `exit` exits the process.
 Byte methods classify letters, digits, and whitespace independently of the
 host locale. The frontend compiles these predicates from the installed
 vlib when available and uses its native definitions as a fallback.
-A `rune` coerces to `u8` by retaining its low eight bits.
+A `rune` coerces to `u8` by retaining its low eight bits. Both `rune` and
+`u32` use 32-bit storage. Default interpolation prints a Unicode character
+for a rune and decimal digits for a `u32`.
 Taking `&text[start..]` returns a reference to a string slice with stable
 storage. A suffix reuses the terminated bytes. A bounded slice copies
 when it needs its own terminator.
@@ -611,6 +734,24 @@ shared CFabric package resolver to supply C and linker flags. It accepts
 `--cflags`, `--libs`, and `--static`, and `$pkgconfig('name')` tests package
 availability. When running a V app directly, CFabric links and runs a
 temporary native executable if the source declares a linker input.
+
+On Apple Silicon, CFabric can write standalone V executables directly when
+all referenced imports come from libSystem. Debug builds, C wrappers and
+additional native libraries still use the host linker. Use
+`--linker=system` to request it explicitly. Executable links can take C
+wrappers directly. Object output still combines the V code and its wrappers
+into one relocatable object.
+
+CFabric caches compiled C helpers, generated header wrappers and C layout probes
+in a private per-user directory under `TMPDIR` (default `/tmp`). Set
+`CF_V_CACHE` to an absolute, private
+directory to choose a different location or to `0` to disable reuse.
+`CF_LINK_TRACE=1` reports cache hits and misses. Entries depend on the input,
+target, compiler, flags, working directory and compiler-reported headers,
+including SDK headers. CFabric checks file identities, sizes and timestamps
+and replaces entries atomically. Use a fresh cache or disable it for builds
+that depend on external state invisible to compiler dependency files.
+
 `c'...'` gives a pointer to a static NUL-terminated literal. Opaque native
 handles can be paired with their release functions using `defer`.
 
@@ -634,6 +775,12 @@ ar rcs libvapi.a api.o
 
 In C, declare the symbol as `int v_add(int a, int b);` and link against
 either library. Use a `.so` suffix for a shared library on Linux.
+
+When compiling V source with `-shared` and no `main`, the native loader runs
+module initialization on load. On unload, it runs `at_exit` callbacks and
+releases runtime strings and other application-owned storage. Long-lived
+libraries can use `unsafe { text.free() }` to release a temporary string
+after its last use. Standalone `-c` objects lack these loader hooks.
 
 The [VTK smoke program](../../../examples/v/vtk_smoke.v) uses that path to
 render a headless frame. On macOS, point `sdk` at a VTK build directory
@@ -699,7 +846,7 @@ frontend. For example, reference V accepts pointer equality with integer
 zero, so `Builder.free` can retain its original null check.
 
 Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
-allocator. `memdup_noscan` copies bytes into a buffer with the same ownership
+allocator. `memdup` and `memdup_noscan` copy bytes into a buffer with the same ownership
 rules. Tracking survives conversion between `voidptr` and `&u8`, so a string
 can adopt the exact allocation. V's unsafe `free` releases caller-owned
 buffers and checks adoption where the allocation is tracked. C clients can
@@ -805,8 +952,8 @@ which concatenates a field from an app metadata constant with a suffix.
 The SHA-256 constant table in `vlib/crypto/sha256/sha256block_generic.v`
 infers 64-bit elements when its untyped literals exceed the frontend's
 signed 32-bit `int` range.
-Upstream V 0.5.3 uses platform-width `int` on 64-bit targets. CFabric
-still uses 32-bit `int` there and needs to model C `int` independently
+Upstream V 0.5.3 uses platform-width `int` on 64-bit targets. Outside
+explicit layouts CFabric still uses 32-bit `int` and needs to model C `int` independently
 when it adopts the wider V type.
 The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
 passes the `cube_faces()` array return declaration and the tuple return types
@@ -840,23 +987,37 @@ an error if any file fails or times out. Set `V_TEST_TIMEOUT` to change the
 15-second per-file timeout or `V_TEST_REPORT` to change the report path
 (`build/v-upstream.jsonl` by default).
 
-`make test-v` runs the CFabric regression suite. To add the curated upstream
-fixtures and compare their output, run
-`python3 tests/frontends/v/test_v.py --vroot /path/to/v`. Upstream's broader
-suite also covers vlib, compiler diagnostics, and tooling.
+`make test-v` runs the CFabric regression suite. The optional curated
+checks compare stdout for individual upstream files. V combined some of
+these files before adding the anonymous return and explicit layout tests.
+Repeat `--vroot` to search for each test source in order. The first matching
+file must pass. A missing file, compilation failure or output mismatch
+fails the run. Set `VROOT` and `VLIBROOT` separately to choose the library.
+
+For example, use the original fixtures from V `3845720b31` and the newer
+fixtures and library from V `0ec6ccb98a`.
+
+```sh
+VROOT=/path/to/new VLIBROOT=/path/to/new/vlib \
+    python3 tests/frontends/v/test_v.py --vroot /path/to/old --vroot /path/to/new
+```
+
+The full `test-v-upstream` target always uses a single checkout for both
+the suite and the library. Upstream's broader suite also covers vlib,
+compiler diagnostics, and tooling.
 [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
 
 ## Next milestones
 
-1. **Control flow over more types.** Add optional values and `if value := …`
-   bindings, and extend result payloads and error information. Extend
-   `match` to sum types. Add custom-iterator loops, select timeouts,
-   unbuffered select handoffs, and joinable V threads.
-   Expand the upstream test set as each feature lands.
+1. **Control flow and concurrency.** Extend mutable option handling and
+   smart casts in nested matches. Support unbuffered handoffs across
+   multiple select arms and preserve the original lock when converting
+   shared structs to shared interfaces. Cover each change with upstream
+   tests.
 2. **C interoperability.** Extend the C ABI to by-value structs and
    richer callback signatures.
-3. **V strings and data.** Keep V strings NUL-terminated and track byte
-   lengths and lifetimes. Add interpolation and writable, growable arrays.
+3. **V strings and data.** Improve slice aliasing and array ownership
+   across calls. Extend constant initializers and interpolation formats.
    Keep conversions to C strings and pointers explicit.
 4. **Library code.** Grow the supported standard-library surface as the
    requisite language features land.

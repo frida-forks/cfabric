@@ -1,5 +1,6 @@
 /* C types, declarators and declaration attributes. */
 #include "c_synth_internal.h"
+#include "c_preprocess.h"
 #include "c_virtual_decls.h"
 
 #include <stdio.h>
@@ -186,6 +187,20 @@ static void add_typedef(CfStr name, CType t) {
     s_typedefs[idx] = t;
 }
 
+/* Only a block-scope automatic object may take a run-time bound; every other
+ * declarator context (parameters, members, typedefs, globals, static storage)
+ * still requires a constant expression. */
+bool cf_array_bound_vla_allowed;
+static bool s_pending_vla_bound;
+static uint32_t s_pending_vla_start;
+
+bool cf_take_array_bound_vla(uint32_t *bound_start) {
+    bool pending = s_pending_vla_bound;
+    s_pending_vla_bound = false;
+    if (pending && bound_start) *bound_start = s_pending_vla_start;
+    return pending;
+}
+
 bool cf_parse_array_dimensions(CType *type, bool parameter) {
     bool volatile_pointer = false;
     uint32_t lengths[64];
@@ -209,9 +224,28 @@ bool cf_parse_array_dimensions(CType *type, bool parameter) {
         if (peek_kind() == TOK_RBRACK) {
             lengths[count++] = 0;
         } else {
+            uint32_t start = cf_token_pos;
             bool previous = cf_const_expr_in_array_bound(true);
-            lengths[count++] = (uint32_t)cf_parse_const_expr();
+            cf_array_bound_probe_begin();
+            int64_t bound = cf_parse_const_expr();
+            bool variable = cf_array_bound_probe_end();
             (void)cf_const_expr_in_array_bound(previous);
+            if (variable) {
+                /* Hand the bound back unevaluated: the declaration path
+                 * synthesizes it where the object is defined. */
+                if (!cf_array_bound_vla_allowed)
+                    cf_die((int)cur_line(), "a variable-length array is only supported "
+                                            "for an automatic block-scope object");
+                if (count)
+                    cf_die((int)cur_line(), "only the outermost array dimension may "
+                                            "have a run-time bound");
+                s_pending_vla_bound = true;
+                s_pending_vla_start = start;
+                cf_token_pos = start;
+                lengths[count++] = 0;
+                break;
+            }
+            lengths[count++] = (uint32_t)bound;
         }
         expect_tok(TOK_RBRACK, "']'");
     }
@@ -235,7 +269,7 @@ uint8_t cf_merge_visibility(uint8_t old, uint8_t next) {
 static uint8_t parse_visibility(void) {
     expect_tok(TOK_LPAREN, "'(' after visibility");
     if (peek_kind() != TOK_STR) cf_die((int)cur_line(), "visibility expects a string");
-    CfStr name = cf_str(g_cf.str_pool + cur_tok()->val, cur_tok()->len);
+    CfStr name = cf_c_metadata_text(cur_tok());
     cf_token_pos++;
     expect_tok(TOK_RPAREN, "')' after visibility");
     if (cf_str_eq(name, CF_STR_LIT("default"))) return VIS_DEFAULT;
@@ -361,6 +395,8 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                 if (attrs) attrs->weak = true;
             } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
                 if (attrs) attrs->no_inline = true;
+            } else if (cf_str_eq(name, CF_STR_LIT("always_inline"))) {
+                if (attrs) attrs->inline_hint = true;
             } else if (cf_str_eq(name, CF_STR_LIT("dllimport"))) {
                 if (attrs) attrs->dll_import = true;
             } else if (cf_str_eq(name, CF_STR_LIT("nonnull")) && attrs) {
@@ -418,6 +454,7 @@ bool cf_is_type_start(uint32_t pos) {
         CfStr name = tok_name(&g_cf.tokens[pos]);
         CType type;
         return is_attribute(&g_cf.tokens[pos]) || cf_str_eq(name, CF_STR_LIT("_Thread_local")) ||
+               cf_str_eq(name, CF_STR_LIT("__thread")) ||
                (g_cf.c_std >= 23 && (cf_str_eq(name, CF_STR_LIT("thread_local")) ||
                                      cf_str_eq(name, CF_STR_LIT("constexpr")) ||
                                      cf_str_eq(name, CF_STR_LIT("_BitInt")))) ||
@@ -449,7 +486,11 @@ static bool resolve_virtual_type(VirtualDeclType spec, CType *type) {
         CF_STR_INIT("uint32_t"), CF_STR_INIT("int64_t"), CF_STR_INIT("uint64_t"),
     };
     if (spec.base < TY_STRUCT_BASE) {
-        *type = make_type(spec.base);
+        /* Virtual prototypes spell plain `int`/`unsigned int` as TY_I32/TY_U32. */
+        if (cf_target_8086() && (spec.base == TY_I32 || spec.base == TY_U32))
+            *type = cf_int_type(spec.base == TY_U32);
+        else
+            *type = make_type(spec.base);
     } else if (spec.base == VTYPE_LONG_DOUBLE) {
         *type = long_double_type();
     } else {
@@ -777,7 +818,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
     parse_attributes(&attrs);
 
     uint64_t bits = 0;
-    bool align_unnamed = g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
+    bool align_unnamed = g_cf.target_arch == ARCH_ARM64 && !cf_target_darwin();
     /* Windows (MSVC, and MinGW by default): a bit-field takes a storage unit
      * of its type, which the following bit-fields of the same size share
      * while they fit. */
@@ -864,7 +905,7 @@ void cf_parse_static_assert(void) {
         if (peek_kind() != TOK_STR)
             cf_die((int)cur_line(), "static assertion requires a string literal");
         const Token *text = cur_tok();
-        message = cf_str(g_cf.str_pool + text->val, text->len);
+        if (!condition) message = cf_c_metadata_text(text);
         cf_token_pos++;
         /* Adjacent string literals are concatenated; only the message is
          * needed, so consume the rest without rebuilding the text. */
@@ -881,6 +922,15 @@ void cf_parse_static_assert(void) {
 /* MSVC makes every enum int; GCC and Clang, also MinGW's, take unsigned int
  * where no enumerator is negative, and wider types where needed. */
 static CType enum_type(int64_t min, int64_t max) {
+    if (cf_target_8086()) {
+        /* DOS int is 16 bits: an enumerator range that fits int uses it, a
+         * non-negative range up to 65535 uses unsigned int, and larger values
+         * widen to long (32-bit). */
+        if (min >= -32768 && max <= 32767) return make_type(TY_I16);
+        if (min >= 0 && max <= 65535) return make_type(TY_U16);
+        if (min >= 0 && max <= (int64_t)UINT32_MAX) return make_type(TY_U32);
+        return make_type(TY_I32);
+    }
     if (cf_target_windows() && !CF_HOST_MINGW) return make_type(TY_I32);
     if (min >= 0) return make_type(max <= (int64_t)UINT32_MAX ? TY_U32 : TY_U64);
     return make_type(min >= INT32_MIN && max <= INT32_MAX ? TY_I32 : TY_I64);
@@ -932,7 +982,7 @@ static void add_enum_tag(CfStr tag, CType type) {
 
 static CType enum_tag_type(CfStr tag) {
     int idx = cf_synth_find_symbol(SYM_ENUM_TAG, tag);
-    return idx >= 0 ? s_typedefs[idx] : make_type(TY_I32);
+    return idx >= 0 ? s_typedefs[idx] : cf_int_type(false);
 }
 
 CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs) {
@@ -953,7 +1003,12 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
         /* MSVC: a dllimport object declaration is not a definition. */
         if (attrs && attrs->dll_import && out_is_extern) *out_is_extern = true;
         uint16_t k = peek_kind();
-        if (is_type_qualifier(k) || k == TOK_KW_INLINE || k == TOK_KW_REGISTER) {
+        if (k == TOK_KW_INLINE) {
+            if (attrs) attrs->inline_hint = true;
+            cf_token_pos++;
+            continue;
+        }
+        if (is_type_qualifier(k) || k == TOK_KW_REGISTER) {
             if (k == TOK_KW_VOLATILE) is_volatile = true;
             cf_token_pos++;
             continue;
@@ -984,12 +1039,14 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
             continue;
         }
         if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Thread_local")) ||
+            tok_is_ident_eq(cur_tok(), CF_STR_LIT("__thread")) ||
             (g_cf.c_std >= 23 && tok_is_ident_eq(cur_tok(), CF_STR_LIT("thread_local")))) {
             if (!attrs ||
-                !((CF_ABI_DARWIN && (g_cf.cli_flags & CLI_HOSTED_OBJ) &&
-                   g_cf.target_arch == ARCH_ARM64) || g_cf.target_arch == ARCH_X64))
+                (g_cf.target_arch != ARCH_X64 && g_cf.target_arch != ARCH_ARM64 &&
+                 g_cf.target_arch != ARCH_RV64 && g_cf.target_arch != ARCH_ARM32 &&
+                 g_cf.target_arch != ARCH_RV32 && g_cf.target_arch != ARCH_X86))
                 cf_die((int)cur_line(),
-                       "_Thread_local requires macOS ARM64 object output or x86-64");
+                       "_Thread_local requires x86-64, AArch64 or RV64 output");
             attrs->thread_local = true;
             cf_token_pos++;
             continue;
@@ -1073,7 +1130,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
                 res = parse_enum_body();
                 if (tag.len) add_enum_tag(tag, res);
             } else {
-                res = tag.len ? enum_tag_type(tag) : make_type(TY_I32);
+                res = tag.len ? enum_tag_type(tag) : cf_int_type(false);
             }
             named_type = true;
             continue;
@@ -1105,13 +1162,16 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     else if (is_char)   res = make_type((is_unsigned || (!is_signed && cf_char_is_unsigned())) ? TY_U8 : TY_I8);
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
     else if (long_cnt >= 1) {
-        /* LP64: `long` is 64-bit.  ILP32 (Xtensa) and LLP64 (Windows x64):
-         * only `long long` is 64-bit. */
+        /* LP64: `long` is 64-bit.  ILP32 (Xtensa), LLP64 (Windows x64) and
+         * ILP16 (8086 DOS): `long` is 32-bit and only `long long` is 64-bit. */
+        if (cf_target_8086() && long_cnt >= 2)
+            cf_die((int)cur_line(), "8086: 64-bit 'long long' is not supported yet");
         bool wide = long_cnt >= 2 || cf_long_size() == 8;
         if (wide) res = make_type(is_unsigned ? TY_U64 : TY_I64);
         else      res = make_type(is_unsigned ? TY_U32 : TY_I32);
     }
-    else                res = make_type(is_unsigned ? TY_U32 : TY_I32);
+    else                res = is_unsigned ? make_type(cf_target_8086() ? TY_U16 : TY_U32)
+                                           : make_type(cf_target_8086() ? TY_I16 : TY_I32);
     if (atomic) qualify_atomic(&res);
     if (is_volatile) cf_qualify_volatile(&res);
     return res;

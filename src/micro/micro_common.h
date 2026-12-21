@@ -7,8 +7,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+extern bool micro_debug_lines;
+void micro_debug_at(const char *cursor);
+
 static inline CfStr micro_next_line(const char **cursor) {
     const char *start = *cursor;
+    if (micro_debug_lines) micro_debug_at(start);
     const char *eol = strchr(start, '\n');
     if (eol) {
         *cursor = eol + 1;
@@ -56,6 +60,7 @@ void mb_putn(MicroBuf *b, const char *s, size_t n);
 void mb_putc(MicroBuf *b, char c);
 void mb_printf(MicroBuf *b, const char *fmt, ...);
 void mb_emit_prelude(MicroBuf *b);
+void mb_emit_hls_fixedpoint_helpers(MicroBuf *b);
 const char *micro_map_scalar_type(const char *t, size_t n, const char *fallback);
 void micro_emit_hls_directive(MicroBuf *out, const char *attr, size_t len);
 void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
@@ -63,7 +68,6 @@ void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
 
 /* Individual frontend entry points (each emits C99 into out and returns) */
 void micro_python_to_c(const char *src, MicroBuf *out);
-void micro_rust_to_c(const char *src, MicroBuf *out);
 void micro_go_to_c(const char *src, MicroBuf *out);
 void micro_js_to_c(const char *src, MicroBuf *out);
 void micro_java_to_c(const char *src, const char *path, MicroBuf *out);
@@ -85,5 +89,11 @@ void micro_odin_to_c(const char *src, MicroBuf *out);
 void micro_d_to_c(const char *src, MicroBuf *out);
 void micro_ada_to_c(const char *src, MicroBuf *out);
 void micro_mojo_to_c(const char *src, MicroBuf *out);
+void micro_wren_to_c(const char *src, MicroBuf *out);
+void micro_wren_native_to_c(const char *src, const char *path, MicroBuf *out);
+bool micro_wren_native_try_direct_ir(const char *src, const char *path);
+
+/* CORE capability group mask selected by the most recent wren-native compile. */
+extern uint32_t g_cf_wren_core_groups;
 
 #endif /* MICRO_COMMON_H */

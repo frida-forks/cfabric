@@ -25,6 +25,13 @@ def run(*args, expected=0, error="", stdout="", no_opt=False, program=COMPILER):
 
 
 def test_cli():
+    for options in (["--lang=ts"], ["-x", "ts", "-"]):
+        piped = subprocess.run([COMPILER, *options], input='console.log("pipe");',
+                               text=True, capture_output=True, timeout=10)
+        assert piped.returncode == 0 and piped.stdout == "pipe\n", piped
+    parsed = subprocess.run([COMPILER, "--parse-only", "--lang=ts", "-"],
+                            input="const x: number = 42;", text=True, capture_output=True, timeout=10)
+    assert parsed.returncode == 0, parsed
     run("--lang=ts", "-e", """
         const max = 16_000_000;
         console.log(max, 1_2.3_4e0_2, 0xff_ff, 1_2_3n);
@@ -68,6 +75,41 @@ def test_cli():
         run("--lang=ts", "-e", source, expected=1, error=error)
 
 
+def test_dos32():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "hi.ts"
+        source.write_text('console.log("Hello, world!");\n')
+        result = subprocess.run([COMPILER, "--os=dos", "--target=i386-dos", "hi.ts"],
+                                cwd=root, env=dict(os.environ, CF_RT_CORE_TRACE="1"),
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0 and "[rt-core]" not in result.stderr, result
+        image = (root / "a.exe").read_bytes()
+        assert image.startswith(b"MZ") and image.endswith(b"Hello, world!\r\n$")
+
+        piped = subprocess.run([COMPILER, "--lang=ts", "--target=i386-dos", "-", "-o", "pipe.exe"],
+                               input=source.read_text(), cwd=root, capture_output=True, text=True, timeout=10)
+        assert piped.returncode == 0 and (root / "pipe.exe").read_bytes() == image, piped
+        assert len(image) == 62
+        for arch in ("8086", "z80"):
+            com = root / f"{arch}.com"
+            run(f"--arch={arch}", "-o", com, source)
+            assert len(com.read_bytes()) == 28 and com.read_bytes().endswith(image[46:])
+
+        binary = root / "hi.exe"
+        source.write_text('console.log(`Hello, ${"DOS"}!`);\n')
+        run("--target=i386-dos", source, "-o", binary, no_opt=True)
+        assert binary.read_bytes().endswith(b"Hello, DOS!\r\n$")
+        for code, error in (
+            ('console.log("a\\0b");', "ASCII text without NUL"),
+            ('console.log(JSON.stringify({x: 1}));', "i386-dos has no hosted TypeScript runtime"),
+            ('console.log("oops);', "unterminated string literal"),
+        ):
+            run("--target=i386-dos", "--lang=ts", "-o", root / "bad.exe", "-e", code,
+                expected=1, error=error)
+            assert not (root / "bad.exe").exists()
+
+
 def test_scalar_object():
     if sys.platform not in ("darwin", "linux"):
         return
@@ -82,6 +124,22 @@ def test_scalar_object():
             export function whole(x: number): boolean { return Number.isInteger(x); }
             export function bounded(x: number): boolean { return Number.isFinite(x); }
             export function unordered(x: number): boolean { return Number.isNaN(x); }
+            export function same(x: number, y: number): boolean { return Object.is(x, y); }
+            export function truth(x: number): boolean { return !!x; }
+            export function equal(x: number, y: number): boolean { return x === y; }
+            export function unequal(x: number, y: number): boolean { return x !== y; }
+            export function choose(a: number, b: number): number { return a < b ? a : b; }
+            export function sign(x: number): boolean {
+                const positive: boolean = x ? x > 0 : false;
+                return positive;
+            }
+            export function count(n: number): number {
+                let i = 0;
+                while (i < n) {
+                    if (++i > 1) return 2;
+                }
+                return i;
+            }
             export function bytes(bits: number, sign: -1 | 1): number {
                 return Math.ceil(Math.abs(bits) / 8) * sign + Math.floor(bits / 8);
             }
@@ -91,9 +149,24 @@ def test_scalar_object():
             #include <math.h>
             #include <stdbool.h>
             extern bool valid(double), whole(double), bounded(double), unordered(double);
+            extern bool same(double, double);
+            extern bool truth(double), equal(double, double), unequal(double, double);
+            extern double choose(double, double);
+            extern bool sign(double);
+            extern double count(double);
             extern double bytes(double, double);
             int main(void) {
                 return !(bytes(9, 1) == 3 && bytes(-9, -1) == -4
+                         && !truth(NAN) && !truth(0) && !truth(-0.0) && truth(-1)
+                         && truth(0.125) && truth(INFINITY) && truth(-INFINITY)
+                         && equal(0, -0.0) && !equal(NAN, NAN) && !equal(1, NAN)
+                         && unequal(NAN, 1) && unequal(NAN, NAN) && !unequal(0, -0.0)
+                         && choose(NAN, 1) == 1 && isnan(choose(1, NAN))
+                         && signbit(choose(0, -0.0)) && !signbit(choose(-0.0, 0))
+                         && sign(1) && !sign(0) && !sign(-1) && !sign(NAN)
+                         && count(NAN) == 0 && count(1) == 1 && count(2) == 2
+                         && same(NAN, NAN) && !same(0, NAN) && !same(-0.0, 0)
+                         && same(-0.0, -0.0) && same(INFINITY, INFINITY) && !same(3, 4)
                          && bounded(-0.25) && !bounded(-INFINITY) && !bounded(NAN)
                          && unordered(NAN) && !unordered(INFINITY) && !unordered(0)
                          && valid(-0.0) && valid(9007199254740991.) && !valid(9007199254740992.)
@@ -126,6 +199,42 @@ def test_executable_size():
                 # Two 16 KiB Mach-O pages plus link-edit metadata.
                 size = binary.stat().st_size
                 assert size < 40 * 1024, (code, size)
+
+
+def test_unused_call_results():
+    source = "export function show(s: string): void { console.log(s); }"
+    for arch in ("arm64", "x64"):
+        result = subprocess.run([COMPILER, "--arch=" + arch, "--emit-only", "--netlist",
+                                 "--lang=ts", "-e", source], capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result
+        calls = [line for line in result.stderr.splitlines() if "EXTERN_CALL" in line]
+        assert any("extern=__cf_ts_string_log" in line for line in calls), calls
+        for line in calls:
+            if "extern=__cf_ts_string_log" in line or "extern=__cf_ts_string_release" in line:
+                assert "reg=-" in line, line
+
+
+def test_size_report():
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "sizes.ts"
+        source.write_text("""
+class Base {
+  depth(n: number): number { return n > 0 ? this.depth(n - 1) + 1 : 0; }
+}
+class Derived extends Base {}
+function helper(values: number[], n: number): number[] {
+  return n > 0 ? helper(values.map((value) => value * 2), n - 1) : values;
+}
+console.log(new Derived().depth(3), helper([1, 2], 2).length);
+""", encoding="utf-8")
+        result = subprocess.run([COMPILER, "--size-report", "--emit-only", source],
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result
+        report = result.stderr
+        assert "=== Code size by function" in report and "=== Code size by file ===" in report, report
+        for label in ("Base.depth (copy for Derived)", "helper  ",
+                      "<callback>  ", "sizes.ts:3", "sizes.ts:6", "sizes.ts:7"):
+            assert label in report, (label, report)
 
 
 def write_spec(path, methods, prefix=""):
@@ -375,6 +484,10 @@ def test_compound_operators():
 
 
 def test_exponentiation():
+    run("--lang=ts", "-e", """
+        function bit(index: number): number { return Math.pow(2, index); }
+        console.log(bit(32), bit(-2), Math.pow(0, 0), Math.pow(-1, 0.5));
+    """, stdout="4294967296 0.25 1 NaN\n")
     source = """
         function main(): void {
             let x = BigInt("-3");
@@ -442,6 +555,19 @@ def test_integer_guards_and_freeze():
 
 
 def test_dynamic_values():
+    run("--lang=ts", "-e", """
+        function same(x: any, y: any): boolean { return Object.is(x, y); }
+        const a = {};
+        console.log(same(0, -0), same(Number.NaN, Number.NaN), same(a, a), same(a, {}), same("1", 1));
+        console.log(Object.is(true, false), Object.is(), Object.is(undefined), Object.is(1n, 1n));
+    """, stdout="false true true false false\nfalse true true true\n")
+    run("--lang=ts", "-e", """
+        enum K { First = "first", Second = "second" }
+        let count = 0;
+        function key(): string { count++; return K.First; }
+        const obj = { [key()]: count, [2 + 3]: "ok", [K.Second]() { return 7; } };
+        console.log(obj.first, obj[5], obj.second(), count);
+    """, stdout="1 ok 7 1\n")
     run("--lang=ts", "-e", """
         for (const x of [Number.NaN, Number.NEGATIVE_INFINITY, 0.25, null, "4", 1n]) {
             console.log(Number.isFinite(x), Number.isNaN(x));
@@ -603,6 +729,51 @@ def test_concat_lowering():
     assert result.stderr.count("extern=__cf_ts_join_parts") == 1, result.stderr
     assert result.stderr.count("extern=__cf_ts_log_parts") == 1, result.stderr
     run("--lang=ts", "-e", source, stdout="result: number=42, true\n")
+
+
+def test_nested_blocks_are_not_closures():
+    nested = """
+        function sumBlocks(n: number): number {
+            let s = 0;
+            for (let i = 0; i < n; i++) {
+                if (i > 2) {
+                    for (let j = 0; j < 2; j++) s += i + j;
+                }
+            }
+            return s;
+        }
+        console.log(sumBlocks(5));
+    """
+    env = os.environ.copy()
+    env["CF_NO_OPT"] = "1"
+    result = subprocess.run([COMPILER, "--netlist", "--emit-only", "--lang=ts", "-e", nested],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result
+    # A nested if/for block is not a callback: locals must stay unboxed.
+    for helper in ("__cf_ts_any_array", "__cf_ts_item", "__cf_ts_write_cell"):
+        assert f"extern={helper}" not in result.stderr, (helper, result.stderr)
+    run("--lang=ts", "-e", nested, stdout="16\n")
+
+    captured = """
+        function closure(n: number): number {
+            let s = 0;
+            const read = () => s;
+            for (let i = 0; i < n; i++) s += i + read();
+            return s;
+        }
+        function method(n: number): number {
+            let s = 0;
+            const o = { add() { s += n; return s; } };
+            o.add();
+            return s;
+        }
+        console.log(closure(3), method(4));
+    """
+    result = subprocess.run([COMPILER, "--netlist", "--emit-only", "--lang=ts", "-e", captured],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result
+    assert "extern=__cf_ts_write_cell" in result.stderr, result.stderr
+    run("--lang=ts", "-e", captured, stdout="4 4\n")
 
 
 def test_examples():
@@ -1011,6 +1182,17 @@ def test_inheritance():
 
 def test_classes():
     run("--lang=ts", "-e", """
+        class Adapter {
+            constructor(n: number, protected map: (x: number) => number) {}
+            read(): number { return this.map(3); }
+        }
+        class Derived extends Adapter {
+            constructor() { super(0, (x: number) => x * 2); }
+            again(): number { return this.map(this.read()); }
+        }
+        console.log(new Derived().again());
+    """, stdout="12\n")
+    run("--lang=ts", "-e", """
         class Text {
             calls = 0;
             toString(): string { this.calls++; return "item"; }
@@ -1322,6 +1504,14 @@ second`;
 
 
 def test_conditional_expressions():
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", """
+            function mixed(b: boolean, value: any): number { return b ? 4 : value; }
+            function select(x: number): number { return x ? 1 : "skip", x ? 2 : 3; }
+            let v = true ? 1 : 2;
+            v = "ok";
+            console.log(mixed(true, "unused"), mixed(false, 5), select(0), select(1), v);
+        """, no_opt=no_opt, stdout="4 5 3 2 ok\n")
     source = """
         function unexpected(): any { console.log("unexpected"); return 0; }
         function read(o?: {nested?: {field: string}}): string {
@@ -1362,7 +1552,90 @@ def test_conditional_expressions():
         run("--lang=ts", "-e", f"console.log({expr});", expected=1, error=error)
 
 
+def test_native_property_keys():
+    number = "function item(a: any, i: number): number { return a[i]; }"
+    ir = subprocess.check_output(
+        [COMPILER, "--netlist", "--emit-only", "--lang=ts", "-e", number],
+        text=True, stderr=subprocess.STDOUT)
+    assert "extern=__cf_ts_get_number" in ir and "extern=__cf_ts_any_expect_number" not in ir, ir
+    assert "__cf_ts_any_retain" not in ir and "__cf_ts_any_release" not in ir, ir
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", """
+            function main(): void {
+                let a = [7];
+                const old: number = a[(a = [9], 0)];
+                console.log(old, a[0]);
+            }
+        """, no_opt=no_opt, stdout="7 9\n")
+        run("--lang=ts", "-e", number + """
+            function discard(a: any): number { return a[0], 42; }
+            console.log(item([7], -0), item({"1.5": 3}, 1.5), discard(["skip"]));
+        """, no_opt=no_opt, stdout="7 3 42\n")
+        for array in ('["wrong"]', '[]'):
+            run("--lang=ts", "-e", number + f"item({array}, 0);", no_opt=no_opt,
+                expected=1, error="expected number")
+    strings = r"""
+        function length(s: string): number { return s.length; }
+        function nonempty(s: string): boolean { return !!s; }
+    """
+    ir = subprocess.check_output(
+        [COMPILER, "--netlist", "--emit-only", "--lang=ts", "-e", strings],
+        text=True, stderr=subprocess.STDOUT)
+    assert "extern=__cf_ts_any_" not in ir and "extern=__cf_ts_get_" not in ir, ir
+    assert "extern=__cf_ts_string_" not in ir, ir
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", strings + r"""
+            function main(): void {
+                let n = "xyz".length;
+                n = "ok";
+                console.log(length(""), length("a\0🍕"), "\uD800".length, ("foo" + 1).length,
+                            nonempty(""), nonempty("\0"), "hi".length === true, n);
+            }
+        """, no_opt=no_opt, stdout="0 4 1 4 false true false ok\n")
+    reads = """
+        function at(a: any, i: number): any { return a[i]; }
+        function named(a: any, name: string): any { return a[name]; }
+        function field(a: any): any { return a.x; }
+    """
+    for arch in ("arm64", "x64"):
+        ir = subprocess.check_output(
+            [COMPILER, "--arch=" + arch, "--netlist", "--emit-only", "--lang=ts", "-e", reads],
+            text=True, stderr=subprocess.STDOUT)
+        assert "extern=__cf_ts_any_from_number" not in ir, ir
+        assert "extern=__cf_ts_any_from_string" not in ir, ir
+    source = reads + """
+        function main(): void {
+            const a = [{x: 7}, {x: 8}];
+            const saved = at(a, 1);
+            a.length = 1;
+            console.log(field(saved), named(at(a, -0), "x"), at(a, 1), at(a, -1), at(a, 0.5));
+            const o = {"0": 1, "-1": 2, "1.5": 3, "NaN": 4, "Infinity": 5, "4294967295": 6};
+            console.log(at(o, -0), at(o, -1), at(o, 1.5), at(o, Number.NaN),
+                        at(o, Number.POSITIVE_INFINITY), at(o, 4294967295), at("abc", 1));
+            const key: any = 0;
+            console.log(a[key].x, a[Number.NaN], a[Number.POSITIVE_INFINITY]);
+        }
+    """
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", source, no_opt=no_opt,
+            stdout="8 7 undefined undefined undefined\n1 2 3 4 5 6 b\n7 undefined undefined\n")
+    for expr in ("null[0]", "undefined.x"):
+        run("--lang=ts", "-e", f"console.log({expr});", expected=1, error="cannot read a property")
+
+
 def test_builtin_methods():
+    run("--lang=ts", "-e", """
+        const a = [{x: 1}, {x: 2}];
+        const b = [1, 2, 3];
+        const saved = a[1];
+        a.length = b.length = 1;
+        console.log(a.length, b.length, a[1], saved.x);
+        a.length = 0;
+        a.push(saved);
+        console.log(a[0].x);
+    """, stdout="1 1 undefined 2\n2\n")
+    for length in ("-1", "1.5", "Number.NaN"):
+        run("--lang=ts", "-e", f"const a = [1, 2]; a.length = {length};", expected=1, error="invalid array length")
     splice = """
         const a = [1, 2, 3];
         console.log(a.splice(1, 1, 4, 5, 6).join(), a.join());
@@ -1493,6 +1766,16 @@ def test_loops():
     """
     for no_opt in (False, True):
         run("--lang=ts", "-e", source, no_opt=no_opt, stdout="[a][a][c][c]0220\n")
+        run("--lang=ts", "-e", """
+            function main(): void {
+                let steps = 0;
+                for (let i = 0; i < 4; i += (1 + (0)), steps++) {
+                    if (i === 3) break;
+                    continue;
+                }
+                console.log(steps);
+            }
+        """, no_opt=no_opt, stdout="3\n")
     for statement, error in (
         ("for (let i = 0; i < 1; i++) {} i++;", "unknown variable"),
         ("const i = 1; i++;", "cannot assign to const"),
@@ -1580,6 +1863,23 @@ def test_default_parameters():
 
 
 def test_source_imports():
+    run("--lang=ts", "-e", """
+        type Op = {kind: "number", value: number} | {kind: "text", value: string};
+        function read(op: Extract<Op, {kind: "number"}>): Exclude<number | string, string> {
+            return op.value;
+        }
+        console.log(read({kind: "number", value: 42}));
+    """, stdout="42\n")
+    run("--lang=ts", "-e", """
+        function width(): number { return 21; }
+        function twice(x: ReturnType<typeof width>): ReturnType<typeof width> { return 2 * x; }
+        function main(): ReturnType<typeof width> { return twice(width()); }
+    """, expected=42)
+    run("--lang=ts", "-e", """
+        interface Reader { read(): {key: string}; }
+        function record(): ReturnType<Reader["read"]> { return {key: "x"}; }
+        console.log(record().key);
+    """, stdout="x\n")
     run("--lang=ts", "-e", """
         const n = 2;
         { const local = n + 1; console.log(local); }
@@ -1871,6 +2171,146 @@ def test_namespace_imports():
         run("--lang=ts", "-e", code, expected=1, error=error)
 
 
+def test_star_exports():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "values.ts").write_text("""
+            export default 99;
+            export let count = 1;
+            export function inc() { count++; }
+            const local = 42;
+            export { local as answer };
+        """)
+        (root / "left.ts").write_text('export * from "./values"; export const clash = 2;')
+        (root / "right.ts").write_text('export * from "./values"; export const clash = 3;')
+        barrel = root / "index.ts"
+        stars = """
+            export * as core from "./values.js"
+            export * from "./left.js"
+            export * from "./right.js";
+            export type * from "./missing";
+            export type * as Types from "./missing";
+        """
+        barrel.write_text(stars)
+        app = root / "app.ts"
+        app.write_text("""
+            import { core, inc, count, answer } from "./index";
+            import * as ns from "./index";
+            console.log(core.default, ns.core.answer, count);
+            inc();
+            console.log(core.count, count, answer);
+        """)
+        for no_opt in (False, True):
+            run(app, no_opt=no_opt, stdout="99 42 1\n2 2 42\n")
+        for name in ("default", "clash", "local"):
+            app.write_text(f'import {{ {name} as x }} from "./index";')
+            run("--emit-only", app, expected=1, error=f"'{name}' is not exported")
+        app.write_text('import { clash, answer } from "./index"; console.log(clash, answer);')
+        barrel.write_text('export const answer = 7;' + stars + 'export { clash } from "./right";')
+        run(app, stdout="3 7\n")
+        barrel.write_text(stars + 'console.log(answer);')
+        run("--emit-only", barrel, expected=1, error="unknown variable")
+        barrel.write_text(stars + 'export * as core from "./right";')
+        run("--emit-only", barrel, expected=1, error="duplicate export")
+        run("--lang=ts", "--parse-only", "-e", stars)
+        run("--lang=ts", "--parse-only", "-e", 'export * as x "./lib";', expected=1, error="identifier")
+
+
+def test_generator_syntax():
+    check = ("--lang=ts", "--parse-only", "-e")
+    run(*check, """
+        export default function* <T>(item: T): Generator<T, void, unknown> {
+            const input = yield item;
+            yield* [input];
+            yield;
+            yield /foo/;
+            yield `hello`;
+        }
+        util.hide(inst, Symbol.iterator, function* () { yield inst; });
+        const obj = { *[Symbol.iterator]() { yield 1; }, async *read() { yield await f(); } };
+        class A { static *items() { yield* obj; } *more() { yield 2; } }
+        async function* read() { for await (const x of chunks) yield await x; }
+    """)
+    for bad in ("yield 1;", "function f() { yield 1; }",
+                "function* f() { const inner = () => yield 1; }",
+                "function* f() { function g() { yield 1; } }",
+                "function* f() { yield*; }", "function* () {}"):
+        run(*check, bad, expected=1, error="TypeScript")
+
+
+def test_native_generators():
+    source = """
+        let hits = 0;
+        function* steps(n: number): Generator<number, number, number> {
+            hits++;
+            const input = yield n;
+            for (let i = 0; i < 2; i++) yield input + i;
+            return 42;
+        }
+        function* outer() {
+            const result = yield* steps(7);
+            yield* [result, 8];
+            yield;
+            return 9;
+        }
+        const a = outer(), b = outer();
+        console.log(hits);
+        console.log(a.next().value, b.next().value, hits);
+        console.log(a.next(10).value, b.next(20).value, a.next().value);
+        console.log(a.next().value, a.next().value, a.next().done);
+        const last = a.next();
+        console.log(last.value, last.done, a.next().done, a.next().value);
+        function make(inst: any) {
+            Object.defineProperty(inst, Symbol.iterator, { value: function* () { yield inst; } });
+            return inst;
+        }
+        const item = make({ id: 17 });
+        for (const x of item) console.log(x === item, x.id);
+        const obj = { *[Symbol.iterator]() { yield* [1, 2]; } };
+        console.log([...obj].join(","), Array.from(obj).join(","));
+        class Counter { *values() { yield 11; } }
+        const counter = new Counter();
+        console.log(counter.values().next().value);
+        function* fail() { yield 1; throw new Error("boom"); }
+        const it = fail();
+        try { for (const n of it) console.log(n); } catch (e) { console.log(e.message); }
+        console.log(it.next().done);
+    """
+    expected = "0\n7 7 2\n10 20 11\n42 8 false\n9 true true undefined\ntrue 17\n1,2 1,2\n11\n1\nboom\ntrue\n"
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", source, stdout=expected, no_opt=no_opt)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        # A standalone heap also exercises reuse of pooled strings and property tables.
+        exe = root / "generators"
+        run("--exe", "--lang=ts", "-o", exe, "-e", source)
+        run(program=exe, stdout=expected)
+        (root / "values.js").write_text("""
+            export default function* (items) {
+                for (const item of items) {
+                    if (item === 0) continue;
+                    yield item;
+                }
+            }
+            export function* delegate(items) { return yield* items; }
+        """)
+        (root / "index.js").write_text('export * as core from "./values.js"; export * from "./values.js";')
+        app = root / "app.js"
+        app.write_text("""
+            import { core, delegate } from "./index.js";
+            const items = delegate(core.default([3, 0, 4]));
+            console.log([...items].join(","));
+        """)
+        run("--lang=ts", app, stdout="3,4\n")
+    for code, error in (
+        ("async function* f() { yield 1; }", "native async generators"),
+        ("function* f(): number { yield 1; }", "iterator return type"),
+        ("function* f() { console.log(yield 1); }", "unsupported yield expression"),
+        ("function* f() { try { yield 1; } finally {} }", "cannot suspend"),
+    ):
+        run("--lang=ts", "--emit-only", "-e", code, expected=1, error=error)
+
+
 def test_default_imports():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1982,6 +2422,22 @@ def test_shared_lifetime():
 
 
 def test_native_strings_and_handles():
+    identity = "export function identity(s: string): string { return s; }"
+    ir = subprocess.check_output(
+        [COMPILER, "--netlist", "--emit-only", "--lang=ts", "-e", identity],
+        text=True, stderr=subprocess.STDOUT)
+    assert ir.count("extern=__cf_ts_string_retain") == 1 and "__cf_ts_string_release" not in ir, ir
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", identity + """
+            function update(s: string): string { s += "!"; return s; }
+            function last(x: any): any { for (x of ["a", "b"]) {} return x; }
+            function main(): void {
+                let s = "hello".trim();
+                const copy = identity(s);
+                s = "new";
+                console.log(update(copy), last(copy), copy, s);
+            }
+        """, no_opt=no_opt, stdout="hello! b hello new\n")
     if sys.platform not in ("darwin", "linux"):
         return
     with tempfile.TemporaryDirectory() as directory:
@@ -2071,7 +2527,7 @@ def test_mixed_link():
     ]
     text = "C, Fab, and Vala are linked into this program.\nResult = 42\n"
     run("--link", "--profile=posix", *inputs, stdout=text)
-    if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):
+    if sys.platform in ("darwin", "linux"):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "native-demo"
             run("--profile=posix", "--jobs=2", "-o", output, *inputs)
@@ -2948,6 +3404,21 @@ def test_global_functions():
 
 
 def test_nested_bindings():
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", """
+            function walk(n: number, v: { visit(n: number): void }) { v.visit(n); }
+            function run(n: number) {
+                let total = 0;
+                walk(n, {visit(x) { total += x; }});
+                const matches = (x: number) => {
+                    let found = false;
+                    walk(x, {visit(y) { if (y === n) found = true; }});
+                    return found;
+                };
+                console.log(total, matches(n), matches(n+1));
+            }
+            run(4);
+        """, stdout="4 true false\n", no_opt=no_opt)
     with tempfile.TemporaryDirectory() as tmp:
         js = Path(tmp) / "nested.js"
         js.write_text("""
@@ -3092,6 +3563,34 @@ def test_callback_receivers():
 
 
 def test_native_callbacks():
+    source = """
+        export function sum(n: number): number {
+            const f = () => 1;
+            let s = 0;
+            for (let i = 0; i < n; i++) { s += i; }
+            return s;
+        }
+    """
+    result = subprocess.run([COMPILER, "--emit-only", "--netlist", "--lang=ts", "-e", source],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result
+    assert "__cf_ts_item" not in result.stderr and "__cf_ts_any_expect_number" not in result.stderr, result
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", source + """
+            function shared(n: number) {
+                let ready = false;
+                let count = 0;
+                const read = () => n;
+                const bump = () => { count++; ready = true; };
+                let other = 1;
+                const obj = { inc() { other++; } };
+                n++;
+                bump();
+                obj.inc();
+                console.log(ready, read(), n, count, other);
+            }
+            shared(sum(4));
+        """, stdout="true 7 7 1 2\n", no_opt=no_opt)
     source = """
         import {EventEmitter} from "node:events";
         class Driver {
@@ -3489,11 +3988,45 @@ def test_rt_mode():
     """, expected=1, error="expected number at typed value boundary")
 
 
+def test_parallel() -> None:
+    loop_src = """
+        function gridSum(width: number, height: number): number {
+            let total = 0;
+            for (let y = 0; y < height; y++) {
+                const row = y * 3 + 1;
+                for (let x = 0; x < width; x++) {
+                    total += row + x;
+                }
+            }
+            return total;
+        }
+        function fib(n: number): number {
+            if (n < 2) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+        console.log(gridSum(64, 48), fib(32));
+    """
+    expected = "316416 2178309\n"
+    run("--lang=ts", "-e", loop_src, stdout=expected)
+    run("--lang=ts", "--parallel", "-e", loop_src, stdout=expected)
+    run("--lang=ts", "--parallel=2", "-e", loop_src, stdout=expected)
+    with tempfile.TemporaryDirectory() as td:
+        src_path = Path(td) / "par.ts"
+        exe_path = Path(td) / "par"
+        src_path.write_text(loop_src)
+        run("--parallel", "--exe", "-o", str(exe_path), str(src_path), stdout="")
+        out = subprocess.run([str(exe_path)], capture_output=True, text=True, check=True)
+        assert out.stdout == expected, out
+
+
 if __name__ == "__main__":
     if platform.machine().lower() in ("arm64", "aarch64", "x86_64", "amd64"):
         test_cli()
+        test_dos32()
         test_scalar_object()
         test_executable_size()
+        test_unused_call_results()
+        test_size_report()
         test_strings()
         test_bigint_values()
         test_bigint_arithmetic()
@@ -3506,6 +4039,7 @@ if __name__ == "__main__":
         test_dynamic_values()
         test_json()
         test_concat_lowering()
+        test_nested_blocks_are_not_closures()
         test_examples()
         test_switch()
         test_enums()
@@ -3521,6 +4055,7 @@ if __name__ == "__main__":
         test_prototype_data()
         test_index_of()
         test_conditional_expressions()
+        test_native_property_keys()
         test_builtin_methods()
         test_loops()
         test_default_parameters()
@@ -3528,6 +4063,9 @@ if __name__ == "__main__":
         test_source_imports()
         test_default_imports()
         test_namespace_imports()
+        test_star_exports()
+        test_generator_syntax()
+        test_native_generators()
         test_parse_only()
         test_native_imports()
         test_shared_lifetime()
@@ -3566,6 +4104,7 @@ if __name__ == "__main__":
         test_node_crypto()
         test_node_os()
         test_node_fs()
+        test_parallel()
         test_directory_entries()
         test_field_expressions()
         test_rt_mode()

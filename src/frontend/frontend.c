@@ -20,7 +20,8 @@ static const Language languages[] = {
     [CF_LANG_C]       = {"c",          {".c", ".h", ".i"}, {0}},
     [CF_LANG_FAB]     = {"fab",        {".fab"}, {0}},
     [CF_LANG_VALA]    = {"vala",       {".vala"}, {"microvala"}},
-    [CF_LANG_PYTHON]  = {"micropython", {".py"}, {"py", "python"}},
+    [CF_LANG_PYTHON]  = {"python",      {".py"}, {"py"}},
+    [CF_LANG_MICROPYTHON] = {"micropython", {0}, {"micropy"}},
     [CF_LANG_RUST]    = {"microrust",   {".rs"}, {"rs", "rust"}},
     [CF_LANG_GO]      = {"microgo",     {".go"}, {"go"}},
     [CF_LANG_JS]      = {"microjs",     {".js"}, {"js"}},
@@ -43,10 +44,15 @@ static const Language languages[] = {
     [CF_LANG_D]       = {"microd",      {".d"}, {"d", "dlang"}},
     [CF_LANG_ADA]     = {"microada",    {".adb", ".ads"}, {"ada"}},
     [CF_LANG_MOJO]    = {"micromojo",   {".mojo"}, {"mojo"}},
+    [CF_LANG_WREN]    = {"microwren",   {".wren"}, {"wren"}},
+    [CF_LANG_WRENVM]  = {"wrenvm",      {0}, {"wrenvm", "wren-hosted"}},
+    [CF_LANG_WRENNATIVE] = {"wren-native", {0}, {"wrennative", "wren-native"}},
     [CF_LANG_V]       = {"v",           {".v"}, {"vlang"}},
     [CF_LANG_TS]      = {"ts",         {".ts"}, {"typescript"}},
     [CF_LANG_TYPED_FORTH] = {"tforth", {".tforth", ".forth"}, {"typed-forth"}},
     [CF_LANG_LISP]    = {"lisp",       {".lisp"}, {0}},
+    [CF_LANG_SWIFT]   = {"swift",      {".swift"}, {"swift"}},
+    [CF_LANG_HOLYC]   = {"holyc",      {".hc", ".holyc"}, {"hc"}},
     [CF_LANG_ASM]     = {"asm",        {".s"}, {"assembly"}},
 };
 
@@ -62,6 +68,12 @@ bool cf_frontend_option_has_arg(const char *arg) {
 }
 
 CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
+#if CF_FRONTEND_HOLYC
+    if (!strcmp(argv[*index], "-std=holyc") || !strcmp(argv[*index], "-std=holyc-lang")) {
+        g_cf.holyc_core = !strcmp(argv[*index], "-std=holyc");
+        return CF_FRONTEND_HANDLED;
+    }
+#endif
 #if CF_FRONTEND_V
     if (!strcmp(argv[*index], "--help-v")) {
         fprintf(stderr,
@@ -70,14 +82,16 @@ CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
             "  --lang=v -e <source>      Run inline V source\n"
             "  -D <name>                Enable a custom V define\n"
             "  -D <name>=<value>        Override a compile-time $d default\n"
+            "  -O0                      Skip IR optimizations for faster V builds\n"
             "  --exe -o <path>          Emit a native executable\n"
             "  -c -o <path>             Emit a native object (can be archived with ar)\n"
             "  -shared -o <path>        Link a native shared library\n"
+            "  CF_V_CACHE               Private absolute C object cache directory, or 0 to disable\n"
             "\n"
             "Standard library lookup after project modules:\n"
             "  VLIBROOT                 Use this directory as vlib\n"
             "  VROOT                    Use vlib under this V checkout\n"
-            "  v env VROOT              Find the checkout using v on PATH by default\n");
+            "  v on PATH                Look beside the compiler, then try v env VROOT\n");
         return CF_FRONTEND_EXIT;
     }
 #endif
@@ -92,6 +106,9 @@ CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
 }
 
 void cf_frontend_help_topics(void) {
+#if CF_FRONTEND_HOLYC
+    fprintf(stderr, "  -std=holyc|holyc-lang  HolyC core or extended syntax (default: holyc-lang)\n");
+#endif
 #if CF_FRONTEND_VALA
     vala_cli_help_topic();
 #endif
@@ -110,6 +127,10 @@ bool cf_frontend_enabled(CfLanguage language) {
     case CF_LANG_TS: return CF_FRONTEND_TS;
     case CF_LANG_TYPED_FORTH: return CF_FRONTEND_TYPED_FORTH;
     case CF_LANG_LISP: return CF_FRONTEND_LISP;
+    case CF_LANG_HOLYC: return CF_FRONTEND_HOLYC;
+    case CF_LANG_SWIFT: return CF_FRONTEND_SWIFT;
+    case CF_LANG_RUST: return CF_FRONTEND_RUST;
+    case CF_LANG_PYTHON: return CF_FRONTEND_PYTHON || CF_LEGACY_MICRO;
     default: return CF_LEGACY_MICRO && (unsigned)language < LANGUAGE_COUNT;
     }
 }
@@ -132,6 +153,7 @@ CfLanguage cf_frontend_detect(const char *path) {
     if (CF_FRONTEND_C) return CF_LANG_C;
     if (CF_FRONTEND_VALA) return CF_LANG_VALA;
     if (!CF_FRONTEND_TS && CF_FRONTEND_V) return CF_LANG_V;
+    if (!CF_FRONTEND_TS && CF_FRONTEND_HOLYC) return CF_LANG_HOLYC;
     return CF_LANG_TS;
 }
 
@@ -165,7 +187,11 @@ void cf_frontend_compile(CfLanguage language, const char *source, const char *pa
         cf_die(0, "--overflow-checks requires the ordinary C frontend or TForth and cannot be combined with --checked");
     if (!cf_frontend_enabled(language))
         cf_die(0, "frontend '%s' was disabled at build time", cf_frontend_name(language));
+    if (CF_DEBUG) CF_DEBUG->generated = language != CF_LANG_C;
     switch (language) {
+#if CF_FRONTEND_HOLYC
+    case CF_LANG_HOLYC: holyc_compile_pipeline(source, path); return;
+#endif
     case CF_LANG_ASM: cf_assemble(source, path); return;
 #if CF_FRONTEND_C
     case CF_LANG_C: cf_compile_pipeline(source); return;
@@ -177,7 +203,14 @@ void cf_frontend_compile(CfLanguage language, const char *source, const char *pa
     case CF_LANG_VALA: vala_compile_pipeline(source, path); return;
 #endif
 #if CF_FRONTEND_V
-    case CF_LANG_V: v_compile_pipeline(source, path); return;
+    case CF_LANG_V: {
+        /* A mixed-language link can compile several inputs in one process. */
+        bool saved = g_cf.no_opt;
+        g_cf.no_opt = saved || g_cf.cli_no_opt;
+        v_compile_pipeline(source, path);
+        g_cf.no_opt = saved;
+        return;
+    }
 #endif
 #if CF_FRONTEND_TS
     case CF_LANG_TS: ts_compile_pipeline(source, path); return;
@@ -187,6 +220,22 @@ void cf_frontend_compile(CfLanguage language, const char *source, const char *pa
 #endif
 #if CF_FRONTEND_LISP
     case CF_LANG_LISP: lisp_compile_pipeline(source, path); return;
+#endif
+#if CF_FRONTEND_SWIFT
+    case CF_LANG_SWIFT: swift_compile_pipeline(source, path); return;
+#endif
+#if CF_FRONTEND_RUST
+    case CF_LANG_RUST: rust_compile_pipeline(source, path); return;
+#endif
+#if CF_FRONTEND_PYTHON
+    case CF_LANG_PYTHON:
+    case CF_LANG_MICROPYTHON:
+        python_compile_pipeline(source, path);
+        return;
+#elif CF_LEGACY_MICRO
+    case CF_LANG_MICROPYTHON:
+        micro_compile(CF_LANG_PYTHON, source, path);
+        return;
 #endif
     default:
 #if CF_LEGACY_MICRO

@@ -1,0 +1,7564 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "commands.h"
+
+#include "cfpkg.h"
+#include "manifest.h"
+#include "provider.h"
+#include "sha256.h"
+#include "util.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const char *const new_help =
+    "Usage: cfpkg new [options] <path>\n"
+    "\n"
+    "Create a new package directory with cfabric.toml and a starter source.\n"
+    "\n"
+    "Options:\n"
+    "  --lib              Create a library package (default: binary)\n"
+    "  --bin              Create a binary package\n"
+    "  --name <name>      Override the package name\n"
+    "  --workspace        Create a virtual workspace directory\n"
+    "  -h, --help         Show this help\n";
+
+static const char *const init_help =
+    "Usage: cfpkg init [options] [path]\n"
+    "\n"
+    "Create cfabric.toml and a starter source in an existing directory (default: .).\n"
+    "Existing source files are left untouched.\n"
+    "\n"
+    "Options:\n"
+    "  --lib              Create a library package (default: binary)\n"
+    "  --bin              Create a binary package\n"
+    "  --name <name>      Override the package name\n"
+    "  --workspace        Initialize a virtual workspace\n"
+    "  -h, --help         Show this help\n";
+
+static const char *const build_help =
+    "Usage: cfpkg build [options]\n"
+    "\n"
+    "Build the package in the current directory or nearest parent.\n"
+    "\n"
+    "Options:\n"
+    "  --profile <name>   Build with profile <name> (default: dev)\n"
+    "  -r, --release      Shorthand for --profile release\n"
+    "  --target <name>    Build target (default: host)\n"
+    "  --bin <name>       Build only the named binary target\n"
+    "  --workspace        Build all workspace members\n"
+    "  --cfabric <path>   Path to the cfabric executable\n"
+    "  -h, --help         Show this help\n";
+
+static const char *const run_help =
+    "Usage: cfpkg run [options] [-- <program args>...]\n"
+    "\n"
+    "Build the package and run the resulting executable.\n"
+    "\n"
+    "Options:\n"
+    "  --profile <name>   Build with profile <name> (default: dev)\n"
+    "  -r, --release      Shorthand for --profile release\n"
+    "  --target <name>    Build target (default: host)\n"
+    "  --bin <name>       Run the named binary target\n"
+    "  --lib              Select the library target (cannot be run)\n"
+    "  --workspace        Select across all workspace members\n"
+    "  --cfabric <path>   Path to the cfabric executable\n"
+    "  -h, --help         Show this help\n"
+    "\n"
+    "Arguments after -- are passed to the program.\n";
+
+static const char *const clean_help =
+    "Usage: cfpkg clean\n"
+    "\n"
+    "Remove the package's target directory.\n";
+
+static const char *const check_help =
+    "Usage: cfpkg check [options]\n"
+    "\n"
+    "Type-check the package without emitting an executable.\n"
+    "\n"
+    "Options:\n"
+    "  --profile <name>        Use profile <name> (default: dev)\n"
+    "  -r, --release           Shorthand for --profile release\n"
+    "  --target <name>         Target name (default: host)\n"
+    "  --bin <name>            Check only the named binary target\n"
+    "  --lib                   Check only the library target\n"
+    "  --workspace             Check all workspace members\n"
+    "  --features <list>       Enable comma- or space-separated features\n"
+    "  --no-default-features   Disable the default feature set\n"
+    "  --all-features          Enable every feature\n"
+    "  --cfabric <path>        Path to the cfabric executable\n"
+    "  -h, --help              Show this help\n";
+
+static const char *const test_help =
+    "Usage: cfpkg test [options]\n"
+    "\n"
+    "Build and run the package's #[test] functions on the host target.\n"
+    "\n"
+    "Options:\n"
+    "  --profile <name>        Use profile <name> (default: dev)\n"
+    "  -r, --release           Shorthand for --profile release\n"
+    "  --bin <name>            Test only the named binary target\n"
+    "  --lib                   Test only the library target\n"
+    "  --workspace             Test all workspace members\n"
+    "  --features <list>       Enable comma- or space-separated features\n"
+    "  --no-default-features   Disable the default feature set\n"
+    "  --all-features          Enable every feature\n"
+    "  --cfabric <path>        Path to the cfabric executable\n"
+    "  -h, --help              Show this help\n";
+
+static const char *const manifest_template_source =
+    "fn main() -> i32 {\n"
+    "    println!(\"Hello, world!\");\n"
+    "    0\n"
+    "}\n";
+
+static void errorf(const char *fmt, ...) {
+    fputs("cfpkg: error: ", stderr);
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+}
+
+/* Restore a working directory saved around a scoped chdir(). glibc marks
+ * chdir() warn_unused_result, and a failed restore would resolve later
+ * relative paths against the wrong directory. */
+static int restore_cwd(const char *cwd, char *error, size_t error_size) {
+    if (chdir(cwd) != 0) {
+        if (error && error_size)
+            snprintf(error, error_size, "cannot restore working directory: %s",
+                     strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static char *dup_text(const char *text, size_t length) {
+    char *copy = (char *)malloc(length + 1);
+    if (!copy) return NULL;
+    if (length) memcpy(copy, text, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+static char *join_path(const char *left, const char *right) {
+    size_t left_len = strlen(left);
+    size_t right_len = strlen(right);
+    int slash = left_len > 0 && left[left_len - 1] != '/';
+    char *joined = (char *)malloc(left_len + (size_t)slash + right_len + 1);
+    if (!joined) return NULL;
+    memcpy(joined, left, left_len);
+    size_t offset = left_len;
+    if (slash) joined[offset++] = '/';
+    memcpy(joined + offset, right, right_len + 1);
+    return joined;
+}
+
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static int manifest_template(char *buffer, size_t size, const char *name,
+                             const char *language, const char *kind) {
+    int written = snprintf(buffer, size,
+                           "[package]\n"
+                           "name = \"%s\"\n"
+                           "version = \"0.1.0\"\n"
+                           "language = \"%s\"\n"
+                           "kind = \"%s\"\n",
+                           name, language, kind);
+    return written > 0 && (size_t)written < size;
+}
+
+static const char *const lib_template_source =
+    "pub fn add(left: i32, right: i32) -> i32 {\n"
+    "    left + right\n"
+    "}\n"
+    "\n"
+    "#[test]\n"
+    "fn it_works() {\n"
+    "    assert_eq!(add(2, 2), 4);\n"
+    "}\n";
+
+static const char *const workspace_template_manifest =
+    "[workspace]\n"
+    "members = [\"crates/*\"]\n";
+
+typedef struct {
+    const char *path;
+    const char *name;
+    const char *lang;
+    int lib;
+    int bin;
+    int workspace;
+    int help;
+} ScaffoldOptions;
+
+static int parse_scaffold_options(int argc, char **argv,
+                                  ScaffoldOptions *opts) {
+    memset(opts, 0, sizeof(*opts));
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            opts->help = 1;
+            return 0;
+        }
+        if (!strcmp(arg, "--lib")) {
+            opts->lib = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--bin")) {
+            opts->bin = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--workspace")) {
+            opts->workspace = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--name")) {
+            if (i + 1 >= argc) {
+                errorf("--name requires a package name");
+                return -1;
+            }
+            opts->name = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--name=", 7)) {
+            if (!arg[7]) {
+                errorf("--name requires a package name");
+                return -1;
+            }
+            opts->name = arg + 7;
+            continue;
+        }
+        if (!strcmp(arg, "--lang")) {
+            if (i + 1 >= argc) {
+                errorf("--lang requires a language name");
+                return -1;
+            }
+            opts->lang = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--lang=", 7)) {
+            if (!arg[7]) {
+                errorf("--lang requires a language name");
+                return -1;
+            }
+            opts->lang = arg + 7;
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            errorf("unknown option '%s'", arg);
+            return -1;
+        }
+        if (opts->path) {
+            errorf("unexpected argument '%s'", arg);
+            return -1;
+        }
+        opts->path = arg;
+    }
+    if (opts->lib && opts->bin) {
+        errorf("--lib cannot be combined with --bin");
+        return -1;
+    }
+    if (opts->workspace &&
+        (opts->lib || opts->bin || opts->name || opts->lang)) {
+        errorf("--workspace cannot be combined with --lib, --bin, --name or --lang");
+        return -1;
+    }
+    if (opts->lang && !cfpkg_provider_find(opts->lang)) {
+        errorf("unsupported language '%s'", opts->lang);
+        return -1;
+    }
+    if (opts->name && !cfpkg_valid_package_name(opts->name)) {
+        errorf("invalid package name '%s' (expected 1-64 characters: letters, digits, '_' or '-', not starting with '-')",
+               opts->name);
+        return -1;
+    }
+    return 0;
+}
+
+static int write_scaffold_manifest(const char *dir, const char *name,
+                                   const char *language, const char *kind,
+                                   const char *source_name,
+                                   const char *source_text, int preserve_source,
+                                   char *error, size_t error_size) {
+    char *manifest_path = join_path(dir, "cfabric.toml");
+    char *src_dir = join_path(dir, "src");
+    char *source_path = src_dir ? join_path(src_dir, source_name) : NULL;
+    if (!manifest_path || !src_dir || !source_path) {
+        snprintf(error, error_size, "out of memory");
+        free(manifest_path);
+        free(src_dir);
+        free(source_path);
+        return -1;
+    }
+    char manifest[256];
+    if (!manifest_template(manifest, sizeof(manifest), name, language, kind)) {
+        snprintf(error, error_size, "package name is too long");
+        free(manifest_path);
+        free(src_dir);
+        free(source_path);
+        return -1;
+    }
+    if (cfpkg_mkdir_p(src_dir, error, error_size) != 0 ||
+        cfpkg_write_file(manifest_path, manifest, strlen(manifest), error,
+                         error_size) != 0) {
+        free(manifest_path);
+        free(src_dir);
+        free(source_path);
+        return -1;
+    }
+    int status = 0;
+    if (preserve_source && cfpkg_path_exists(source_path)) {
+        if (!cfpkg_is_regular_file(source_path)) {
+            snprintf(error, error_size,
+                     "'%s' exists and is not a regular file", source_path);
+            status = -1;
+        }
+    } else if (cfpkg_write_file(source_path, source_text, strlen(source_text),
+                                error, error_size) != 0) {
+        status = -1;
+    }
+    free(manifest_path);
+    free(src_dir);
+    free(source_path);
+    return status;
+}
+
+int cfpkg_cmd_new(int argc, char **argv) {
+    ScaffoldOptions opts;
+    if (parse_scaffold_options(argc, argv, &opts) != 0) return 2;
+    if (opts.help) {
+        fputs(new_help, stdout);
+        return 0;
+    }
+    if (!opts.path) {
+        errorf("missing package path (usage: cfpkg new [options] <path>)");
+        return 2;
+    }
+    size_t path_len = strlen(opts.path);
+    while (path_len > 1 && opts.path[path_len - 1] == '/') path_len--;
+    char *dir = dup_text(opts.path, path_len);
+    if (!dir) {
+        errorf("out of memory");
+        return 1;
+    }
+    if (cfpkg_path_exists(dir)) {
+        errorf("path '%s' already exists", dir);
+        free(dir);
+        return 1;
+    }
+    if (opts.workspace) {
+        char error[512];
+        if (cfpkg_mkdir_p(dir, error, sizeof(error)) != 0) {
+            errorf("%s", error);
+            free(dir);
+            return 1;
+        }
+        char *manifest_path = join_path(dir, "cfabric.toml");
+        char *crates_dir = join_path(dir, "crates");
+        int status = 0;
+        if (!manifest_path || !crates_dir ||
+            cfpkg_mkdir_p(crates_dir, error, sizeof(error)) != 0 ||
+            cfpkg_write_file(manifest_path, workspace_template_manifest,
+                             strlen(workspace_template_manifest), error,
+                             sizeof(error)) != 0) {
+            errorf("%s", manifest_path && crates_dir ? error : "out of memory");
+            status = 1;
+        } else {
+            printf("Created workspace at %s\n", dir);
+        }
+        free(manifest_path);
+        free(crates_dir);
+        free(dir);
+        return status;
+    }
+    const char *name = opts.name ? opts.name : base_name(dir);
+    if (!cfpkg_valid_package_name(name)) {
+        errorf("invalid package name '%s' (expected 1-64 characters: letters, digits, '_' or '-', not starting with '-')",
+               name);
+        free(dir);
+        return 1;
+    }
+    char error[512];
+    if (cfpkg_mkdir_p(dir, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(dir);
+        return 1;
+    }
+    int is_lib = opts.lib;
+    const char *language = opts.lang ? opts.lang : "rust";
+    const CfPkgProvider *provider = cfpkg_provider_find(language);
+    const char *kind = is_lib ? "lib" : "bin";
+    const char *source_name = is_lib ? (provider && provider->default_lib_path ? base_name(provider->default_lib_path) : "lib.rs")
+                                     : (provider && provider->default_bin_path ? base_name(provider->default_bin_path) : "main.rs");
+    const char *source_text = is_lib ? (provider && provider->lib_template ? provider->lib_template : lib_template_source)
+                                     : (provider && provider->bin_template ? provider->bin_template : manifest_template_source);
+    if (write_scaffold_manifest(dir, name, language, kind, source_name,
+                                source_text, 0, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(dir);
+        return 1;
+    }
+    printf("Created %s package '%s' at %s\n",
+           is_lib ? "library" : "binary", name, dir);
+    free(dir);
+    return 0;
+}
+
+static int cwd_basename(char *out, size_t out_size) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) return 0;
+    size_t length = strlen(cwd);
+    while (length > 1 && cwd[length - 1] == '/') cwd[--length] = '\0';
+    const char *name = base_name(cwd);
+    if (!name[0] || !strcmp(name, "/")) return 0;
+    if (strlen(name) + 1 > out_size) return 0;
+    strcpy(out, name);
+    return 1;
+}
+
+int cfpkg_cmd_init(int argc, char **argv) {
+    ScaffoldOptions opts;
+    if (parse_scaffold_options(argc, argv, &opts) != 0) return 2;
+    if (opts.help) {
+        fputs(init_help, stdout);
+        return 0;
+    }
+    const char *path = opts.path ? opts.path : ".";
+    char error[512];
+    if (!cfpkg_path_exists(path)) {
+        if (cfpkg_mkdir_p(path, error, sizeof(error)) != 0) {
+            errorf("%s", error);
+            return 1;
+        }
+    } else if (!cfpkg_is_directory(path)) {
+        errorf("'%s' is not a directory", path);
+        return 1;
+    }
+    size_t path_len = strlen(path);
+    while (path_len > 1 && path[path_len - 1] == '/') path_len--;
+    char *dir = dup_text(path, path_len);
+    if (!dir) {
+        errorf("out of memory");
+        return 1;
+    }
+    char *manifest_path = join_path(dir, "cfabric.toml");
+    if (!manifest_path) {
+        errorf("out of memory");
+        free(dir);
+        return 1;
+    }
+    if (cfpkg_path_exists(manifest_path)) {
+        errorf("cfabric.toml already exists in '%s'", dir);
+        free(manifest_path);
+        free(dir);
+        return 1;
+    }
+    if (opts.workspace) {
+        char *crates_dir = join_path(dir, "crates");
+        int status = 0;
+        if (!crates_dir ||
+            cfpkg_mkdir_p(crates_dir, error, sizeof(error)) != 0 ||
+            cfpkg_write_file(manifest_path, workspace_template_manifest,
+                             strlen(workspace_template_manifest), error,
+                             sizeof(error)) != 0) {
+            errorf("%s", crates_dir ? error : "out of memory");
+            status = 1;
+        } else {
+            printf("Initialized workspace at %s\n", dir);
+        }
+        free(crates_dir);
+        free(manifest_path);
+        free(dir);
+        return status;
+    }
+    char name_buffer[256];
+    const char *name = opts.name ? opts.name : base_name(dir);
+    if (!opts.name &&
+        (!strcmp(name, ".") || !strcmp(name, "..") || !name[0])) {
+        if (!cwd_basename(name_buffer, sizeof(name_buffer))) {
+            errorf("cannot determine package name for '%s'", path);
+            free(manifest_path);
+            free(dir);
+            return 1;
+        }
+        name = name_buffer;
+    }
+    if (!cfpkg_valid_package_name(name)) {
+        errorf("invalid package name '%s' for directory '%s'", name, dir);
+        free(manifest_path);
+        free(dir);
+        return 1;
+    }
+    int is_lib = opts.lib;
+    const char *language = opts.lang ? opts.lang : "rust";
+    const CfPkgProvider *provider = cfpkg_provider_find(language);
+    const char *kind = is_lib ? "lib" : "bin";
+    const char *source_name = is_lib ? (provider && provider->default_lib_path ? base_name(provider->default_lib_path) : "lib.rs")
+                                     : (provider && provider->default_bin_path ? base_name(provider->default_bin_path) : "main.rs");
+    const char *source_text = is_lib ? (provider && provider->lib_template ? provider->lib_template : lib_template_source)
+                                     : (provider && provider->bin_template ? provider->bin_template : manifest_template_source);
+    if (write_scaffold_manifest(dir, name, language, kind, source_name,
+                                source_text, 1, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(manifest_path);
+        free(dir);
+        return 1;
+    }
+    printf("Initialized %s package '%s' at %s\n",
+           is_lib ? "library" : "binary", name, dir);
+    free(manifest_path);
+    free(dir);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* build / run shared                                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *profile;
+    int release;
+    const char *target;
+    const char *cfabric;
+    const char *package;
+    const char *bin;
+    int lib_requested;
+    int workspace;
+    const char *root;
+    const char *feature_args[32];
+    size_t feature_arg_count;
+    int no_default_features;
+    int all_features;
+    int help;
+    int arg_start;
+} BuildOptions;
+
+static int option_error(char *error, size_t error_size, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(error, error_size, fmt, args);
+    va_end(args);
+    return -1;
+}
+
+static int parse_build_options(int argc, char **argv, int run_mode,
+                               int install_mode, BuildOptions *opts,
+                               char *error, size_t error_size) {
+    memset(opts, 0, sizeof(*opts));
+    opts->target = "host";
+    opts->arg_start = argc;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (run_mode && !strcmp(arg, "--")) {
+            opts->arg_start = i + 1;
+            break;
+        }
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            opts->help = 1;
+            return 0;
+        }
+        if (!strcmp(arg, "-r") || !strcmp(arg, "--release")) {
+            opts->release = 1;
+            continue;
+        }
+        if (!strcmp(arg, "-p") || !strcmp(arg, "--package")) {
+            if (i + 1 >= argc)
+                return option_error(error, error_size,
+                                    "%s requires a package name", arg);
+            opts->package = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--package=", 10)) {
+            if (!arg[10])
+                return option_error(error, error_size,
+                                    "--package requires a package name");
+            opts->package = arg + 10;
+            continue;
+        }
+        if (!strcmp(arg, "--bin")) {
+            if (i + 1 >= argc)
+                return option_error(error, error_size,
+                                    "--bin requires a target name");
+            opts->bin = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--bin=", 6)) {
+            if (!arg[6])
+                return option_error(error, error_size,
+                                    "--bin requires a target name");
+            opts->bin = arg + 6;
+            continue;
+        }
+        if (!strcmp(arg, "--lib")) {
+            opts->lib_requested = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--workspace")) {
+            opts->workspace = 1;
+            continue;
+        }
+        if (install_mode && !strcmp(arg, "--root")) {
+            if (i + 1 >= argc)
+                return option_error(error, error_size,
+                                    "--root requires a directory");
+            opts->root = argv[++i];
+            continue;
+        }
+        if (install_mode && !strncmp(arg, "--root=", 7)) {
+            if (!arg[7])
+                return option_error(error, error_size,
+                                    "--root requires a directory");
+            opts->root = arg + 7;
+            continue;
+        }
+        if (!strcmp(arg, "--no-default-features")) {
+            opts->no_default_features = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--all-features")) {
+            opts->all_features = 1;
+            continue;
+        }
+        if (!strncmp(arg, "--features=", 11)) {
+            if (!arg[11])
+                return option_error(error, error_size,
+                                    "--features requires a value");
+            if (opts->feature_arg_count >= 32)
+                return option_error(error, error_size,
+                                    "too many --features arguments");
+            opts->feature_args[opts->feature_arg_count++] = arg + 11;
+            continue;
+        }
+        if (!strcmp(arg, "--features")) {
+            if (i + 1 >= argc)
+                return option_error(error, error_size,
+                                    "--features requires a value");
+            if (opts->feature_arg_count >= 32)
+                return option_error(error, error_size,
+                                    "too many --features arguments");
+            opts->feature_args[opts->feature_arg_count++] = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--profile=", 10)) {
+            if (!arg[10])
+                return option_error(error, error_size,
+                                    "--profile requires a value");
+            opts->profile = arg + 10;
+            continue;
+        }
+        if (!strcmp(arg, "--profile")) {
+            if (i + 1 >= argc)
+                return option_error(error, error_size,
+                                    "--profile requires a value");
+            opts->profile = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--target=", 9)) {
+            if (!arg[9])
+                return option_error(error, error_size,
+                                    "--target requires a value");
+            opts->target = arg + 9;
+            continue;
+        }
+        if (!strcmp(arg, "--target")) {
+            if (i + 1 >= argc)
+                return option_error(error, error_size,
+                                    "--target requires a value");
+            opts->target = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--cfabric=", 10)) {
+            if (!arg[10])
+                return option_error(error, error_size,
+                                    "--cfabric requires a value");
+            opts->cfabric = arg + 10;
+            continue;
+        }
+        if (!strcmp(arg, "--cfabric")) {
+            if (i + 1 >= argc)
+                return option_error(error, error_size,
+                                    "--cfabric requires a value");
+            opts->cfabric = argv[++i];
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0')
+            return option_error(error, error_size, "unknown option '%s'", arg);
+        if (run_mode)
+            return option_error(error, error_size,
+                                "unexpected argument '%s' (use '--' to pass arguments to the program)",
+                                arg);
+        return option_error(error, error_size, "unexpected argument '%s'",
+                            arg);
+    }
+    if (opts->release && opts->profile)
+        return option_error(error, error_size,
+                            "--release cannot be combined with --profile");
+    if (opts->bin && opts->lib_requested)
+        return option_error(error, error_size,
+                            "--bin cannot be combined with --lib");
+    return 0;
+}
+
+static char *path_normalize(const char *path);
+
+typedef struct {
+    CfPkgPackageNode *nodes;
+    size_t node_count;
+    size_t node_cap;
+    unsigned char *states;
+    CfPkgManifest **owned;
+    size_t owned_count;
+    size_t owned_cap;
+} GraphStorage;
+
+static int g_suppress_lockfile = 0;
+
+typedef struct {
+    char *root;
+    char *target_base;
+    char *workspace_root;
+    CfPkgManifest *manifest;
+    GraphStorage graph_storage;
+    CfPkgPackageGraph graph;
+} LoadedPackage;
+
+static void graph_storage_free(GraphStorage *gs) {
+    for (size_t i = 0; i < gs->node_count; i++) {
+        free((char *)gs->nodes[i].crate_name);
+        free((char *)gs->nodes[i].root);
+        free((char *)gs->nodes[i].source_path);
+        free((void *)gs->nodes[i].dep_names);
+        free((void *)gs->nodes[i].dep_package_names);
+        free((void *)gs->nodes[i].features);
+    }
+    free(gs->nodes);
+    free(gs->states);
+    for (size_t i = 0; i < gs->owned_count; i++)
+        cfpkg_manifest_free(gs->owned[i]);
+    free(gs->owned);
+    memset(gs, 0, sizeof(*gs));
+}
+
+static char *normalize_abs_path(const char *raw) {
+    char cwd[4096];
+    char *full = NULL;
+    if (raw[0] == '/') {
+        full = dup_text(raw, strlen(raw));
+    } else {
+        if (!getcwd(cwd, sizeof(cwd))) return NULL;
+        char *joined = join_path(cwd, raw);
+        if (!joined) return NULL;
+        full = path_normalize(joined);
+        free(joined);
+        return full;
+    }
+    if (!full) return NULL;
+    char *normalized = path_normalize(full);
+    free(full);
+    return normalized;
+}
+
+static char *path_normalize(const char *path) {
+    size_t len = strlen(path);
+    char *copy = dup_text(path, len);
+    if (!copy) return NULL;
+    char **parts = (char **)malloc((len / 2 + 3) * sizeof(char *));
+    if (!parts) {
+        free(copy);
+        return NULL;
+    }
+    size_t count = 0;
+    char *cursor = copy;
+    while (*cursor) {
+        while (*cursor == '/') cursor++;
+        if (!*cursor) break;
+        char *start = cursor;
+        while (*cursor && *cursor != '/') cursor++;
+        if (*cursor) *cursor++ = '\0';
+        if (!strcmp(start, ".")) continue;
+        if (!strcmp(start, "..")) {
+            if (count) count--;
+            continue;
+        }
+        parts[count++] = start;
+    }
+    size_t out_len = 1;
+    for (size_t i = 0; i < count; i++) out_len += strlen(parts[i]) + 1;
+    char *result = (char *)malloc(out_len + 1);
+    if (!result) {
+        free(parts);
+        free(copy);
+        return NULL;
+    }
+    char *out = result;
+    *out++ = '/';
+    for (size_t i = 0; i < count; i++) {
+        size_t plen = strlen(parts[i]);
+        memcpy(out, parts[i], plen);
+        out += plen;
+        if (i + 1 < count) *out++ = '/';
+    }
+    *out = '\0';
+    free(parts);
+    free(copy);
+    return result;
+}
+
+static char *resolve_relative_path(const char *base, const char *path) {
+    if (path[0] == '/') return normalize_abs_path(path);
+    char *joined = join_path(base, path);
+    if (!joined) return NULL;
+    char *normalized = normalize_abs_path(joined);
+    free(joined);
+    return normalized;
+}
+
+static char *crate_ident_dup(const char *package_name) {
+    char *ident = dup_text(package_name, strlen(package_name));
+    if (!ident) return NULL;
+    for (char *p = ident; *p; p++)
+        if (*p == '-') *p = '_';
+    return ident;
+}
+
+#define CFPKG_ACT_TABLE_FEATURES 128
+#define CFPKG_ACT_FEATURES 256
+#define CFPKG_ACT_DEPENDENCIES 128
+#define CFPKG_ACT_DEP_SPECS 128
+
+typedef struct {
+    const char *features[CFPKG_ACT_FEATURES];
+    size_t feature_count;
+    const char *active_optional[CFPKG_ACT_DEPENDENCIES];
+    size_t active_optional_count;
+    const char *dep_feature_specs[CFPKG_ACT_DEP_SPECS];
+    size_t dep_feature_spec_count;
+} PackageActivation;
+
+typedef struct {
+    const CfPkgManifest *manifest;
+    PackageActivation *out;
+    unsigned char feature_enabled[CFPKG_ACT_TABLE_FEATURES];
+    unsigned char optional_active[CFPKG_ACT_DEPENDENCIES];
+    unsigned char implicit_feature[CFPKG_ACT_DEPENDENCIES];
+    int queue[CFPKG_ACT_TABLE_FEATURES];
+    size_t qhead;
+    size_t qtail;
+    char *error;
+    size_t error_size;
+    int failed;
+} ActivationState;
+
+typedef struct {
+    const char *const *requested;
+    size_t requested_count;
+    int include_default;
+    int include_all;
+} NodeFeatureRequest;
+
+static int find_manifest_dep_index(const CfPkgManifest *manifest,
+                                   const char *name, size_t length) {
+    for (size_t i = 0; i < manifest->dependency_count; i++) {
+        if (strlen(manifest->dependencies[i].name) == length &&
+            !memcmp(manifest->dependencies[i].name, name, length))
+            return (int)i;
+    }
+    return -1;
+}
+
+static int find_manifest_feature_index(const CfPkgManifest *manifest,
+                                       const char *name, size_t length) {
+    for (size_t i = 0; i < manifest->feature_count; i++) {
+        if (strlen(manifest->features[i].name) == length &&
+            !memcmp(manifest->features[i].name, name, length))
+            return (int)i;
+    }
+    return -1;
+}
+
+static int activation_optional_is_active(const PackageActivation *activation,
+                                         const char *name) {
+    for (size_t i = 0; i < activation->active_optional_count; i++) {
+        if (!strcmp(activation->active_optional[i], name)) return 1;
+    }
+    return 0;
+}
+
+static void act_fail(ActivationState *st, const char *fmt, ...) {
+    if (st->failed) return;
+    st->failed = 1;
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(st->error, st->error_size, fmt, args);
+    va_end(args);
+}
+
+static void act_enqueue(ActivationState *st, int index) {
+    if (index < 0 || (size_t)index >= st->manifest->feature_count) return;
+    if (st->feature_enabled[index]) return;
+    st->feature_enabled[index] = 1;
+    st->queue[st->qtail++] = index;
+}
+
+static void act_enable_optional(ActivationState *st, int dep_index,
+                                int implicit_feature) {
+    if (dep_index < 0 ||
+        (size_t)dep_index >= st->manifest->dependency_count)
+        return;
+    st->optional_active[dep_index] = 1;
+    if (implicit_feature) st->implicit_feature[dep_index] = 1;
+}
+
+static void act_seed_name(ActivationState *st, const char *name, size_t length) {
+    if (st->failed) return;
+    int idx = find_manifest_feature_index(st->manifest, name, length);
+    if (idx >= 0) {
+        act_enqueue(st, idx);
+        return;
+    }
+    int dep_idx = find_manifest_dep_index(st->manifest, name, length);
+    if (dep_idx >= 0 && st->manifest->dependencies[dep_idx].optional) {
+        act_enable_optional(st, dep_idx, 1);
+        return;
+    }
+    act_fail(st, "unknown feature '%.*s'", (int)length, name);
+}
+
+static void act_handle_member(ActivationState *st, const char *member) {
+    if (st->failed) return;
+    size_t mlen = strlen(member);
+    if (mlen >= 4 && !memcmp(member, "dep:", 4)) {
+        const char *dep_name = member + 4;
+        int dep_idx = find_manifest_dep_index(st->manifest, dep_name,
+                                              strlen(dep_name));
+        if (dep_idx < 0 || !st->manifest->dependencies[dep_idx].optional) {
+            act_fail(st, "feature references unknown optional dependency '%s'",
+                     dep_name);
+            return;
+        }
+        act_enable_optional(st, dep_idx, 0);
+        return;
+    }
+    const char *slash = strchr(member, '/');
+    if (slash) {
+        int weak = slash > member && slash[-1] == '?';
+        size_t dep_len = (size_t)(slash - member) - (weak ? (size_t)1 : 0);
+        if (!dep_len) {
+            act_fail(st, "feature has invalid dependency feature '%s'", member);
+            return;
+        }
+        int dep_idx = find_manifest_dep_index(st->manifest, member, dep_len);
+        if (dep_idx < 0) {
+            act_fail(st, "feature references unknown dependency '%.*s'",
+                     (int)dep_len, member);
+            return;
+        }
+        if (!weak && st->manifest->dependencies[dep_idx].optional)
+            act_enable_optional(st, dep_idx, 0);
+        int seen = 0;
+        for (size_t i = 0; i < st->out->dep_feature_spec_count; i++) {
+            if (!strcmp(st->out->dep_feature_specs[i], member)) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) {
+            if (st->out->dep_feature_spec_count >= CFPKG_ACT_DEP_SPECS) {
+                act_fail(st, "too many dependency feature requests");
+                return;
+            }
+            st->out->dep_feature_specs[st->out->dep_feature_spec_count++] =
+                member;
+        }
+        return;
+    }
+    int idx = find_manifest_feature_index(st->manifest, member, mlen);
+    if (idx >= 0) {
+        act_enqueue(st, idx);
+        return;
+    }
+    int dep_idx = find_manifest_dep_index(st->manifest, member, mlen);
+    if (dep_idx >= 0 && st->manifest->dependencies[dep_idx].optional) {
+        act_enable_optional(st, dep_idx, 1);
+        return;
+    }
+    if (!strcmp(member, "default")) return;
+    act_fail(st, "unknown feature '%s'", member);
+}
+
+static int add_activation_feature(PackageActivation *out, const char *name) {
+    for (size_t i = 0; i < out->feature_count; i++) {
+        if (!strcmp(out->features[i], name)) return 0;
+    }
+    if (out->feature_count >= CFPKG_ACT_FEATURES) return -1;
+    out->features[out->feature_count++] = name;
+    return 0;
+}
+
+static int resolve_package_activation(const CfPkgManifest *manifest,
+                                      const char *const *seeds,
+                                      size_t seed_count,
+                                      int include_default,
+                                      int include_all,
+                                      PackageActivation *out, char *error,
+                                      size_t error_size) {
+    memset(out, 0, sizeof(*out));
+    if (manifest->feature_count > CFPKG_ACT_TABLE_FEATURES) {
+        snprintf(error, error_size, "too many features (max %d)",
+                 CFPKG_ACT_TABLE_FEATURES);
+        return -1;
+    }
+    if (manifest->dependency_count > CFPKG_ACT_DEPENDENCIES) {
+        snprintf(error, error_size, "too many dependencies (max %d)",
+                 CFPKG_ACT_DEPENDENCIES);
+        return -1;
+    }
+    ActivationState st;
+    memset(&st, 0, sizeof(st));
+    st.manifest = manifest;
+    st.out = out;
+    st.error = error;
+    st.error_size = error_size;
+    if (include_all) {
+        for (size_t i = 0; i < manifest->feature_count; i++)
+            act_enqueue(&st, (int)i);
+        for (size_t i = 0; i < manifest->dependency_count; i++) {
+            if (manifest->dependencies[i].optional)
+                act_enable_optional(&st, (int)i, 1);
+        }
+    } else {
+        if (include_default) {
+            int def = find_manifest_feature_index(manifest, "default", 7);
+            if (def >= 0) act_enqueue(&st, def);
+        }
+        for (size_t i = 0; i < seed_count && !st.failed; i++)
+            act_seed_name(&st, seeds[i], strlen(seeds[i]));
+    }
+    while (!st.failed && st.qhead < st.qtail) {
+        int idx = st.queue[st.qhead++];
+        const CfPkgFeature *feature = &manifest->features[idx];
+        for (size_t j = 0; j < feature->member_count && !st.failed; j++)
+            act_handle_member(&st, feature->members[j]);
+    }
+    if (st.failed) return -1;
+    out->feature_count = 0;
+    for (size_t i = 0; i < manifest->feature_count; i++) {
+        if (!st.feature_enabled[i]) continue;
+        if (add_activation_feature(out, manifest->features[i].name) != 0) {
+            snprintf(error, error_size, "too many active features");
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < manifest->dependency_count; i++) {
+        if (!manifest->dependencies[i].optional || !st.optional_active[i] ||
+            !st.implicit_feature[i])
+            continue;
+        const char *name = manifest->dependencies[i].name;
+        int explicit = find_manifest_feature_index(manifest, name,
+                                                   strlen(name)) >= 0;
+        if (!explicit && add_activation_feature(out, name) != 0) {
+            snprintf(error, error_size, "too many active features");
+            return -1;
+        }
+    }
+    out->active_optional_count = 0;
+    for (size_t i = 0; i < manifest->dependency_count; i++) {
+        if (!manifest->dependencies[i].optional || !st.optional_active[i])
+            continue;
+        out->active_optional[out->active_optional_count++] =
+            manifest->dependencies[i].name;
+    }
+    return 0;
+}
+
+static int graph_add_node(LoadedPackage *pkg, const char *root_abs,
+                          CfPkgManifest *manifest, int is_root, int is_lib,
+                          int include_dev, const char *root_bin_name,
+                          const char *root_bin_path,
+                          const char *forced_crate_name,
+                          const PackageActivation *forced_activation,
+                          int include_all_optional,
+                          NodeFeatureRequest feature_request,
+                          int *out_index) {
+    GraphStorage *gs = &pkg->graph_storage;
+    const char *name_source = forced_crate_name
+                                  ? forced_crate_name
+                                  : (is_lib ? manifest->lib_name
+                                            : (is_root && root_bin_name
+                                                   ? root_bin_name
+                                                   : manifest->name));
+    if (!name_source) name_source = manifest->name;
+    char *crate_name = crate_ident_dup(name_source);
+    if (!crate_name) {
+        errorf("out of memory");
+        return 1;
+    }
+    if (!is_lib && is_root && manifest->has_lib && manifest->lib_name) {
+        char *lib_ident = crate_ident_dup(manifest->lib_name);
+        if (!lib_ident) {
+            free(crate_name);
+            errorf("out of memory");
+            return 1;
+        }
+        if (!strcmp(crate_name, lib_ident)) {
+            size_t length = strlen(crate_name);
+            char *grown = (char *)realloc(crate_name, length + 5);
+            if (!grown) {
+                free(crate_name);
+                free(lib_ident);
+                errorf("out of memory");
+                return 1;
+            }
+            crate_name = grown;
+            memcpy(crate_name + length, "_bin", 5);
+        }
+        free(lib_ident);
+    }
+    for (size_t i = 0; i < gs->node_count; i++) {
+        if (!strcmp(gs->nodes[i].root, root_abs) &&
+            gs->nodes[i].is_lib == is_lib &&
+            !strcmp(gs->nodes[i].crate_name, crate_name)) {
+            free(crate_name);
+            if (!is_root && gs->states[i] == 1) {
+                errorf("dependency cycle detected involving '%s'",
+                       gs->nodes[i].crate_name);
+                return 1;
+            }
+            *out_index = (int)i;
+            return 0;
+        }
+    }
+    if (!is_root) {
+        for (size_t i = 0; i < gs->node_count; i++) {
+            if (!strcmp(gs->nodes[i].root, root_abs) &&
+                gs->nodes[i].is_lib && gs->states[i] == 1) {
+                errorf("dependency cycle detected involving '%s'",
+                       gs->nodes[i].crate_name);
+                free(crate_name);
+                return 1;
+            }
+        }
+    }
+    for (size_t i = 0; i < gs->node_count; i++) {
+        if (!strcmp(gs->nodes[i].crate_name, crate_name)) {
+            errorf("two packages provide crate name '%s' (%s and %s)",
+                   crate_name, gs->nodes[i].root, root_abs);
+            free(crate_name);
+            return 1;
+        }
+    }
+    PackageActivation local_activation;
+    const PackageActivation *active = forced_activation;
+    if (!active) {
+        NodeFeatureRequest effective_request = feature_request;
+        if (include_all_optional) {
+            effective_request.requested = NULL;
+            effective_request.requested_count = 0;
+            effective_request.include_default = 1;
+            effective_request.include_all = 1;
+        }
+        char activation_error[256];
+        if (resolve_package_activation(
+                manifest, effective_request.requested,
+                effective_request.requested_count,
+                effective_request.include_default,
+                effective_request.include_all, &local_activation,
+                activation_error, sizeof(activation_error)) != 0) {
+            errorf("package '%s': %s", manifest->name, activation_error);
+            free(crate_name);
+            return 1;
+        }
+        active = &local_activation;
+    }
+    const char *source_rel;
+    if (is_lib)
+        source_rel = manifest->lib_path;
+    else if (is_root && root_bin_path)
+        source_rel = root_bin_path;
+    else
+        source_rel = manifest->bin_path;
+    char *source_abs = source_rel ? resolve_relative_path(root_abs, source_rel)
+                                  : NULL;
+    char *root_copy = dup_text(root_abs, strlen(root_abs));
+    if (!source_abs || !root_copy) {
+        errorf("out of memory");
+        free(crate_name);
+        free(source_abs);
+        free(root_copy);
+        return 1;
+    }
+    if (gs->node_count == gs->node_cap) {
+        size_t cap = gs->node_cap ? gs->node_cap * 2 : 8;
+        CfPkgPackageNode *nodes = (CfPkgPackageNode *)realloc(
+            gs->nodes, cap * sizeof(*nodes));
+        if (!nodes) {
+            errorf("out of memory");
+            free(crate_name);
+            free(source_abs);
+            free(root_copy);
+            return 1;
+        }
+        gs->nodes = nodes;
+        unsigned char *states = (unsigned char *)realloc(gs->states, cap);
+        if (!states) {
+            errorf("out of memory");
+            free(crate_name);
+            free(source_abs);
+            free(root_copy);
+            return 1;
+        }
+        gs->states = states;
+        gs->node_cap = cap;
+    }
+    int index = (int)gs->node_count++;
+    CfPkgPackageNode *node = &gs->nodes[index];
+    memset(node, 0, sizeof(*node));
+    node->crate_name = crate_name;
+    node->package_name = manifest->name;
+    node->version = manifest->version;
+    node->language = manifest->language;
+    node->root = root_copy;
+    node->source_path = source_abs;
+    node->manifest = manifest;
+    node->is_lib = is_lib;
+    if (active->feature_count) {
+        node->features = (const char **)malloc(active->feature_count *
+                                                sizeof(*node->features));
+        if (!node->features) {
+            errorf("out of memory");
+            return 1;
+        }
+        for (size_t i = 0; i < active->feature_count; i++)
+            node->features[i] = active->features[i];
+        node->feature_count = active->feature_count;
+    }
+    gs->states[index] = 1; /* visiting */
+
+    size_t regular_deps = manifest->dependency_count;
+    size_t upper_deps = regular_deps;
+    if (is_root && include_dev) upper_deps += manifest->dev_dependency_count;
+    int self_lib = (!is_lib && is_root && manifest->has_lib) ? 1 : 0;
+    size_t capacity = upper_deps + (size_t)self_lib;
+    const char **dep_names = capacity
+                                 ? (const char **)calloc(capacity,
+                                                         sizeof(*dep_names))
+                                 : NULL;
+    const char **dep_packages =
+        capacity ? (const char **)calloc(capacity, sizeof(*dep_packages))
+                 : NULL;
+    if (capacity && (!dep_names || !dep_packages)) {
+        errorf("out of memory");
+        free(dep_names);
+        free(dep_packages);
+        return 1;
+    }
+    size_t actual_deps = 0;
+    for (size_t i = 0; i < upper_deps; i++) {
+        const CfPkgDependency *dep = i < regular_deps
+                                         ? &manifest->dependencies[i]
+                                         : &manifest->dev_dependencies[i - regular_deps];
+        if (dep->optional && !include_all_optional &&
+            !activation_optional_is_active(active, dep->name))
+            continue;
+        char *dep_root = resolve_relative_path(root_abs, dep->path);
+        if (!dep_root) {
+            errorf("out of memory");
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        if (!cfpkg_is_directory(dep_root)) {
+            errorf("dependency '%s' path '%s' is not a directory", dep->name,
+                   dep->path);
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        char *dep_manifest_path = join_path(dep_root, "cfabric.toml");
+        if (!dep_manifest_path) {
+            errorf("out of memory");
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        char *source = NULL;
+        size_t source_len = 0;
+        char error[512];
+        if (cfpkg_read_file(dep_manifest_path, &source, &source_len, error,
+                            sizeof(error)) != 0) {
+            errorf("dependency '%s': %s", dep->name, error);
+            free(dep_manifest_path);
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        CfPkgManifest *dep_manifest = NULL;
+        CfPkgManifestError merr;
+        if (cfpkg_manifest_parse(source, source_len, &dep_manifest, &merr) != 0) {
+            fprintf(stderr, "%s:%d:%d: error: %s\n", dep_manifest_path,
+                    merr.line, merr.column, merr.message);
+            free(source);
+            free(dep_manifest_path);
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        free(source);
+        if (dep->package) {
+            if (strcmp(dep_manifest->name, dep->package) != 0) {
+                errorf("dependency '%s': package '%s' does not match manifest package '%s'",
+                       dep->name, dep->package, dep_manifest->name);
+                cfpkg_manifest_free(dep_manifest);
+                free(dep_manifest_path);
+                free(dep_root);
+                free(dep_names);
+                free(dep_packages);
+                return 1;
+            }
+        } else {
+            char *key_ident = crate_ident_dup(dep->name);
+            char *pkg_ident = crate_ident_dup(dep_manifest->name);
+            if (!key_ident || !pkg_ident) {
+                errorf("out of memory");
+                free(key_ident);
+                free(pkg_ident);
+                cfpkg_manifest_free(dep_manifest);
+                free(dep_manifest_path);
+                free(dep_root);
+                free(dep_names);
+                free(dep_packages);
+                return 1;
+            }
+            if (strcmp(key_ident, pkg_ident) != 0) {
+                errorf("dependency '%s' points to package '%s' (use package = \"%s\" to rename)",
+                       dep->name, dep_manifest->name, dep_manifest->name);
+                free(key_ident);
+                free(pkg_ident);
+                cfpkg_manifest_free(dep_manifest);
+                free(dep_manifest_path);
+                free(dep_root);
+                free(dep_names);
+                free(dep_packages);
+                return 1;
+            }
+            free(key_ident);
+            free(pkg_ident);
+        }
+        if (!dep_manifest->has_lib) {
+            errorf("dependency '%s' must be a library package (kind = \"lib\" or [lib])",
+                   dep->name);
+            cfpkg_manifest_free(dep_manifest);
+            free(dep_manifest_path);
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        if (strcmp(dep_manifest->language, manifest->language) != 0) {
+            errorf("dependency '%s' uses language '%s' (expected '%s' to match '%s')",
+                   dep->name, dep_manifest->language, manifest->language, manifest->name);
+            cfpkg_manifest_free(dep_manifest);
+            free(dep_manifest_path);
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        char *forced_crate;
+        if (dep->package)
+            forced_crate = crate_ident_dup(dep->name);
+        else
+            forced_crate = crate_ident_dup(dep_manifest->lib_name
+                                               ? dep_manifest->lib_name
+                                               : dep_manifest->name);
+        if (!forced_crate) {
+            errorf("out of memory");
+            cfpkg_manifest_free(dep_manifest);
+            free(dep_manifest_path);
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        if (gs->owned_count == gs->owned_cap) {
+            size_t cap = gs->owned_cap ? gs->owned_cap * 2 : 8;
+            CfPkgManifest **owned = (CfPkgManifest **)realloc(
+                gs->owned, cap * sizeof(*owned));
+            if (!owned) {
+                errorf("out of memory");
+                free(forced_crate);
+                cfpkg_manifest_free(dep_manifest);
+                free(dep_manifest_path);
+                free(dep_root);
+                free(dep_names);
+                free(dep_packages);
+                return 1;
+            }
+            gs->owned = owned;
+            gs->owned_cap = cap;
+        }
+        gs->owned[gs->owned_count++] = dep_manifest;
+        size_t req_cap = dep->feature_count + active->dep_feature_spec_count;
+        const char **dep_req = req_cap
+                                   ? (const char **)calloc(req_cap,
+                                                           sizeof(*dep_req))
+                                   : NULL;
+        if (req_cap && !dep_req) {
+            errorf("out of memory");
+            free(forced_crate);
+            free(dep_manifest_path);
+            free(dep_root);
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        size_t dep_req_count = 0;
+        for (size_t f = 0; f < dep->feature_count; f++) {
+            int seen = 0;
+            for (size_t k = 0; k < dep_req_count; k++) {
+                if (!strcmp(dep_req[k], dep->features[f])) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen) dep_req[dep_req_count++] = dep->features[f];
+        }
+        size_t dep_name_len = strlen(dep->name);
+        for (size_t sp = 0; sp < active->dep_feature_spec_count; sp++) {
+            const char *spec = active->dep_feature_specs[sp];
+            const char *slash = strchr(spec, '/');
+            int weak = slash && slash > spec && slash[-1] == '?';
+            size_t spec_dep_len = slash
+                                      ? (size_t)(slash - spec) -
+                                            (weak ? (size_t)1 : (size_t)0)
+                                      : 0;
+            if (!slash || spec_dep_len != dep_name_len ||
+                memcmp(spec, dep->name, dep_name_len) != 0)
+                continue;
+            const char *feature_name = slash + 1;
+            int seen = 0;
+            for (size_t k = 0; k < dep_req_count; k++) {
+                if (!strcmp(dep_req[k], feature_name)) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen) dep_req[dep_req_count++] = feature_name;
+        }
+        NodeFeatureRequest dep_request = {dep_req, dep_req_count,
+                                          dep->default_features, 0};
+        int dep_index = -1;
+        int add_status = graph_add_node(
+            pkg, dep_root, dep_manifest, 0, 1, 0, NULL, NULL, forced_crate,
+            NULL, include_all_optional, dep_request, &dep_index);
+        free(dep_req);
+        free(forced_crate);
+        free(dep_manifest_path);
+        free(dep_root);
+        if (add_status != 0) {
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        dep_names[actual_deps] = gs->nodes[dep_index].crate_name;
+        dep_packages[actual_deps] = gs->nodes[dep_index].package_name;
+        actual_deps++;
+    }
+    if (self_lib) {
+        int lib_index = -1;
+        char *lib_crate = crate_ident_dup(manifest->lib_name
+                                              ? manifest->lib_name
+                                              : manifest->name);
+        if (!lib_crate) {
+            errorf("out of memory");
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        NodeFeatureRequest lib_request = {NULL, 0, 0, 0};
+        int add_status = graph_add_node(
+            pkg, root_abs, manifest, 0, 1, 0, NULL, NULL, lib_crate,
+            active, include_all_optional, lib_request, &lib_index);
+        free(lib_crate);
+        if (add_status != 0) {
+            free(dep_names);
+            free(dep_packages);
+            return 1;
+        }
+        dep_names[actual_deps] = gs->nodes[lib_index].crate_name;
+        dep_packages[actual_deps] = gs->nodes[lib_index].package_name;
+        actual_deps++;
+    }
+    /* The node array may have moved while loading dependencies. */
+    node = &gs->nodes[index];
+    node->dep_names = dep_names;
+    node->dep_package_names = dep_packages;
+    node->dep_count = actual_deps;
+    gs->states[index] = 2; /* loaded */
+    if (is_root) pkg->graph.root_index = (size_t)index;
+    *out_index = index;
+    return 0;
+}
+
+static int build_package_graph(LoadedPackage *pkg, int include_dev,
+                               int root_is_lib, const char *root_bin_name,
+                               const char *root_bin_path,
+                               const PackageActivation *root_activation,
+                               int include_all_optional) {
+    char *root_abs = normalize_abs_path(pkg->root);
+    if (!root_abs) {
+        errorf("out of memory");
+        return 1;
+    }
+    int root_index = -1;
+    NodeFeatureRequest root_request = {NULL, 0, 1, 0};
+    int status = graph_add_node(pkg, root_abs, pkg->manifest, 1, root_is_lib,
+                                include_dev, root_bin_name, root_bin_path,
+                                NULL, root_activation, include_all_optional,
+                                root_request, &root_index);
+    free(root_abs);
+    if (status != 0) return 1;
+    pkg->graph.nodes = pkg->graph_storage.nodes;
+    pkg->graph.node_count = pkg->graph_storage.node_count;
+    pkg->graph.root_index = (size_t)root_index;
+    return 0;
+}
+
+static void reset_package_graph(LoadedPackage *pkg) {
+    graph_storage_free(&pkg->graph_storage);
+    memset(&pkg->graph, 0, sizeof(pkg->graph));
+}
+
+static int build_lock_graph(LoadedPackage *pkg, int include_dev) {
+    reset_package_graph(pkg);
+    if (pkg->manifest->has_lib)
+        return build_package_graph(pkg, include_dev, 1, NULL, NULL, NULL, 1);
+    const CfPkgBinary *bin = pkg->manifest->bin_count > 0
+                                 ? &pkg->manifest->bins[0]
+                                 : NULL;
+    return build_package_graph(pkg, include_dev, 0,
+                               bin ? bin->name : NULL,
+                               bin ? bin->path : NULL, NULL, 1);
+}
+
+static void free_loaded(LoadedPackage *pkg) {
+    graph_storage_free(&pkg->graph_storage);
+    free(pkg->root);
+    free(pkg->target_base);
+    free(pkg->workspace_root);
+    cfpkg_manifest_free(pkg->manifest);
+    pkg->root = NULL;
+    pkg->target_base = NULL;
+    pkg->workspace_root = NULL;
+    pkg->manifest = NULL;
+    memset(&pkg->graph, 0, sizeof(pkg->graph));
+}
+
+
+
+static int wildcard_match(const char *pattern, const char *text) {
+    if (!*pattern) return !*text;
+    if (*pattern == '*') {
+        while (pattern[1] == '*') pattern++;
+        if (!pattern[1]) return 1;
+        for (const char *t = text;; t++) {
+            if (wildcard_match(pattern + 1, t)) return 1;
+            if (!*t) break;
+        }
+        return 0;
+    }
+    if (*pattern == '?') return *text && wildcard_match(pattern + 1, text + 1);
+    return *pattern == *text && wildcard_match(pattern + 1, text + 1);
+}
+
+static char *path_relative_to(const char *base_abs, const char *target_abs) {
+    char *base = dup_text(base_abs, strlen(base_abs));
+    char *target = dup_text(target_abs, strlen(target_abs));
+    if (!base || !target) {
+        free(base);
+        free(target);
+        return NULL;
+    }
+    size_t bcap = strlen(base) / 2 + 2, tcap = strlen(target) / 2 + 2;
+    char **bparts = (char **)malloc(bcap * sizeof(*bparts));
+    char **tparts = (char **)malloc(tcap * sizeof(*tparts));
+    if (!bparts || !tparts) {
+        free(base); free(target); free(bparts); free(tparts);
+        return NULL;
+    }
+    size_t bn = 0, tn = 0;
+    char *cur = base;
+    while (*cur) {
+        while (*cur == '/') cur++;
+        if (!*cur) break;
+        bparts[bn++] = cur;
+        while (*cur && *cur != '/') cur++;
+        if (*cur) *cur++ = '\0';
+    }
+    cur = target;
+    while (*cur) {
+        while (*cur == '/') cur++;
+        if (!*cur) break;
+        tparts[tn++] = cur;
+        while (*cur && *cur != '/') cur++;
+        if (*cur) *cur++ = '\0';
+    }
+    size_t common = 0;
+    while (common < bn && common < tn && !strcmp(bparts[common], tparts[common]))
+        common++;
+    size_t out_len = 1;
+    for (size_t i = common; i < bn; i++) out_len += 3;
+    for (size_t i = common; i < tn; i++) out_len += strlen(tparts[i]) + 1;
+    char *result = (char *)malloc(out_len + 2);
+    if (!result) {
+        free(bparts); free(tparts); free(base); free(target);
+        return NULL;
+    }
+    char *w = result;
+    if (common == bn && common == tn) {
+        *w++ = '.';
+    } else {
+        for (size_t i = common; i < bn; i++) {
+            if (w != result) *w++ = '/';
+            memcpy(w, "..", 2);
+            w += 2;
+        }
+        for (size_t i = common; i < tn; i++) {
+            if (w != result) *w++ = '/';
+            size_t l = strlen(tparts[i]);
+            memcpy(w, tparts[i], l);
+            w += l;
+        }
+    }
+    *w = '\0';
+    free(bparts); free(tparts); free(base); free(target);
+    return result;
+}
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} DirList;
+
+static int dirlist_add(DirList *list, const char *path) {
+    for (size_t i = 0; i < list->count; i++)
+        if (!strcmp(list->items[i], path)) return 0;
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 8;
+        char **grown = (char **)realloc(list->items, cap * sizeof(*grown));
+        if (!grown) return -1;
+        list->items = grown;
+        list->cap = cap;
+    }
+    char *copy = dup_text(path, strlen(path));
+    if (!copy) return -1;
+    list->items[list->count++] = copy;
+    return 0;
+}
+
+static void dirlist_free(DirList *list) {
+    for (size_t i = 0; i < list->count; i++) free(list->items[i]);
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+static int cmp_strings(const void *a, const void *b) {
+    const char *const *sa = (const char *const *)a;
+    const char *const *sb = (const char *const *)b;
+    return strcmp(*sa, *sb);
+}
+
+static void dirlist_sort(DirList *list) {
+    if (list->count > 1)
+        qsort(list->items, list->count, sizeof(*list->items), cmp_strings);
+}
+
+static int glob_walk_members(const char *cur_abs, const char *pattern_rest,
+                             DirList *out, char *error, size_t error_size) {
+    while (*pattern_rest == '/') pattern_rest++;
+    if (!*pattern_rest) {
+        char *manifest = join_path(cur_abs, "cfabric.toml");
+        if (!manifest) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        int ok = cfpkg_is_regular_file(manifest);
+        free(manifest);
+        if (ok && dirlist_add(out, cur_abs) != 0) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        return 0;
+    }
+    const char *slash = strchr(pattern_rest, '/');
+    size_t seg_len = slash ? (size_t)(slash - pattern_rest) : strlen(pattern_rest);
+    if (!seg_len || seg_len >= 256) {
+        snprintf(error, error_size, "invalid workspace member pattern");
+        return -1;
+    }
+    char seg[256];
+    memcpy(seg, pattern_rest, seg_len);
+    seg[seg_len] = '\0';
+    const char *rest = slash ? slash + 1 : "";
+    if (!strchr(seg, '*') && !strchr(seg, '?')) {
+        char *child = join_path(cur_abs, seg);
+        if (!child) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        int status = 0;
+        if (cfpkg_is_directory(child))
+            status = glob_walk_members(child, rest, out, error, error_size);
+        free(child);
+        return status;
+    }
+    DIR *dir = opendir(cur_abs);
+    if (!dir) {
+        if (errno == ENOENT) return 0;
+        snprintf(error, error_size, "cannot open directory '%s': %s", cur_abs,
+                 strerror(errno));
+        return -1;
+    }
+    int status = 0;
+    struct dirent *entry;
+    while (status == 0 && (entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        if (entry->d_name[0] == '.') continue;
+        if (!wildcard_match(seg, entry->d_name)) continue;
+        char *child = join_path(cur_abs, entry->d_name);
+        if (!child) {
+            snprintf(error, error_size, "out of memory");
+            status = -1;
+            break;
+        }
+        if (cfpkg_is_directory(child))
+            status = glob_walk_members(child, rest, out, error, error_size);
+        free(child);
+    }
+    closedir(dir);
+    return status;
+}
+
+static int load_manifest_at(const char *root_abs, CfPkgManifest **out,
+                            char *error, size_t error_size) {
+    char *manifest_path = join_path(root_abs, "cfabric.toml");
+    if (!manifest_path) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    char *source = NULL;
+    size_t source_len = 0;
+    char read_error[256];
+    if (cfpkg_read_file(manifest_path, &source, &source_len, read_error,
+                        sizeof(read_error)) != 0) {
+        snprintf(error, error_size, "%s", read_error);
+        free(manifest_path);
+        return -1;
+    }
+    CfPkgManifestError merr;
+    if (cfpkg_manifest_parse(source, source_len, out, &merr) != 0) {
+        snprintf(error, error_size, "%s:%d:%d: error: %s", manifest_path,
+                 merr.line, merr.column, merr.message);
+        free(source);
+        free(manifest_path);
+        return -1;
+    }
+    free(source);
+    free(manifest_path);
+    return 0;
+}
+
+static int expand_workspace_members(const char *ws_root_abs,
+                                    const CfPkgManifest *ws,
+                                    char ***out_dirs, size_t *out_count,
+                                    char *error, size_t error_size) {
+    char *root = normalize_abs_path(ws_root_abs);
+    if (!root) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    DirList matches;
+    memset(&matches, 0, sizeof(matches));
+    for (size_t i = 0; i < ws->workspace.member_count; i++) {
+        if (glob_walk_members(root, ws->workspace.members[i], &matches, error,
+                              error_size) != 0) {
+            dirlist_free(&matches);
+            free(root);
+            return -1;
+        }
+    }
+    DirList filtered;
+    memset(&filtered, 0, sizeof(filtered));
+    for (size_t i = 0; i < matches.count; i++) {
+        char *rel = path_relative_to(root, matches.items[i]);
+        if (!rel) {
+            snprintf(error, error_size, "out of memory");
+            dirlist_free(&matches);
+            dirlist_free(&filtered);
+            free(root);
+            return -1;
+        }
+        int excluded = 0;
+        for (size_t j = 0; j < ws->workspace.exclude_count; j++) {
+            if (wildcard_match(ws->workspace.exclude[j], rel)) {
+                excluded = 1;
+                break;
+            }
+        }
+        if (!excluded && dirlist_add(&filtered, matches.items[i]) != 0) {
+            snprintf(error, error_size, "out of memory");
+            free(rel);
+            dirlist_free(&matches);
+            dirlist_free(&filtered);
+            free(root);
+            return -1;
+        }
+        free(rel);
+    }
+    dirlist_free(&matches);
+    dirlist_sort(&filtered);
+    if (filtered.count == 0) {
+        snprintf(error, error_size, "workspace '%s' has no member packages", root);
+        dirlist_free(&filtered);
+        free(root);
+        return -1;
+    }
+    free(root);
+    *out_dirs = filtered.items;
+    *out_count = filtered.count;
+    return 0;
+}
+
+static int workspace_select_dirs(const char *ws_root_abs,
+                                  const CfPkgManifest *ws, int use_defaults,
+                                  char ***out_dirs, size_t *out_count,
+                                  char *error, size_t error_size) {
+    char *root = normalize_abs_path(ws_root_abs);
+    if (!root) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    char **expanded = NULL;
+    size_t expanded_count = 0;
+    if (expand_workspace_members(ws_root_abs, ws, &expanded, &expanded_count,
+                                 error, error_size) != 0) {
+        free(root);
+        return -1;
+    }
+    DirList candidates;
+    memset(&candidates, 0, sizeof(candidates));
+    for (size_t i = 0; i < expanded_count; i++) {
+        if (dirlist_add(&candidates, expanded[i]) != 0) {
+            snprintf(error, error_size, "out of memory");
+            for (size_t j = 0; j < expanded_count; j++) free(expanded[j]);
+            free(expanded);
+            dirlist_free(&candidates);
+            free(root);
+            return -1;
+        }
+        free(expanded[i]);
+    }
+    free(expanded);
+    if (ws->has_package && dirlist_add(&candidates, root) != 0) {
+        snprintf(error, error_size, "out of memory");
+        dirlist_free(&candidates);
+        free(root);
+        return -1;
+    }
+    int filter = use_defaults && ws->workspace.default_member_count > 0;
+    DirList selected;
+    memset(&selected, 0, sizeof(selected));
+    for (size_t i = 0; i < candidates.count; i++) {
+        int keep = !filter;
+        char *rel = NULL;
+        if (filter) {
+            rel = path_relative_to(root, candidates.items[i]);
+            if (!rel) {
+                snprintf(error, error_size, "out of memory");
+                dirlist_free(&candidates);
+                dirlist_free(&selected);
+                free(root);
+                return -1;
+            }
+            for (size_t p = 0; p < ws->workspace.default_member_count; p++) {
+                if (wildcard_match(ws->workspace.default_members[p], rel)) {
+                    keep = 1;
+                    break;
+                }
+            }
+            free(rel);
+        }
+        if (keep && dirlist_add(&selected, candidates.items[i]) != 0) {
+            snprintf(error, error_size, "out of memory");
+            dirlist_free(&candidates);
+            dirlist_free(&selected);
+            free(root);
+            return -1;
+        }
+    }
+    dirlist_free(&candidates);
+    dirlist_sort(&selected);
+    free(root);
+    if (selected.count == 0) {
+        snprintf(error, error_size,
+                 "workspace default-members did not match any member packages");
+        dirlist_free(&selected);
+        return -1;
+    }
+    *out_dirs = selected.items;
+    *out_count = selected.count;
+    return 0;
+}
+
+static char *discover_workspace_root(const char *pkg_root_abs,
+                                     const CfPkgManifest *pkg_manifest) {
+    if (pkg_manifest->has_workspace) {
+        char *copy = dup_text(pkg_root_abs, strlen(pkg_root_abs));
+        return copy;
+    }
+    char *dir = dup_text(pkg_root_abs, strlen(pkg_root_abs));
+    if (!dir) return NULL;
+    for (;;) {
+        size_t len = strlen(dir);
+        if (len == 0 || !strcmp(dir, "/")) break;
+        char *slash = strrchr(dir, '/');
+        if (!slash) break;
+        if (slash == dir) dir[1] = '\0';
+        else *slash = '\0';
+        char *manifest_path = join_path(dir, "cfabric.toml");
+        if (!manifest_path) break;
+        int has_manifest = cfpkg_is_regular_file(manifest_path);
+        free(manifest_path);
+        if (!has_manifest) continue;
+        CfPkgManifest *candidate = NULL;
+        char error[256];
+        if (load_manifest_at(dir, &candidate, error, sizeof(error)) != 0)
+            continue;
+        if (candidate->has_workspace) {
+            char **dirs = NULL;
+            size_t count = 0;
+            int ok = expand_workspace_members(dir, candidate, &dirs, &count,
+                                              error, sizeof(error)) == 0;
+            if (ok) {
+                for (size_t i = 0; i < count && ok; i++) {
+                    char *member = normalize_abs_path(dirs[i]);
+                    if (member && !strcmp(member, pkg_root_abs)) {
+                        cfpkg_manifest_free(candidate);
+                        for (size_t j = 0; j < count; j++) free(dirs[j]);
+                        free(dirs);
+                        return dir;
+                    }
+                    free(member);
+                }
+                for (size_t i = 0; i < count; i++) free(dirs[i]);
+                free(dirs);
+            }
+        }
+        cfpkg_manifest_free(candidate);
+    }
+    free(dir);
+    return NULL;
+}
+
+static void sha_update_text(CfPkgSha256 *ctx, const char *text) {
+    cfpkg_sha256_update(ctx, text, strlen(text));
+    cfpkg_sha256_update(ctx, "\0", 1);
+}
+
+static int sha_hash_file(CfPkgSha256 *ctx, const char *path, char *error,
+                         size_t error_size) {
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        snprintf(error, error_size, "cannot read '%s': %s", path,
+                 strerror(errno));
+        return -1;
+    }
+    unsigned char buffer[8192];
+    size_t got;
+    while ((got = fread(buffer, 1, sizeof(buffer), file)) > 0)
+        cfpkg_sha256_update(ctx, buffer, got);
+    if (ferror(file)) {
+        snprintf(error, error_size, "cannot read '%s': %s", path,
+                 strerror(errno));
+        fclose(file);
+        return -1;
+    }
+    fclose(file);
+    return 0;
+}
+
+static int sha_hash_tree(CfPkgSha256 *ctx, const char *root,
+                         const char *rel, char *error, size_t error_size) {
+    char *dir_path = rel && rel[0] ? join_path(root, rel) : dup_text(root, strlen(root));
+    if (!dir_path) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    DIR *dir = opendir(dir_path);
+    if (!dir) {
+        snprintf(error, error_size, "cannot open directory '%s': %s", dir_path,
+                 strerror(errno));
+        free(dir_path);
+        return -1;
+    }
+    DirList names;
+    memset(&names, 0, sizeof(names));
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        if (dirlist_add(&names, entry->d_name) != 0) {
+            snprintf(error, error_size, "out of memory");
+            closedir(dir);
+            free(dir_path);
+            dirlist_free(&names);
+            return -1;
+        }
+    }
+    closedir(dir);
+    dirlist_sort(&names);
+    int status = 0;
+    for (size_t i = 0; i < names.count && status == 0; i++) {
+        const char *name = names.items[i];
+        int at_root = !rel || !rel[0];
+        if (at_root && (!strcmp(name, "target") || !strcmp(name, "cfpkg.lock")))
+            continue;
+        if (!strcmp(name, ".git")) continue;
+        char *child_rel = (!rel || !rel[0]) ? dup_text(name, strlen(name))
+                                            : join_path(rel, name);
+        char *child_abs = join_path(dir_path, name);
+        if (!child_rel || !child_abs) {
+            snprintf(error, error_size, "out of memory");
+            free(child_rel);
+            free(child_abs);
+            status = -1;
+            break;
+        }
+        struct stat st;
+        if (lstat(child_abs, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                sha_update_text(ctx, "D");
+                sha_update_text(ctx, child_rel);
+                status = sha_hash_tree(ctx, root, child_rel, error, error_size);
+            } else if (S_ISREG(st.st_mode)) {
+                sha_update_text(ctx, "F");
+                sha_update_text(ctx, child_rel);
+                char size_buf[32];
+                snprintf(size_buf, sizeof(size_buf), "%lld",
+                         (long long)st.st_size);
+                sha_update_text(ctx, size_buf);
+                status = sha_hash_file(ctx, child_abs, error, error_size);
+            }
+        }
+        free(child_rel);
+        free(child_abs);
+    }
+    dirlist_free(&names);
+    free(dir_path);
+    return status;
+}
+
+static int package_tree_checksum(const char *root_abs, char hex[65],
+                                 char *error, size_t error_size) {
+    CfPkgSha256 ctx;
+    cfpkg_sha256_init(&ctx);
+    if (sha_hash_tree(&ctx, root_abs, "", error, error_size) != 0) return -1;
+    unsigned char digest[32];
+    cfpkg_sha256_final(&ctx, digest);
+    cfpkg_sha256_hex(digest, hex);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lockfile                                                            */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *name;
+    char *version;
+    char *rel_path;
+    char checksum[65];
+    char **deps;
+    size_t dep_count;
+} LockEntry;
+
+typedef struct {
+    LockEntry *items;
+    size_t count;
+    size_t cap;
+} LockEntries;
+
+static void lock_entries_free(LockEntries *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].name);
+        free(list->items[i].version);
+        free(list->items[i].rel_path);
+        for (size_t j = 0; j < list->items[i].dep_count; j++)
+            free(list->items[i].deps[j]);
+        free(list->items[i].deps);
+    }
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+static int cmp_names(const void *a, const void *b) {
+    const char *const *sa = (const char *const *)a;
+    const char *const *sb = (const char *const *)b;
+    return strcmp(*sa, *sb);
+}
+
+static int cmp_lock_entries(const void *a, const void *b) {
+    const LockEntry *la = (const LockEntry *)a;
+    const LockEntry *lb = (const LockEntry *)b;
+    int c = strcmp(la->name, lb->name);
+    if (c) return c;
+    return strcmp(la->rel_path, lb->rel_path);
+}
+
+static int lock_collect_node(LockEntries *list, const CfPkgPackageNode *node,
+                             const char *lock_dir_abs, char *error,
+                             size_t error_size) {
+    char *rel = path_relative_to(lock_dir_abs, node->root);
+    if (!rel) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        if (!strcmp(list->items[i].rel_path, rel)) {
+            free(rel);
+            return 0;
+        }
+    }
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 8;
+        LockEntry *grown = (LockEntry *)realloc(list->items,
+                                                 cap * sizeof(*grown));
+        if (!grown) {
+            free(rel);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        list->items = grown;
+        list->cap = cap;
+    }
+    LockEntry *entry = &list->items[list->count++];
+    memset(entry, 0, sizeof(*entry));
+    entry->name = dup_text(node->package_name, strlen(node->package_name));
+    entry->version = dup_text(node->version, strlen(node->version));
+    entry->rel_path = rel;
+    if (!entry->name || !entry->version) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    if (package_tree_checksum(node->root, entry->checksum, error,
+                              error_size) != 0)
+        return -1;
+    if (node->dep_count) {
+        entry->deps = (char **)calloc(node->dep_count, sizeof(*entry->deps));
+        if (!entry->deps) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        for (size_t i = 0; i < node->dep_count; i++) {
+            const char *dep_name = node->dep_package_names
+                                       ? node->dep_package_names[i]
+                                       : node->dep_names[i];
+            entry->deps[i] = dup_text(dep_name, strlen(dep_name));
+            if (!entry->deps[i]) {
+                snprintf(error, error_size, "out of memory");
+                return -1;
+            }
+            entry->dep_count++;
+        }
+        qsort(entry->deps, entry->dep_count, sizeof(*entry->deps), cmp_names);
+        size_t unique = 0;
+        for (size_t i = 0; i < entry->dep_count; i++) {
+            if (unique > 0 && !strcmp(entry->deps[unique - 1], entry->deps[i])) {
+                free(entry->deps[i]);
+                continue;
+            }
+            entry->deps[unique++] = entry->deps[i];
+        }
+        entry->dep_count = unique;
+    }
+    return 0;
+}
+
+typedef struct {
+    char *data;
+    size_t length;
+    size_t capacity;
+} CmdText;
+static int cmd_text_append(CmdText *buf, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    va_list copy;
+    va_copy(copy, args);
+    int needed = vsnprintf(NULL, 0, fmt, copy);
+    va_end(copy);
+    if (needed < 0) {
+        va_end(args);
+        return -1;
+    }
+    size_t need = buf->length + (size_t)needed + 1;
+    if (need > buf->capacity) {
+        size_t cap = buf->capacity ? buf->capacity : 512;
+        while (cap < need) cap *= 2;
+        char *grown = (char *)realloc(buf->data, cap);
+        if (!grown) {
+            va_end(args);
+            return -1;
+        }
+        buf->data = grown;
+        buf->capacity = cap;
+    }
+    vsnprintf(buf->data + buf->length, buf->capacity - buf->length, fmt, args);
+    buf->length += (size_t)needed;
+    va_end(args);
+    return 0;
+}
+
+static int cmd_text_append_quoted(CmdText *buf, const char *text) {
+    if (cmd_text_append(buf, "\"") != 0) return -1;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            if (cmd_text_append(buf, "\\%c", *p) != 0) return -1;
+        } else if (*p < 0x20 || *p == 0x7f) {
+            if (cmd_text_append(buf, "\\u%04X", *p) != 0) return -1;
+        } else {
+            if (cmd_text_append(buf, "%c", *p) != 0) return -1;
+        }
+    }
+    return cmd_text_append(buf, "\"");
+}
+
+static int write_if_changed(const char *path, const char *data, size_t length,
+                            char *error, size_t error_size) {
+    char *existing = NULL;
+    size_t existing_len = 0;
+    char read_error[160];
+    if (cfpkg_read_file(path, &existing, &existing_len, read_error,
+                        sizeof(read_error)) == 0) {
+        int same = existing_len == length &&
+                   (length == 0 || memcmp(existing, data, length) == 0);
+        free(existing);
+        if (same) return 0;
+    }
+    return cfpkg_write_file(path, data, length, error, error_size);
+}
+
+static int write_lockfile_entries(const char *lock_dir_abs, LockEntries *list,
+                                  char *error, size_t error_size) {
+    if (list->count > 1)
+        qsort(list->items, list->count, sizeof(*list->items), cmp_lock_entries);
+    CmdText text;
+    memset(&text, 0, sizeof(text));
+    if (cmd_text_append(&text,
+                        "# This file is generated by cfpkg. Do not edit manually.\n"
+                        "version = 1\n") != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        LockEntry *entry = &list->items[i];
+        if (cmd_text_append(&text, "\n[[package]]\nname = ") != 0 ||
+            cmd_text_append_quoted(&text, entry->name) != 0 ||
+            cmd_text_append(&text, "\nversion = ") != 0 ||
+            cmd_text_append_quoted(&text, entry->version) != 0 ||
+            cmd_text_append(&text, "\npath = ") != 0 ||
+            cmd_text_append_quoted(&text, entry->rel_path) != 0 ||
+            cmd_text_append(&text, "\nchecksum = ") != 0 ||
+            cmd_text_append_quoted(&text, entry->checksum) != 0 ||
+            cmd_text_append(&text, "\ndeps = [") != 0) {
+            free(text.data);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        for (size_t j = 0; j < entry->dep_count; j++) {
+            if ((j && cmd_text_append(&text, ", ") != 0) ||
+                cmd_text_append_quoted(&text, entry->deps[j]) != 0) {
+                free(text.data);
+                snprintf(error, error_size, "out of memory");
+                return -1;
+            }
+        }
+        if (cmd_text_append(&text, "]\n") != 0) {
+            free(text.data);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+    }
+    char *path = join_path(lock_dir_abs, "cfpkg.lock");
+    if (!path) {
+        free(text.data);
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    int status = write_if_changed(path, text.data ? text.data : "", text.length,
+                                  error, error_size);
+    free(path);
+    free(text.data);
+    return status;
+}
+
+static int load_package(LoadedPackage *out);
+static int write_lockfile_for_graph(const char *lock_dir_abs,
+                                    const CfPkgPackageGraph *graph,
+                                    char *error, size_t error_size) {
+    LockEntries list;
+    memset(&list, 0, sizeof(list));
+    for (size_t i = 0; i < graph->node_count; i++) {
+        if (lock_collect_node(&list, &graph->nodes[i], lock_dir_abs, error,
+                              error_size) != 0) {
+            lock_entries_free(&list);
+            return -1;
+        }
+    }
+    int status = write_lockfile_entries(lock_dir_abs, &list, error, error_size);
+    lock_entries_free(&list);
+    return status;
+}
+
+static int write_workspace_lockfile(const char *ws_root_abs, char *error,
+                                    size_t error_size) {
+    char *root = normalize_abs_path(ws_root_abs);
+    if (!root) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    CfPkgManifest *ws_manifest = NULL;
+    if (load_manifest_at(root, &ws_manifest, error, error_size) != 0) {
+        free(root);
+        return -1;
+    }
+    char **member_dirs = NULL;
+    size_t member_count = 0;
+    if (expand_workspace_members(root, ws_manifest, &member_dirs,
+                                 &member_count, error, error_size) != 0) {
+        cfpkg_manifest_free(ws_manifest);
+        free(root);
+        return -1;
+    }
+    LockEntries list;
+    memset(&list, 0, sizeof(list));
+    int status = 0;
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        snprintf(error, error_size, "cannot determine current directory: %s",
+                 strerror(errno));
+        status = -1;
+    }
+    for (size_t i = 0; i < member_count && status == 0; i++) {
+        if (chdir(member_dirs[i]) != 0) {
+            snprintf(error, error_size, "cannot enter '%s': %s",
+                     member_dirs[i], strerror(errno));
+            status = -1;
+            break;
+        }
+        LoadedPackage member;
+        if (load_package(&member) != 0) {
+            snprintf(error, error_size, "failed to load workspace member '%s'",
+                     member_dirs[i]);
+            status = -1;
+        } else {
+            if (build_lock_graph(&member, 1) != 0) {
+                snprintf(error, error_size, "failed to resolve workspace member '%s'",
+                         member_dirs[i]);
+                status = -1;
+            }
+            for (size_t j = 0; status == 0 && j < member.graph.node_count; j++)
+                status = lock_collect_node(&list, &member.graph.nodes[j], root,
+                                           error, error_size);
+            free_loaded(&member);
+        }
+        if (restore_cwd(cwd, error, error_size) != 0) status = -1;
+    }
+    if (status == 0)
+        status = write_lockfile_entries(root, &list, error, error_size);
+    lock_entries_free(&list);
+    for (size_t i = 0; i < member_count; i++) free(member_dirs[i]);
+    free(member_dirs);
+    cfpkg_manifest_free(ws_manifest);
+    free(root);
+    return status;
+}
+
+static int update_lockfile_for_package(LoadedPackage *pkg, char *error,
+                                       size_t error_size) {
+    if (g_suppress_lockfile) return 0;
+    if (pkg->workspace_root)
+        return write_workspace_lockfile(pkg->workspace_root, error, error_size);
+    return write_lockfile_for_graph(pkg->target_base, &pkg->graph, error,
+                                    error_size);
+}
+
+static int load_package(LoadedPackage *out) {
+    memset(out, 0, sizeof(*out));
+    char error[512];
+    out->root = cfpkg_find_package_root(error, sizeof(error));
+    if (!out->root) {
+        errorf("%s", error);
+        return 1;
+    }
+    char *manifest_path = join_path(out->root, "cfabric.toml");
+    if (!manifest_path) {
+        errorf("out of memory");
+        free_loaded(out);
+        return 1;
+    }
+    char *source = NULL;
+    size_t source_len = 0;
+    if (cfpkg_read_file(manifest_path, &source, &source_len, error,
+                        sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(manifest_path);
+        free_loaded(out);
+        return 1;
+    }
+    CfPkgManifestError manifest_error;
+    if (cfpkg_manifest_parse(source, source_len, &out->manifest,
+                             &manifest_error) != 0) {
+        fprintf(stderr, "cfabric.toml:%d:%d: error: %s\n",
+                manifest_error.line, manifest_error.column,
+                manifest_error.message);
+        free(source);
+        free(manifest_path);
+        free_loaded(out);
+        return 1;
+    }
+    free(source);
+    free(manifest_path);
+    if (chdir(out->root) != 0) {
+        errorf("cannot enter package directory '%s': %s", out->root,
+               strerror(errno));
+        free_loaded(out);
+        return 1;
+    }
+    char *pkg_abs = normalize_abs_path(out->root);
+    if (!pkg_abs) {
+        errorf("out of memory");
+        free_loaded(out);
+        return 1;
+    }
+    char *ws_root = discover_workspace_root(pkg_abs, out->manifest);
+    if (ws_root) {
+        out->workspace_root = dup_text(ws_root, strlen(ws_root));
+        out->target_base = ws_root;
+        free(pkg_abs);
+        if (!out->workspace_root) {
+            errorf("out of memory");
+            free_loaded(out);
+            return 1;
+        }
+    } else {
+        out->target_base = pkg_abs;
+    }
+    return 0;
+}
+
+static int resolve_profile(const CfPkgManifest *manifest, const char *name,
+                           CfPkgProfile *effective, char *error,
+                           size_t error_size) {
+    const CfPkgProfile *stored = cfpkg_manifest_find_profile(manifest, name);
+    int builtin = !strcmp(name, "dev") || !strcmp(name, "release");
+    if (!builtin && !stored) {
+        snprintf(error, error_size,
+                 "unknown profile '%s' (built-in profiles: dev, release)",
+                 name);
+        return -1;
+    }
+    memset(effective, 0, sizeof(*effective));
+    effective->name = (char *)name;
+    effective->debug = !strcmp(name, "dev");
+    if (stored) {
+        if (stored->debug_set) effective->debug = stored->debug;
+        effective->flags = stored->flags;
+        effective->flag_count = stored->flag_count;
+    }
+    return 0;
+}
+
+static const CfPkgTarget k_host_target = {"host", "native", NULL, 0, NULL, 0};
+
+typedef struct {
+    const char *names[256];
+    size_t count;
+    PackageActivation activation;
+} FeatureSet;
+
+typedef struct {
+    int is_lib;
+    const char *name;
+    const char *path;
+} BuildSpec;
+
+static const CfPkgTarget *resolve_target(const CfPkgManifest *manifest,
+                                         const char *name, char *error,
+                                         size_t error_size) {
+    const CfPkgTarget *configured = cfpkg_manifest_find_target(manifest, name);
+    if (configured) return configured;
+    if (!strcmp(name, "host")) return &k_host_target;
+    if (manifest->target_count) {
+        size_t used = (size_t)snprintf(error, error_size,
+                                       "unknown target '%s' (available: host",
+                                       name);
+        for (size_t i = 0; i < manifest->target_count &&
+                           used + 4 < error_size; i++) {
+            int n = snprintf(error + used, error_size - used, ", %s",
+                             manifest->targets[i].name);
+            if (n > 0) used += (size_t)n;
+            if (used >= error_size) used = error_size - 1;
+        }
+        if (used + 2 < error_size) {
+            snprintf(error + used, error_size - used, ")");
+        }
+    } else {
+        snprintf(error, error_size, "unknown target '%s' (available: host)",
+                 name);
+    }
+    return NULL;
+}
+
+static int build_feature_set(const CfPkgManifest *manifest,
+                             const BuildOptions *opts, FeatureSet *out,
+                             char *error, size_t error_size) {
+    memset(out, 0, sizeof(*out));
+    if (opts->all_features) {
+        if (resolve_package_activation(manifest, NULL, 0, 0, 1,
+                                       &out->activation, error,
+                                       error_size) != 0)
+            return -1;
+    } else {
+        char seed_buf[256][128];
+        const char *seeds[256];
+        size_t seed_count = 0;
+        for (size_t a = 0; a < opts->feature_arg_count; a++) {
+            const char *text = opts->feature_args[a];
+            while (*text) {
+                while (*text == ',' || *text == ' ' || *text == '\t') text++;
+                if (!*text) break;
+                const char *start = text;
+                while (*text && *text != ',' && *text != ' ' && *text != '\t')
+                    text++;
+                size_t len = (size_t)(text - start);
+                if (len >= 128) {
+                    snprintf(error, error_size, "feature name is too long");
+                    return -1;
+                }
+                if (seed_count >= 256) {
+                    snprintf(error, error_size, "too many features");
+                    return -1;
+                }
+                memcpy(seed_buf[seed_count], start, len);
+                seed_buf[seed_count][len] = '\0';
+                seeds[seed_count] = seed_buf[seed_count];
+                seed_count++;
+            }
+        }
+        if (resolve_package_activation(manifest, seeds, seed_count,
+                                       !opts->no_default_features, 0,
+                                       &out->activation, error,
+                                       error_size) != 0)
+            return -1;
+    }
+    for (size_t i = 0; i < out->activation.feature_count; i++) {
+        if (out->count >= 256) {
+            snprintf(error, error_size, "too many active features");
+            return -1;
+        }
+        out->names[out->count++] = out->activation.features[i];
+    }
+    return 0;
+}
+
+#define CFPKG_SCRIPT_MAX_CFGS 64
+
+typedef struct {
+    char *items[CFPKG_SCRIPT_MAX_CFGS];
+    size_t count;
+} ScriptCfgList;
+
+typedef struct {
+    char *names[CFPKG_SCRIPT_MAX_CFGS];
+    char *values[CFPKG_SCRIPT_MAX_CFGS];
+    size_t count;
+} ScriptEnvList;
+
+static void script_cfg_list_free(ScriptCfgList *list) {
+    for (size_t i = 0; i < list->count; i++) free(list->items[i]);
+    list->count = 0;
+}
+
+static void script_env_list_free(ScriptEnvList *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->names[i]);
+        free(list->values[i]);
+    }
+    list->count = 0;
+}
+
+static int script_env_add(ScriptEnvList *list, const char *name, size_t name_len,
+                          const char *value, char *error, size_t error_size) {
+    if (!name_len || name_len >= 128) {
+        snprintf(error, error_size, "invalid rustc-env variable name");
+        return -1;
+    }
+    for (size_t i = 0; i < name_len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 c == '_' || (i > 0 && c >= '0' && c <= '9');
+        if (!ok) {
+            snprintf(error, error_size,
+                     "invalid rustc-env variable name '%.*s'", (int)name_len,
+                     name);
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        if (strlen(list->names[i]) == name_len &&
+            !memcmp(list->names[i], name, name_len)) {
+            char *copy = dup_text(value, strlen(value));
+            if (!copy) {
+                snprintf(error, error_size, "out of memory");
+                return -1;
+            }
+            free(list->values[i]);
+            list->values[i] = copy;
+            return 0;
+        }
+    }
+    if (list->count >= CFPKG_SCRIPT_MAX_CFGS) {
+        snprintf(error, error_size, "too many build script rustc-env values");
+        return -1;
+    }
+    char *name_copy = dup_text(name, name_len);
+    char *value_copy = dup_text(value, strlen(value));
+    if (!name_copy || !value_copy) {
+        free(name_copy);
+        free(value_copy);
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    list->names[list->count] = name_copy;
+    list->values[list->count] = value_copy;
+    list->count++;
+    return 0;
+}
+
+static int script_cfg_add(ScriptCfgList *list, const char *value,
+                          char *error, size_t error_size) {
+    while (*value == ' ' || *value == '\t') value++;
+    size_t len = strlen(value);
+    while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t'))
+        len--;
+    if (!len) return 0;
+    for (size_t i = 0; i < list->count; i++) {
+        if (strlen(list->items[i]) == len &&
+            !memcmp(list->items[i], value, len))
+            return 0;
+    }
+    if (list->count >= CFPKG_SCRIPT_MAX_CFGS) {
+        snprintf(error, error_size, "too many build script cfg values");
+        return -1;
+    }
+    char *copy = dup_text(value, len);
+    if (!copy) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    list->items[list->count++] = copy;
+    return 0;
+}
+
+extern char **environ;
+
+static void clear_cargo_feature_env(void) {
+    for (;;) {
+        char key[256];
+        int found = 0;
+        for (char **entry = environ; entry && *entry; entry++) {
+            if (!strncmp(*entry, "CARGO_FEATURE_", 14)) {
+                const char *eq = strchr(*entry, '=');
+                size_t len = eq ? (size_t)(eq - *entry) : strlen(*entry);
+                if (len >= sizeof(key)) len = sizeof(key) - 1;
+                memcpy(key, *entry, len);
+                key[len] = '\0';
+                unsetenv(key);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) break;
+    }
+}
+
+typedef struct {
+    char *key;
+    char *value; /* NULL when previously unset */
+} SavedEnvVar;
+
+typedef struct {
+    SavedEnvVar *items;
+    size_t count;
+    size_t cap;
+} SavedEnvList;
+
+static void saved_env_free(SavedEnvList *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].key);
+        free(list->items[i].value);
+    }
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->cap = 0;
+}
+
+static int saved_env_push(SavedEnvList *list, const char *key,
+                          const char *value) {
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 16;
+        SavedEnvVar *grown = (SavedEnvVar *)realloc(
+            list->items, cap * sizeof(*grown));
+        if (!grown) return -1;
+        list->items = grown;
+        list->cap = cap;
+    }
+    char *key_copy = dup_text(key, strlen(key));
+    char *val_copy = value ? dup_text(value, strlen(value)) : NULL;
+    if (!key_copy || (value && !val_copy)) {
+        free(key_copy);
+        free(val_copy);
+        return -1;
+    }
+    list->items[list->count].key = key_copy;
+    list->items[list->count].value = val_copy;
+    list->count++;
+    return 0;
+}
+
+static int save_build_script_env(SavedEnvList *saved) {
+    static const char *const fixed_keys[] = {
+        "OUT_DIR",
+        "CARGO_MANIFEST_DIR",
+        "CARGO_PKG_NAME",
+        "CARGO_PKG_VERSION",
+        "PROFILE",
+        "DEBUG",
+        "OPT_LEVEL",
+        "TARGET",
+        "HOST",
+    };
+    memset(saved, 0, sizeof(*saved));
+    for (size_t i = 0; i < sizeof(fixed_keys) / sizeof(fixed_keys[0]); i++) {
+        if (saved_env_push(saved, fixed_keys[i], getenv(fixed_keys[i])) != 0) {
+            saved_env_free(saved);
+            return -1;
+        }
+    }
+    for (char **entry = environ; entry && *entry; entry++) {
+        if (!strncmp(*entry, "CARGO_FEATURE_", 14)) {
+            const char *eq = strchr(*entry, '=');
+            if (!eq) continue;
+            size_t len = (size_t)(eq - *entry);
+            char *key = (char *)malloc(len + 1);
+            if (!key) {
+                saved_env_free(saved);
+                return -1;
+            }
+            memcpy(key, *entry, len);
+            key[len] = '\0';
+            int rc = saved_env_push(saved, key, eq + 1);
+            free(key);
+            if (rc != 0) {
+                saved_env_free(saved);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void restore_build_script_env(SavedEnvList *saved) {
+    clear_cargo_feature_env();
+    for (size_t i = saved->count; i-- > 0;) {
+        if (saved->items[i].value)
+            setenv(saved->items[i].key, saved->items[i].value, 1);
+        else
+            unsetenv(saved->items[i].key);
+    }
+    saved_env_free(saved);
+}
+
+static void set_build_script_env(const CfPkgPackageNode *node,
+                                 const CfPkgProfile *profile,
+                                 const CfPkgTarget *target,
+                                 const char *out_dir) {
+    setenv("OUT_DIR", out_dir, 1);
+    setenv("CARGO_MANIFEST_DIR", node->root, 1);
+    setenv("CARGO_PKG_NAME", node->manifest->name, 1);
+    setenv("CARGO_PKG_VERSION", node->manifest->version, 1);
+    setenv("PROFILE", profile->name, 1);
+    setenv("DEBUG", profile->debug ? "true" : "false", 1);
+    setenv("OPT_LEVEL", profile->debug ? "0" : "2", 1);
+    setenv("TARGET", target->name ? target->name : "host", 1);
+    setenv("HOST", target->name ? target->name : "host", 1);
+    clear_cargo_feature_env();
+    for (size_t i = 0; i < node->feature_count; i++) {
+        const char *feature = node->features[i];
+        char name[256];
+        size_t out = 0;
+        const char prefix[] = "CARGO_FEATURE_";
+        memcpy(name, prefix, sizeof(prefix) - 1);
+        out = sizeof(prefix) - 1;
+        for (const char *p = feature; *p && out + 1 < sizeof(name); p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+            else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+                c = '_';
+            name[out++] = (char)c;
+        }
+        name[out] = '\0';
+        setenv(name, "1", 1);
+    }
+}
+
+typedef struct {
+    char hash[65];
+    char *path;
+} ScriptWatch;
+
+typedef struct {
+    char hash[65];
+    char *name;
+} ScriptEnvWatch;
+
+typedef struct {
+    char compile_fp[65];
+    char manifest_fp[65];
+    char package_fp[65];
+    int has_package_fp;
+    char **cfgs;
+    size_t cfg_count;
+    size_t cfg_cap;
+    ScriptWatch *watches;
+    size_t watch_count;
+    size_t watch_cap;
+    ScriptEnvWatch *envs;
+    size_t env_count;
+    size_t env_cap;
+    char **rustc_env_names;
+    char **rustc_env_values;
+    size_t rustc_env_count;
+    size_t rustc_env_cap;
+} BuildScriptState;
+
+static void build_state_free(BuildScriptState *st) {
+    for (size_t i = 0; i < st->cfg_count; i++) free(st->cfgs[i]);
+    free(st->cfgs);
+    for (size_t i = 0; i < st->watch_count; i++) free(st->watches[i].path);
+    free(st->watches);
+    for (size_t i = 0; i < st->env_count; i++) free(st->envs[i].name);
+    free(st->envs);
+    for (size_t i = 0; i < st->rustc_env_count; i++) {
+        free(st->rustc_env_names[i]);
+        free(st->rustc_env_values[i]);
+    }
+    free(st->rustc_env_names);
+    free(st->rustc_env_values);
+    memset(st, 0, sizeof(*st));
+}
+
+static int build_state_add_cfg(BuildScriptState *st, const char *cfg) {
+    if (st->cfg_count == st->cfg_cap) {
+        size_t cap = st->cfg_cap ? st->cfg_cap * 2 : 8;
+        char **grown = (char **)realloc(st->cfgs, cap * sizeof(*grown));
+        if (!grown) return -1;
+        st->cfgs = grown;
+        st->cfg_cap = cap;
+    }
+    char *copy = dup_text(cfg, strlen(cfg));
+    if (!copy) return -1;
+    st->cfgs[st->cfg_count++] = copy;
+    return 0;
+}
+
+static int build_state_add_watch(BuildScriptState *st, const char *hash,
+                                 const char *path) {
+    if (st->watch_count == st->watch_cap) {
+        size_t cap = st->watch_cap ? st->watch_cap * 2 : 8;
+        ScriptWatch *grown =
+            (ScriptWatch *)realloc(st->watches, cap * sizeof(*grown));
+        if (!grown) return -1;
+        st->watches = grown;
+        st->watch_cap = cap;
+    }
+    char *copy = dup_text(path, strlen(path));
+    if (!copy) return -1;
+    ScriptWatch *w = &st->watches[st->watch_count++];
+    snprintf(w->hash, sizeof(w->hash), "%s", hash);
+    w->path = copy;
+    return 0;
+}
+
+static int build_state_add_env(BuildScriptState *st, const char *hash,
+                               const char *name) {
+    if (st->env_count == st->env_cap) {
+        size_t cap = st->env_cap ? st->env_cap * 2 : 8;
+        ScriptEnvWatch *grown =
+            (ScriptEnvWatch *)realloc(st->envs, cap * sizeof(*grown));
+        if (!grown) return -1;
+        st->envs = grown;
+        st->env_cap = cap;
+    }
+    char *copy = dup_text(name, strlen(name));
+    if (!copy) return -1;
+    ScriptEnvWatch *e = &st->envs[st->env_count++];
+    snprintf(e->hash, sizeof(e->hash), "%s", hash);
+    e->name = copy;
+    return 0;
+}
+
+static int build_state_add_rustc_env(BuildScriptState *st, const char *name,
+                                      const char *value) {
+    for (size_t i = 0; i < st->rustc_env_count; i++) {
+        if (!strcmp(st->rustc_env_names[i], name)) {
+            char *copy = dup_text(value, strlen(value));
+            if (!copy) return -1;
+            free(st->rustc_env_values[i]);
+            st->rustc_env_values[i] = copy;
+            return 0;
+        }
+    }
+    if (st->rustc_env_count == st->rustc_env_cap) {
+        size_t cap = st->rustc_env_cap ? st->rustc_env_cap * 2 : 8;
+        char **names = (char **)realloc(st->rustc_env_names,
+                                        cap * sizeof(*names));
+        if (!names) return -1;
+        st->rustc_env_names = names;
+        char **values = (char **)realloc(st->rustc_env_values,
+                                         cap * sizeof(*values));
+        if (!values) return -1;
+        st->rustc_env_values = values;
+        st->rustc_env_cap = cap;
+    }
+    char *name_copy = dup_text(name, strlen(name));
+    char *value_copy = dup_text(value, strlen(value));
+    if (!name_copy || !value_copy) {
+        free(name_copy);
+        free(value_copy);
+        return -1;
+    }
+    st->rustc_env_names[st->rustc_env_count] = name_copy;
+    st->rustc_env_values[st->rustc_env_count] = value_copy;
+    st->rustc_env_count++;
+    return 0;
+}
+
+static int build_state_load(const char *path, BuildScriptState *st) {
+    memset(st, 0, sizeof(*st));
+    char error[128];
+    char *data = NULL;
+    size_t length = 0;
+    if (cfpkg_read_file(path, &data, &length, error, sizeof(error)) != 0)
+        return -1;
+    int header = 0;
+    char *cursor = data;
+    int ok = 1;
+    while (cursor && *cursor && ok) {
+        char *line = cursor;
+        char *nl = strchr(cursor, '\n');
+        if (nl) {
+            *nl = '\0';
+            cursor = nl + 1;
+        } else {
+            cursor = NULL;
+        }
+        size_t len = strlen(line);
+        while (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
+        if (!header) {
+            if (strcmp(line, "CFPKG_BUILD_STATE 2") != 0) {
+                ok = 0;
+                break;
+            }
+            header = 1;
+            continue;
+        }
+        if (!strncmp(line, "compile ", 8) && strlen(line + 8) == 64) {
+            memcpy(st->compile_fp, line + 8, 64);
+            st->compile_fp[64] = '\0';
+        } else if (!strncmp(line, "manifest ", 9) && strlen(line + 9) == 64) {
+            memcpy(st->manifest_fp, line + 9, 64);
+            st->manifest_fp[64] = '\0';
+        } else if (!strncmp(line, "package ", 8) && strlen(line + 8) == 64) {
+            memcpy(st->package_fp, line + 8, 64);
+            st->package_fp[64] = '\0';
+            st->has_package_fp = 1;
+        } else if (!strncmp(line, "cfg ", 4)) {
+            if (line[4] && build_state_add_cfg(st, line + 4) != 0) ok = 0;
+        } else if (!strncmp(line, "watch ", 6)) {
+            const char *rest = line + 6;
+            const char *sp = strchr(rest, ' ');
+            if (!sp || sp == rest || sp - rest > 64 || !sp[1]) {
+                ok = 0;
+            } else {
+                char hash[65];
+                size_t hlen = (size_t)(sp - rest);
+                memcpy(hash, rest, hlen);
+                hash[hlen] = '\0';
+                if (build_state_add_watch(st, hash, sp + 1) != 0) ok = 0;
+            }
+        } else if (!strncmp(line, "env ", 4)) {
+            const char *rest = line + 4;
+            const char *sp = strchr(rest, ' ');
+            if (!sp || sp == rest || sp - rest > 64 || !sp[1]) {
+                ok = 0;
+            } else {
+                char hash[65];
+                size_t hlen = (size_t)(sp - rest);
+                memcpy(hash, rest, hlen);
+                hash[hlen] = '\0';
+                if (build_state_add_env(st, hash, sp + 1) != 0) ok = 0;
+            }
+        } else if (!strncmp(line, "rustc-env ", 10)) {
+            const char *rest = line + 10;
+            const char *sp = strchr(rest, ' ');
+            if (!sp || sp == rest) {
+                ok = 0;
+            } else {
+                char name[128];
+                size_t nlen = (size_t)(sp - rest);
+                if (nlen >= sizeof(name)) {
+                    ok = 0;
+                } else {
+                    memcpy(name, rest, nlen);
+                    name[nlen] = '\0';
+                    if (build_state_add_rustc_env(st, name, sp + 1) != 0)
+                        ok = 0;
+                }
+            }
+        } else if (line[0]) {
+            ok = 0;
+        }
+    }
+    free(data);
+    if (!header || !ok || !st->compile_fp[0] || !st->manifest_fp[0]) {
+        build_state_free(st);
+        return -1;
+    }
+    return 0;
+}
+
+static int build_state_save(const char *path, const BuildScriptState *st) {
+    CmdText text;
+    memset(&text, 0, sizeof(text));
+    if (cmd_text_append(&text, "CFPKG_BUILD_STATE 2\ncompile %s\nmanifest %s\n",
+                       st->compile_fp, st->manifest_fp) != 0)
+        goto oom;
+    if (st->has_package_fp &&
+        cmd_text_append(&text, "package %s\n", st->package_fp) != 0)
+        goto oom;
+    for (size_t i = 0; i < st->cfg_count; i++) {
+        if (cmd_text_append(&text, "cfg %s\n", st->cfgs[i]) != 0) goto oom;
+    }
+    for (size_t i = 0; i < st->watch_count; i++) {
+        if (cmd_text_append(&text, "watch %s %s\n", st->watches[i].hash,
+                           st->watches[i].path) != 0)
+            goto oom;
+    }
+    for (size_t i = 0; i < st->env_count; i++) {
+        if (cmd_text_append(&text, "env %s %s\n", st->envs[i].hash,
+                           st->envs[i].name) != 0)
+            goto oom;
+    }
+    for (size_t i = 0; i < st->rustc_env_count; i++) {
+        if (cmd_text_append(&text, "rustc-env %s %s\n",
+                           st->rustc_env_names[i],
+                           st->rustc_env_values[i]) != 0)
+            goto oom;
+    }
+    char error[256];
+    if (cfpkg_write_file(path, text.data ? text.data : "", text.length,
+                         error, sizeof(error)) != 0) {
+        fprintf(stderr, "cfpkg: warning: cannot write build script cache: %s\n",
+                error);
+    }
+    free(text.data);
+    return 0;
+oom:
+    free(text.data);
+    return -1;
+}
+
+static int hash_file_hex(const char *path, char out[65], char *error,
+                         size_t error_size) {
+    CfPkgSha256 ctx;
+    cfpkg_sha256_init(&ctx);
+    if (sha_hash_file(&ctx, path, error, error_size) != 0) return -1;
+    unsigned char digest[32];
+    cfpkg_sha256_final(&ctx, digest);
+    cfpkg_sha256_hex(digest, out);
+    return 0;
+}
+
+static int hash_path_value(const char *path, char out[65], char *error,
+                           size_t error_size) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        strcpy(out, "missing");
+        return 0;
+    }
+    if (S_ISDIR(st.st_mode))
+        return package_tree_checksum(path, out, error, error_size);
+    if (S_ISREG(st.st_mode))
+        return hash_file_hex(path, out, error, error_size);
+    strcpy(out, "missing");
+    return 0;
+}
+
+static void env_value_hash(const char *name, char out[65]) {
+    const char *value = getenv(name);
+    if (!value) {
+        strcpy(out, "unset");
+        return;
+    }
+    CfPkgSha256 ctx;
+    cfpkg_sha256_init(&ctx);
+    sha_update_text(&ctx, value);
+    unsigned char digest[32];
+    cfpkg_sha256_final(&ctx, digest);
+    cfpkg_sha256_hex(digest, out);
+}
+
+static void cfabric_identity_text(const char *path, char *buf, size_t size) {
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        snprintf(buf, size, "%lld:%lld:%lld", (long long)st.st_size,
+                 (long long)st.st_mtime, (long long)st.st_ino);
+    } else {
+        snprintf(buf, size, "missing");
+    }
+}
+
+static int collect_build_script_cfgs(const CfPkgPackageGraph *graph,
+                                     const CfPkgProfile *profile,
+                                     const CfPkgTarget *target,
+                                     const char *target_dir,
+                                     const char *cfabric_path,
+                                     ScriptCfgList *out, ScriptEnvList *env_out,
+                                     char *error, size_t error_size) {
+    char *build_root = join_path(target_dir, "cfg/build");
+    if (!build_root) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < graph->node_count; i++) {
+        const CfPkgPackageNode *node = &graph->nodes[i];
+        int duplicate_root = 0;
+        for (size_t k = 0; k < i; k++) {
+            if (!strcmp(graph->nodes[k].root, node->root)) {
+                duplicate_root = 1;
+                break;
+            }
+        }
+        if (duplicate_root) continue;
+        const CfPkgManifest *manifest = node->manifest;
+        if (!manifest || manifest->build_disabled) continue;
+        char *script_abs = NULL;
+        if (manifest->build_script_path) {
+            script_abs = resolve_relative_path(node->root,
+                                               manifest->build_script_path);
+            if (!script_abs) {
+                snprintf(error, error_size, "out of memory");
+                script_cfg_list_free(out);
+                free(build_root);
+                return -1;
+            }
+            if (!cfpkg_is_regular_file(script_abs)) {
+                snprintf(error, error_size,
+                         "build script '%s' for package '%s' not found",
+                         manifest->build_script_path, manifest->name);
+                free(script_abs);
+                script_cfg_list_free(out);
+                free(build_root);
+                return -1;
+            }
+        } else {
+            const CfPkgProvider *node_provider =
+                manifest->language ? cfpkg_provider_find(manifest->language) : NULL;
+            if (!node_provider || !node_provider->build_script_name)
+                continue;
+            char *candidate = join_path(node->root, node_provider->build_script_name);
+            if (!candidate) {
+                snprintf(error, error_size, "out of memory");
+                script_cfg_list_free(out);
+                free(build_root);
+                return -1;
+            }
+            if (!cfpkg_is_regular_file(candidate)) {
+                free(candidate);
+                continue;
+            }
+            script_abs = candidate;
+        }
+        char script_hash[65];
+        if (hash_file_hex(script_abs, script_hash, error, error_size) != 0) {
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        char *manifest_path = join_path(node->root, "cfabric.toml");
+        if (!manifest_path) {
+            snprintf(error, error_size, "out of memory");
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        char manifest_hash[65];
+        if (hash_file_hex(manifest_path, manifest_hash, error,
+                          error_size) != 0) {
+            free(manifest_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        free(manifest_path);
+        CfPkgSha256 cache_ctx;
+        cfpkg_sha256_init(&cache_ctx);
+        sha_update_text(&cache_ctx, "pkg");
+        sha_update_text(&cache_ctx, node->root);
+        unsigned char cache_digest[32];
+        cfpkg_sha256_final(&cache_ctx, cache_digest);
+        char cache_hex[65];
+        cfpkg_sha256_hex(cache_digest, cache_hex);
+        char cache_key[17];
+        memcpy(cache_key, cache_hex, 16);
+        cache_key[16] = '\0';
+        size_t cache_len = strlen(build_root) + strlen(cache_key) + 20;
+        char *cache_dir = (char *)malloc(cache_len);
+        char *bin_path = (char *)malloc(cache_len + 16);
+        char *out_dir = (char *)malloc(cache_len + 16);
+        char *state_path = (char *)malloc(cache_len + 16);
+        if (!cache_dir || !bin_path || !out_dir || !state_path) {
+            snprintf(error, error_size, "out of memory");
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        snprintf(cache_dir, cache_len, "%s/%s", build_root, cache_key);
+        snprintf(bin_path, cache_len + 16, "%s/build", cache_dir);
+        snprintf(out_dir, cache_len + 16, "%s/out", cache_dir);
+        snprintf(state_path, cache_len + 16, "%s/state", cache_dir);
+
+        char compile_fp[65];
+        char identity[128];
+        cfabric_identity_text(cfabric_path, identity, sizeof(identity));
+        CfPkgSha256 compile_ctx;
+        cfpkg_sha256_init(&compile_ctx);
+        sha_update_text(&compile_ctx, "cfpkg-build-script-compile-v2");
+        sha_update_text(&compile_ctx, CFPKG_VERSION);
+        sha_update_text(&compile_ctx, script_abs);
+        sha_update_text(&compile_ctx, script_hash);
+        sha_update_text(&compile_ctx, identity);
+        unsigned char compile_digest[32];
+        cfpkg_sha256_final(&compile_ctx, compile_digest);
+        cfpkg_sha256_hex(compile_digest, compile_fp);
+
+        BuildScriptState state;
+        int have_state = build_state_load(state_path, &state) == 0;
+        int need_compile = !have_state ||
+                           strcmp(state.compile_fp, compile_fp) != 0 ||
+                           !cfpkg_is_regular_file(bin_path) ||
+                           access(bin_path, X_OK) != 0;
+        int need_run = need_compile || !have_state ||
+                       strcmp(state.manifest_fp, manifest_hash) != 0 ||
+                       !cfpkg_is_directory(out_dir);
+        if (have_state && !need_run) {
+            if (state.watch_count > 0) {
+                for (size_t w = 0; w < state.watch_count && !need_run; w++) {
+                    char current[65];
+                    char hash_error[256];
+                    if (hash_path_value(state.watches[w].path, current,
+                                        hash_error, sizeof(hash_error)) != 0 ||
+                        strcmp(current, state.watches[w].hash) != 0)
+                        need_run = 1;
+                }
+            } else if (!state.has_package_fp) {
+                need_run = 1;
+            } else {
+                char package_fp[65];
+                char tree_error[256];
+                if (package_tree_checksum(node->root, package_fp,
+                                          tree_error, sizeof(tree_error)) != 0 ||
+                    strcmp(package_fp, state.package_fp) != 0)
+                    need_run = 1;
+            }
+        }
+        if (have_state && !need_run) {
+            for (size_t e = 0; e < state.env_count && !need_run; e++) {
+                char current[65];
+                env_value_hash(state.envs[e].name, current);
+                if (strcmp(current, state.envs[e].hash) != 0) need_run = 1;
+            }
+        }
+        if (have_state && !need_run) {
+            for (size_t c = 0; c < state.cfg_count; c++) {
+                if (script_cfg_add(out, state.cfgs[c], error,
+                                   error_size) != 0) {
+                    build_state_free(&state);
+                    free(cache_dir);
+                    free(bin_path);
+                    free(out_dir);
+                    free(state_path);
+                    free(script_abs);
+                    script_cfg_list_free(out);
+                    free(build_root);
+                    return -1;
+                }
+            }
+            for (size_t r = 0; r < state.rustc_env_count; r++) {
+                if (script_env_add(env_out, state.rustc_env_names[r],
+                                   strlen(state.rustc_env_names[r]),
+                                   state.rustc_env_values[r], error,
+                                   error_size) != 0) {
+                    build_state_free(&state);
+                    free(cache_dir);
+                    free(bin_path);
+                    free(out_dir);
+                    free(state_path);
+                    free(script_abs);
+                    script_cfg_list_free(out);
+                    script_env_list_free(env_out);
+                    free(build_root);
+                    return -1;
+                }
+            }
+            build_state_free(&state);
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            continue;
+        }
+        build_state_free(&state);
+
+        if (cfpkg_mkdir_p(cache_dir, error, error_size) != 0 ||
+            cfpkg_remove_tree(out_dir, error, error_size) != 0 ||
+            cfpkg_mkdir_p(out_dir, error, error_size) != 0) {
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof(cwd))) {
+            snprintf(error, error_size, "cannot determine current directory: %s",
+                     strerror(errno));
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        if (chdir(node->root) != 0) {
+            snprintf(error, error_size, "cannot enter package directory '%s': %s",
+                     node->root, strerror(errno));
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        if (need_compile) {
+            unlink(bin_path);
+            char *compile_argv[] = {(char *)cfabric_path, (char *)"-o",
+                                    bin_path, script_abs, NULL};
+            int rc = cfpkg_run_process(compile_argv);
+            if (rc != 0 || !cfpkg_is_regular_file(bin_path)) {
+                snprintf(error, error_size,
+                         "failed to compile build script for package '%s' (exit %d)",
+                         manifest->name, rc != 0 ? rc : 1);
+                (void)restore_cwd(cwd, NULL, 0);
+                free(cache_dir);
+                free(bin_path);
+                free(out_dir);
+                free(state_path);
+                free(script_abs);
+                script_cfg_list_free(out);
+                free(build_root);
+                return -1;
+            }
+        }
+        SavedEnvList saved_env;
+        if (save_build_script_env(&saved_env) != 0) {
+            snprintf(error, error_size, "out of memory");
+            (void)restore_cwd(cwd, NULL, 0);
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        set_build_script_env(node, profile, target, out_dir);
+        char *output = NULL;
+        size_t output_len = 0;
+        char *run_argv[] = {bin_path, NULL};
+        int rc = cfpkg_run_capture(run_argv, &output, &output_len);
+        restore_build_script_env(&saved_env);
+        if (rc != 0)
+            snprintf(error, error_size,
+                     "build script for package '%s' failed (exit %d)",
+                     manifest->name, rc);
+        if (restore_cwd(cwd, error, error_size) != 0 || rc != 0) {
+            free(output);
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        ScriptCfgList produced;
+        memset(&produced, 0, sizeof(produced));
+        ScriptEnvList produced_envs;
+        memset(&produced_envs, 0, sizeof(produced_envs));
+        DirList watched_specs;
+        DirList env_specs;
+        memset(&watched_specs, 0, sizeof(watched_specs));
+        memset(&env_specs, 0, sizeof(env_specs));
+        int parse_failed = 0;
+        if (output) {
+            char *cursor = output;
+            while (cursor && *cursor) {
+                char *line = cursor;
+                char *nl = strchr(cursor, '\n');
+                if (nl) {
+                    *nl = '\0';
+                    cursor = nl + 1;
+                } else {
+                    cursor = NULL;
+                }
+                size_t len = strlen(line);
+                while (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
+                if (strncmp(line, "cargo:", 6) != 0) continue;
+                const char *directive = line + 6;
+                if (*directive == ':') directive++;
+                if (!strncmp(directive, "rustc-cfg=", 10)) {
+                    if (script_cfg_add(&produced, directive + 10, error,
+                                       error_size) != 0) {
+                        parse_failed = 1;
+                        break;
+                    }
+                } else if (!strncmp(directive, "warning=", 8)) {
+                    fprintf(stderr, "warning: %s: %s\n", manifest->name,
+                            directive + 8);
+                } else if (!strncmp(directive, "rerun-if-changed=", 17)) {
+                    const char *spec = directive + 17;
+                    if (*spec && dirlist_add(&watched_specs, spec) != 0) {
+                        snprintf(error, error_size, "out of memory");
+                        parse_failed = 1;
+                        break;
+                    }
+                } else if (!strncmp(directive, "rerun-if-env-changed=", 21)) {
+                    const char *spec = directive + 21;
+                    if (*spec && dirlist_add(&env_specs, spec) != 0) {
+                        snprintf(error, error_size, "out of memory");
+                        parse_failed = 1;
+                        break;
+                    }
+                } else if (!strncmp(directive, "rustc-check-cfg=", 16)) {
+                    /* Accepted and ignored. */
+                } else if (!strncmp(directive, "rustc-env=", 10)) {
+                    const char *pair = directive + 10;
+                    const char *eq = strchr(pair, '=');
+                    if (!eq || eq == pair) {
+                        snprintf(error, error_size,
+                                 "invalid cargo:rustc-env directive '%.*s'",
+                                 (int)(strlen(directive) - 10), pair);
+                        parse_failed = 1;
+                        break;
+                    }
+                    if (script_env_add(&produced_envs, pair,
+                                       (size_t)(eq - pair), eq + 1, error,
+                                       error_size) != 0) {
+                        parse_failed = 1;
+                        break;
+                    }
+                } else if (!strncmp(directive, "rustc-link-lib=", 15) ||
+                           !strncmp(directive, "rustc-link-search=", 18)) {
+                    fprintf(stderr,
+                            "warning: %s: build script directive '%.*s' is not supported\n",
+                            manifest->name,
+                            (int)(strchr(directive, '=') - directive + 1),
+                            directive);
+                }
+            }
+            free(output);
+        }
+        if (parse_failed) {
+            dirlist_free(&watched_specs);
+            dirlist_free(&env_specs);
+            script_cfg_list_free(&produced);
+            script_env_list_free(&produced_envs);
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        BuildScriptState new_state;
+        memset(&new_state, 0, sizeof(new_state));
+        snprintf(new_state.compile_fp, sizeof(new_state.compile_fp), "%s",
+                 compile_fp);
+        snprintf(new_state.manifest_fp, sizeof(new_state.manifest_fp), "%s",
+                 manifest_hash);
+        int state_ok = 1;
+        for (size_t c = 0; c < produced.count && state_ok; c++) {
+            if (build_state_add_cfg(&new_state, produced.items[c]) != 0)
+                state_ok = 0;
+        }
+        for (size_t r = 0; r < produced_envs.count && state_ok; r++) {
+            if (build_state_add_rustc_env(&new_state, produced_envs.names[r],
+                                          produced_envs.values[r]) != 0)
+                state_ok = 0;
+        }
+        for (size_t w = 0; w < watched_specs.count && state_ok; w++) {
+            const char *spec = watched_specs.items[w];
+            char *resolved;
+            if (spec[0] == '/')
+                resolved = normalize_abs_path(spec);
+            else {
+                char *joined = join_path(node->root, spec);
+                resolved = joined ? normalize_abs_path(joined) : NULL;
+                free(joined);
+            }
+            if (!resolved) {
+                state_ok = 0;
+                break;
+            }
+            char hash[65];
+            if (hash_path_value(resolved, hash, error, error_size) != 0 ||
+                build_state_add_watch(&new_state, hash, resolved) != 0)
+                state_ok = 0;
+            free(resolved);
+        }
+        for (size_t e = 0; e < env_specs.count && state_ok; e++) {
+            char hash[65];
+            env_value_hash(env_specs.items[e], hash);
+            if (build_state_add_env(&new_state, hash, env_specs.items[e]) != 0)
+                state_ok = 0;
+        }
+        if (state_ok && new_state.watch_count == 0) {
+            if (package_tree_checksum(node->root, new_state.package_fp, error,
+                                      error_size) != 0)
+                state_ok = 0;
+            else
+                new_state.has_package_fp = 1;
+        }
+        if (state_ok && build_state_save(state_path, &new_state) != 0) {
+            snprintf(error, error_size, "out of memory");
+            state_ok = 0;
+        }
+        build_state_free(&new_state);
+        dirlist_free(&watched_specs);
+        dirlist_free(&env_specs);
+        if (!state_ok) {
+            script_cfg_list_free(&produced);
+            script_env_list_free(&produced_envs);
+            free(cache_dir);
+            free(bin_path);
+            free(out_dir);
+            free(state_path);
+            free(script_abs);
+            script_cfg_list_free(out);
+            free(build_root);
+            return -1;
+        }
+        for (size_t c = 0; c < produced.count; c++) {
+            if (script_cfg_add(out, produced.items[c], error,
+                               error_size) != 0) {
+                script_cfg_list_free(&produced);
+                script_env_list_free(&produced_envs);
+                free(cache_dir);
+                free(bin_path);
+                free(out_dir);
+                free(state_path);
+                free(script_abs);
+                script_cfg_list_free(out);
+                script_env_list_free(env_out);
+                free(build_root);
+                return -1;
+            }
+        }
+        for (size_t r = 0; r < produced_envs.count; r++) {
+            if (script_env_add(env_out, produced_envs.names[r],
+                               strlen(produced_envs.names[r]),
+                               produced_envs.values[r], error,
+                               error_size) != 0) {
+                script_cfg_list_free(&produced);
+                script_env_list_free(&produced_envs);
+                free(cache_dir);
+                free(bin_path);
+                free(out_dir);
+                free(state_path);
+                free(script_abs);
+                script_cfg_list_free(out);
+                script_env_list_free(env_out);
+                free(build_root);
+                return -1;
+            }
+        }
+        script_cfg_list_free(&produced);
+        script_env_list_free(&produced_envs);
+        free(cache_dir);
+        free(bin_path);
+        free(out_dir);
+        free(state_path);
+        free(script_abs);
+    }
+    free(build_root);
+    if (out->count > 1)
+        qsort(out->items, out->count, sizeof(*out->items), cmp_strings);
+    return 0;
+}
+
+static void fp_kv(CfPkgSha256 *ctx, const char *key, const char *value) {
+    sha_update_text(ctx, key);
+    sha_update_text(ctx, value ? value : "");
+}
+
+static int compute_build_fingerprint(const CfPkgManifest *manifest,
+                                     const CfPkgProfile *profile,
+                                     const CfPkgPackageGraph *graph,
+                                     const CfPkgTarget *target,
+                                     const FeatureSet *features,
+                                     const BuildSpec *spec,
+                                     const ScriptCfgList *build_cfgs,
+                                     const ScriptEnvList *build_envs,
+                                     const char *cfabric_path, int check_only,
+                                     int test_mode, char hex[65], char *error,
+                                     size_t error_size) {
+    CfPkgSha256 ctx;
+    cfpkg_sha256_init(&ctx);
+    sha_update_text(&ctx, "cfpkg-build-v1");
+    fp_kv(&ctx, "cfpkg", CFPKG_VERSION);
+    fp_kv(&ctx, "manifest.name", manifest->name);
+    fp_kv(&ctx, "manifest.version", manifest->version);
+    fp_kv(&ctx, "manifest.kind", manifest->kind);
+    fp_kv(&ctx, "manifest.language", manifest->language);
+    fp_kv(&ctx, "build.kind", spec->is_lib ? "lib" : "bin");
+    fp_kv(&ctx, "build.name", spec->name);
+    fp_kv(&ctx, "build.path", spec->path);
+    fp_kv(&ctx, "profile.name", profile->name);
+    fp_kv(&ctx, "profile.debug", profile->debug ? "1" : "0");
+    for (size_t i = 0; i < profile->flag_count; i++)
+        fp_kv(&ctx, "profile.flag", profile->flags[i]);
+    fp_kv(&ctx, "target.name", target->name);
+    fp_kv(&ctx, "target.backend", target->backend);
+    for (size_t i = 0; i < target->flag_count; i++)
+        fp_kv(&ctx, "target.flag", target->flags[i]);
+    for (size_t i = 0; i < features->count; i++)
+        fp_kv(&ctx, "feature", features->names[i]);
+    for (size_t i = 0; i < build_cfgs->count; i++)
+        fp_kv(&ctx, "build.cfg", build_cfgs->items[i]);
+    for (size_t i = 0; i < build_envs->count; i++) {
+        fp_kv(&ctx, "build.env.name", build_envs->names[i]);
+        fp_kv(&ctx, "build.env.value", build_envs->values[i]);
+    }
+    fp_kv(&ctx, "mode.check", check_only ? "1" : "0");
+    fp_kv(&ctx, "mode.test", test_mode ? "1" : "0");
+    struct stat st;
+    if (stat(cfabric_path, &st) == 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%lld:%lld:%lld",
+                 (long long)st.st_size, (long long)st.st_mtime,
+                 (long long)st.st_ino);
+        fp_kv(&ctx, "cfabric", buf);
+    } else {
+        fp_kv(&ctx, "cfabric", "missing");
+    }
+    if (!graph) {
+        snprintf(error, error_size, "missing package graph");
+        return -1;
+    }
+    char count_buf[64];
+    snprintf(count_buf, sizeof(count_buf), "%zu", graph->node_count);
+    fp_kv(&ctx, "graph.count", count_buf);
+    for (size_t i = 0; i < graph->node_count; i++) {
+        const CfPkgPackageNode *node = &graph->nodes[i];
+        fp_kv(&ctx, "node.crate", node->crate_name);
+        fp_kv(&ctx, "node.name", node->package_name);
+        fp_kv(&ctx, "node.version", node->version);
+        fp_kv(&ctx, "node.language", node->language);
+        fp_kv(&ctx, "node.root", node->root);
+        fp_kv(&ctx, "node.source", node->source_path);
+        fp_kv(&ctx, "node.is_lib", node->is_lib ? "1" : "0");
+        for (size_t j = 0; j < node->dep_count; j++)
+            fp_kv(&ctx, "node.dep", node->dep_names[j]);
+        for (size_t j = 0; j < node->feature_count; j++)
+            fp_kv(&ctx, "node.feature", node->features[j]);
+        char checksum[65];
+        if (package_tree_checksum(node->root, checksum, error, error_size) != 0)
+            return -1;
+        fp_kv(&ctx, "node.checksum", checksum);
+    }
+    unsigned char digest[32];
+    cfpkg_sha256_final(&ctx, digest);
+    cfpkg_sha256_hex(digest, hex);
+    return 0;
+}
+
+static int fingerprint_file_matches(const char *path, const char *expected) {
+    char *data = NULL;
+    size_t length = 0;
+    char error[128];
+    if (cfpkg_read_file(path, &data, &length, error, sizeof(error)) != 0)
+        return 0;
+    size_t want = strlen(expected);
+    while (length > 0 && (data[length - 1] == '\n' || data[length - 1] == '\r' ||
+                          data[length - 1] == ' ' || data[length - 1] == '\t'))
+        length--;
+    int match = length == want && !memcmp(data, expected, want);
+    free(data);
+    return match;
+}
+
+static int do_build(const CfPkgManifest *manifest,
+                    const CfPkgProfile *profile,
+                    const CfPkgPackageGraph *graph,
+                    const char *target_base,
+                    const CfPkgTarget *target, const FeatureSet *features,
+                    const BuildSpec *spec, const char *cfabric_path,
+                    int check_only, int test_mode, char **artifact_out) {
+    const CfPkgProvider *provider = cfpkg_provider_find(manifest->language);
+    if (!provider) {
+        errorf("no language provider registered for '%s'", manifest->language);
+        return 1;
+    }
+    if (!provider->validate || !provider->build) {
+        errorf("language provider '%s' is not implemented yet",
+               manifest->language);
+        return 1;
+    }
+    FeatureSet effective_features = *features;
+    for (size_t n = 0; n < graph->node_count; n++) {
+        const CfPkgPackageNode *node = &graph->nodes[n];
+        for (size_t f = 0; f < node->feature_count; f++) {
+            const char *name = node->features[f];
+            int present = 0;
+            for (size_t k = 0; k < effective_features.count; k++) {
+                if (!strcmp(effective_features.names[k], name)) {
+                    present = 1;
+                    break;
+                }
+            }
+            if (!present && effective_features.count < 256)
+                effective_features.names[effective_features.count++] = name;
+        }
+    }
+    char error[512];
+    error[0] = '\0';
+    if (provider->validate(manifest, test_mode || check_only, error,
+                           sizeof(error)) != 0) {
+        errorf("%s", error[0] ? error : "manifest validation failed");
+        return 1;
+    }
+    const char *source_rel = spec->path;
+    if (!source_rel || !cfpkg_is_regular_file(source_rel)) {
+        errorf("source file '%s' not found", source_rel ? source_rel : "(none)");
+        return 1;
+    }
+    const char *backend = target->backend ? target->backend : "native";
+    char *target_dir = join_path(target_base, "target");
+    if (!target_dir) {
+        errorf("out of memory");
+        return 1;
+    }
+    ScriptCfgList build_cfgs;
+    memset(&build_cfgs, 0, sizeof(build_cfgs));
+    ScriptEnvList build_envs;
+    memset(&build_envs, 0, sizeof(build_envs));
+    if (collect_build_script_cfgs(graph, profile, target, target_dir,
+                                  cfabric_path, &build_cfgs, &build_envs,
+                                  error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+        free(target_dir);
+        return 1;
+    }
+    char fingerprint[65];
+    if (compute_build_fingerprint(manifest, profile, graph, target,
+                                  &effective_features, spec, &build_cfgs,
+                                  &build_envs, cfabric_path, check_only,
+                                  test_mode, fingerprint, error,
+                                  sizeof(error)) != 0) {
+        errorf("%s", error);
+        script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+        free(target_dir);
+        return 1;
+    }
+    char target_key[256];
+    if (spec->is_lib)
+        snprintf(target_key, sizeof(target_key), "lib-%s", spec->name);
+    else
+        snprintf(target_key, sizeof(target_key), "%s", spec->name);
+    const char *base_name = target_key;
+    const char *subdir = !strcmp(backend, "verilog") ? "rtl" : "bin";
+    size_t out_dir_len = strlen(target_dir) + strlen(target->name) +
+                         strlen(profile->name) + strlen(subdir) + 16;
+    char *out_dir = (char *)malloc(out_dir_len);
+    char *artifact = NULL;
+    if (!out_dir) {
+        errorf("out of memory");
+        script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+        free(target_dir);
+        return 1;
+    }
+    snprintf(out_dir, out_dir_len, "%s/%s/%s/%s", target_dir, target->name,
+             profile->name, subdir);
+    if (!check_only) {
+        size_t name_len = strlen(out_dir) + strlen(base_name) + 32;
+        artifact = (char *)malloc(name_len);
+        if (!artifact) {
+            errorf("out of memory");
+            script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+            free(out_dir);
+            free(target_dir);
+            return 1;
+        }
+        if (test_mode)
+            snprintf(artifact, name_len, "%s/%s-test", out_dir, base_name);
+        else if (!strcmp(backend, "wasm"))
+            snprintf(artifact, name_len, "%s/%s.wasm", out_dir, base_name);
+        else if (!strcmp(backend, "verilog"))
+            snprintf(artifact, name_len, "%s/%s.v", out_dir, base_name);
+        else
+            snprintf(artifact, name_len, "%s/%s", out_dir, base_name);
+    }
+    const char *fp_key_mode = check_only ? "__check" : test_mode ? "__test" : "";
+    size_t fp_path_len = strlen(target_dir) + strlen(target->name) +
+                         strlen(profile->name) + strlen(base_name) +
+                         strlen(fp_key_mode) + 64;
+    char *fp_path = (char *)malloc(fp_path_len);
+    if (!fp_path) {
+        errorf("out of memory");
+        script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+        free(out_dir);
+        free(target_dir);
+        free(artifact);
+        return 1;
+    }
+    snprintf(fp_path, fp_path_len, "%s/cfg/fingerprints/%s__%s__%s%s.fp",
+             target_dir, target->name, profile->name, base_name, fp_key_mode);
+    int cache_hit = fingerprint_file_matches(fp_path, fingerprint);
+    if (cache_hit && !check_only && !cfpkg_is_regular_file(artifact))
+        cache_hit = 0;
+    if (cache_hit) {
+        fprintf(stderr, "       Fresh %s v%s (%s)\n", manifest->name,
+                manifest->version, profile->name);
+        free(fp_path);
+        script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+        free(out_dir);
+        free(target_dir);
+        if (artifact_out) *artifact_out = artifact;
+        else free(artifact);
+        return 0;
+    }
+
+    if (!check_only && cfpkg_mkdir_p(out_dir, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(fp_path);
+        script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+        free(out_dir);
+        free(target_dir);
+        free(artifact);
+        return 1;
+    }
+    fprintf(stderr, "%s %s v%s (%s)\n", check_only ? "    Checking"
+                                                    : "   Compiling",
+            manifest->name, manifest->version, profile->name);
+    CfPkgBuildRequest request;
+    memset(&request, 0, sizeof(request));
+    request.manifest = manifest;
+    request.profile = profile;
+    request.graph = graph;
+    request.features = effective_features.names;
+    request.feature_count = effective_features.count;
+    request.target = target;
+    request.cfabric_path = cfabric_path;
+    request.target_dir = target_dir;
+    request.output_path = artifact;
+    request.build_kind = spec->is_lib ? "lib" : "bin";
+    request.build_name = spec->name;
+    request.build_path = spec->path;
+    request.extra_cfgs = (const char *const *)build_cfgs.items;
+    request.extra_cfg_count = build_cfgs.count;
+    request.env_names = (const char *const *)build_envs.names;
+    request.env_values = (const char *const *)build_envs.values;
+    request.env_count = build_envs.count;
+    request.check_only = check_only;
+    request.test_mode = test_mode;
+    int status = provider->build(&request, error, sizeof(error));
+    if (status != 0) {
+        if (error[0]) errorf("%s", error);
+        free(fp_path);
+        script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+        free(out_dir);
+        free(target_dir);
+        free(artifact);
+        return status;
+    }
+    size_t fp_dir_len = strlen(target_dir) + 32;
+    char *fp_dir = (char *)malloc(fp_dir_len);
+    if (fp_dir) {
+        snprintf(fp_dir, fp_dir_len, "%s/cfg/fingerprints", target_dir);
+        if (cfpkg_mkdir_p(fp_dir, error, sizeof(error)) == 0) {
+            char fp_content[66];
+            snprintf(fp_content, sizeof(fp_content), "%s\n", fingerprint);
+            if (cfpkg_write_file(fp_path, fp_content, strlen(fp_content),
+                                 error, sizeof(error)) != 0)
+                fprintf(stderr,
+                        "cfpkg: warning: cannot write build fingerprint: %s\n",
+                        error);
+        }
+        free(fp_dir);
+    }
+    free(fp_path);
+    script_cfg_list_free(&build_cfgs);
+    script_env_list_free(&build_envs);
+    free(out_dir);
+    free(target_dir);
+    if (artifact_out)
+        *artifact_out = artifact;
+    else
+        free(artifact);
+    return 0;
+}
+
+static int resolve_target_selection(const CfPkgManifest *manifest,
+                                    const BuildOptions *opts,
+                                    const CfPkgBinary **out_bin,
+                                    int *out_lib, char *error,
+                                    size_t error_size) {
+    *out_bin = NULL;
+    *out_lib = 0;
+    if (opts->lib_requested) {
+        if (!manifest->has_lib) {
+            snprintf(error, error_size,
+                     "package '%s' has no library target", manifest->name);
+            return -1;
+        }
+        *out_lib = 1;
+        return 0;
+    }
+    if (opts->bin) {
+        for (size_t i = 0; i < manifest->bin_count; i++) {
+            if (!strcmp(manifest->bins[i].name, opts->bin)) {
+                *out_bin = &manifest->bins[i];
+                return 0;
+            }
+        }
+        snprintf(error, error_size,
+                 "unknown binary target '%s' in package '%s'",
+                 opts->bin, manifest->name);
+        return -1;
+    }
+    return 0;
+}
+
+static int ensure_target_graph(LoadedPackage *pkg, const BuildSpec *spec,
+                               int include_dev, const FeatureSet *features) {
+    reset_package_graph(pkg);
+    return build_package_graph(pkg, include_dev, spec->is_lib,
+                               spec->is_lib ? NULL : spec->name,
+                               spec->is_lib ? NULL : spec->path,
+                               &features->activation, 0);
+}
+
+static int prepare_build(const BuildOptions *opts, const char *argv0,
+                         LoadedPackage *pkg, CfPkgProfile *profile,
+                         const CfPkgTarget **target_out, FeatureSet *features,
+                         char **cfabric_path, int include_dev) {
+    (void)include_dev;
+    if (load_package(pkg) != 0) return 1;
+    char error[512];
+    if (build_lock_graph(pkg, 1) != 0) {
+        free_loaded(pkg);
+        return 1;
+    }
+    if (update_lockfile_for_package(pkg, error, sizeof(error)) != 0) {
+        errorf("cannot write cfpkg.lock: %s", error);
+        free_loaded(pkg);
+        return 1;
+    }
+    reset_package_graph(pkg);
+    const char *profile_name =
+        opts->profile ? opts->profile : (opts->release ? "release" : "dev");
+    if (resolve_profile(pkg->manifest, profile_name, profile, error,
+                        sizeof(error)) != 0) {
+        errorf("%s", error);
+        free_loaded(pkg);
+        return 1;
+    }
+    const char *target_name = opts->target ? opts->target : "host";
+    const CfPkgTarget *target =
+        resolve_target(pkg->manifest, target_name, error, sizeof(error));
+    if (!target) {
+        errorf("%s", error);
+        free_loaded(pkg);
+        return 2;
+    }
+    if (build_feature_set(pkg->manifest, opts, features, error,
+                          sizeof(error)) != 0) {
+        errorf("%s", error);
+        free_loaded(pkg);
+        return 1;
+    }
+    *cfabric_path = cfpkg_find_cfabric(opts->cfabric, argv0, error,
+                                       sizeof(error));
+    if (!*cfabric_path) {
+        errorf("%s", error);
+        free_loaded(pkg);
+        return 1;
+    }
+    *target_out = target;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* build / run / check / test / clean                                  */
+/* ------------------------------------------------------------------ */
+
+static int single_build(const BuildOptions *opts, const char *argv0) {
+    LoadedPackage pkg;
+    CfPkgProfile profile;
+    const CfPkgTarget *target = NULL;
+    FeatureSet features;
+    char *cfabric_path = NULL;
+    int status = prepare_build(opts, argv0, &pkg, &profile, &target,
+                               &features, &cfabric_path, 0);
+    if (status != 0) return status;
+    const CfPkgBinary *selected_bin = NULL;
+    int selected_lib = 0;
+    char selection_error[256];
+    if (resolve_target_selection(pkg.manifest, opts, &selected_bin,
+                                 &selected_lib, selection_error,
+                                 sizeof(selection_error)) != 0) {
+        errorf("%s", selection_error);
+        status = 1;
+    } else if (selected_lib) {
+        errorf("cannot build a library package as the root yet (use it as a path dependency)");
+        status = 1;
+    } else if (selected_bin) {
+        BuildSpec spec = {0, selected_bin->name, selected_bin->path};
+        if (ensure_target_graph(&pkg, &spec, 0, &features) != 0) {
+            status = 1;
+        } else {
+            status = do_build(pkg.manifest, &profile, &pkg.graph,
+                              pkg.target_base, target, &features, &spec,
+                              cfabric_path, 0, 0, NULL);
+        }
+    } else if (pkg.manifest->bin_count == 0) {
+        errorf("cannot build a library package as the root yet (use it as a path dependency)");
+        status = 1;
+    } else {
+        status = 0;
+        for (size_t i = 0; i < pkg.manifest->bin_count; i++) {
+            BuildSpec spec = {0, pkg.manifest->bins[i].name,
+                              pkg.manifest->bins[i].path};
+            if (ensure_target_graph(&pkg, &spec, 0, &features) != 0) {
+                status = 1;
+                break;
+            }
+            status = do_build(pkg.manifest, &profile, &pkg.graph,
+                              pkg.target_base, target, &features, &spec,
+                              cfabric_path, 0, 0, NULL);
+            if (status != 0) break;
+        }
+    }
+    free(cfabric_path);
+    free_loaded(&pkg);
+    return status;
+}
+
+static char *write_wasm_runner(const char *target_base, char *error,
+                               size_t error_size) {
+    static const char script[] =
+        "const fs = require('fs');\n"
+        "const wasmPath = process.argv[2];\n"
+        "let inst = null;\n"
+        "let mem = null;\n"
+        "function bytes() { if (!mem) mem = new Uint8Array(inst.exports.memory.buffer); return mem; }\n"
+        "function cstr(ptr) {\n"
+        "  const p = Number(ptr);\n"
+        "  if (p <= 0) return '(null)';\n"
+        "  const b = bytes(); let out = ''; let i = p;\n"
+        "  while (i < b.length && b[i] !== 0) out += String.fromCharCode(b[i++]);\n"
+        "  return out;\n"
+        "}\n"
+        "let stdout = '';\n"
+        "function emit(s) { stdout += s; }\n"
+        "function fmtPrintf(fmtPtr, args) {\n"
+        "  const fmt = cstr(fmtPtr); let out = ''; let ai = 0;\n"
+        "  for (let i = 0; i < fmt.length; i++) {\n"
+        "    const ch = fmt[i];\n"
+        "    if (ch !== '%') { out += ch; continue; }\n"
+        "    i++; if (i >= fmt.length) break;\n"
+        "    if (fmt[i] === '%') { out += '%'; continue; }\n"
+        "    let left = false;\n"
+        "    if (fmt[i] === '-') { left = true; i++; }\n"
+        "    let width = 0;\n"
+        "    while (i < fmt.length && fmt[i] >= '0' && fmt[i] <= '9') { width = width * 10 + (fmt.charCodeAt(i) - 48); i++; }\n"
+        "    let prec = -1;\n"
+        "    if (fmt[i] === '.') { i++; prec = 0; while (i < fmt.length && fmt[i] >= '0' && fmt[i] <= '9') { prec = prec * 10 + (fmt.charCodeAt(i) - 48); i++; } }\n"
+        "    let len = 0;\n"
+        "    while (i < fmt.length && 'lhz'.includes(fmt[i])) { if (fmt[i] === 'l') len++; i++; }\n"
+        "    const spec = fmt[i];\n"
+        "    const val = args[ai++]; let text = '';\n"
+        "    if (spec === 's') { let s = cstr(val); if (prec >= 0 && s.length > prec) s = s.slice(0, prec); text = s; }\n"
+        "    else if (spec === 'c') { const code = Number(BigInt.asUintN(32, BigInt(val))) & 0xff; text = String.fromCharCode(code); }\n"
+        "    else if (spec === 'd' || spec === 'i') { text = BigInt.asIntN(len >= 2 ? 64 : 32, BigInt(val)).toString(); }\n"
+        "    else if (spec === 'u') { text = BigInt.asUintN(len >= 2 ? 64 : 32, BigInt(val)).toString(); }\n"
+        "    else if (spec === 'x' || spec === 'X') { let h = BigInt.asUintN(len >= 2 ? 64 : 32, BigInt(val)).toString(16); if (spec === 'X') h = h.toUpperCase(); text = h; }\n"
+        "    else if (spec === 'p') { text = '0x' + BigInt.asUintN(32, BigInt(val)).toString(16); }\n"
+        "    else if (spec === 'f' || spec === 'g' || spec === 'e') { const n = Number(val); text = spec === 'f' ? n.toFixed(prec >= 0 ? prec : 6) : String(n); }\n"
+        "    else { text = String(val); }\n"
+        "    while (text.length < width) text = left ? text + ' ' : ' ' + text;\n"
+        "    out += text;\n"
+        "  }\n"
+        "  emit(out); return BigInt(out.length);\n"
+        "}\n"
+        "const imports = { env: {\n"
+        "  printf(ptr, ...args) { return fmtPrintf(ptr, args); },\n"
+        "  putchar(c) { emit(String.fromCharCode(Number(c) & 0xff)); return BigInt(c); },\n"
+        "  puts(ptr) { emit(cstr(ptr) + '\\n'); return 0n; },\n"
+        "  fflush() { return 0n; }\n"
+        "} };\n"
+        "const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n"
+        "inst = new WebAssembly.Instance(mod, imports);\n"
+        "let rc = 0;\n"
+        "if (inst.exports.main) rc = inst.exports.main();\n"
+        "process.stdout.write(stdout);\n"
+        "process.exit(Number(rc || 0) & 0xff);\n";
+    char *cfg_dir = join_path(target_base, "target/cfg");
+    if (!cfg_dir) {
+        snprintf(error, error_size, "out of memory");
+        return NULL;
+    }
+    if (cfpkg_mkdir_p(cfg_dir, error, error_size) != 0) {
+        free(cfg_dir);
+        return NULL;
+    }
+    char *runner_path = join_path(cfg_dir, "wasm-runner.js");
+    free(cfg_dir);
+    if (!runner_path) {
+        snprintf(error, error_size, "out of memory");
+        return NULL;
+    }
+    if (cfpkg_write_file(runner_path, script, strlen(script), error,
+                         error_size) != 0) {
+        free(runner_path);
+        return NULL;
+    }
+    return runner_path;
+}
+
+static int single_run(int argc, char **argv, const BuildOptions *opts,
+                      const char *argv0) {
+    LoadedPackage pkg;
+    CfPkgProfile profile;
+    const CfPkgTarget *target = NULL;
+    FeatureSet features;
+    char *cfabric_path = NULL;
+    int status = prepare_build(opts, argv0, &pkg, &profile, &target,
+                               &features, &cfabric_path, 0);
+    if (status != 0) return status;
+    const CfPkgBinary *selected_bin = NULL;
+    int selected_lib = 0;
+    char selection_error[256];
+    if (resolve_target_selection(pkg.manifest, opts, &selected_bin,
+                                 &selected_lib, selection_error,
+                                 sizeof(selection_error)) != 0) {
+        errorf("%s", selection_error);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    if (selected_lib) {
+        errorf("cannot run a library target");
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    const CfPkgBinary *chosen_bin = selected_bin;
+    if (!chosen_bin) {
+        if (pkg.manifest->bin_count == 0) {
+            errorf("cannot build a library package as the root yet (use it as a path dependency)");
+            free(cfabric_path);
+            free_loaded(&pkg);
+            return 1;
+        }
+        if (pkg.manifest->bin_count > 1) {
+            errorf("package '%s' has multiple binary targets; use --bin <name>",
+                   pkg.manifest->name);
+            free(cfabric_path);
+            free_loaded(&pkg);
+            return 1;
+        }
+        chosen_bin = &pkg.manifest->bins[0];
+    }
+    BuildSpec run_spec = {0, chosen_bin->name, chosen_bin->path};
+    char *artifact = NULL;
+    if (ensure_target_graph(&pkg, &run_spec, 0, &features) != 0) {
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    status = do_build(pkg.manifest, &profile, &pkg.graph, pkg.target_base,
+                      target, &features, &run_spec, cfabric_path, 0, 0,
+                      &artifact);
+    if (status != 0) {
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return status;
+    }
+
+    int program_argc = argc - opts->arg_start;
+    char **run_argv = NULL;
+    const char *backend = target->backend ? target->backend : "native";
+    if (target->runner_count > 0) {
+        run_argv = (char **)calloc((size_t)target->runner_count +
+                                       (size_t)program_argc + 2,
+                                   sizeof(*run_argv));
+        if (!run_argv) {
+            errorf("out of memory");
+            free(artifact);
+            free(cfabric_path);
+            free_loaded(&pkg);
+            return 1;
+        }
+        char **expanded_args = (char **)calloc(target->runner_count,
+                                               sizeof(*expanded_args));
+        if (!expanded_args) {
+            errorf("out of memory");
+            free(run_argv);
+            free(artifact);
+            free(cfabric_path);
+            free_loaded(&pkg);
+            return 1;
+        }
+        size_t expanded_count = 0;
+        int used = 0;
+        int inserted = 0;
+        for (size_t i = 0; i < target->runner_count; i++) {
+            const char *arg = target->runner[i];
+            const char *ph = strstr(arg, "{artifact}");
+            if (!ph) {
+                run_argv[used++] = (char *)arg;
+                continue;
+            }
+            size_t prefix = (size_t)(ph - arg);
+            size_t suffix = strlen(ph + 10);
+            char *expanded = (char *)malloc(prefix + strlen(artifact) +
+                                            suffix + 1);
+            if (!expanded) {
+                errorf("out of memory");
+                for (size_t k = 0; k < expanded_count; k++)
+                    free(expanded_args[k]);
+                free(expanded_args);
+                free(run_argv);
+                free(artifact);
+                free(cfabric_path);
+                free_loaded(&pkg);
+                return 1;
+            }
+            memcpy(expanded, arg, prefix);
+            strcpy(expanded + prefix, artifact);
+            strcpy(expanded + prefix + strlen(artifact), ph + 10);
+            expanded_args[expanded_count++] = expanded;
+            run_argv[used++] = expanded;
+            inserted = 1;
+        }
+        if (!inserted) run_argv[used++] = artifact;
+        for (int i = 0; i < program_argc; i++)
+            run_argv[used++] = argv[opts->arg_start + i];
+        run_argv[used] = NULL;
+        status = cfpkg_run_process(run_argv);
+        for (size_t k = 0; k < expanded_count; k++) free(expanded_args[k]);
+        free(expanded_args);
+        free(run_argv);
+        free(artifact);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return status;
+    }
+    if (!strcmp(backend, "wasm")) {
+        char error[512];
+        char *runner_path = write_wasm_runner(pkg.target_base, error, sizeof(error));
+        if (!runner_path) {
+            errorf("%s", error);
+            free(artifact);
+            free(cfabric_path);
+            free_loaded(&pkg);
+            return 1;
+        }
+        run_argv = (char **)calloc((size_t)program_argc + 4, sizeof(*run_argv));
+        if (!run_argv) {
+            errorf("out of memory");
+            free(runner_path);
+            free(artifact);
+            free(cfabric_path);
+            free_loaded(&pkg);
+            return 1;
+        }
+        run_argv[0] = (char *)"node";
+        run_argv[1] = runner_path;
+        run_argv[2] = artifact;
+        for (int i = 0; i < program_argc; i++)
+            run_argv[3 + i] = argv[opts->arg_start + i];
+        status = cfpkg_run_process(run_argv);
+        free(runner_path);
+        free(run_argv);
+        free(artifact);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return status;
+    }
+    if (!strcmp(backend, "verilog")) {
+        errorf("target '%s' produces Verilog RTL and cannot be run directly",
+               target->name);
+        free(artifact);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    run_argv = (char **)calloc((size_t)program_argc + 2, sizeof(*run_argv));
+    if (!run_argv) {
+        errorf("out of memory");
+        free(artifact);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    run_argv[0] = artifact;
+    for (int i = 0; i < program_argc; i++)
+        run_argv[i + 1] = argv[opts->arg_start + i];
+    run_argv[program_argc + 1] = NULL;
+    status = cfpkg_run_process(run_argv);
+    free(run_argv);
+    free(artifact);
+    free(cfabric_path);
+    free_loaded(&pkg);
+    return status;
+}
+
+static int single_check(const BuildOptions *opts, const char *argv0) {
+    LoadedPackage pkg;
+    CfPkgProfile profile;
+    const CfPkgTarget *target = NULL;
+    FeatureSet features;
+    char *cfabric_path = NULL;
+    int status = prepare_build(opts, argv0, &pkg, &profile, &target,
+                               &features, &cfabric_path, 0);
+    if (status != 0) return status;
+    const CfPkgBinary *selected_bin = NULL;
+    int selected_lib = 0;
+    char selection_error[256];
+    if (resolve_target_selection(pkg.manifest, opts, &selected_bin,
+                                 &selected_lib, selection_error,
+                                 sizeof(selection_error)) != 0) {
+        errorf("%s", selection_error);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    BuildSpec *specs = (BuildSpec *)calloc(
+        pkg.manifest->bin_count + 1, sizeof(*specs));
+    if (!specs) {
+        errorf("out of memory");
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    size_t spec_count = 0;
+    if (selected_bin) {
+        specs[spec_count].is_lib = 0;
+        specs[spec_count].name = selected_bin->name;
+        specs[spec_count].path = selected_bin->path;
+        spec_count++;
+    } else if (selected_lib) {
+        specs[spec_count].is_lib = 1;
+        specs[spec_count].name = pkg.manifest->lib_name;
+        specs[spec_count].path = pkg.manifest->lib_path;
+        spec_count++;
+    } else {
+        if (pkg.manifest->has_lib) {
+            specs[spec_count].is_lib = 1;
+            specs[spec_count].name = pkg.manifest->lib_name;
+            specs[spec_count].path = pkg.manifest->lib_path;
+            spec_count++;
+        }
+        for (size_t i = 0; i < pkg.manifest->bin_count; i++) {
+            specs[spec_count].is_lib = 0;
+            specs[spec_count].name = pkg.manifest->bins[i].name;
+            specs[spec_count].path = pkg.manifest->bins[i].path;
+            spec_count++;
+        }
+    }
+    status = 0;
+    for (size_t i = 0; i < spec_count; i++) {
+        if (ensure_target_graph(&pkg, &specs[i], 0, &features) != 0) {
+            status = 1;
+            break;
+        }
+        status = do_build(pkg.manifest, &profile, &pkg.graph,
+                          pkg.target_base, target, &features, &specs[i],
+                          cfabric_path, 1, 0, NULL);
+        if (status != 0) break;
+    }
+    free(specs);
+    free(cfabric_path);
+    free_loaded(&pkg);
+    return status;
+}
+
+static int run_test_artifact(char *artifact, size_t *passed_total,
+                             size_t *failed_total) {
+    char *list_argv[] = {artifact, (char *)"--list", NULL};
+    char *listing = NULL;
+    size_t listing_len = 0;
+    int status = cfpkg_run_capture(list_argv, &listing, &listing_len);
+    if (status != 0) {
+        errorf("test binary failed to list tests (exit %d)", status);
+        free(listing);
+        free(artifact);
+        return 1;
+    }
+    char *names[256];
+    size_t name_count = 0;
+    char *cursor = listing;
+    while (cursor && *cursor && name_count < 256) {
+        char *line = cursor;
+        char *nl = strchr(cursor, '\n');
+        if (nl) {
+            *nl = '\0';
+            cursor = nl + 1;
+        } else {
+            cursor = NULL;
+        }
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' '))
+            line[--len] = '\0';
+        if (!len) continue;
+        names[name_count] = (char *)malloc(len + 1);
+        if (!names[name_count]) {
+            errorf("out of memory");
+            for (size_t i = 0; i < name_count; i++) free(names[i]);
+            free(listing);
+            free(artifact);
+            return 1;
+        }
+        memcpy(names[name_count], line, len + 1);
+        name_count++;
+    }
+    free(listing);
+
+    printf("running %zu test%s\n", name_count, name_count == 1 ? "" : "s");
+    for (size_t i = 0; i < name_count; i++) {
+        int expect_panic = 0;
+        size_t nlen = strlen(names[i]);
+        static const char sp_suf[] = " [should_panic]";
+        size_t sp_len = sizeof(sp_suf) - 1;
+        if (nlen > sp_len && strcmp(names[i] + nlen - sp_len, sp_suf) == 0) {
+            names[i][nlen - sp_len] = '\0';
+            expect_panic = 1;
+        }
+        char *test_argv[] = {artifact, names[i], NULL};
+        int rc = cfpkg_run_process(test_argv);
+        if (expect_panic ? (rc != 0) : (rc == 0)) {
+            printf("test %s ... ok%s\n", names[i],
+                   expect_panic ? " - should panic" : "");
+            (*passed_total)++;
+        } else if (expect_panic) {
+            printf("test %s ... FAILED (did not panic)\n", names[i]);
+            (*failed_total)++;
+        } else {
+            printf("test %s ... FAILED (exit %d)\n", names[i], rc);
+            (*failed_total)++;
+        }
+        fflush(stdout);
+        free(names[i]);
+    }
+    free(artifact);
+    return 0;
+}
+
+static int single_test(const BuildOptions *opts, const char *argv0) {
+    LoadedPackage pkg;
+    CfPkgProfile profile;
+    const CfPkgTarget *target = NULL;
+    FeatureSet features;
+    char *cfabric_path = NULL;
+    int status = prepare_build(opts, argv0, &pkg, &profile, &target,
+                               &features, &cfabric_path, 1);
+    if (status != 0) return status;
+    const char *backend = target->backend ? target->backend : "native";
+    if (strcmp(backend, "native") != 0) {
+        errorf("cfpkg test only supports native targets (target '%s' uses %s)",
+               target->name, backend);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 2;
+    }
+    const CfPkgBinary *selected_bin = NULL;
+    int selected_lib = 0;
+    char selection_error[256];
+    if (resolve_target_selection(pkg.manifest, opts, &selected_bin,
+                                 &selected_lib, selection_error,
+                                 sizeof(selection_error)) != 0) {
+        errorf("%s", selection_error);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    BuildSpec *specs = (BuildSpec *)calloc(
+        pkg.manifest->bin_count + 1, sizeof(*specs));
+    if (!specs) {
+        errorf("out of memory");
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    size_t spec_count = 0;
+    if (selected_bin) {
+        specs[spec_count].is_lib = 0;
+        specs[spec_count].name = selected_bin->name;
+        specs[spec_count].path = selected_bin->path;
+        spec_count++;
+    } else if (selected_lib) {
+        specs[spec_count].is_lib = 1;
+        specs[spec_count].name = pkg.manifest->lib_name;
+        specs[spec_count].path = pkg.manifest->lib_path;
+        spec_count++;
+    } else {
+        if (pkg.manifest->has_lib) {
+            specs[spec_count].is_lib = 1;
+            specs[spec_count].name = pkg.manifest->lib_name;
+            specs[spec_count].path = pkg.manifest->lib_path;
+            spec_count++;
+        }
+        for (size_t i = 0; i < pkg.manifest->bin_count; i++) {
+            specs[spec_count].is_lib = 0;
+            specs[spec_count].name = pkg.manifest->bins[i].name;
+            specs[spec_count].path = pkg.manifest->bins[i].path;
+            spec_count++;
+        }
+    }
+    if (spec_count == 0) {
+        errorf("package '%s' has no testable targets", pkg.manifest->name);
+        free(specs);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        return 1;
+    }
+    size_t passed = 0, failed = 0;
+    status = 0;
+    for (size_t i = 0; i < spec_count; i++) {
+        if (ensure_target_graph(&pkg, &specs[i], 1, &features) != 0) {
+            status = 1;
+            break;
+        }
+        char *artifact = NULL;
+        status = do_build(pkg.manifest, &profile, &pkg.graph, pkg.target_base,
+                          target, &features, &specs[i], cfabric_path, 0, 1,
+                          &artifact);
+        if (status != 0) break;
+        if (run_test_artifact(artifact, &passed, &failed) != 0) {
+            status = 1;
+            break;
+        }
+    }
+    free(specs);
+    free(cfabric_path);
+    free_loaded(&pkg);
+    if (status != 0) return status;
+    if (failed) {
+        printf("test result: FAILED. %zu passed; %zu failed\n", passed, failed);
+        return 1;
+    }
+    printf("test result: ok. %zu passed; 0 failed\n", passed);
+    return 0;
+}
+
+typedef enum {
+    CMD_BUILD,
+    CMD_RUN,
+    CMD_CHECK,
+    CMD_TEST
+} CmdKind;
+
+static int run_single_at(const char *dir, CmdKind kind, int argc, char **argv,
+                         const BuildOptions *opts, const char *argv0) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        errorf("cannot determine current directory: %s", strerror(errno));
+        return 1;
+    }
+    if (chdir(dir) != 0) {
+        errorf("cannot enter package directory '%s': %s", dir, strerror(errno));
+        return 1;
+    }
+    int status;
+    if (kind == CMD_BUILD) status = single_build(opts, argv0);
+    else if (kind == CMD_RUN) status = single_run(argc, argv, opts, argv0);
+    else if (kind == CMD_CHECK) status = single_check(opts, argv0);
+    else status = single_test(opts, argv0);
+    if (restore_cwd(cwd, NULL, 0) != 0) {
+        errorf("cannot restore working directory '%s': %s", cwd, strerror(errno));
+        if (status == 0) status = 1;
+    }
+    return status;
+}
+
+static int workspace_find_member(const char *ws_root_abs,
+                                 const CfPkgManifest *ws_manifest,
+                                 const char *package_name,
+                                 const char *ws_root_display,
+                                 char **dir_out, char *error,
+                                 size_t error_size) {
+    *dir_out = NULL;
+    if (ws_manifest->has_package && ws_manifest->name &&
+        !strcmp(ws_manifest->name, package_name)) {
+        *dir_out = dup_text(ws_root_abs, strlen(ws_root_abs));
+        return *dir_out ? 0 : -1;
+    }
+    char **dirs = NULL;
+    size_t count = 0;
+    if (expand_workspace_members(ws_root_abs, ws_manifest, &dirs, &count, error,
+                                 error_size) != 0)
+        return -1;
+    int found = 0;
+    for (size_t i = 0; i < count; i++) {
+        CfPkgManifest *member = NULL;
+        char local_error[256];
+        if (load_manifest_at(dirs[i], &member, local_error,
+                             sizeof(local_error)) != 0)
+            continue;
+        if (member->has_package && member->name &&
+            !strcmp(member->name, package_name)) {
+            *dir_out = dup_text(dirs[i], strlen(dirs[i]));
+            cfpkg_manifest_free(member);
+            found = 1;
+            break;
+        }
+        cfpkg_manifest_free(member);
+    }
+    for (size_t i = 0; i < count; i++) free(dirs[i]);
+    free(dirs);
+    if (!found) {
+        snprintf(error, error_size,
+                 "package '%s' is not a member of workspace '%s'",
+                 package_name, ws_root_display);
+        return -1;
+    }
+    return 0;
+}
+
+static int dispatch_workspace_command(CmdKind kind, int argc, char **argv,
+                                      const BuildOptions *opts,
+                                      const char *argv0, int *handled) {
+    *handled = 0;
+    char error[512];
+    char *local_root = cfpkg_find_package_root(error, sizeof(error));
+    if (!local_root) {
+        errorf("%s", error);
+        *handled = 1;
+        return 1;
+    }
+    CfPkgManifest *local = NULL;
+    if (load_manifest_at(local_root, &local, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(local_root);
+        *handled = 1;
+        return 1;
+    }
+    char *local_abs = normalize_abs_path(local_root);
+    char *ws_root = NULL;
+    char *ws_display = NULL;
+    CfPkgManifest *ws = NULL;
+    int status = 0;
+    if (!local_abs) {
+        errorf("out of memory");
+        cfpkg_manifest_free(local);
+        free(local_root);
+        *handled = 1;
+        return 1;
+    }
+    int virtual_root = local->has_workspace && !local->has_package;
+    if (virtual_root) {
+        ws_root = dup_text(local_abs, strlen(local_abs));
+        ws_display = dup_text(local_root, strlen(local_root));
+        ws = local;
+        local = NULL;
+    } else if (opts->package) {
+        char *discovered = discover_workspace_root(local_abs, local);
+        if (discovered) {
+            ws_root = discovered;
+            ws_display = dup_text(local_root, strlen(local_root));
+            /* Find the workspace root's user-visible path from cwd traversal. */
+            free(ws_display);
+            ws_display = dup_text(ws_root, strlen(ws_root));
+            if (load_manifest_at(ws_root, &ws, error, sizeof(error)) != 0) {
+                errorf("%s", error);
+                free(ws_root);
+                free(ws_display);
+                free(local_abs);
+                free(local_root);
+                cfpkg_manifest_free(local);
+                *handled = 1;
+                return 1;
+            }
+        } else if (local->has_package && local->name &&
+                   !strcmp(local->name, opts->package)) {
+            free(local_abs);
+            free(local_root);
+            cfpkg_manifest_free(local);
+            *handled = 0;
+            return 0;
+        } else {
+            errorf("package '%s' was not found in a workspace", opts->package);
+            free(local_abs);
+            free(local_root);
+            cfpkg_manifest_free(local);
+            *handled = 1;
+            return 1;
+        }
+    } else if (opts->workspace) {
+        char *discovered = discover_workspace_root(local_abs, local);
+        if (discovered) {
+            ws_root = discovered;
+            ws_display = dup_text(ws_root, strlen(ws_root));
+            if (!ws_display ||
+                load_manifest_at(ws_root, &ws, error, sizeof(error)) != 0) {
+                errorf("%s", ws_display ? error : "out of memory");
+                free(ws_display);
+                free(ws_root);
+                free(local_abs);
+                free(local_root);
+                cfpkg_manifest_free(local);
+                *handled = 1;
+                return 1;
+            }
+        }
+    }
+    if (!ws) {
+        free(local_abs);
+        free(local_root);
+        cfpkg_manifest_free(local);
+        *handled = 0;
+        return 0;
+    }
+    *handled = 1;
+    if (opts->package) {
+        char *member_dir = NULL;
+        if (workspace_find_member(ws_root, ws, opts->package, ws_display,
+                                  &member_dir, error, sizeof(error)) != 0) {
+            errorf("%s", error);
+            status = 1;
+        } else {
+            status = run_single_at(member_dir, kind, argc, argv, opts, argv0);
+            free(member_dir);
+        }
+    } else if (opts->bin || opts->lib_requested) {
+        char **dirs = NULL;
+        size_t count = 0;
+        if (workspace_select_dirs(ws_root, ws, 0, &dirs, &count, error,
+                                  sizeof(error)) != 0) {
+            errorf("%s", error);
+            status = 1;
+        } else {
+            char *matched_dir = NULL;
+            size_t matched_count = 0;
+            for (size_t i = 0; i < count; i++) {
+                CfPkgManifest *member = NULL;
+                char local_error[256];
+                if (load_manifest_at(dirs[i], &member, local_error,
+                                     sizeof(local_error)) != 0)
+                    continue;
+                int matches = 0;
+                if (member->has_package) {
+                    if (opts->bin) {
+                        for (size_t b = 0; b < member->bin_count; b++) {
+                            if (!strcmp(member->bins[b].name, opts->bin)) {
+                                matches = 1;
+                                break;
+                            }
+                        }
+                    } else if (opts->lib_requested && member->has_lib) {
+                        matches = 1;
+                    }
+                }
+                if (matches) {
+                    free(matched_dir);
+                    matched_dir = dup_text(dirs[i], strlen(dirs[i]));
+                    matched_count++;
+                }
+                cfpkg_manifest_free(member);
+            }
+            if (matched_count == 1) {
+                status = run_single_at(matched_dir, kind, argc, argv, opts,
+                                       argv0);
+            } else if (matched_count == 0) {
+                if (opts->bin)
+                    errorf("no package member in workspace '%s' defines binary target '%s'",
+                           ws_display, opts->bin);
+                else
+                    errorf("no package member in workspace '%s' has a library target",
+                           ws_display);
+                status = 1;
+            } else {
+                errorf("multiple package members in workspace '%s' match the target; use -p <package>",
+                       ws_display);
+                status = 1;
+            }
+            free(matched_dir);
+            for (size_t i = 0; i < count; i++) free(dirs[i]);
+            free(dirs);
+        }
+    } else if (kind == CMD_RUN) {
+        char **dirs = NULL;
+        size_t count = 0;
+        if (workspace_select_dirs(ws_root, ws, opts->workspace ? 0 : 1,
+                                  &dirs, &count, error,
+                                  sizeof(error)) != 0) {
+            errorf("%s", error);
+            status = 1;
+        } else {
+            char *bin_dir = NULL;
+            size_t bin_count = 0;
+            for (size_t i = 0; i < count; i++) {
+                CfPkgManifest *member = NULL;
+                char local_error[256];
+                if (load_manifest_at(dirs[i], &member, local_error,
+                                     sizeof(local_error)) != 0)
+                    continue;
+                if (member->has_package && member->bin_count > 0) {
+                    free(bin_dir);
+                    bin_dir = dup_text(dirs[i], strlen(dirs[i]));
+                    bin_count++;
+                }
+                cfpkg_manifest_free(member);
+            }
+            if (bin_count == 1) {
+                status = run_single_at(bin_dir, CMD_RUN, argc, argv, opts,
+                                       argv0);
+            } else if (bin_count == 0) {
+                errorf("workspace '%s' has no binary packages", ws_display);
+                status = 1;
+            } else {
+                errorf("workspace '%s' has multiple binaries; use -p <package>",
+                       ws_display);
+                status = 1;
+            }
+            free(bin_dir);
+            for (size_t i = 0; i < count; i++) free(dirs[i]);
+            free(dirs);
+        }
+    } else {
+        char **dirs = NULL;
+        size_t count = 0;
+        if (workspace_select_dirs(ws_root, ws, opts->workspace ? 0 : 1,
+                                  &dirs, &count, error,
+                                  sizeof(error)) != 0) {
+            errorf("%s", error);
+            status = 1;
+        } else {
+            int any_failed = 0;
+            g_suppress_lockfile = 1;
+            for (size_t i = 0; i < count; i++) {
+                CfPkgManifest *member = NULL;
+                char local_error[512];
+                if (load_manifest_at(dirs[i], &member, local_error,
+                                     sizeof(local_error)) != 0) {
+                    errorf("%s", local_error);
+                    any_failed = 1;
+                    continue;
+                }
+                if (member->has_workspace && !member->has_package) {
+                    errorf("workspace member '%s' is a virtual workspace",
+                           dirs[i]);
+                    any_failed = 1;
+                    cfpkg_manifest_free(member);
+                    continue;
+                }
+                CmdKind effective = kind;
+                if (kind == CMD_BUILD && member->bin_count == 0)
+                    effective = CMD_CHECK;
+                int rc = run_single_at(dirs[i], effective, argc, argv, opts,
+                                       argv0);
+                if (rc != 0) any_failed = 1;
+                cfpkg_manifest_free(member);
+            }
+            g_suppress_lockfile = 0;
+            if (write_workspace_lockfile(ws_root, error, sizeof(error)) != 0) {
+                errorf("cannot write cfpkg.lock: %s", error);
+                any_failed = 1;
+            }
+            for (size_t i = 0; i < count; i++) free(dirs[i]);
+            free(dirs);
+            status = any_failed ? 1 : 0;
+        }
+    }
+    cfpkg_manifest_free(ws);
+    cfpkg_manifest_free(local);
+    free(local_abs);
+    free(local_root);
+    free(ws_root);
+    free(ws_display);
+    return status;
+}
+
+static int dispatch_command(CmdKind kind, int argc, char **argv,
+                            const BuildOptions *opts, const char *argv0) {
+    int handled = 0;
+    int status = dispatch_workspace_command(kind, argc, argv, opts, argv0,
+                                            &handled);
+    if (handled) return status;
+    if (kind == CMD_BUILD) return single_build(opts, argv0);
+    if (kind == CMD_RUN) return single_run(argc, argv, opts, argv0);
+    if (kind == CMD_CHECK) return single_check(opts, argv0);
+    return single_test(opts, argv0);
+}
+
+int cfpkg_cmd_build(int argc, char **argv, const char *argv0) {
+    BuildOptions opts;
+    char error[512];
+    if (parse_build_options(argc, argv, 0, 0, &opts, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        return 2;
+    }
+    if (opts.help) {
+        fputs(build_help, stdout);
+        return 0;
+    }
+    return dispatch_command(CMD_BUILD, argc, argv, &opts, argv0);
+}
+
+int cfpkg_cmd_run(int argc, char **argv, const char *argv0) {
+    BuildOptions opts;
+    char error[512];
+    if (parse_build_options(argc, argv, 1, 0, &opts, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        return 2;
+    }
+    if (opts.help) {
+        fputs(run_help, stdout);
+        return 0;
+    }
+    return dispatch_command(CMD_RUN, argc, argv, &opts, argv0);
+}
+
+int cfpkg_cmd_check(int argc, char **argv, const char *argv0) {
+    BuildOptions opts;
+    char error[512];
+    if (parse_build_options(argc, argv, 0, 0, &opts, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        return 2;
+    }
+    if (opts.help) {
+        fputs(check_help, stdout);
+        return 0;
+    }
+    return dispatch_command(CMD_CHECK, argc, argv, &opts, argv0);
+}
+
+int cfpkg_cmd_test(int argc, char **argv, const char *argv0) {
+    BuildOptions opts;
+    char error[512];
+    if (parse_build_options(argc, argv, 0, 0, &opts, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        return 2;
+    }
+    if (opts.help) {
+        fputs(test_help, stdout);
+        return 0;
+    }
+    return dispatch_command(CMD_TEST, argc, argv, &opts, argv0);
+}
+
+int cfpkg_cmd_clean(int argc, char **argv) {
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            fputs(clean_help, stdout);
+            return 0;
+        }
+        errorf("unexpected argument '%s'", arg);
+        return 2;
+    }
+    char error[512];
+    char *root = cfpkg_find_package_root(error, sizeof(error));
+    if (!root) {
+        errorf("%s", error);
+        return 1;
+    }
+    char *abs = normalize_abs_path(root);
+    char *ws_root = NULL;
+    if (abs) {
+        CfPkgManifest *manifest = NULL;
+        if (load_manifest_at(abs, &manifest, error, sizeof(error)) == 0) {
+            if (manifest->has_workspace && !manifest->has_package)
+                ws_root = dup_text(abs, strlen(abs));
+            else
+                ws_root = discover_workspace_root(abs, manifest);
+            cfpkg_manifest_free(manifest);
+        } else {
+            errorf("%s", error);
+            free(abs);
+            free(root);
+            return 1;
+        }
+    } else {
+        errorf("out of memory");
+        free(root);
+        return 1;
+    }
+    char *base = ws_root ? ws_root : abs;
+    char *target = join_path(base, "target");
+    if (!target) {
+        errorf("out of memory");
+        free(ws_root);
+        free(abs);
+        free(root);
+        return 1;
+    }
+    int status = cfpkg_remove_tree(target, error, sizeof(error));
+    if (status != 0) errorf("%s", error);
+    free(target);
+    free(ws_root);
+    free(abs);
+    free(root);
+    return status != 0 ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* tree                                                                */
+/* ------------------------------------------------------------------ */
+
+static void tree_help(FILE *out) {
+    fputs("Usage: cfpkg tree [options]\n"
+          "\n"
+          "Print the package dependency tree.\n"
+          "\n"
+          "Options:\n"
+          "  -p, --package <name>      Show the named workspace member\n"
+          "  --workspace               Show every workspace member\n"
+          "  --depth <n>               Limit tree display depth\n"
+          "  --features <list>         Enable comma- or space-separated features\n"
+          "  --no-default-features     Disable the default feature set\n"
+          "  --all-features            Enable every feature\n"
+          "  -h, --help                Show this help\n", out);
+}
+
+static void tree_print_children(const CfPkgPackageGraph *graph, size_t index,
+                                const char *prefix, int depth, int max_depth,
+                                DirList *seen) {
+    if (max_depth >= 0 && depth >= max_depth) return;
+    const CfPkgPackageNode *node = &graph->nodes[index];
+    for (size_t j = 0; j < node->dep_count; j++) {
+        const char *dep_name = node->dep_names[j];
+        size_t dep_index = graph->node_count;
+        for (size_t k = 0; k < graph->node_count; k++) {
+            if (!strcmp(graph->nodes[k].crate_name, dep_name)) {
+                dep_index = k;
+                break;
+            }
+        }
+        if (dep_index >= graph->node_count) continue;
+        int last = (j + 1 == node->dep_count);
+        const CfPkgPackageNode *child = &graph->nodes[dep_index];
+        int already = 0;
+        for (size_t k = 0; k < seen->count; k++) {
+            if (!strcmp(seen->items[k], child->root)) {
+                already = 1;
+                break;
+            }
+        }
+        printf("%s%s%s v%s (%s)%s\n", prefix, last ? "└── " : "├── ",
+               child->package_name, child->version, child->root,
+               already ? " (*)" : "");
+        if (already) continue;
+        if (dirlist_add(seen, child->root) != 0) continue;
+        if (max_depth >= 0 && depth + 1 >= max_depth) continue;
+        size_t plen = strlen(prefix);
+        const char *branch = last ? "    " : "│   ";
+        char *child_prefix = (char *)malloc(plen + strlen(branch) + 1);
+        if (!child_prefix) continue;
+        memcpy(child_prefix, prefix, plen);
+        strcpy(child_prefix + plen, branch);
+        tree_print_children(graph, dep_index, child_prefix, depth + 1,
+                            max_depth, seen);
+        free(child_prefix);
+    }
+}
+
+static int tree_print_dir(const char *dir, const BuildOptions *opts,
+                          int max_depth) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        errorf("cannot determine current directory: %s", strerror(errno));
+        return 1;
+    }
+    if (chdir(dir) != 0) {
+        errorf("cannot enter package directory '%s': %s", dir,
+               strerror(errno));
+        return 1;
+    }
+    LoadedPackage pkg;
+    int status = 1;
+    char error[512];
+    if (load_package(&pkg) != 0) goto restore;
+    FeatureSet features;
+    if (build_feature_set(pkg.manifest, opts, &features, error,
+                          sizeof(error)) != 0) {
+        errorf("%s", error);
+        goto cleanup;
+    }
+    int root_is_lib = pkg.manifest->has_lib;
+    const char *root_bin_name = NULL;
+    const char *root_bin_path = NULL;
+    if (!root_is_lib) {
+        if (pkg.manifest->bin_count == 0) {
+            errorf("package '%s' has no targets", pkg.manifest->name);
+            goto cleanup;
+        }
+        root_bin_name = pkg.manifest->bins[0].name;
+        root_bin_path = pkg.manifest->bins[0].path;
+    }
+    if (build_package_graph(&pkg, 1, root_is_lib, root_bin_name,
+                            root_bin_path, &features.activation, 0) != 0)
+        goto cleanup;
+    const CfPkgPackageNode *root = &pkg.graph.nodes[pkg.graph.root_index];
+    printf("%s v%s (%s)\n", pkg.manifest->name, pkg.manifest->version,
+           root->root);
+    DirList seen;
+    memset(&seen, 0, sizeof(seen));
+    if (dirlist_add(&seen, root->root) == 0) {
+        tree_print_children(&pkg.graph, pkg.graph.root_index, "", 0, max_depth,
+                            &seen);
+        status = 0;
+    }
+    dirlist_free(&seen);
+cleanup:
+    free_loaded(&pkg);
+restore:
+    if (restore_cwd(cwd, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        return 1;
+    }
+    return status;
+}
+
+int cfpkg_cmd_tree(int argc, char **argv) {
+    BuildOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.target = "host";
+    int workspace_flag = 0;
+    int max_depth = -1;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            tree_help(stdout);
+            return 0;
+        }
+        if (!strcmp(arg, "-p") || !strcmp(arg, "--package")) {
+            if (i + 1 >= argc) {
+                errorf("%s requires a package name", arg);
+                return 2;
+            }
+            opts.package = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--package=", 10)) {
+            if (!arg[10]) {
+                errorf("--package requires a package name");
+                return 2;
+            }
+            opts.package = arg + 10;
+            continue;
+        }
+        if (!strcmp(arg, "--workspace")) {
+            workspace_flag = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--depth")) {
+            if (i + 1 >= argc) {
+                errorf("--depth requires a non-negative number");
+                return 2;
+            }
+            char *end = NULL;
+            long value = strtol(argv[++i], &end, 10);
+            if (!end || *end || value < 0 || value > 1000) {
+                errorf("invalid depth '%s'", argv[i]);
+                return 2;
+            }
+            max_depth = (int)value;
+            continue;
+        }
+        if (!strncmp(arg, "--depth=", 8)) {
+            char *end = NULL;
+            long value = strtol(arg + 8, &end, 10);
+            if (!end || *end || value < 0 || value > 1000) {
+                errorf("invalid depth '%s'", arg + 8);
+                return 2;
+            }
+            max_depth = (int)value;
+            continue;
+        }
+        if (!strcmp(arg, "--no-default-features")) {
+            opts.no_default_features = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--all-features")) {
+            opts.all_features = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--features")) {
+            if (i + 1 >= argc) {
+                errorf("--features requires a value");
+                return 2;
+            }
+            if (opts.feature_arg_count >= 32) {
+                errorf("too many --features arguments");
+                return 2;
+            }
+            opts.feature_args[opts.feature_arg_count++] = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--features=", 11)) {
+            if (!arg[11]) {
+                errorf("--features requires a value");
+                return 2;
+            }
+            if (opts.feature_arg_count >= 32) {
+                errorf("too many --features arguments");
+                return 2;
+            }
+            opts.feature_args[opts.feature_arg_count++] = arg + 11;
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            errorf("unknown option '%s'", arg);
+            return 2;
+        }
+        errorf("unexpected argument '%s'", arg);
+        return 2;
+    }
+
+    char error[512];
+    char *local_root = cfpkg_find_package_root(error, sizeof(error));
+    if (!local_root) {
+        errorf("%s", error);
+        return 1;
+    }
+    CfPkgManifest *local = NULL;
+    if (load_manifest_at(local_root, &local, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(local_root);
+        return 1;
+    }
+    char *local_abs = normalize_abs_path(local_root);
+    if (!local_abs) {
+        errorf("out of memory");
+        cfpkg_manifest_free(local);
+        free(local_root);
+        return 1;
+    }
+    char *ws_root = NULL;
+    CfPkgManifest *ws = NULL;
+    int use_ws = 0;
+    int status = 0;
+    if (local->has_workspace && !local->has_package) {
+        ws_root = dup_text(local_abs, strlen(local_abs));
+        ws = local;
+        local = NULL;
+        use_ws = 1;
+    } else if (opts.package) {
+        char *discovered = discover_workspace_root(local_abs, local);
+        if (discovered) {
+            ws_root = discovered;
+            if (load_manifest_at(ws_root, &ws, error, sizeof(error)) != 0) {
+                errorf("%s", error);
+                status = 1;
+            } else {
+                use_ws = 1;
+            }
+        } else if (local->has_package && local->name &&
+                   !strcmp(local->name, opts.package)) {
+            use_ws = 0;
+        } else {
+            errorf("package '%s' was not found in a workspace", opts.package);
+            status = 1;
+        }
+    } else if (workspace_flag) {
+        char *discovered = discover_workspace_root(local_abs, local);
+        if (discovered) {
+            ws_root = discovered;
+            if (load_manifest_at(ws_root, &ws, error, sizeof(error)) != 0) {
+                errorf("%s", error);
+                status = 1;
+            } else {
+                use_ws = 1;
+            }
+        }
+    }
+    if (status == 0) {
+        if (use_ws && ws) {
+            if (opts.package) {
+                char *member_dir = NULL;
+                if (workspace_find_member(ws_root, ws, opts.package, ws_root,
+                                          &member_dir, error,
+                                          sizeof(error)) != 0) {
+                    errorf("%s", error);
+                    status = 1;
+                } else {
+                    status = tree_print_dir(member_dir, &opts, max_depth);
+                    free(member_dir);
+                }
+            } else {
+                char **members = NULL;
+                size_t member_count = 0;
+                if (workspace_select_dirs(ws_root, ws, workspace_flag ? 0 : 1,
+                                          &members, &member_count, error,
+                                          sizeof(error)) != 0) {
+                    errorf("%s", error);
+                    status = 1;
+                }
+                for (size_t i = 0; status == 0 && i < member_count; i++) {
+                    if (i > 0) printf("\n");
+                    status = tree_print_dir(members[i], &opts, max_depth);
+                }
+                for (size_t i = 0; i < member_count; i++) free(members[i]);
+                free(members);
+            }
+        } else {
+            status = tree_print_dir(local_root, &opts, max_depth);
+        }
+    }
+    cfpkg_manifest_free(local);
+    cfpkg_manifest_free(ws);
+    free(ws_root);
+    free(local_abs);
+    free(local_root);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* metadata                                                            */
+/* ------------------------------------------------------------------ */
+
+static void metadata_help(FILE *out) {
+    fputs("Usage: cfpkg metadata [options]\n"
+          "\n"
+          "Print package and dependency metadata as JSON.\n"
+          "\n"
+          "Options:\n"
+          "  --no-deps                 Omit dependency resolution and packages\n"
+          "  --format-version <n>      Metadata format version (must be 1)\n"
+          "  -h, --help                Show this help\n", out);
+}
+
+typedef struct {
+    char *root;
+    char *manifest_path;
+    char *id;
+    CfPkgManifest *manifest;
+    int workspace_member;
+} MetaPkg;
+
+typedef struct {
+    MetaPkg *items;
+    size_t count;
+    size_t cap;
+} MetaPkgList;
+
+static void meta_list_free(MetaPkgList *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].root);
+        free(list->items[i].manifest_path);
+        free(list->items[i].id);
+        cfpkg_manifest_free(list->items[i].manifest);
+    }
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+static int meta_load_package(MetaPkgList *list, const char *dir,
+                             int workspace_member, char *error,
+                             size_t error_size) {
+    char *root = normalize_abs_path(dir);
+    if (!root) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        if (!strcmp(list->items[i].root, root)) {
+            if (workspace_member) list->items[i].workspace_member = 1;
+            free(root);
+            return 0;
+        }
+    }
+    CfPkgManifest *manifest = NULL;
+    if (load_manifest_at(root, &manifest, error, error_size) != 0) {
+        free(root);
+        return -1;
+    }
+    if (!manifest->has_package) {
+        snprintf(error, error_size, "'%s' is not a package manifest", root);
+        cfpkg_manifest_free(manifest);
+        free(root);
+        return -1;
+    }
+    char *manifest_path = join_path(root, "cfabric.toml");
+    CmdText id;
+    memset(&id, 0, sizeof(id));
+    if (!manifest_path ||
+        cmd_text_append(&id, "path+file://%s#%s@%s", root, manifest->name,
+                        manifest->version) != 0) {
+        free(manifest_path);
+        free(id.data);
+        cfpkg_manifest_free(manifest);
+        free(root);
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    char *id_text = dup_text(id.data ? id.data : "", id.length);
+    free(id.data);
+    if (!id_text) {
+        free(manifest_path);
+        cfpkg_manifest_free(manifest);
+        free(root);
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 8;
+        MetaPkg *grown = (MetaPkg *)realloc(list->items,
+                                            cap * sizeof(*grown));
+        if (!grown) {
+            free(id_text);
+            free(manifest_path);
+            cfpkg_manifest_free(manifest);
+            free(root);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        list->items = grown;
+        list->cap = cap;
+    }
+    MetaPkg *pkg = &list->items[list->count++];
+    pkg->root = root;
+    pkg->manifest_path = manifest_path;
+    pkg->id = id_text;
+    pkg->manifest = manifest;
+    pkg->workspace_member = workspace_member;
+    return 0;
+}
+
+static size_t meta_find_by_root(const MetaPkgList *list, const char *root) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (!strcmp(list->items[i].root, root)) return i;
+    }
+    return list->count;
+}
+
+static int json_quote(CmdText *out, const char *text) {
+    if (cmd_text_append(out, "\"") != 0) return -1;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        int rc = 0;
+        switch (*p) {
+        case '"': rc = cmd_text_append(out, "\\\""); break;
+        case '\\': rc = cmd_text_append(out, "\\\\"); break;
+        case '\b': rc = cmd_text_append(out, "\\b"); break;
+        case '\f': rc = cmd_text_append(out, "\\f"); break;
+        case '\n': rc = cmd_text_append(out, "\\n"); break;
+        case '\r': rc = cmd_text_append(out, "\\r"); break;
+        case '\t': rc = cmd_text_append(out, "\\t"); break;
+        default:
+            if (*p < 0x20)
+                rc = cmd_text_append(out, "\\u%04x", (unsigned)*p);
+            else
+                rc = cmd_text_append(out, "%c", (char)*p);
+            break;
+        }
+        if (rc != 0) return -1;
+    }
+    return cmd_text_append(out, "\"");
+}
+
+static int json_indent(CmdText *out, int depth) {
+    for (int i = 0; i < depth; i++)
+        if (cmd_text_append(out, "  ") != 0) return -1;
+    return 0;
+}
+
+static int json_string_or_null(CmdText *out, const char *text) {
+    if (!text) return cmd_text_append(out, "null");
+    return json_quote(out, text);
+}
+
+static int metadata_emit_dependency(CmdText *out, const MetaPkg *pkg,
+                                    const CfPkgDependency *dep, int is_dev,
+                                    int *first, char *error,
+                                    size_t error_size) {
+    char *path = resolve_relative_path(pkg->root, dep->path);
+    if (!path) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    if (!*first && cmd_text_append(out, ",\n") != 0) {
+        free(path);
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    *first = 0;
+    if (json_indent(out, 4) != 0 ||
+        cmd_text_append(out, "{\n") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"name\": ") != 0 ||
+        json_quote(out, dep->package ? dep->package : dep->name) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"rename\": ") != 0 ||
+        json_string_or_null(out, dep->package ? dep->name : NULL) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"req\": \"*\",\n") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"kind\": ") != 0 ||
+        json_string_or_null(out, is_dev ? "dev" : NULL) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"optional\": %s,\n",
+                       dep->optional ? "true" : "false") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"uses_default_features\": %s,\n",
+                       dep->default_features ? "true" : "false") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"features\": [") != 0) {
+        free(path);
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < dep->feature_count; i++) {
+        if ((i && cmd_text_append(out, ", ") != 0) ||
+            json_quote(out, dep->features[i]) != 0) {
+            free(path);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+    }
+    if (cmd_text_append(out, "],\n") != 0 ||
+        json_indent(out, 5) != 0 ||
+        cmd_text_append(out, "\"path\": ") != 0 ||
+        json_quote(out, path) != 0 ||
+        cmd_text_append(out, "\n") != 0 ||
+        json_indent(out, 4) != 0 ||
+        cmd_text_append(out, "}") != 0) {
+        free(path);
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    free(path);
+    return 0;
+}
+
+static int metadata_emit_package(CmdText *out, const MetaPkg *pkg,
+                                 char *error, size_t error_size) {
+    const CfPkgManifest *m = pkg->manifest;
+    if (json_indent(out, 2) != 0 ||
+        cmd_text_append(out, "{\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"name\": ") != 0 ||
+        json_quote(out, m->name) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"version\": ") != 0 ||
+        json_quote(out, m->version) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"id\": ") != 0 ||
+        json_quote(out, pkg->id) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"language\": ") != 0 ||
+        json_quote(out, m->language) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"manifest_path\": ") != 0 ||
+        json_quote(out, pkg->manifest_path) != 0 ||
+        cmd_text_append(out, ",\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"targets\": [\n") != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    int first_target = 1;
+    if (m->has_lib) {
+        char *src = join_path(pkg->root, m->lib_path);
+        if (!src) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        if (json_indent(out, 4) != 0 ||
+            cmd_text_append(out, "{\n") != 0 ||
+            json_indent(out, 5) != 0 ||
+            cmd_text_append(out, "\"name\": ") != 0 ||
+            json_quote(out, m->lib_name) != 0 ||
+            cmd_text_append(out, ",\n") != 0 ||
+            json_indent(out, 5) != 0 ||
+            cmd_text_append(out, "\"kind\": [\"lib\"],\n") != 0 ||
+            json_indent(out, 5) != 0 ||
+            cmd_text_append(out, "\"src_path\": ") != 0 ||
+            json_quote(out, src) != 0 ||
+            cmd_text_append(out, "\n") != 0 ||
+            json_indent(out, 4) != 0 ||
+            cmd_text_append(out, "}") != 0) {
+            free(src);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        free(src);
+        first_target = 0;
+    }
+    for (size_t i = 0; i < m->bin_count; i++) {
+        char *src = join_path(pkg->root, m->bins[i].path);
+        if (!src) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        if (!first_target && cmd_text_append(out, ",\n") != 0) {
+            free(src);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        first_target = 0;
+        if (json_indent(out, 4) != 0 ||
+            cmd_text_append(out, "{\n") != 0 ||
+            json_indent(out, 5) != 0 ||
+            cmd_text_append(out, "\"name\": ") != 0 ||
+            json_quote(out, m->bins[i].name) != 0 ||
+            cmd_text_append(out, ",\n") != 0 ||
+            json_indent(out, 5) != 0 ||
+            cmd_text_append(out, "\"kind\": [\"bin\"],\n") != 0 ||
+            json_indent(out, 5) != 0 ||
+            cmd_text_append(out, "\"src_path\": ") != 0 ||
+            json_quote(out, src) != 0 ||
+            cmd_text_append(out, "\n") != 0 ||
+            json_indent(out, 4) != 0 ||
+            cmd_text_append(out, "}") != 0) {
+            free(src);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        free(src);
+    }
+    if (cmd_text_append(out, "\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "],\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"features\": {") != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < m->feature_count; i++) {
+        if ((i && cmd_text_append(out, ",") != 0) ||
+            cmd_text_append(out, "\n") != 0 ||
+            json_indent(out, 4) != 0 ||
+            json_quote(out, m->features[i].name) != 0 ||
+            cmd_text_append(out, ": [") != 0) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        for (size_t j = 0; j < m->features[i].member_count; j++) {
+            if ((j && cmd_text_append(out, ", ") != 0) ||
+                json_quote(out, m->features[i].members[j]) != 0) {
+                snprintf(error, error_size, "out of memory");
+                return -1;
+            }
+        }
+        if (cmd_text_append(out, "]") != 0) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+    }
+    if (m->feature_count && cmd_text_append(out, "\n") != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    if (m->feature_count && json_indent(out, 3) != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    if (cmd_text_append(out, "},\n") != 0 ||
+        json_indent(out, 3) != 0 ||
+        cmd_text_append(out, "\"dependencies\": [") != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    int first_dep = 1;
+    for (size_t i = 0; i < m->dependency_count; i++) {
+        if (metadata_emit_dependency(out, pkg, &m->dependencies[i], 0,
+                                     &first_dep, error, error_size) != 0)
+            return -1;
+    }
+    for (size_t i = 0; i < m->dev_dependency_count; i++) {
+        if (metadata_emit_dependency(out, pkg, &m->dev_dependencies[i], 1,
+                                     &first_dep, error, error_size) != 0)
+            return -1;
+    }
+    if (!first_dep && cmd_text_append(out, "\n") != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    if ((!first_dep && json_indent(out, 3) != 0) ||
+        cmd_text_append(out, "]\n") != 0 ||
+        json_indent(out, 2) != 0 ||
+        cmd_text_append(out, "}") != 0) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    return 0;
+}
+
+int cfpkg_cmd_metadata(int argc, char **argv) {
+    int no_deps = 0;
+    long format_version = 1;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            metadata_help(stdout);
+            return 0;
+        }
+        if (!strcmp(arg, "--no-deps")) {
+            no_deps = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--format-version")) {
+            if (i + 1 >= argc) {
+                errorf("--format-version requires a value");
+                return 2;
+            }
+            char *end = NULL;
+            format_version = strtol(argv[++i], &end, 10);
+            if (!end || *end) {
+                errorf("invalid metadata format version '%s'", argv[i]);
+                return 2;
+            }
+            continue;
+        }
+        if (!strncmp(arg, "--format-version=", 17)) {
+            char *end = NULL;
+            format_version = strtol(arg + 17, &end, 10);
+            if (!end || *end) {
+                errorf("invalid metadata format version '%s'", arg + 17);
+                return 2;
+            }
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            errorf("unknown option '%s'", arg);
+            return 2;
+        }
+        errorf("unexpected argument '%s'", arg);
+        return 2;
+    }
+    if (format_version != 1) {
+        errorf("unsupported metadata format version %ld", format_version);
+        return 1;
+    }
+    char error[512];
+    char *local_root = cfpkg_find_package_root(error, sizeof(error));
+    if (!local_root) {
+        errorf("%s", error);
+        return 1;
+    }
+    CfPkgManifest *local = NULL;
+    if (load_manifest_at(local_root, &local, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(local_root);
+        return 1;
+    }
+    char *local_abs = normalize_abs_path(local_root);
+    if (!local_abs) {
+        errorf("out of memory");
+        cfpkg_manifest_free(local);
+        free(local_root);
+        return 1;
+    }
+    char *ws_root = discover_workspace_root(local_abs, local);
+    if (!ws_root) ws_root = dup_text(local_abs, strlen(local_abs));
+    if (!ws_root) {
+        errorf("out of memory");
+        cfpkg_manifest_free(local);
+        free(local_abs);
+        free(local_root);
+        return 1;
+    }
+    CfPkgManifest *ws_manifest = NULL;
+    int status = 1;
+    MetaPkgList packages;
+    memset(&packages, 0, sizeof(packages));
+    if (load_manifest_at(ws_root, &ws_manifest, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        goto metadata_cleanup;
+    }
+    if (ws_manifest->has_workspace) {
+        char **member_dirs = NULL;
+        size_t member_count = 0;
+        if (expand_workspace_members(ws_root, ws_manifest, &member_dirs,
+                                     &member_count, error, sizeof(error)) != 0) {
+            errorf("%s", error);
+            goto metadata_cleanup;
+        }
+        if (ws_manifest->has_package &&
+            meta_load_package(&packages, ws_root, 1, error,
+                              sizeof(error)) != 0) {
+            errorf("%s", error);
+            for (size_t i = 0; i < member_count; i++) free(member_dirs[i]);
+            free(member_dirs);
+            goto metadata_cleanup;
+        }
+        for (size_t i = 0; i < member_count; i++) {
+            if (meta_load_package(&packages, member_dirs[i], 1, error,
+                                  sizeof(error)) != 0) {
+                errorf("%s", error);
+                for (size_t j = i; j < member_count; j++) free(member_dirs[j]);
+                free(member_dirs);
+                goto metadata_cleanup;
+            }
+        }
+        for (size_t i = 0; i < member_count; i++) free(member_dirs[i]);
+        free(member_dirs);
+    } else {
+        if (meta_load_package(&packages, ws_root, 1, error,
+                              sizeof(error)) != 0) {
+            errorf("%s", error);
+            goto metadata_cleanup;
+        }
+    }
+    if (!no_deps) {
+        for (size_t i = 0; i < packages.count; i++) {
+            CfPkgManifest *m = packages.items[i].manifest;
+            const char *pkg_root = packages.items[i].root;
+            for (int table = 0; table < 2; table++) {
+                const CfPkgDependency *deps =
+                    table == 0 ? m->dependencies : m->dev_dependencies;
+                size_t count = table == 0 ? m->dependency_count
+                                          : m->dev_dependency_count;
+                for (size_t j = 0; j < count; j++) {
+                    char *dep_root = resolve_relative_path(pkg_root,
+                                                           deps[j].path);
+                    if (!dep_root) {
+                        errorf("out of memory");
+                        goto metadata_cleanup;
+                    }
+                    if (!cfpkg_is_directory(dep_root)) {
+                        errorf("dependency '%s' path '%s' is not a directory",
+                               deps[j].name, deps[j].path);
+                        free(dep_root);
+                        goto metadata_cleanup;
+                    }
+                    if (meta_load_package(&packages, dep_root, 0, error,
+                                          sizeof(error)) != 0) {
+                        errorf("%s", error);
+                        free(dep_root);
+                        goto metadata_cleanup;
+                    }
+                    free(dep_root);
+                }
+            }
+        }
+    }
+
+    CmdText out;
+    memset(&out, 0, sizeof(out));
+    int emit_ok = 1;
+    if (cmd_text_append(&out, "{\n") != 0 ||
+        json_indent(&out, 1) != 0 ||
+        cmd_text_append(&out, "\"packages\": [") != 0) {
+        emit_ok = 0;
+    }
+    for (size_t i = 0; emit_ok && i < packages.count; i++) {
+        if ((i && cmd_text_append(&out, ",\n") != 0) ||
+            cmd_text_append(&out, "\n") != 0 ||
+            metadata_emit_package(&out, &packages.items[i], error,
+                                  sizeof(error)) != 0)
+            emit_ok = 0;
+    }
+    if (emit_ok) {
+        if ((packages.count && cmd_text_append(&out, "\n") != 0) ||
+            json_indent(&out, 1) != 0 ||
+            cmd_text_append(&out, "],\n") != 0 ||
+            json_indent(&out, 1) != 0 ||
+            cmd_text_append(&out, "\"workspace_members\": [") != 0)
+            emit_ok = 0;
+    }
+    if (emit_ok) {
+        int first_member = 1;
+        for (size_t i = 0; i < packages.count; i++) {
+            if (!packages.items[i].workspace_member) continue;
+            if ((!first_member && cmd_text_append(&out, ", ") != 0) ||
+                json_quote(&out, packages.items[i].id) != 0) {
+                emit_ok = 0;
+                break;
+            }
+            first_member = 0;
+        }
+    }
+    if (emit_ok) {
+        if (cmd_text_append(&out, "],\n") != 0 ||
+            json_indent(&out, 1) != 0 ||
+            cmd_text_append(&out, "\"workspace_root\": ") != 0 ||
+            json_quote(&out, ws_root) != 0 ||
+            cmd_text_append(&out, ",\n") != 0 ||
+            json_indent(&out, 1) != 0 ||
+            cmd_text_append(&out, "\"target_directory\": ") != 0) {
+            emit_ok = 0;
+        }
+    }
+    if (emit_ok) {
+        char *target_dir = join_path(ws_root, "target");
+        if (!target_dir) {
+            emit_ok = 0;
+        } else {
+            if (json_quote(&out, target_dir) != 0) emit_ok = 0;
+            free(target_dir);
+        }
+    }
+    if (emit_ok) {
+        if (cmd_text_append(&out, ",\n") != 0 ||
+            json_indent(&out, 1) != 0 ||
+            cmd_text_append(&out, "\"version\": 1,\n") != 0 ||
+            json_indent(&out, 1) != 0 ||
+            cmd_text_append(&out, "\"cfpkg_version\": ") != 0 ||
+            json_quote(&out, CFPKG_VERSION) != 0 ||
+            cmd_text_append(&out, ",\n") != 0 ||
+            json_indent(&out, 1) != 0 ||
+            cmd_text_append(&out, "\"resolve\": ") != 0)
+            emit_ok = 0;
+    }
+    if (emit_ok) {
+        if (no_deps) {
+            if (cmd_text_append(&out, "null\n") != 0) emit_ok = 0;
+        } else {
+            if (cmd_text_append(&out, "{\n") != 0 ||
+                json_indent(&out, 2) != 0 ||
+                cmd_text_append(&out, "\"root\": ") != 0)
+                emit_ok = 0;
+            if (emit_ok) {
+                const char *root_id = NULL;
+                if (local->has_package) {
+                    size_t idx = meta_find_by_root(&packages, local_abs);
+                    if (idx < packages.count) root_id = packages.items[idx].id;
+                }
+                if (json_string_or_null(&out, root_id) != 0 ||
+                    cmd_text_append(&out, ",\n") != 0 ||
+                    json_indent(&out, 2) != 0 ||
+                    cmd_text_append(&out, "\"nodes\": [") != 0)
+                    emit_ok = 0;
+            }
+            for (size_t i = 0; emit_ok && i < packages.count; i++) {
+                MetaPkg *pkg = &packages.items[i];
+                const CfPkgManifest *m = pkg->manifest;
+                if ((i && cmd_text_append(&out, ",\n") != 0) ||
+                    cmd_text_append(&out, "\n") != 0 ||
+                    json_indent(&out, 3) != 0 ||
+                    cmd_text_append(&out, "{\n") != 0 ||
+                    json_indent(&out, 4) != 0 ||
+                    cmd_text_append(&out, "\"id\": ") != 0 ||
+                    json_quote(&out, pkg->id) != 0 ||
+                    cmd_text_append(&out, ",\n") != 0 ||
+                    json_indent(&out, 4) != 0 ||
+                    cmd_text_append(&out, "\"dependencies\": [") != 0) {
+                    emit_ok = 0;
+                    break;
+                }
+                int first_dep = 1;
+                for (int table = 0; emit_ok && table < 2; table++) {
+                    const CfPkgDependency *deps =
+                        table == 0 ? m->dependencies : m->dev_dependencies;
+                    size_t count = table == 0 ? m->dependency_count
+                                              : m->dev_dependency_count;
+                    for (size_t j = 0; emit_ok && j < count; j++) {
+                        char *dep_root = resolve_relative_path(pkg->root,
+                                                               deps[j].path);
+                        if (!dep_root) {
+                            emit_ok = 0;
+                            break;
+                        }
+                        size_t idx = meta_find_by_root(&packages, dep_root);
+                        free(dep_root);
+                        if (idx >= packages.count) continue;
+                        int duplicate = 0;
+                        for (int t2 = 0; t2 <= table && !duplicate; t2++) {
+                            const CfPkgDependency *d2 =
+                                t2 == 0 ? m->dependencies
+                                        : m->dev_dependencies;
+                            size_t c2 = t2 == 0 ? m->dependency_count
+                                                : m->dev_dependency_count;
+                            size_t limit = (t2 == table) ? j : c2;
+                            for (size_t k2 = 0; k2 < limit; k2++) {
+                                char *r2 = resolve_relative_path(pkg->root,
+                                                                 d2[k2].path);
+                                if (!r2) continue;
+                                size_t i2 = meta_find_by_root(&packages, r2);
+                                free(r2);
+                                if (i2 == idx) {
+                                    duplicate = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        if (duplicate) continue;
+                        if (!first_dep &&
+                            cmd_text_append(&out, ", ") != 0) {
+                            emit_ok = 0;
+                            break;
+                        }
+                        first_dep = 0;
+                        if (json_quote(&out, packages.items[idx].id) != 0)
+                            emit_ok = 0;
+                    }
+                }
+                if (!emit_ok) break;
+                if (cmd_text_append(&out, "],\n") != 0 ||
+                    json_indent(&out, 4) != 0 ||
+                    cmd_text_append(&out, "\"features\": [") != 0) {
+                    emit_ok = 0;
+                    break;
+                }
+                PackageActivation act;
+                char act_error[256];
+                int have_act = resolve_package_activation(
+                                   m, NULL, 0, 1, 0, &act, act_error,
+                                   sizeof(act_error)) == 0;
+                for (size_t f = 0; have_act && f < act.feature_count; f++) {
+                    if ((f && cmd_text_append(&out, ", ") != 0) ||
+                        json_quote(&out, act.features[f]) != 0) {
+                        emit_ok = 0;
+                        break;
+                    }
+                }
+                if (!emit_ok) break;
+                if (cmd_text_append(&out, "]\n") != 0 ||
+                    json_indent(&out, 3) != 0 ||
+                    cmd_text_append(&out, "}") != 0) {
+                    emit_ok = 0;
+                    break;
+                }
+            }
+            if (emit_ok) {
+                if ((packages.count && cmd_text_append(&out, "\n") != 0) ||
+                    json_indent(&out, 2) != 0 ||
+                    cmd_text_append(&out, "]\n") != 0 ||
+                    json_indent(&out, 1) != 0 ||
+                    cmd_text_append(&out, "}\n") != 0)
+                    emit_ok = 0;
+            }
+        }
+    }
+    if (emit_ok) {
+        if (cmd_text_append(&out, "}\n") != 0) emit_ok = 0;
+    }
+    if (!emit_ok) {
+        errorf("out of memory");
+        free(out.data);
+        goto metadata_cleanup;
+    }
+    fputs(out.data ? out.data : "", stdout);
+    free(out.data);
+    status = 0;
+
+metadata_cleanup:
+    cfpkg_manifest_free(ws_manifest);
+    meta_list_free(&packages);
+    free(ws_root);
+    cfpkg_manifest_free(local);
+    free(local_abs);
+    free(local_root);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* add / remove                                                        */
+/* ------------------------------------------------------------------ */
+
+static void add_help(FILE *out) {
+    fputs("Usage: cfpkg add <dependency> --path <path> [options]\n"
+          "\n"
+          "Add or update a path dependency in cfabric.toml.\n"
+          "\n"
+          "Options:\n"
+          "  --path <path>             Path to the local dependency package\n"
+          "  --dev                     Add to [dev-dependencies]\n"
+          "  --optional                Mark the dependency optional\n"
+          "  --no-default-features     Disable dependency default features\n"
+          "  --features <list>         Enable dependency features\n"
+          "  --package <name>          Real package name for a renamed dependency\n"
+          "  -h, --help                Show this help\n", out);
+}
+
+static void remove_help(FILE *out) {
+    fputs("Usage: cfpkg remove <dependency> [--dev]\n"
+          "\n"
+          "Remove a dependency from cfabric.toml.\n"
+          "\n"
+          "Options:\n"
+          "  --dev       Remove from [dev-dependencies]\n"
+          "  -h, --help  Show this help\n", out);
+}
+
+typedef struct {
+    const char *ptr;
+    size_t len;
+} TextLine;
+
+static void text_trim(const char *ptr, size_t len, size_t *start, size_t *end) {
+    size_t s = 0;
+    while (s < len && (ptr[s] == ' ' || ptr[s] == '\t' ||
+                       ptr[s] == '\r' || ptr[s] == '\n'))
+        s++;
+    size_t e = len;
+    while (e > s && (ptr[e - 1] == ' ' || ptr[e - 1] == '\t' ||
+                     ptr[e - 1] == '\r' || ptr[e - 1] == '\n'))
+        e--;
+    *start = s;
+    *end = e;
+}
+
+static int line_is_table(const char *ptr, size_t len, const char *table) {
+    size_t s, e;
+    text_trim(ptr, len, &s, &e);
+    if (e <= s || ptr[s] != '[' || ptr[e - 1] != ']') return 0;
+    s++;
+    e--;
+    while (s < e && (ptr[s] == ' ' || ptr[s] == '\t')) s++;
+    while (e > s && (ptr[e - 1] == ' ' || ptr[e - 1] == '\t')) e--;
+    size_t tlen = strlen(table);
+    return e - s == tlen && !memcmp(ptr + s, table, tlen);
+}
+
+static int line_is_any_table(const char *ptr, size_t len) {
+    size_t s, e;
+    text_trim(ptr, len, &s, &e);
+    return e > s && ptr[s] == '[';
+}
+
+static int line_is_dep_key(const char *ptr, size_t len, const char *name) {
+    size_t s = 0;
+    while (s < len && (ptr[s] == ' ' || ptr[s] == '\t')) s++;
+    if (s < len && ptr[s] == '#') return 0;
+    size_t nlen = strlen(name);
+    if (len - s < nlen || memcmp(ptr + s, name, nlen) != 0) return 0;
+    if (s + nlen >= len) return 0;
+    char next = ptr[s + nlen];
+    return next == '=' || next == ' ' || next == '\t';
+}
+
+static int manifest_edit_dependency(const char *source, size_t source_len,
+                                    const char *table, const char *dep_name,
+                                    const char *replacement, int add,
+                                    int *updated_out, char **out_text,
+                                    size_t *out_length, char *error,
+                                    size_t error_size) {
+    TextLine *lines = NULL;
+    size_t line_count = 0, line_cap = 0;
+    const char *cursor = source;
+    const char *end = source + source_len;
+    while (cursor < end) {
+        const char *nl = memchr(cursor, '\n', (size_t)(end - cursor));
+        size_t len = nl ? (size_t)(nl - cursor + 1) : (size_t)(end - cursor);
+        if (line_count == line_cap) {
+            size_t cap = line_cap ? line_cap * 2 : 32;
+            TextLine *grown = (TextLine *)realloc(lines,
+                                                  cap * sizeof(*grown));
+            if (!grown) {
+                free(lines);
+                snprintf(error, error_size, "out of memory");
+                return -1;
+            }
+            lines = grown;
+            line_cap = cap;
+        }
+        lines[line_count].ptr = cursor;
+        lines[line_count].len = len;
+        line_count++;
+        cursor += len;
+    }
+    size_t header = line_count;
+    size_t section_end = line_count;
+    for (size_t i = 0; i < line_count; i++) {
+        if (line_is_table(lines[i].ptr, lines[i].len, table)) {
+            header = i;
+            break;
+        }
+    }
+    if (header < line_count) {
+        section_end = line_count;
+        for (size_t i = header + 1; i < line_count; i++) {
+            if (line_is_any_table(lines[i].ptr, lines[i].len)) {
+                section_end = i;
+                break;
+            }
+        }
+    }
+    size_t match = line_count;
+    if (header < line_count) {
+        for (size_t i = header + 1; i < section_end; i++) {
+            if (line_is_dep_key(lines[i].ptr, lines[i].len, dep_name)) {
+                match = i;
+                break;
+            }
+        }
+    }
+    if (!add && match == line_count) {
+        free(lines);
+        snprintf(error, error_size, "dependency '%s' not found in [%s]",
+                 dep_name, table);
+        return -1;
+    }
+    if (updated_out) *updated_out = (add && match < line_count) ? 1 : 0;
+    CmdText text;
+    memset(&text, 0, sizeof(text));
+    size_t replacement_len = strlen(replacement);
+    int needs_newline = replacement_len == 0 ||
+                        replacement[replacement_len - 1] != '\n';
+    int done = 0;
+    if (header == line_count) {
+        if (cmd_text_append(&text, "%.*s", (int)source_len, source) != 0) {
+            free(lines);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        if (text.length && text.data[text.length - 1] != '\n') {
+            if (cmd_text_append(&text, "\n") != 0) goto oom;
+        }
+        if (cmd_text_append(&text, "\n[%s]\n", table) != 0 ||
+            cmd_text_append(&text, "%s", replacement) != 0 ||
+            (needs_newline && cmd_text_append(&text, "\n") != 0))
+            goto oom;
+    } else {
+        for (size_t i = 0; i < line_count; i++) {
+            if (add && match == line_count && !done && i == section_end) {
+                if (text.length && text.data[text.length - 1] != '\n') {
+                    if (cmd_text_append(&text, "\n") != 0) goto oom;
+                }
+                if (cmd_text_append(&text, "%s", replacement) != 0 ||
+                    (needs_newline &&
+                     cmd_text_append(&text, "\n") != 0))
+                    goto oom;
+                done = 1;
+            }
+            if (i == match) {
+                if (add) {
+                    if (cmd_text_append(&text, "%s", replacement) != 0 ||
+                        (needs_newline &&
+                         cmd_text_append(&text, "\n") != 0))
+                        goto oom;
+                }
+                continue;
+            }
+            if (cmd_text_append(&text, "%.*s", (int)lines[i].len,
+                                lines[i].ptr) != 0)
+                goto oom;
+        }
+        if (add && match == line_count && !done) {
+            if (text.length && text.data[text.length - 1] != '\n') {
+                if (cmd_text_append(&text, "\n") != 0) goto oom;
+            }
+            if (cmd_text_append(&text, "%s", replacement) != 0 ||
+                (needs_newline && cmd_text_append(&text, "\n") != 0))
+                goto oom;
+        }
+    }
+    free(lines);
+    if (!text.data) {
+        text.data = dup_text("", 0);
+        if (!text.data) {
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+    }
+    *out_text = text.data;
+    *out_length = text.length;
+    return 0;
+
+oom:
+    free(lines);
+    free(text.data);
+    snprintf(error, error_size, "out of memory");
+    return -1;
+}
+
+static int valid_feature_name_text(const char *name, size_t len) {
+    if (!len || len > 64) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
+static int manifest_find_dep_table(const CfPkgManifest *manifest,
+                                   const char *name, int *in_dev) {
+    for (size_t i = 0; i < manifest->dependency_count; i++) {
+        if (!strcmp(manifest->dependencies[i].name, name)) {
+            *in_dev = 0;
+            return 1;
+        }
+    }
+    for (size_t i = 0; i < manifest->dev_dependency_count; i++) {
+        if (!strcmp(manifest->dev_dependencies[i].name, name)) {
+            *in_dev = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int cfpkg_cmd_add(int argc, char **argv) {
+    const char *dep_name = NULL;
+    const char *path_arg = NULL;
+    const char *package_real = NULL;
+    const char *feature_args[32];
+    size_t feature_arg_count = 0;
+    int dev = 0, optional = 0, no_default = 0;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            add_help(stdout);
+            return 0;
+        }
+        if (!strcmp(arg, "--path")) {
+            if (i + 1 >= argc) {
+                errorf("--path requires a value");
+                return 2;
+            }
+            path_arg = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--path=", 7)) {
+            path_arg = arg + 7;
+            continue;
+        }
+        if (!strcmp(arg, "--dev")) {
+            dev = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--optional")) {
+            optional = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--no-default-features")) {
+            no_default = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--package")) {
+            if (i + 1 >= argc) {
+                errorf("--package requires a name");
+                return 2;
+            }
+            package_real = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--package=", 10)) {
+            package_real = arg + 10;
+            continue;
+        }
+        if (!strcmp(arg, "--features")) {
+            if (i + 1 >= argc) {
+                errorf("--features requires a value");
+                return 2;
+            }
+            if (feature_arg_count >= 32) {
+                errorf("too many --features arguments");
+                return 2;
+            }
+            feature_args[feature_arg_count++] = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--features=", 11)) {
+            if (feature_arg_count >= 32) {
+                errorf("too many --features arguments");
+                return 2;
+            }
+            feature_args[feature_arg_count++] = arg + 11;
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            errorf("unknown option '%s'", arg);
+            return 2;
+        }
+        if (dep_name) {
+            errorf("unexpected argument '%s'", arg);
+            return 2;
+        }
+        dep_name = arg;
+    }
+    if (!dep_name) {
+        errorf("missing dependency name");
+        return 2;
+    }
+    if (!path_arg || !path_arg[0]) {
+        errorf("missing --path <path> for dependency '%s'", dep_name);
+        return 2;
+    }
+    if (!cfpkg_valid_package_name(dep_name)) {
+        errorf("invalid dependency name '%s'", dep_name);
+        return 2;
+    }
+    if (package_real && !cfpkg_valid_package_name(package_real)) {
+        errorf("invalid package name '%s'", package_real);
+        return 2;
+    }
+    char error[512];
+    char *root = cfpkg_find_package_root(error, sizeof(error));
+    if (!root) {
+        errorf("%s", error);
+        return 1;
+    }
+    char *root_abs = normalize_abs_path(root);
+    if (!root_abs) {
+        errorf("out of memory");
+        free(root);
+        return 1;
+    }
+    CfPkgManifest *manifest = NULL;
+    if (load_manifest_at(root_abs, &manifest, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    if (!manifest->has_package) {
+        errorf("no package manifest found in '%s'", root_abs);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    int existing_dev = 0;
+    if (manifest_find_dep_table(manifest, dep_name, &existing_dev)) {
+        if (existing_dev != dev) {
+            errorf("dependency '%s' already exists in [%s]",
+                   dep_name, existing_dev ? "dev-dependencies" : "dependencies");
+            cfpkg_manifest_free(manifest);
+            free(root_abs);
+            free(root);
+            return 1;
+        }
+    }
+    char *target_abs = normalize_abs_path(path_arg);
+    if (!target_abs) {
+        errorf("out of memory");
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    if (!cfpkg_is_directory(target_abs)) {
+        errorf("dependency path '%s' is not a directory", path_arg);
+        free(target_abs);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    CfPkgManifest *dep_manifest = NULL;
+    if (load_manifest_at(target_abs, &dep_manifest, error, sizeof(error)) != 0) {
+        errorf("cannot load dependency manifest: %s", error);
+        free(target_abs);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    if (!dep_manifest->has_package) {
+        errorf("dependency manifest in '%s' is not a package", target_abs);
+        cfpkg_manifest_free(dep_manifest);
+        free(target_abs);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    if (package_real) {
+        if (strcmp(dep_manifest->name, package_real) != 0) {
+            errorf("--package '%s' does not match dependency package '%s'",
+                   package_real, dep_manifest->name);
+            cfpkg_manifest_free(dep_manifest);
+            free(target_abs);
+            cfpkg_manifest_free(manifest);
+            free(root_abs);
+            free(root);
+            return 1;
+        }
+    } else if (strcmp(dep_manifest->name, dep_name) != 0) {
+        errorf("dependency package is named '%s', not '%s' (use --package %s to rename)",
+               dep_manifest->name, dep_name, dep_manifest->name);
+        cfpkg_manifest_free(dep_manifest);
+        free(target_abs);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    cfpkg_manifest_free(dep_manifest);
+    char *rel_path = path_relative_to(root_abs, target_abs);
+    free(target_abs);
+    if (!rel_path) {
+        errorf("out of memory");
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    CmdText line;
+    memset(&line, 0, sizeof(line));
+    int line_ok = 1;
+    if (cmd_text_append(&line, "%s = { path = ", dep_name) != 0 ||
+        cmd_text_append_quoted(&line, rel_path) != 0)
+        line_ok = 0;
+    if (line_ok && package_real && strcmp(package_real, dep_name) != 0) {
+        if (cmd_text_append(&line, ", package = ") != 0 ||
+            cmd_text_append_quoted(&line, package_real) != 0)
+            line_ok = 0;
+    }
+    if (line_ok && optional) {
+        if (cmd_text_append(&line, ", optional = true") != 0) line_ok = 0;
+    }
+    if (line_ok && no_default) {
+        if (cmd_text_append(&line, ", default-features = false") != 0)
+            line_ok = 0;
+    }
+    if (line_ok && feature_arg_count) {
+        if (cmd_text_append(&line, ", features = [") != 0) line_ok = 0;
+        int first_feature = 1;
+        for (size_t a = 0; a < feature_arg_count && line_ok; a++) {
+            const char *text = feature_args[a];
+            while (*text) {
+                while (*text == ',' || *text == ' ' || *text == '\t') text++;
+                if (!*text) break;
+                const char *start = text;
+                while (*text && *text != ',' && *text != ' ' && *text != '\t')
+                    text++;
+                size_t flen = (size_t)(text - start);
+                if (!valid_feature_name_text(start, flen)) {
+                    errorf("invalid feature name '%.*s'", (int)flen, start);
+                    line_ok = 0;
+                    break;
+                }
+                if (!first_feature &&
+                    cmd_text_append(&line, ", ") != 0) {
+                    line_ok = 0;
+                    break;
+                }
+                if (cmd_text_append(&line, "\"%.*s\"", (int)flen, start) != 0) {
+                    line_ok = 0;
+                    break;
+                }
+                first_feature = 0;
+            }
+        }
+        if (line_ok && cmd_text_append(&line, "]") != 0) line_ok = 0;
+    }
+    if (line_ok && cmd_text_append(&line, " }\n") != 0) line_ok = 0;
+    free(rel_path);
+    if (!line_ok || !line.data) {
+        errorf("out of memory");
+        free(line.data);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    char *manifest_path = join_path(root_abs, "cfabric.toml");
+    char *source = NULL;
+    size_t source_len = 0;
+    if (!manifest_path ||
+        cfpkg_read_file(manifest_path, &source, &source_len, error,
+                        sizeof(error)) != 0) {
+        errorf("%s", manifest_path ? error : "out of memory");
+        free(manifest_path);
+        free(line.data);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    const char *table = dev ? "dev-dependencies" : "dependencies";
+    char *new_text = NULL;
+    size_t new_len = 0;
+    int updated = 0;
+    if (manifest_edit_dependency(source, source_len, table, dep_name,
+                                 line.data, 1, &updated, &new_text, &new_len,
+                                 error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(source);
+        free(manifest_path);
+        free(line.data);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    CfPkgManifest *check = NULL;
+    CfPkgManifestError merr;
+    if (cfpkg_manifest_parse(new_text, new_len, &check, &merr) != 0) {
+        errorf("cfabric.toml validation failed: %s", merr.message);
+        cfpkg_manifest_free(check);
+        free(new_text);
+        free(source);
+        free(manifest_path);
+        free(line.data);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    cfpkg_manifest_free(check);
+    if (cfpkg_write_file(manifest_path, new_text, new_len, error,
+                         sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(new_text);
+        free(source);
+        free(manifest_path);
+        free(line.data);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    if (updated)
+        printf("Updated %s in [%s]\n", dep_name, table);
+    else
+        printf("Added %s to [%s]\n", dep_name, table);
+    free(new_text);
+    free(source);
+    free(manifest_path);
+    free(line.data);
+    cfpkg_manifest_free(manifest);
+    free(root_abs);
+    free(root);
+    return 0;
+}
+
+int cfpkg_cmd_remove(int argc, char **argv) {
+    const char *dep_name = NULL;
+    int dev = 0;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            remove_help(stdout);
+            return 0;
+        }
+        if (!strcmp(arg, "--dev")) {
+            dev = 1;
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            errorf("unknown option '%s'", arg);
+            return 2;
+        }
+        if (dep_name) {
+            errorf("unexpected argument '%s'", arg);
+            return 2;
+        }
+        dep_name = arg;
+    }
+    if (!dep_name) {
+        errorf("missing dependency name");
+        return 2;
+    }
+    char error[512];
+    char *root = cfpkg_find_package_root(error, sizeof(error));
+    if (!root) {
+        errorf("%s", error);
+        return 1;
+    }
+    char *root_abs = normalize_abs_path(root);
+    if (!root_abs) {
+        errorf("out of memory");
+        free(root);
+        return 1;
+    }
+    CfPkgManifest *manifest = NULL;
+    if (load_manifest_at(root_abs, &manifest, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    if (!manifest->has_package) {
+        errorf("no package manifest found in '%s'", root_abs);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    const char *table = dev ? "dev-dependencies" : "dependencies";
+    int in_dev = 0;
+    if (!manifest_find_dep_table(manifest, dep_name, &in_dev) ||
+        in_dev != dev) {
+        errorf("dependency '%s' not found in [%s]", dep_name, table);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    for (size_t i = 0; i < manifest->feature_count; i++) {
+        const CfPkgFeature *feat = &manifest->features[i];
+        for (size_t j = 0; j < feat->member_count; j++) {
+            const char *member = feat->members[j];
+            int references = 0;
+            if (!strncmp(member, "dep:", 4))
+                references = !strcmp(member + 4, dep_name);
+            else {
+                const char *slash = strchr(member, '/');
+                if (slash) {
+                    size_t len = (size_t)(slash - member);
+                    references = len == strlen(dep_name) &&
+                                 !memcmp(member, dep_name, len);
+                } else if (!strcmp(member, dep_name)) {
+                    int is_feature = 0;
+                    for (size_t k = 0; k < manifest->feature_count; k++) {
+                        if (!strcmp(manifest->features[k].name, member)) {
+                            is_feature = 1;
+                            break;
+                        }
+                    }
+                    references = !is_feature;
+                }
+            }
+            if (references) {
+                errorf("dependency '%s' is referenced by feature '%s' (remove the reference first)",
+                       dep_name, feat->name);
+                cfpkg_manifest_free(manifest);
+                free(root_abs);
+                free(root);
+                return 1;
+            }
+        }
+    }
+    char *manifest_path = join_path(root_abs, "cfabric.toml");
+    char *source = NULL;
+    size_t source_len = 0;
+    if (!manifest_path ||
+        cfpkg_read_file(manifest_path, &source, &source_len, error,
+                        sizeof(error)) != 0) {
+        errorf("%s", manifest_path ? error : "out of memory");
+        free(manifest_path);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    char *new_text = NULL;
+    size_t new_len = 0;
+    int updated = 0;
+    if (manifest_edit_dependency(source, source_len, table, dep_name, "", 0,
+                                 &updated, &new_text, &new_len, error,
+                                 sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(source);
+        free(manifest_path);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    CfPkgManifest *check = NULL;
+    CfPkgManifestError merr;
+    if (cfpkg_manifest_parse(new_text, new_len, &check, &merr) != 0) {
+        errorf("cfabric.toml validation failed: %s", merr.message);
+        cfpkg_manifest_free(check);
+        free(new_text);
+        free(source);
+        free(manifest_path);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    cfpkg_manifest_free(check);
+    if (cfpkg_write_file(manifest_path, new_text, new_len, error,
+                         sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(new_text);
+        free(source);
+        free(manifest_path);
+        cfpkg_manifest_free(manifest);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    printf("Removed %s from [%s]\n", dep_name, table);
+    free(new_text);
+    free(source);
+    free(manifest_path);
+    cfpkg_manifest_free(manifest);
+    free(root_abs);
+    free(root);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* package                                                             */
+/* ------------------------------------------------------------------ */
+
+static void package_help(FILE *out) {
+    fputs("Usage: cfpkg package [options]\n"
+          "\n"
+          "Create a deterministic source archive for a standalone package.\n"
+          "\n"
+          "Options:\n"
+          "  --list                    List files that would be packaged\n"
+          "  --output <path>           Write the archive to <path>\n"
+          "  -h, --help                Show this help\n", out);
+}
+
+typedef struct {
+    char *rel;
+    int is_dir;
+} PkgEntry;
+
+typedef struct {
+    PkgEntry *items;
+    size_t count;
+    size_t cap;
+} PkgEntryList;
+
+static void pkg_entries_free(PkgEntryList *list) {
+    for (size_t i = 0; i < list->count; i++) free(list->items[i].rel);
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+static int pkg_entries_add(PkgEntryList *list, const char *rel, int is_dir) {
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 16;
+        PkgEntry *grown = (PkgEntry *)realloc(list->items,
+                                              cap * sizeof(*grown));
+        if (!grown) return -1;
+        list->items = grown;
+        list->cap = cap;
+    }
+    char *copy = dup_text(rel, strlen(rel));
+    if (!copy) return -1;
+    list->items[list->count].rel = copy;
+    list->items[list->count].is_dir = is_dir;
+    list->count++;
+    return 0;
+}
+
+static int package_collect_walk(const char *root_abs, const char *rel,
+                                const char *exclude_abs, PkgEntryList *list,
+                                char *error, size_t error_size) {
+    char *dir_abs = rel[0] ? join_path(root_abs, rel)
+                           : dup_text(root_abs, strlen(root_abs));
+    if (!dir_abs) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    DIR *dir = opendir(dir_abs);
+    if (!dir) {
+        snprintf(error, error_size, "cannot open directory '%s': %s", dir_abs,
+                 strerror(errno));
+        free(dir_abs);
+        return -1;
+    }
+    DirList names;
+    memset(&names, 0, sizeof(names));
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        if (!rel[0] &&
+            (!strcmp(entry->d_name, "target") ||
+             !strcmp(entry->d_name, "cfpkg.lock") ||
+             !strcmp(entry->d_name, ".git")))
+            continue;
+        if (dirlist_add(&names, entry->d_name) != 0) {
+            snprintf(error, error_size, "out of memory");
+            dirlist_free(&names);
+            closedir(dir);
+            free(dir_abs);
+            return -1;
+        }
+    }
+    closedir(dir);
+    dirlist_sort(&names);
+    int status = 0;
+    for (size_t i = 0; i < names.count && status == 0; i++) {
+        char *child_rel = rel[0] ? join_path(rel, names.items[i])
+                                 : dup_text(names.items[i],
+                                            strlen(names.items[i]));
+        char *child_abs = join_path(dir_abs, names.items[i]);
+        if (!child_rel || !child_abs) {
+            snprintf(error, error_size, "out of memory");
+            free(child_rel);
+            free(child_abs);
+            status = -1;
+            break;
+        }
+        if (exclude_abs && !strcmp(child_abs, exclude_abs)) {
+            free(child_rel);
+            free(child_abs);
+            continue;
+        }
+        struct stat st;
+        if (lstat(child_abs, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                if (pkg_entries_add(list, child_rel, 1) != 0) {
+                    snprintf(error, error_size, "out of memory");
+                    status = -1;
+                } else {
+                    status = package_collect_walk(root_abs, child_rel,
+                                                  exclude_abs, list, error,
+                                                  error_size);
+                }
+            } else if (S_ISREG(st.st_mode)) {
+                if (pkg_entries_add(list, child_rel, 0) != 0) {
+                    snprintf(error, error_size, "out of memory");
+                    status = -1;
+                }
+            }
+        }
+        free(child_rel);
+        free(child_abs);
+    }
+    dirlist_free(&names);
+    free(dir_abs);
+    return status;
+}
+
+static int tar_set_octal(char *field, size_t width, unsigned long long value) {
+    char buf[64];
+    int written = snprintf(buf, sizeof(buf), "%0*llo", (int)(width - 1),
+                           value);
+    if (written < 0 || (size_t)written >= width) return -1;
+    memset(field, '0', width - 1);
+    memcpy(field, buf, width - 1);
+    field[width - 1] = '\0';
+    return 0;
+}
+
+static int tar_write_header(FILE *out, const char *name, int is_dir,
+                            unsigned mode, unsigned long long size,
+                            char *error, size_t error_size) {
+    unsigned char header[512];
+    memset(header, 0, sizeof(header));
+    size_t nlen = strlen(name);
+    if (nlen <= 100) {
+        memcpy(header, name, nlen);
+    } else {
+        int found = 0;
+        for (size_t split = nlen; split > 0; split--) {
+            if (name[split - 1] != '/') continue;
+            size_t prefix_len = split - 1;
+            size_t suffix_len = nlen - split;
+            if (prefix_len <= 155 && suffix_len <= 100 && prefix_len > 0 &&
+                suffix_len > 0) {
+                memcpy(header + 345, name, prefix_len);
+                memcpy(header, name + split, suffix_len);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            snprintf(error, error_size,
+                     "path '%s' is too long for a tar archive", name);
+            return -1;
+        }
+    }
+    if (tar_set_octal((char *)header + 100, 8, mode) != 0 ||
+        tar_set_octal((char *)header + 108, 8, 0) != 0 ||
+        tar_set_octal((char *)header + 116, 8, 0) != 0 ||
+        tar_set_octal((char *)header + 124, 12, size) != 0 ||
+        tar_set_octal((char *)header + 136, 12, 0) != 0) {
+        snprintf(error, error_size, "file too large for tar archive");
+        return -1;
+    }
+    header[156] = is_dir ? '5' : '0';
+    memcpy(header + 257, "ustar", 5);
+    header[257 + 5] = '\0';
+    memcpy(header + 263, "00", 2);
+    memset(header + 148, ' ', 8);
+    unsigned sum = 0;
+    for (size_t i = 0; i < sizeof(header); i++) sum += header[i];
+    char chksum[9];
+    snprintf(chksum, sizeof(chksum), "%06o", sum);
+    memcpy(header + 148, chksum, 6);
+    header[154] = '\0';
+    header[155] = ' ';
+    if (fwrite(header, 1, sizeof(header), out) != sizeof(header)) {
+        snprintf(error, error_size, "cannot write archive: %s",
+                 strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int package_write_tar(const char *root_abs, const PkgEntryList *entries,
+                             const char *output_path, char *error,
+                             size_t error_size) {
+    FILE *out = fopen(output_path, "wb");
+    if (!out) {
+        snprintf(error, error_size, "cannot create '%s': %s", output_path,
+                 strerror(errno));
+        return -1;
+    }
+    int status = 0;
+    for (size_t i = 0; i < entries->count && status == 0; i++) {
+        const PkgEntry *entry = &entries->items[i];
+        char *abs = join_path(root_abs, entry->rel);
+        if (!abs) {
+            snprintf(error, error_size, "out of memory");
+            status = -1;
+            break;
+        }
+        struct stat st;
+        if (stat(abs, &st) != 0) {
+            snprintf(error, error_size, "cannot stat '%s': %s", abs,
+                     strerror(errno));
+            free(abs);
+            status = -1;
+            break;
+        }
+        char *name = NULL;
+        if (entry->is_dir) {
+            size_t len = strlen(entry->rel);
+            name = (char *)malloc(len + 2);
+            if (!name) {
+                snprintf(error, error_size, "out of memory");
+                free(abs);
+                status = -1;
+                break;
+            }
+            memcpy(name, entry->rel, len);
+            name[len] = '/';
+            name[len + 1] = '\0';
+        } else {
+            name = dup_text(entry->rel, strlen(entry->rel));
+            if (!name) {
+                snprintf(error, error_size, "out of memory");
+                free(abs);
+                status = -1;
+                break;
+            }
+        }
+        if (tar_write_header(out, name, entry->is_dir,
+                             (unsigned)(st.st_mode & 0777),
+                             entry->is_dir ? 0 : (unsigned long long)st.st_size,
+                             error, error_size) != 0) {
+            free(name);
+            free(abs);
+            status = -1;
+            break;
+        }
+        free(name);
+        if (!entry->is_dir) {
+            FILE *in = fopen(abs, "rb");
+            if (!in) {
+                snprintf(error, error_size, "cannot read '%s': %s", abs,
+                         strerror(errno));
+                free(abs);
+                status = -1;
+                break;
+            }
+            unsigned char buffer[8192];
+            size_t got;
+            unsigned long long written = 0;
+            while ((got = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+                if (fwrite(buffer, 1, got, out) != got) {
+                    snprintf(error, error_size, "cannot write archive: %s",
+                             strerror(errno));
+                    status = -1;
+                    break;
+                }
+                written += got;
+            }
+            if (status == 0 && ferror(in)) {
+                snprintf(error, error_size, "cannot read '%s': %s", abs,
+                         strerror(errno));
+                status = -1;
+            }
+            fclose(in);
+            if (status == 0 && written % 512 != 0) {
+                size_t pad = (size_t)(512 - (written % 512));
+                unsigned char zeros[512];
+                memset(zeros, 0, sizeof(zeros));
+                if (fwrite(zeros, 1, pad, out) != pad) {
+                    snprintf(error, error_size, "cannot write archive: %s",
+                             strerror(errno));
+                    status = -1;
+                }
+            }
+        }
+        free(abs);
+    }
+    if (status == 0) {
+        unsigned char zeros[1024];
+        memset(zeros, 0, sizeof(zeros));
+        if (fwrite(zeros, 1, sizeof(zeros), out) != sizeof(zeros)) {
+            snprintf(error, error_size, "cannot finish archive: %s",
+                     strerror(errno));
+            status = -1;
+        }
+    }
+    if (fclose(out) != 0 && status == 0) {
+        snprintf(error, error_size, "cannot close archive: %s",
+                 strerror(errno));
+        status = -1;
+    }
+    if (status != 0) unlink(output_path);
+    return status;
+}
+
+static int ensure_parent_directory(const char *path, char *error,
+                                   size_t error_size) {
+    char *copy = dup_text(path, strlen(path));
+    if (!copy) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    char *slash = strrchr(copy, '/');
+    if (!slash || slash == copy) {
+        free(copy);
+        return 0;
+    }
+    *slash = '\0';
+    int status = cfpkg_mkdir_p(copy, error, error_size);
+    free(copy);
+    return status;
+}
+
+int cfpkg_cmd_package(int argc, char **argv) {
+    int list_only = 0;
+    const char *output_arg = NULL;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            package_help(stdout);
+            return 0;
+        }
+        if (!strcmp(arg, "--list")) {
+            list_only = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--output")) {
+            if (i + 1 >= argc) {
+                errorf("--output requires a path");
+                return 2;
+            }
+            output_arg = argv[++i];
+            continue;
+        }
+        if (!strncmp(arg, "--output=", 9)) {
+            if (!arg[9]) {
+                errorf("--output requires a path");
+                return 2;
+            }
+            output_arg = arg + 9;
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            errorf("unknown option '%s'", arg);
+            return 2;
+        }
+        errorf("unexpected argument '%s'", arg);
+        return 2;
+    }
+    char error[512];
+    char *root = cfpkg_find_package_root(error, sizeof(error));
+    if (!root) {
+        errorf("%s", error);
+        return 1;
+    }
+    char *root_abs = normalize_abs_path(root);
+    if (!root_abs) {
+        errorf("out of memory");
+        free(root);
+        return 1;
+    }
+    CfPkgManifest *manifest = NULL;
+    if (load_manifest_at(root_abs, &manifest, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(root_abs);
+        free(root);
+        return 1;
+    }
+    int status = 1;
+    if (!manifest->has_package) {
+        errorf("cannot package a virtual workspace manifest");
+        goto package_cleanup;
+    }
+    if (manifest->has_workspace) {
+        errorf("cannot package a workspace manifest (run inside a package member)");
+        goto package_cleanup;
+    }
+    if (manifest->dependency_count || manifest->dev_dependency_count) {
+        errorf("cannot package '%s': path dependencies are not supported in package archives yet",
+               manifest->name);
+        goto package_cleanup;
+    }
+    char *output_abs = NULL;
+    if (output_arg) {
+        output_abs = normalize_abs_path(output_arg);
+        if (!output_abs) {
+            errorf("out of memory");
+            goto package_cleanup;
+        }
+    } else {
+        size_t olen = strlen(root_abs) + strlen(manifest->name) +
+                      strlen(manifest->version) + 32;
+        output_abs = (char *)malloc(olen);
+        if (!output_abs) {
+            errorf("out of memory");
+            goto package_cleanup;
+        }
+        char *pkg_dir = join_path(root_abs, "target/package");
+        if (!pkg_dir) {
+            errorf("out of memory");
+            free(output_abs);
+            output_abs = NULL;
+            goto package_cleanup;
+        }
+        if (!list_only && cfpkg_mkdir_p(pkg_dir, error, sizeof(error)) != 0) {
+            errorf("%s", error);
+            free(pkg_dir);
+            free(output_abs);
+            output_abs = NULL;
+            goto package_cleanup;
+        }
+        snprintf(output_abs, olen, "%s/%s-%s.tar", pkg_dir, manifest->name,
+                 manifest->version);
+        free(pkg_dir);
+    }
+    PkgEntryList entries;
+    memset(&entries, 0, sizeof(entries));
+    if (package_collect_walk(root_abs, "", output_abs, &entries, error,
+                             sizeof(error)) != 0) {
+        errorf("%s", error);
+        free(output_abs);
+        pkg_entries_free(&entries);
+        goto package_cleanup;
+    }
+    if (list_only) {
+        for (size_t i = 0; i < entries.count; i++) {
+            if (!entries.items[i].is_dir)
+                printf("%s\n", entries.items[i].rel);
+        }
+        status = 0;
+    } else {
+        if (ensure_parent_directory(output_abs, error, sizeof(error)) != 0) {
+            errorf("%s", error);
+        } else if (package_write_tar(root_abs, &entries, output_abs, error,
+                                     sizeof(error)) != 0) {
+            errorf("%s", error);
+        } else {
+            printf("Packaged %s v%s to %s\n", manifest->name,
+                   manifest->version, output_abs);
+            status = 0;
+        }
+    }
+    pkg_entries_free(&entries);
+    free(output_abs);
+package_cleanup:
+    cfpkg_manifest_free(manifest);
+    free(root_abs);
+    free(root);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* install                                                             */
+/* ------------------------------------------------------------------ */
+
+static void install_help(FILE *out) {
+    fputs("Usage: cfpkg install [options]\n"
+          "\n"
+          "Build and install package binaries.\n"
+          "\n"
+          "Options:\n"
+          "  --root <dir>            Install prefix (default: $HOME/.local)\n"
+          "  --bin <name>            Install only the named binary target\n"
+          "  --profile <name>        Profile to build (default: release)\n"
+          "  -r, --release           Shorthand for --profile release\n"
+          "  --target <name>         Build target (default: host)\n"
+          "  --features <list>       Enable comma- or space-separated features\n"
+          "  --no-default-features   Disable the default feature set\n"
+          "  --all-features          Enable every feature\n"
+          "  --cfabric <path>        Path to the cfabric executable\n"
+          "  -h, --help              Show this help\n", out);
+}
+
+static int install_copy_executable(const char *source, const char *dest,
+                                   char *error, size_t error_size) {
+    FILE *in = fopen(source, "rb");
+    if (!in) {
+        snprintf(error, error_size, "cannot read '%s': %s", source,
+                 strerror(errno));
+        return -1;
+    }
+    FILE *out = fopen(dest, "wb");
+    if (!out) {
+        snprintf(error, error_size, "cannot write '%s': %s", dest,
+                 strerror(errno));
+        fclose(in);
+        return -1;
+    }
+    unsigned char buffer[8192];
+    size_t got;
+    int failed = 0;
+    while ((got = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+        if (fwrite(buffer, 1, got, out) != got) {
+            failed = 1;
+            break;
+        }
+    }
+    if (ferror(in)) failed = 1;
+    if (fclose(in) != 0) failed = 1;
+    if (fclose(out) != 0) failed = 1;
+    if (failed) {
+        snprintf(error, error_size, "cannot install '%s': %s", dest,
+                 strerror(errno));
+        unlink(dest);
+        return -1;
+    }
+    if (chmod(dest, 0755) != 0) {
+        snprintf(error, error_size, "cannot set permissions on '%s': %s", dest,
+                 strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+int cfpkg_cmd_install(int argc, char **argv, const char *argv0) {
+    BuildOptions opts;
+    char error[512];
+    if (parse_build_options(argc, argv, 0, 1, &opts, error,
+                            sizeof(error)) != 0) {
+        errorf("%s", error);
+        return 2;
+    }
+    if (opts.help) {
+        install_help(stdout);
+        return 0;
+    }
+    if (opts.workspace) {
+        errorf("cfpkg install does not support --workspace; run inside a package");
+        return 2;
+    }
+    if (opts.package) {
+        errorf("cfpkg install does not support -p; run inside a package");
+        return 2;
+    }
+    if (!opts.profile && !opts.release) opts.release = 1;
+    char *root_abs = NULL;
+    if (opts.root) {
+        root_abs = normalize_abs_path(opts.root);
+        if (!root_abs) {
+            errorf("out of memory");
+            return 1;
+        }
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) {
+            errorf("cannot determine install root (use --root <dir>)");
+            return 1;
+        }
+        char *relative_root = join_path(home, ".local");
+        root_abs = relative_root ? normalize_abs_path(relative_root) : NULL;
+        free(relative_root);
+        if (!root_abs) {
+            errorf("out of memory");
+            return 1;
+        }
+    }
+    LoadedPackage pkg;
+    CfPkgProfile profile;
+    const CfPkgTarget *target = NULL;
+    FeatureSet features;
+    char *cfabric_path = NULL;
+    int status = prepare_build(&opts, argv0, &pkg, &profile, &target,
+                               &features, &cfabric_path, 0);
+    if (status != 0) {
+        free(root_abs);
+        return status;
+    }
+    const char *backend = target->backend ? target->backend : "native";
+    if (strcmp(backend, "native") != 0) {
+        errorf("cfpkg install only supports native targets (target '%s' uses %s)",
+               target->name, backend);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        free(root_abs);
+        return 1;
+    }
+    const CfPkgBinary *selected_bin = NULL;
+    int selected_lib = 0;
+    char selection_error[256];
+    if (resolve_target_selection(pkg.manifest, &opts, &selected_bin,
+                                 &selected_lib, selection_error,
+                                 sizeof(selection_error)) != 0) {
+        errorf("%s", selection_error);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        free(root_abs);
+        return 1;
+    }
+    if (selected_lib) {
+        errorf("cannot install a library target");
+        free(cfabric_path);
+        free_loaded(&pkg);
+        free(root_abs);
+        return 1;
+    }
+    BuildSpec *specs = (BuildSpec *)calloc(pkg.manifest->bin_count + 1,
+                                            sizeof(*specs));
+    if (!specs) {
+        errorf("out of memory");
+        free(cfabric_path);
+        free_loaded(&pkg);
+        free(root_abs);
+        return 1;
+    }
+    size_t spec_count = 0;
+    if (selected_bin) {
+        specs[spec_count].is_lib = 0;
+        specs[spec_count].name = selected_bin->name;
+        specs[spec_count].path = selected_bin->path;
+        spec_count++;
+    } else {
+        for (size_t i = 0; i < pkg.manifest->bin_count; i++) {
+            specs[spec_count].is_lib = 0;
+            specs[spec_count].name = pkg.manifest->bins[i].name;
+            specs[spec_count].path = pkg.manifest->bins[i].path;
+            spec_count++;
+        }
+    }
+    if (spec_count == 0) {
+        errorf("package '%s' has no binary targets to install",
+               pkg.manifest->name);
+        free(specs);
+        free(cfabric_path);
+        free_loaded(&pkg);
+        free(root_abs);
+        return 1;
+    }
+    char *bin_dir = join_path(root_abs, "bin");
+    if (!bin_dir) {
+        errorf("out of memory");
+        status = 1;
+    } else if (cfpkg_mkdir_p(bin_dir, error, sizeof(error)) != 0) {
+        errorf("%s", error);
+        status = 1;
+    } else {
+        status = 0;
+        for (size_t i = 0; i < spec_count; i++) {
+            if (ensure_target_graph(&pkg, &specs[i], 0, &features) != 0) {
+                status = 1;
+                break;
+            }
+            char *artifact = NULL;
+            status = do_build(pkg.manifest, &profile, &pkg.graph,
+                              pkg.target_base, target, &features, &specs[i],
+                              cfabric_path, 0, 0, &artifact);
+            if (status != 0) {
+                free(artifact);
+                break;
+            }
+            char *dest = join_path(bin_dir, specs[i].name);
+            if (!dest) {
+                errorf("out of memory");
+                free(artifact);
+                status = 1;
+                break;
+            }
+            if (install_copy_executable(artifact, dest, error,
+                                        sizeof(error)) != 0) {
+                errorf("%s", error);
+                free(dest);
+                free(artifact);
+                status = 1;
+                break;
+            }
+            printf("Installed %s to %s\n", specs[i].name, dest);
+            free(dest);
+            free(artifact);
+        }
+    }
+    free(bin_dir);
+    free(specs);
+    free(cfabric_path);
+    free_loaded(&pkg);
+    free(root_abs);
+    return status;
+}

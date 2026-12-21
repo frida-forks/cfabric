@@ -10,6 +10,7 @@ typedef enum {
     CF_LANG_C,
     CF_LANG_FAB,
     CF_LANG_PYTHON,
+    CF_LANG_MICROPYTHON,
     CF_LANG_RUST,
     CF_LANG_GO,
     CF_LANG_JS,
@@ -37,7 +38,12 @@ typedef enum {
     CF_LANG_TS,
     CF_LANG_TYPED_FORTH,
     CF_LANG_LISP,
-    CF_LANG_ASM
+    CF_LANG_SWIFT,
+    CF_LANG_ASM,
+    CF_LANG_HOLYC,
+    CF_LANG_WREN,
+    CF_LANG_WRENVM,
+    CF_LANG_WRENNATIVE
 } CfLanguage;
 
 CfLanguage cf_frontend_detect(const char *path);
@@ -50,6 +56,9 @@ CfFrontendOption cf_frontend_option(int argc, char **argv, int *index);
 void cf_frontend_help_topics(void);
 void cf_frontend_compile(CfLanguage language, const char *source, const char *path);
 void cf_assemble(const char *source, const char *path);
+#if CF_LEGACY_MICRO
+int cf_wrenvm_run(const char *path, const char *source);
+#endif
 int cf_link_sources(CfLanguage language, const char *const *paths, int n,
                     const char *const *inc_dirs, int n_inc,
                     const char *const *defs, int n_defs, int emit_only);
@@ -62,7 +71,7 @@ void vala_prepare_bindings(bool posix);
 #endif
 #if CF_FRONTEND_V
 bool v_is_source_directory(const char *path);
-void v_set_output_path(const char *path, bool object);
+void v_set_output_path(const char *path, bool object, bool worker);
 char *const *v_link_artifacts(size_t *count);
 char *const *v_source_cflags(size_t *count);
 void v_start_link_source_compiles(void);
@@ -80,6 +89,24 @@ void typed_forth_compile_pipeline(const char *source, const char *path);
 #endif
 #if CF_FRONTEND_LISP
 void lisp_compile_pipeline(const char *source, const char *path);
+#endif
+#if CF_FRONTEND_SWIFT
+void swift_compile_pipeline(const char *source, const char *path);
+#endif
+#if CF_FRONTEND_RUST
+void rust_compile_pipeline(const char *source, const char *path);
+void rust_set_crate_graph_path(const char *path);
+void rust_set_cfg(const char *const *specs, size_t count);
+void rust_set_test_mode(int enabled);
+#endif
+#if CF_FRONTEND_PYTHON
+void python_compile_pipeline(const char *source, const char *path);
+void python_set_pkg_graph_path(const char *path);
+void python_set_test_mode(int enabled);
+void python_set_jit_mode(int enabled);
+#endif
+#if CF_FRONTEND_HOLYC
+void holyc_compile_pipeline(const char *source, const char *path);
 #endif
 #if CF_LEGACY_MICRO
 void micro_compile(CfLanguage language, const char *source, const char *path);

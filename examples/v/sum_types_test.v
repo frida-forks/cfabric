@@ -13,6 +13,55 @@ enum SeparatorPreset {
 
 type SeparatorModel = SeparatorPreset | Separator
 
+type FieldValue[T] = T | string
+type CountField = FieldValue[int]
+
+fn count_by_reference(field &CountField) int {
+	if field is int {
+		return field as int
+	}
+	return -1
+}
+
+fn test_sum_reference_cast() {
+	first := CountField(9)
+	second := CountField('empty')
+	assert count_by_reference(&first) == 9
+	assert count_by_reference(&second) == -1
+}
+
+fn checked_count(field ?CountField) int {
+	if field != none && field is int {
+		return field
+	}
+	return -1
+}
+
+fn test_guarded_optional_sum() {
+	assert checked_count(CountField(23)) == 23
+	assert checked_count(CountField('empty')) == -1
+	assert checked_count(none) == -1
+}
+
+fn wrap_field[T](value T) FieldValue[T] {
+	return FieldValue[T](value)
+}
+
+fn choose_field(value int) FieldValue[int] {
+	return if value > 0 { value } else { 'empty' }
+}
+
+fn test_generic_sum_variants() {
+	count := CountField(wrap_field(7))
+	assert count is int && count as int == 7
+	label := FieldValue[int]('label')
+	assert label is string && label as string == 'label'
+	enabled := wrap_field(true)
+	assert enabled is bool && enabled as bool
+	assert choose_field(2) == FieldValue[int](2)
+	assert choose_field(0) == FieldValue[int]('empty')
+}
+
 const compact_model = SeparatorModel(SeparatorPreset.compact)
 const custom_model = SeparatorModel(Separator{integer: '_'})
 
@@ -115,4 +164,68 @@ fn test_sum_type_common_fields() {
 	entries[1].count = 21
 	assert entries[0].count == 11 && entries[0].items == [5]
 	assert entries[1].count == 21 && entries[1].items == [6]
+}
+
+fn test_match_mut_updates_payload() {
+	mut value := CountField(4)
+	match mut value {
+		int { value += 3 }
+		else {}
+	}
+	assert (value as int) == 7
+}
+
+struct Leaf {
+	id int
+}
+
+struct Branch {
+	child &Tree
+}
+
+type Tree = Branch | Leaf
+
+fn make_tree(id int) &Tree {
+	return &Tree(Branch{child: &Tree(Leaf{id})})
+}
+
+fn test_return_nested_sum_reference() {
+	root := make_tree(42)
+	if root is Branch {
+		leaf := root.child
+		if leaf is Leaf {
+			assert leaf.id == 42
+			return
+		}
+	}
+	assert false
+}
+
+struct Preferences {
+	name string
+	size int
+}
+
+struct Panel {
+	Preferences = Preferences{name: 'standard', size: 5}
+}
+
+struct Custom {
+	name string
+}
+
+type Style = Custom | int
+
+struct Window {
+	style Style = Custom{name: 'plain'}
+}
+
+fn test_embedded_and_sum_field_defaults() {
+	panel := Panel{name: 'changed'}
+	assert panel.name == 'changed' && panel.size == 5
+	assert Panel{}.name == 'standard'
+	assert Panel{Preferences: Preferences{size: 3}}.name == ''
+	window := Window{}
+	assert (window.style as Custom).name == 'plain'
+	assert Window{style: 3}.style as int == 3
 }

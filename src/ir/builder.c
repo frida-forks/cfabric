@@ -1,5 +1,7 @@
 #include "cfabric_ir.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 static uint32_t     s_param_type_count, s_body_param_count;
@@ -43,11 +45,11 @@ uint16_t cf_ir_div_overflow(uint16_t left, uint16_t right, int64_t minimum) {
 }
 
 bool cf_ir_uses_arm_va_record(void) {
-    return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN && !cf_target_windows();
+    return cf_abi_arch() == ARCH_ARM64 && !cf_target_darwin() && !cf_target_windows();
 }
 
 static uint32_t va_record_size(void) {
-    if (g_cf.target_arch == ARCH_X64 && !cf_target_windows()) return 24;
+    if (cf_abi_arch() == ARCH_X64 && !cf_target_windows()) return 24;
     return cf_ir_uses_arm_va_record() ? sizeof(ArmVaList) : 0;
 }
 
@@ -101,6 +103,14 @@ static unsigned x86_arg_words(CType type) {
 
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
     check_va_space(13, line);
+    if (g_cf.target_arch == ARCH_LLVM) {
+        /* LLVM supplies the initial native va_list in the entry block.
+         * Each va_start gets an independent cursor or register-save record. */
+        core->uses_va_start = true;
+        uint16_t list = va_base(VA_VARARGS, 0);
+        if (!va_record_size()) return va_load(list, 0, MEM_I64);
+        return cf_ir_va_copy(core, storage, list, line);
+    }
     if (g_cf.target_arch == ARCH_JVM) {
         /* The JVM ABI passes variadic cores a hidden pointer to an area in
          * which the caller stored every argument in an 8-byte slot, named
@@ -119,9 +129,23 @@ uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
             words += x86_arg_words(g_cf.param_types[core->param_offset + i]);
         return va_base(VA_STACK, words * 4u);
     }
-    if (cf_target_windows()) {
-        /* Windows: va_list points at 8-byte argument slots, the homed
-         * register arguments first; the named parameters take the first. */
+    if (cf_target_8086()) {
+        /* cdecl-like 16-bit stack arguments (two words for a wide long, two
+         * for float, four for double): va_list is a plain pointer into the
+         * argument area. */
+        unsigned words = 0;
+        for (uint8_t i = 0; i < core->num_params; i++) {
+            CType pt = g_cf.param_types[core->param_offset + i];
+            words += ty_is_float(pt) ? (ty_is_f32(pt) ? 2u : 4u)
+                   : ty_is_wide_int(pt) ? 2u : 1u;
+        }
+        return va_base(VA_STACK, words * 2u);
+    }
+    if (cf_target_windows() || g_cf.target_arch == ARCH_S390X) {
+        /* Windows and s390x: va_list points at 8-byte argument slots, the
+         * homed register arguments first and the caller's stack arguments
+         * directly after them (home+40 is slot 5).  The named parameters
+         * take the first slots, so the first vararg is at 8*num_params. */
         core->uses_va_start = true;
         return va_base(VA_STACK, 8u * core->num_params);
     }
@@ -213,6 +237,15 @@ uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line
 uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) {
     check_va_space(22, line);
     *next_list = WIRE_NONE;
+    if (g_cf.target_arch == ARCH_S390X) {
+        /* s390x variadic slots are eight bytes and the argument registers
+         * are homed in that same layout.  Big-endian: a 32-bit value sits in
+         * the low half of its slot (the high address), while a 64-bit value
+         * and a pointer occupy the whole slot. */
+        *next_list = va_add(list, va_int(8));
+        if (cf_type_size(type) <= 4u) return va_add(list, va_int(4));
+        return list;
+    }
     if (g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_MIPS32 ||
         g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_PPC32 ||
         g_cf.target_arch == ARCH_OR1K) {
@@ -229,6 +262,12 @@ uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) 
         return list;
     }
     if (!va_record_size()) {
+        if (cf_target_8086()) {
+            uint32_t size = ty_is_float(type) ? (ty_is_f32(type) ? 4u : 8u)
+                          : ty_is_wide_int(type) ? cf_wide_bytes() : 2u;
+            *next_list = va_add(list, va_int(size));
+            return list;
+        }
         *next_list = va_add(list, va_int(g_cf.target_arch == ARCH_X86 ? x86_arg_words(type) * 4u : 8u));
         return list;
     }
@@ -278,6 +317,8 @@ static uint32_t s_local_object_count;
 static size_t   s_local_object_capacity;
 
 void cf_reset_ir(void) {
+    g_cf.console_only = false;
+    g_cf.console_code_len = 0;
     g_cf.node_count = 0;
     g_cf.const_count = 0;
     g_cf.label_count = 0;
@@ -312,6 +353,23 @@ void cf_reset_core(IPCore *core) {
         .slot_capacity = core->slot_capacity,
         .state = CF_CORE_DECLARED
     };
+}
+
+/* Label a core for --size-report. The file must outlive code generation.
+ * Labels are never freed: cores are copied by value, and this is a one-shot
+ * diagnostic. */
+void cf_core_origin(IPCore *core, const char *file, uint32_t line, const char *fmt, ...) {
+    if (!g_cf.size_report) return;
+    char text[CF_IDENT_SIZE];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    size_t len = strlen(text) + 1;
+    core->origin = malloc(len);
+    if (core->origin) memcpy(core->origin, text, len);
+    core->origin_file = file;
+    core->origin_line = line;
 }
 
 void cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value) {

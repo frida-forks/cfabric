@@ -1,3 +1,34 @@
+fn check_status(code int) ? {
+	if code < 0 {
+		return none
+	}
+	if code == 0 {
+		return
+	}
+}
+
+fn forward_status(code int) ? {
+	return check_status(code)
+}
+
+fn checked_code(code int) ?int {
+	check_status(code)?
+	return code
+}
+
+fn test_void_option() ? {
+	mut failures := []int{}
+	for code in [-1, 0, 1] {
+		forward_status(code) or { failures << code }
+	}
+	assert failures == [-1]
+	assert checked_code(-1) == none
+	assert checked_code(3)? == 3
+	assert (checked_code(4)? as int) == 4
+	assert (checked_code(-1) or { 7 } as int) == 7
+	assert if _ := check_status(0) { true } else { false }
+}
+
 struct WalkEntry {
 	err ?IError
 }
@@ -146,4 +177,61 @@ fn test_optional_collection_indices() {
 	assert (optional[1] or { 9 }) == 5
 	assert (optional[2] or { 9 }) == 9
 	assert ('ab'[5] or { u8(0) }) == 0
+}
+
+fn test_optional_payload_comparison_and_iteration() {
+	full := ?int(3)
+	empty := ?int(none)
+	assert full == 3 && 3 == full
+	assert empty != 3 && 3 != empty
+	mut words := ?[]string(['a', 'b'])
+	mut seen := ''
+	for word in words {
+		seen += word
+		words = none
+	}
+	assert seen == 'a'
+}
+
+type Code = string
+
+fn maybe_code(ok bool) ?string {
+	if !ok {
+		return none
+	}
+	return 'ok'
+}
+
+fn code(ok bool) ?Code {
+	return maybe_code(ok)
+}
+
+fn codes(ok bool) ![]string {
+	if !ok {
+		return error('missing')
+	}
+	return ['ok']
+}
+
+fn wrapped(ok bool) ![]Code {
+	return codes(ok)
+}
+
+fn test_alias_payload_forwarding() {
+	assert code(false) == none
+	assert code(true)? == 'ok'
+	assert wrapped(true)![0] == 'ok'
+	wrapped(false) or {
+		assert err.msg() == 'missing'
+		return
+	}
+	assert false
+}
+
+type OptionalChoice = ?int | string
+
+fn test_optional_variant_preserves_none() {
+	choice := ?OptionalChoice(?int(none))
+	assert choice != none
+	assert choice? is ?int
 }

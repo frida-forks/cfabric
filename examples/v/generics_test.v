@@ -3,12 +3,83 @@ struct Pair[A, B] {
 	second B
 }
 
+struct Escaped[T] {
+	@type T
+}
+
+fn (entry Escaped[T]) @union(other T) []T {
+	return [entry.@type, other]
+}
+
+fn test_escaped_member_names() {
+	item := Escaped[int]{@type: 3}
+	assert item.@union(4) == [3, 4]
+}
+
+type Transform[T] = fn (T) T
+type Batch[T] = []T
+type Index[T] = map[string]T
+
+fn apply_value[T](f Transform[T], x T) T {
+	return f[T](x)
+}
+
+fn (f Transform[T]) twice(x T) T {
+	return f(f(x))
+}
+
+fn always[T](value T) Transform[T] {
+	return fn [value] [T] (_ T) T { return value }
+}
+
+fn passthrough[T]() Transform[T] {
+	return fn [T] (x T) T { return x }
+}
+
+fn test_generic_aliases() {
+	assert always('saved')('ignored') == 'saved'
+	assert passthrough[int]()(42) == 42
+	double := Transform[int](fn (x int) int { return x * 2 })
+	assert double.twice(3) == 12
+	assert apply_value[int](fn (x int) int { return x * 2 }, 9) == 18
+	assert apply_value[string](fn (s string) string { return s + '!' }, 'hi') == 'hi!'
+	batch := Batch[int]([2, 4, 6])
+	assert batch[1] == 4
+	mut index := Index[string]{}
+	index['x'] = 'hi'
+	assert index['x'] == 'hi'
+}
+
 fn score(label string, points int) Pair[string, int] {
 	return Pair[string, int]{ first: label, second: points }
 }
 
 fn identity[T](value T) T {
 	return value
+}
+
+fn second_of[A, B](pair Pair[B, A]) A {
+	return pair.second
+}
+
+fn first_in[T](values Batch[T]) T {
+	return values[0]
+}
+
+fn test_infer_specialized_arguments() {
+	pair := Pair[string, int]{'points', 12}
+	assert second_of(pair) == 12
+	assert second_of(Pair[int, string]{12, 'points'}) == 'points'
+	assert first_in(Batch[int]([42, 43])) == 42
+	assert identity(Pair[int, bool]{1, true}).second
+}
+
+fn test_generic_function_value() {
+	copy_number := identity[int]
+	copy_label := identity[string]
+	assert copy_number(42) == 42
+	assert copy_label('ok') == 'ok'
+	assert apply_value[int](identity[int], 3) == 3
 }
 
 fn (entry &Pair[A, B]) second_value() B {
@@ -479,6 +550,26 @@ fn test_comptime_pointee_type() {
 	assert classify_pointee[&Counted]() == 'interface'
 }
 
+fn is_struct_type[T]() bool {
+	$if T is $struct {
+		return true
+	} $else {
+		return false
+	}
+}
+
+fn match_struct_type[T]() bool {
+	return $match T.typ {
+		$struct { true }
+		$else { false }
+	}
+}
+
+fn test_comptime_struct_type_group() {
+	assert is_struct_type[Pair[int, string]]() && !is_struct_type[int]()
+	assert match_struct_type[Pair[int, string]]() && !match_struct_type[int]()
+}
+
 fn inferred_first[T](values []T) T {
 	return values[0]
 }
@@ -517,4 +608,112 @@ fn test_generic_literal_arguments() {
 	mut number := ?f64(none)
 	number = inferred_optional(2)
 	assert number? == 2.0
+}
+
+fn infer_callback_result[T](f fn (int) T) T {
+	return f(7)
+}
+
+fn callback_plus_one(x int) int {
+	return x + 1
+}
+
+fn test_infer_callback_return_type() {
+	assert infer_callback_result(callback_plus_one) == 8
+	assert infer_callback_result(fn (x int) string { return x.str() }) == '7'
+}
+
+type ReflectedItem = int | string
+
+const reflected_numbers = [typeof[int]().idx, typeof[f64]().idx]
+
+fn reflected_element_name[T]() string {
+	return typeof(typeof[T]().element_type).name
+}
+
+fn describe_item(item ReflectedItem) string {
+	assert item.type_idx() == typeof[int]().idx
+	return item.type_name()
+}
+
+fn test_concrete_type_metadata() {
+	assert typeof(42).idx == reflected_numbers[0]
+	assert typeof[f64]().idx == reflected_numbers[1]
+	assert reflected_element_name[[]string]() == 'string'
+	assert describe_item(42) == 'int'
+	assert $typeof[string]().name == 'string'
+	assert $sizeof[int]() == sizeof(int)
+}
+
+fn anonymous_field(arg struct { value int }) int {
+	return arg.value
+}
+
+fn test_anonymous_layout_and_inferred_empty_branches() {
+	mut pair := struct {
+		value: 11
+	}
+	pair.value++
+	assert anonymous_field(pair) == 12
+	assert anonymous_field(struct { value: 5 }) == 5
+	u := union { item: 3 }
+	assert unsafe { u.item } == 3
+	values := if pair.value > 11 { [12] } else { [] }
+	assert values == [12]
+}
+
+fn infer_map_element[T, U](items []T, transform fn (T) U) U {
+	return transform(items[0])
+}
+
+fn infer_channel_element[T](input chan T) T {
+	return <-input
+}
+
+fn read_scalar_reference[T](number &T) T {
+	return *number
+}
+
+fn test_inference_through_lambda_and_channel() {
+	assert infer_map_element(['abc'], |text| text.len) == 3
+	assert infer_map_element([4], |n| n * n) == 16
+	channel := chan int{cap: 1}
+	channel <- 11
+	number := infer_channel_element(channel)
+	assert read_scalar_reference(number) == 11
+}
+
+fn check_elements[T](items &T) {
+	unsafe {
+		assert type_description(&items[0]) == '&int'
+	}
+}
+
+fn test_infer_pointer_arguments() {
+	items := [7, 9]!
+	check_elements(&items)
+	assert type_description(&&&int(unsafe { nil })) == '&&&int'
+}
+
+type D = int
+type DisplayLabel = string
+
+fn (text DisplayLabel) str() string {
+	return 'label:' + string(text)
+}
+
+struct ShadowBox[D] {
+	item D
+}
+
+fn (box ShadowBox[D]) get() D {
+	return box.item
+}
+
+fn test_receiver_parameter_shadows_module_alias() {
+	box := ShadowBox[DisplayLabel]{DisplayLabel('test')}
+	value := box.get()
+	assert typeof(value).name == 'DisplayLabel'
+	assert value.str() == 'label:test'
+	assert '${value}' == 'label:test'
 }

@@ -13,6 +13,8 @@ const bundled = metadata(true) or { Metadata{ version: 'unknown' } }
 const signed_magnitude = u64(1) << 63
 
 fn test_result_values() ! {
+	assert metadata(false) == none
+	assert metadata(true) != none
 	assert bundled.version == metadata(true)!.version
 	fallback := metadata(false) or { Metadata{ version: err.msg() } }
 	assert fallback.version == 'metadata unavailable'
@@ -144,4 +146,21 @@ fn test_error_interpolation() {
 	negative := error_with_code('invalid position', -1)
 	assert 'error: ${plain}' == 'error: parse failed'
 	assert '${negative}' == 'invalid position'
+}
+
+fn checked_sign(n int) !string {
+	return if n < 0 {
+		error('negative')
+	} else {
+		match n {
+			0 { error('zero') }
+			else { 'positive' }
+		}
+	}
+}
+
+fn test_nested_error_branches() {
+	assert (checked_sign(-1) or { err.msg() }) == 'negative'
+	assert (checked_sign(0) or { err.msg() }) == 'zero'
+	assert checked_sign(1)! == 'positive'
 }

@@ -1,6 +1,7 @@
 typedef struct {
     uint16_t address;
     VType target;
+    CfStr spelling;
     uint32_t left, right;
 } VNarrowing;
 
@@ -50,24 +51,56 @@ static const VNarrowing *find_narrowing(uint32_t id, uint16_t address, bool type
     return left ? left : find_narrowing(fact->right, address, typed);
 }
 
+static uint16_t option_address(VValue value) {
+    return value.option_address ? value.option_address - 1 : value.wire;
+}
+
+static VType narrowed_local_type(uint32_t id, int local) {
+    if (!id) return VT_VOID;
+    const VNarrowing *fact = &narrowing.data[id - 1];
+    if (fact->left) {
+        VType left = narrowed_local_type(fact->left, local);
+        return left ? left : narrowed_local_type(fact->right, local);
+    }
+    const Node *address = &g_cf.nodes[fact->address];
+    return fact->target && address->op == OP_FFLOP_RD && address->imm == local ? fact->target : VT_VOID;
+}
+
+static bool narrowed_option(const VParser *p, VValue value) {
+    return option_type(value.type) && find_narrowing(p->narrowing, option_address(value), false);
+}
+
 static VValue narrow_option_member(VParser *p, VValue value) {
-    if (!option_type(value.type) || !find_narrowing(p->narrowing, value.wire, false)) return value;
+    if (!narrowed_option(p, value)) return value;
     /* A call in the guarded path may have modified an aliased field. */
     guard_or_panic(p, load_field(p, value, &sum_tag_field).wire, "option member accessed after its value was cleared");
-    return load_field(p, value, &record_of(value.type)->fields[0]);
+    return load_option_payload(p, value);
 }
 
 static VValue narrow_variant_value(VParser *p, VValue value, int at) {
+    if (!p->narrowing) return value;
+    uint16_t address = value.wire;
+    if (option_type(value.type)) {
+        VType payload = record_of(value.type)->fields[0].type;
+        if (!sum_type(payload) && !interface_type(payload)) return value;
+        if (!find_narrowing(p->narrowing, option_address(value), false)) return value;
+        /* Look up the inline payload by address. Only unwrap the option
+         * when a second guard actually selected a concrete variant. */
+        address = load_option_payload(p, value).wire;
+    }
+    const VNarrowing *fact = find_narrowing(p->narrowing, address, true);
+    if (!fact) return value;
+    value = variant_receiver(p, value);
     bool sum = sum_type(value.type);
     if (!sum && !interface_type(value.type) && underlying(value.type) != VT_ERROR) return value;
-    const VNarrowing *fact = find_narrowing(p->narrowing, value.wire, true);
-    if (!fact) return value;
     VType type = fact->target;
     VToken test = {.text = CF_STR_LIT("is"), .kind = V_IS, .line = at};
-    VValue matches = variant_test(p, value, type, test);
+    VValue matches = variant_test(p, value, type, fact->spelling, test);
     if (sum) {
         guard_or_panic(p, matches.wire, "sum value changed after a type check");
-        VValue payload = load_field(p, value, &record_of(value.type)->fields[sum_type_index(value.type, type, at)]);
+        uint32_t index = sum_type_index(value.type, type, fact->spelling, at);
+        VValue payload = load_field(p, value, &record_of(value.type)->fields[index]);
+        if (integer_width(type)) payload.numeric_spelling = record_of(value.type)->fields[index].name;
         return sum_type(payload.type) ? narrow_variant_value(p, payload, at) : payload;
     }
     guard_or_panic(p, matches.wire, "interface value changed after a type check");

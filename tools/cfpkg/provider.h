@@ -1,0 +1,97 @@
+/* Provider interface for cfpkg.
+ *
+ * M0 only carries provider metadata; source discovery, compiler flags,
+ * features, artifacts and tests are added to this struct as their milestones
+ * land. The registry is intentionally small and static-lifetime: providers are
+ * compile-time descriptors, not heap objects. */
+#ifndef CFPKG_PROVIDER_H
+#define CFPKG_PROVIDER_H
+
+#include <stddef.h>
+
+struct CfPkgManifest;
+struct CfPkgProfile;
+struct CfPkgTarget;
+
+typedef struct CfPkgPackageNode {
+    const char *crate_name;    /* normalized Rust identifier (dash -> underscore) */
+    const char *package_name;
+    const char *version;
+    const char *language;
+    const char *root;          /* absolute package root directory */
+    const char *source_path;   /* absolute crate root source file */
+    int is_lib;                /* library crate node (vs binary root) */
+    const struct CfPkgManifest *manifest;
+    const char *const *dep_names; /* normalized crate names of direct deps */
+    const char *const *dep_package_names; /* package names for direct deps */
+    const char **features; /* active feature names for this crate */
+    size_t dep_count;
+    size_t feature_count;
+} CfPkgPackageNode;
+
+typedef struct CfPkgPackageGraph {
+    const CfPkgPackageNode *nodes;
+    size_t node_count;
+    size_t root_index;
+} CfPkgPackageGraph;
+
+typedef struct CfPkgBuildRequest {
+    const struct CfPkgManifest *manifest;
+    const struct CfPkgProfile *profile;
+    const CfPkgPackageGraph *graph;
+    const char *const *features;
+    size_t feature_count;
+    const struct CfPkgTarget *target;
+    const char *cfabric_path;
+    const char *target_dir;  /* absolute package/workspace target directory */
+    const char *output_path; /* NULL when check_only is set */
+    const char *build_kind;  /* "bin" or "lib" */
+    const char *build_name;  /* selected target name */
+    const char *build_path;  /* selected target source path, relative to package */
+    const char *const *extra_cfgs; /* build-script --cfg values */
+    size_t extra_cfg_count;
+    const char *const *env_names;  /* build-script rustc-env values */
+    const char *const *env_values;
+    size_t env_count;
+    int check_only;
+    int test_mode;
+} CfPkgBuildRequest;
+
+typedef struct CfPkgProvider {
+    const char *language;          /* stable lowercase id: "rust", "python", "vala", "v" */
+    const char *description;       /* human-readable summary */
+    const char *source_ext;        /* primary source extension: ".rs", ".py" */
+    const char *default_bin_path;  /* default binary root: "src/main.rs", "src/main.py" */
+    const char *default_lib_path;  /* default library root: "src/lib.rs", "src/lib.py" */
+    const char *default_bin_dir;   /* default multi-bin directory: "src/bin" */
+    const char *build_script_name; /* auto-detected build script: "build.rs" or NULL */
+    const char *bin_template;      /* scaffold binary template source */
+    const char *lib_template;      /* scaffold library template source */
+    /* Validate language-specific manifest constraints. Returns 0 on success,
+     * -1 with a message in error on failure. */
+    int (*validate)(const struct CfPkgManifest *manifest, int test_mode,
+                    char *error, size_t error_size);
+    /* Build an executable at output_path (relative to the package root), or
+     * typecheck when check_only is set. Returns 0 on success; returns the
+     * compiler's exit status on failure, or 1 with error set for tool errors. */
+    int (*build)(const CfPkgBuildRequest *request, char *error,
+                 size_t error_size);
+} CfPkgProvider;
+
+#define CFPKG_PROVIDER_MAX 16
+
+/* Clear the registry. Intended for tests and future process-level setup. */
+void cfpkg_provider_registry_reset(void);
+
+/* Register a provider descriptor. The struct must outlive the registry.
+ * Returns 0 on success. Returns -1 for invalid arguments, duplicate language
+ * ids, or a full registry. */
+int cfpkg_provider_register(const CfPkgProvider *provider);
+
+/* Look up a provider by language id; NULL when unknown. */
+const CfPkgProvider *cfpkg_provider_find(const char *language);
+
+size_t cfpkg_provider_count(void);
+const CfPkgProvider *cfpkg_provider_at(size_t index);
+
+#endif

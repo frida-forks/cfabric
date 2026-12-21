@@ -24,6 +24,12 @@ static bool defer_named_field_default(VParser *p, VField *field, bool allow_refe
         if (after.token.kind != V_NAME) return false;
         v_advance(&after);
     }
+    if (qualified && after.token.kind == '.') {
+        v_advance(&after);
+        if (after.token.kind != V_NAME) return false;
+        v_advance(&after);
+        if (after.token.kind != '(') return false;
+    }
     if (after.token.kind == '(') {
         if (!qualified && (constant_cast_type(start.token) || cf_str_eq(start.token.text, CF_STR_LIT("sizeof"))))
             return false;
@@ -65,13 +71,13 @@ static void register_field_default(VParser *p, VField *field) {
         }
     }
     if (enum_type(field->type)) {
-        if (!take(p, '.')) {
-            VToken name = expect(p, V_NAME, "an enum type name");
-            if (unqualified_alias(p, name) != field->type)
-                cf_die(name.line, "V: expected a member of '%s'", type_name(field->type));
-            expect(p, '.', "'.' before enum member");
-        }
-        field->initial.integer = find_enum_member(field->type, expect_member_name(p, "an enum member"));
+        VType previous = p->expected_enum;
+        p->expected_enum = field->type;
+        VStaticValue initial = parse_static_value(p, field->name);
+        p->expected_enum = previous;
+        if (enum_identity(initial.type) != enum_identity(field->type))
+            cf_die(line(p), "V: expected a member of '%s'", type_name(field->type));
+        field->initial = initial.value;
         field->has_default = true;
         return;
     }
@@ -81,20 +87,24 @@ static void register_field_default(VParser *p, VField *field) {
     VToken value = token(p);
     VType type = underlying(field->type);
     bool literal = true;
-    if (!negative && !positive && (c_pointer(type) || callback_type(type)) && take(p, V_UNSAFE)) {
-        expect(p, '{', "'{' before nil");
+    if (!negative && !positive && (c_pointer(type) || callback_type(type)) &&
+        (kind(p) == V_UNSAFE || (kind(p) == V_NAME && cf_str_eq(value.text, CF_STR_LIT("nil"))))) {
+        bool wrapped = take(p, V_UNSAFE);
+        if (wrapped) expect(p, '{', "'{' before nil");
+        else if (type != VT_POINTER && !callback_type(type) && !v_is_c_file(p->program->files[p->file].path))
+            cf_die(value.line, "V: nil requires unsafe");
         VToken nil = expect(p, V_NAME, "nil");
         if (!cf_str_eq(nil.text, CF_STR_LIT("nil"))) cf_die(nil.line, "V: expected nil as a pointer default");
-        expect(p, '}', "'}' after nil");
+        if (wrapped) expect(p, '}', "'}' after nil");
         field->initial.integer = 0;
     } else if (type == VT_RUNE && !negative && !positive && take(p, V_RUNE)) {
         field->initial.integer = v_rune_value(value);
     } else if ((type == VT_INT || type == VT_I64 || type == VT_USIZE ||
-               narrow_integer(type) || type == VT_RUNE || floating(type)) &&
+               narrow_integer(type) || type == VT_RUNE || type == VT_U32 || floating(type)) &&
                take(p, V_INTEGER)) {
         int64_t integer = signed_integer_literal(value, negative, type);
-        if (type == VT_USIZE && integer < 0) cf_die(value.line, "V: negative usize default");
-        if (type == VT_RUNE && integer < 0) cf_die(value.line, "V: negative rune default");
+        if (type == VT_USIZE && negative && integer != 0) cf_die(value.line, "V: negative usize default");
+        if (type == VT_U32 && integer < 0) cf_die(value.line, "V: negative unsigned default");
         if (narrow_integer(type) && !fits_narrow_integer(type, integer, false))
             cf_die(value.line, "V: integer default overflows %s", type_name(type));
         if (floating(type)) field->initial.real = (double)integer;
@@ -106,7 +116,7 @@ static void register_field_default(VParser *p, VField *field) {
                (take(p, V_TRUE) || take(p, V_FALSE))) {
         field->initial.integer = value.kind == V_TRUE;
     } else if (!negative && !positive && type == VT_STRING && (take(p, V_STRING) || take(p, V_RAWSTRING))) {
-        field->initial.string = v_store_string(value);
+        field->initial.string = store_v_literal(value);
     } else {
         literal = false;
     }
@@ -114,11 +124,11 @@ static void register_field_default(VParser *p, VField *field) {
         p->lex = start;
         VStaticValue initial = parse_static_value(p, field->name);
         if (initial.type != type && initial.type != field->type) {
-            bool integer = initial.type == VT_INT || initial.type == VT_RUNE;
+            bool integer = initial.type == VT_INT || initial.type == VT_RUNE || initial.type == VT_U32;
             bool fits = integer && (type == VT_I64 || (type == VT_INT && initial.value.integer <= INT32_MAX) ||
                 (narrow_integer(type) &&
                 fits_narrow_integer(type, initial.value.integer, false)) ||
-                ((type == VT_RUNE || type == VT_USIZE) && initial.value.integer >= 0));
+                ((type == VT_RUNE || type == VT_U32 || type == VT_USIZE) && initial.value.integer >= 0));
             if (!fits && !(floating(type) && (initial.type == VT_INT || floating(initial.type))))
                 cf_die(value.line, "V: expected a %s constant as a struct field default", type_name(field->type));
             initial = cast_static_value(initial, type, value.line);
@@ -155,7 +165,7 @@ static VType static_integer_type(VStaticValue left, VStaticValue right, VToken o
         right = swap;
     }
     if (left.type == VT_I64 || right.type == VT_I64) return VT_I64;
-    if (right.type == VT_INT && narrow_integer(left.type) &&
+    if (right.type == VT_INT && right.untyped_integer && narrow_integer(left.type) &&
         fits_narrow_integer(left.type, right.value.integer, false)) return left.type;
     return VT_INT;
 }
@@ -197,12 +207,14 @@ static VStaticValue fold_integer(VStaticValue left, VStaticValue right, VToken o
         break;
     default: cf_die(op.line, "V: unsupported constant operator");
     }
-    return integer_bits(type, bits);
+    VStaticValue result = integer_bits(op.kind == V_USHR ? unsigned_integer_type(type) : type, bits);
+    result.untyped_integer = op.kind != V_USHR && left.untyped_integer && right.untyped_integer;
+    return result;
 }
 
 static VType constant_cast_type(VToken token) {
     VType type = builtin_type(token);
-    return type == VT_INT || type == VT_I64 || narrow_integer(type) || type == VT_RUNE || type == VT_USIZE ||
+    return type == VT_INT || type == VT_I64 || narrow_integer(type) || type == VT_RUNE || type == VT_U32 || type == VT_USIZE ||
         floating(type) ? type : VT_VOID;
 }
 
@@ -260,14 +272,14 @@ static VStaticValue coerce_static_element(VStaticValue value, VType type, int at
         value.type = type;
         return value;
     }
-    if (value.type == VT_INT || value.type == VT_RUNE) {
+    if (value.type == VT_INT || value.type == VT_RUNE || value.type == VT_U32) {
         int64_t number = value.value.integer;
         if (narrow_integer(type)) {
             if (!fits_narrow_integer(type, number, false))
                 cf_die(at, "V: constant array element overflows %s", type_name(type));
             return cast_static_value(value, type, at);
         }
-        if (type == VT_INT || type == VT_I64 || ((type == VT_RUNE || type == VT_USIZE) && number >= 0) || floating(type))
+        if (type == VT_INT || type == VT_I64 || ((type == VT_RUNE || type == VT_U32 || type == VT_USIZE) && number >= 0) || floating(type))
             return cast_static_value(value, type, at);
     }
     if (type == VT_F32 && value.type == VT_F64) return cast_static_value(value, type, at);
@@ -326,6 +338,21 @@ static bool fixed_array_type_followed_by(VLexer lex, int delimiter) {
         if (lex.token.text.ptr != target) return false;
     }
     while (lex.token.kind == '&' || lex.token.kind == V_AND || lex.token.kind == '?') v_advance(&lex);
+    if (lex.token.kind == V_CHAN ||
+        (lex.token.kind == V_NAME && cf_str_eq(lex.token.text, CF_STR_LIT("thread")))) {
+        v_advance(&lex);
+        if (lex.token.kind == delimiter) return true;
+        if (lex.token.kind == '?' || lex.token.kind == '!') v_advance(&lex);
+        while (lex.token.kind == '&') v_advance(&lex);
+    }
+    while (lex.token.kind == '[' && v_skip_group(&lex, '[')) {
+        while (lex.token.kind == '?' || lex.token.kind == '&') v_advance(&lex);
+    }
+    if (lex.token.kind == V_NAME && cf_str_eq(lex.token.text, CF_STR_LIT("map"))) {
+        v_advance(&lex);
+        if (!v_skip_group(&lex, '[')) return false;
+        while (lex.token.kind == '?' || lex.token.kind == '&') v_advance(&lex);
+    }
     if (lex.token.kind != V_NAME) return false;
     v_advance(&lex);
     if (lex.token.kind == '.') {
@@ -423,9 +450,11 @@ static bool static_map_key_equal(VType type, VStaticValue a, VStaticValue b) {
         return true;
     }
     if (underlying(type) == VT_STRING) {
-        const char *left = a.type ? g_cf.str_pool + a.value.string : "";
-        const char *right = b.type ? g_cf.str_pool + b.value.string : "";
-        return !strcmp(left, right);
+        if (!a.type || !b.type) {
+            uint32_t offset = a.type ? a.value.string : b.value.string;
+            return (!a.type && !b.type) || (!binary_literal_size(offset) && !g_cf.str_pool[offset]);
+        }
+        return !literal_order(a.value.string, b.value.string);
     }
     if (floating(type)) return float_bits(type, a.value.real) == float_bits(type, b.value.real);
     int64_t left = !a.type && enum_type(type) ? enum_default_value(type) : a.value.integer;
@@ -443,11 +472,15 @@ static VStaticValue parse_static_map(VParser *p, CfStr name) {
     do {
         int entry_line = line(p);
         VStaticValue items[2];
+        VType expected = p->expected_enum;
+        p->expected_enum = enum_type(key) ? key : VT_VOID;
         items[0] = parse_static_value(p, name);
         expect(p, ':', "':' after map key");
         unsigned value_depth = p->constant_map_value_depth;
         p->constant_map_value_depth = p->resolving_constant_map ? p->depth : 0;
+        p->expected_enum = enum_type(value) ? value : VT_VOID;
         items[1] = parse_static_value(p, name);
+        p->expected_enum = expected;
         p->constant_map_value_depth = value_depth;
         if (!count) {
             key = items[0].type;
@@ -529,7 +562,17 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
         mark_field_initialized(record, initialized + (size_t)index, field_at);
         VType expected = p->expected_enum;
         p->expected_enum = enum_type(field->type) ? field->type : VT_VOID;
-        VStaticValue value = coerce_static_element(parse_static_value(p, constant_name), field->type, field_at);
+        VStaticValue value;
+        int id = callback_type(field->type) && kind(p) == V_NAME ?
+                 find_function(p, current_module(p), token(p).text, VT_VOID) : -1;
+        if (id >= 0) {
+            VToken name = expect(p, V_NAME, "a callback");
+            if (!compatible_callback(field->type, function_reference_type(p, id, name), 0))
+                cf_die(field_at, "V: incompatible callback for field '%.*s'", CF_STR_FMT(field->name));
+            value = (VStaticValue){.type = field->type, .value.function = (uint32_t)id + 1};
+        } else {
+            value = coerce_static_element(parse_static_value(p, constant_name), field->type, field_at);
+        }
         static_array_items.data[base + (size_t)index] = value;
         p->expected_enum = expected;
         if (!take(p, ',') && kind(p) != '}' && (!named || line(p) == field_at))
@@ -570,7 +613,7 @@ static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
         n = narrow_integer_value(type, n);
     }
     switch (type) {
-    case VT_RUNE: n = (uint32_t)n; break;
+    case VT_RUNE: case VT_U32: n = (uint32_t)n; break;
     case VT_INT: n = (int32_t)n; break;
     }
     return (VStaticValue){.type = type, .value.integer = n};
@@ -579,7 +622,9 @@ static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
 static VStaticValue signed_static_value(VStaticValue value, VToken token, bool negative) {
     if (integer_width(value.type)) {
         uint64_t bits = (uint64_t)value.value.integer;
-        return integer_bits(value.type, negative ? 0 - bits : bits);
+        VStaticValue result = integer_bits(value.type, negative ? 0 - bits : bits);
+        result.untyped_integer = value.untyped_integer;
+        return result;
     }
     if (floating(value.type)) {
         if (negative) value.value.real = -value.value.real;
@@ -633,7 +678,7 @@ static VStaticValue parse_define_value(VParser *p, int at) {
         result = negative ? -result : result;
         value.value.real = value.type == VT_F32 ? (float)result : result;
     } else {
-        VType wide = value.type == VT_USIZE || value.type == VT_RUNE ? value.type : VT_I64;
+        VType wide = value.type == VT_USIZE || value.type == VT_U32 ? value.type : VT_I64;
         int64_t result = signed_integer_literal(number, negative, wide);
         if ((negative && unsigned_integer(value.type)) ||
             (narrow_integer(value.type) && !fits_narrow_integer(value.type, result, false)) ||
@@ -665,6 +710,14 @@ static VStaticValue fold_float(VStaticValue left, VStaticValue right, VToken op)
                           .value.real = type == VT_F32 ? (float)result : result};
 }
 
+static VStaticValue static_enum_member(VParser *p, VType type, VToken member) {
+    if (flag_enum_type(type) && cf_str_eq(member.text, CF_STR_LIT("zero")) && take(p, '(')) {
+        expect(p, ')', "')' after zero");
+        return (VStaticValue){.type = type};
+    }
+    return (VStaticValue){.type = type, .value.integer = find_enum_member(type, member)};
+}
+
 static VStaticValue static_constant_reference(VParser *p, VToken name) {
     CfStr qualifier = {0};
     if (take(p, '.')) {
@@ -679,12 +732,11 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
             int module = v_find_import(&p->program->files[p->file], qualifier, false);
             VType type = module < 0 ? VT_VOID : accessible_alias(p, (uint16_t)module, name);
             if (!enum_type(type)) cf_die(name.line, "V: expected a qualified enum type");
-            return (VStaticValue){.type = type, .value.integer = find_enum_member(type, member)};
+            return static_enum_member(p, type, member);
         }
         if (!p->scanning_static) {
             VType type = unqualified_alias(p, (VToken){.text = qualifier, .line = name.line});
-            if (enum_type(type))
-                return (VStaticValue){.type = type, .value.integer = find_enum_member(type, name)};
+            if (enum_type(type)) return static_enum_member(p, type, name);
         }
     }
     if (p->scanning_static) {
@@ -704,12 +756,47 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
         return (VStaticValue){.type = infer_constant_type(p, value), .runtime = true};
     if (!value->type || runtime_constant(value) || value->process_arguments)
         cf_die(name.line, "V: '%.*s' is not a compile-time constant", CF_STR_FMT(name.text));
-    return (VStaticValue){.type = value->type, .untyped_float = value->untyped_float, .repeated = value->array_repeated,
+    return (VStaticValue){.type = value->type, .untyped_float = value->untyped_float,
+                          .untyped_integer = value->untyped_integer, .repeated = value->array_repeated,
                           .value = value->value,
                           .first = value->array_first, .count = value->array_count};
 }
 
+static VStaticValue static_string_literal(VParser *p, VToken text) {
+    bool save = p->declaring_records || p->saving_static;
+    VLexer member = p->lex;
+    if (kind(p) == '.') v_advance(&member);
+    if (kind(p) != '.' || !cf_str_eq(member.token.text, CF_STR_LIT("bytes")))
+        return (VStaticValue){.type = VT_STRING, .value.string = save ? store_v_literal(text) : 0};
+    p->lex = member;
+    v_advance(&p->lex);
+    expect(p, '(', "'(' after bytes");
+    expect(p, ')', "')' after bytes");
+    VStaticValue result = {.type = array_tag(VT_BYTE, 0, text.line)};
+    if (save) {
+        uint32_t offset = text.kind == V_RAWSTRING ? v_store_string(text) :
+            v_store_sized_string(cf_str(text.text.ptr + 1, text.text.len - 2), text.line, &result.count);
+        const char *bytes = g_cf.str_pool + offset;
+        if (!result.count) result.count = (uint32_t)strlen(bytes);
+        size_t base = reserve_static_items(result.count, text.line);
+        for (uint32_t i = 0; i < result.count; i++)
+            static_array_items.data[base + i] = (VStaticValue){.type = VT_BYTE, .value.integer = (uint8_t)bytes[i]};
+        result.first = finish_static_items(base, true, text.line);
+    }
+    return result;
+}
+
 static VStaticValue parse_static_atom(VParser *p, CfStr name) {
+    if (p->comptime_frame && take(p, '!')) {
+        int at = line(p);
+        enter(p);
+        VStaticValue value = parse_static_atom(p, name);
+        p->depth--;
+        if (!value.type && p->scanning_static) return value;
+        if (value.type != VT_BOOL) cf_die(at, "V: logical negation requires bool");
+        value.value.integer = !value.value.integer;
+        return value;
+    }
     if (take(p, '~')) {
         int at = line(p);
         enter(p);
@@ -723,9 +810,38 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         return bits;
     }
     if (take(p, V_CT_IF)) return parse_static_condition(p, name);
+    if (p->scanning_static && kind(p) == '&' && peek(p) == '{') {
+        v_advance(&p->lex);
+        skip_block(&p->lex);
+        return (VStaticValue){.runtime = true};
+    }
+    if (kind(p) == '&' || kind(p) == V_AND) {
+        VType type = VT_VOID;
+        if (p->scanning_static) skip_alias_target(p);
+        else type = parse_type(p);
+        if (kind(p) == '{' && (p->scanning_static || p->constant_map_value_depth == p->depth)) {
+            skip_block(&p->lex);
+            return (VStaticValue){.type = type, .runtime = true};
+        }
+        expect(p, '(', "'(' after reference type");
+        expect(p, V_UNSAFE, "unsafe before nil");
+        expect(p, '{', "'{' before nil");
+        VToken nil = expect(p, V_NAME, "nil");
+        if (!cf_str_eq(nil.text, CF_STR_LIT("nil"))) cf_die(nil.line, "V: expected a nil reference");
+        expect(p, '}', "'}' after nil");
+        expect(p, ')', "')' after nil reference");
+        return (VStaticValue){.type = type};
+    }
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
     VToken literal_token = token(p);
+    if (p->comptime_frame && !p->scanning_static && literal_token.kind == V_NAME && peek(p) != '.') {
+        VStaticValue value = comptime_local_value(p, literal_token.text);
+        if (value.type) {
+            v_advance(&p->lex);
+            return negative || positive ? signed_static_value(value, literal_token, negative) : value;
+        }
+    }
     VLexer operand = p->lex;
     VType alias_cast = negative || positive ? VT_VOID : constant_alias_cast(p, &operand);
     VLexer body;
@@ -750,9 +866,18 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         entry.untyped_float = true;
         double value = float_literal(literal_token);
         entry.value.real = negative ? -value : value;
+    } else if (p->comptime_frame && !negative && !positive && take(p, V_INTERPOLATED_STRING)) {
+        return p->scanning_static ? (VStaticValue){0} : comptime_interpolated_string(p, literal_token);
     } else if (!negative && !positive && (take(p, V_STRING) || take(p, V_RAWSTRING))) {
+        entry = static_string_literal(p, literal_token);
+    } else if (!negative && !positive && (take(p, V_CT_FILE) || take(p, V_CT_DIR) || take(p, V_CT_LINE))) {
         entry.type = VT_STRING;
-        if (p->declaring_records || p->saving_static) entry.value.string = v_store_string(literal_token);
+        if (p->declaring_records || p->saving_static)
+            entry.value.string = v_location_literal(&p->program->files[p->file], literal_token);
+    } else if (!negative && !positive && take(p, V_CT_BACKEND)) {
+        entry.type = VT_STRING;
+        if (p->declaring_records || p->saving_static)
+            entry.value.string = v_store_string_text(CF_STR_LIT("native"), literal_token.line);
     } else if (!negative && !positive && take(p, V_CT_VMOD_FILE)) {
         entry.type = VT_STRING;
         if (p->declaring_records || p->saving_static)
@@ -779,12 +904,11 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     } else if (!negative && !positive && take(p, '.')) {
         VToken member = expect_member_name(p, "an enum member");
         if (p->scanning_static) {
-        if (take(p, '(')) skip_constant_args(p);
-        return (VStaticValue){0};
-    }
+            if (take(p, '(')) skip_constant_args(p);
+            return (VStaticValue){0};
+        }
         if (!p->expected_enum) cf_die(member.line, "V: shorthand enum member needs a known enum type");
-        entry.type = p->expected_enum;
-        entry.value.integer = find_enum_member(entry.type, member);
+        entry = static_enum_member(p, p->expected_enum, member);
     } else if (!negative && !positive && (take(p, V_TRUE) || take(p, V_FALSE))) {
         entry.type = VT_BOOL;
         entry.value.integer = literal_token.kind == V_TRUE;
@@ -792,13 +916,27 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         return parse_static_array(p, name);
     } else if (!negative && !positive && kind(p) == '{') {
         return parse_static_map(p, name);
-    } else if (!negative && !positive && static_record_literal(p->lex, &body)) {
+    } else if (!negative && !positive && !p->comptime_frame && static_record_literal(p->lex, &body)) {
         return parse_static_record(p, name, body);
     } else if (c_constant_reference(p->lex)) {
         v_advance(&p->lex);
         expect(p, '.', "'.' before C symbol");
-        entry = c_integer_constant(p, expect(p, V_NAME, "a C integer constant"));
-        if (negative) entry = integer_bits(entry.type, 0 - (uint64_t)entry.value.integer);
+        entry = c_numeric_constant(p, expect(p, V_NAME, "a C numeric constant"));
+        if (negative && floating(entry.type)) entry.value.real = -entry.value.real;
+        else if (negative) entry = integer_bits(entry.type, 0 - (uint64_t)entry.value.integer);
+    } else if (kind(p) == V_NAME && peek(p) == '[' && cf_str_eq(literal_token.text, CF_STR_LIT("typeof"))) {
+        v_advance(&p->lex);
+        VType type = VT_VOID;
+        if (p->scanning_static) {
+            if (!v_skip_group(&p->lex, '[') || kind(p) != '(' || !v_skip_group(&p->lex, '('))
+                cf_die(literal_token.line, "V: invalid typeof expression");
+        } else type = reflected_type_argument(p);
+        expect(p, '.', "'.' before typeof property");
+        VToken property = expect(p, V_NAME, "a typeof property");
+        if (!cf_str_eq(property.text, CF_STR_LIT("idx"))) cf_die(property.line, "V: expected typeof index");
+        if (p->scanning_static) return (VStaticValue){0};
+        entry.type = VT_INT;
+        entry.value.integer = type;
     } else if (kind(p) == V_NAME && cf_str_eq(literal_token.text, CF_STR_LIT("sizeof"))) {
         v_advance(&p->lex);
         expect(p, '(', "'(' after sizeof");
@@ -830,6 +968,20 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         return value;
     } else if (take(p, V_NAME)) {
         entry = static_constant_reference(p, literal_token);
+        while (take(p, '[')) {
+            int at = line(p);
+            enter(p);
+            VStaticValue index = parse_static_value(p, name);
+            p->depth--;
+            expect(p, ']', "']' after constant index");
+            if (p->scanning_static) continue;
+            if (!array_type(entry.type) || !integer_width(index.type) || index.runtime)
+                cf_die(at, "V: expected a constant array and integer index");
+            if ((uint64_t)index.value.integer >= entry.count)
+                cf_die(at, "V: constant array index out of bounds");
+            entry = array_constants.data[entry.first + (entry.repeated ? 0 : (uint32_t)index.value.integer)];
+            if (!entry.type) cf_die(at, "V: cannot index an implicit default in a constant initializer");
+        }
         if (negative || positive) entry = signed_static_value(entry, literal_token, negative);
     } else {
         cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
@@ -840,27 +992,74 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
 static VStaticValue concat_static_strings(VParser *p, VStaticValue left, VStaticValue right) {
     VStaticValue value = {.type = VT_STRING};
     if (p->declaring_records || p->saving_static) {
-        size_t left_size = strlen(g_cf.str_pool + left.value.string);
-        size_t right_size = strlen(g_cf.str_pool + right.value.string) + 1;
+        uint32_t a = binary_literal_size(left.value.string), b = binary_literal_size(right.value.string);
+        size_t left_size = a ? a : strlen(g_cf.str_pool + left.value.string);
+        size_t right_size = (b ? b : strlen(g_cf.str_pool + right.value.string)) + 1;
         uint32_t offset = cf_reserve_literal(left_size + right_size);
         memcpy(g_cf.str_pool + offset, g_cf.str_pool + left.value.string, left_size);
         memcpy(g_cf.str_pool + offset + left_size, g_cf.str_pool + right.value.string, right_size);
-        value.value.string = offset;
+        value.value.string = (a || b) ? remember_binary_literal(offset, (uint32_t)(left_size + right_size - 1), line(p)) : offset;
     }
     return value;
 }
 
+static bool static_comparison(int kind) {
+    return kind == V_EQ || kind == V_NE || kind == '<' || kind == '>' || kind == V_LE || kind == V_GE;
+}
+
+static VStaticValue compare_static_values(VStaticValue left, VStaticValue right, VToken op) {
+    int order;
+    if (left.type == VT_STRING && right.type == VT_STRING) {
+        order = literal_order(left.value.string, right.value.string);
+    } else if (floating(left.type) || floating(right.type)) {
+        double a = cast_static_value(left, VT_F64, op.line).value.real;
+        double b = cast_static_value(right, VT_F64, op.line).value.real;
+        if (isnan(a) || isnan(b)) return (VStaticValue){.type = VT_BOOL, .value.integer = op.kind == V_NE};
+        order = (a > b) - (a < b);
+    } else {
+        int64_t a = left.value.integer, b = right.value.integer;
+        if (left.type == VT_BOOL && right.type == VT_BOOL && (op.kind == V_EQ || op.kind == V_NE)) {
+            order = (a > b) - (a < b);
+        } else {
+            VType type = static_integer_type(left, right, op);
+            order = unsigned_integer(type) ? ((uint64_t)a > (uint64_t)b) - ((uint64_t)a < (uint64_t)b)
+                                           : (a > b) - (a < b);
+        }
+    }
+    bool result = false;
+    switch (op.kind) {
+    case V_EQ: result = order == 0; break;
+    case V_NE: result = order != 0; break;
+    case '<': result = order < 0; break;
+    case '>': result = order > 0; break;
+    case V_LE: result = order <= 0; break;
+    case V_GE: result = order >= 0; break;
+    }
+    return (VStaticValue){.type = VT_BOOL, .value.integer = result};
+}
+
 static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec) {
     VStaticValue value = parse_static_atom(p, name);
-    for (int prec; (prec = precedence(kind(p))) >= min_prec && static_infix(kind(p));) {
+    for (int prec; (prec = precedence(kind(p))) >= min_prec &&
+         (static_infix(kind(p)) || (p->comptime_frame && static_comparison(kind(p))));) {
         VToken op = token(p);
         v_advance(&p->lex);
         enter(p);
         VType expected = p->expected_enum;
         if (flag_enum_type(value.type) && flag_bit_operation(arith_op(op.kind))) p->expected_enum = value.type;
+        bool scanning = p->scanning_static;
+        bool short_circuit = p->comptime_frame && !scanning && value.type == VT_BOOL &&
+            ((op.kind == V_AND && !value.value.integer) || (op.kind == V_OR && value.value.integer));
+        if (short_circuit) p->scanning_static = true;
         VStaticValue right = parse_static_expression(p, name, prec + 1);
+        p->scanning_static = scanning;
         p->expected_enum = expected;
         p->depth--;
+        if (short_circuit) continue;
+        if (scanning && p->comptime_frame) {
+            value = (VStaticValue){0};
+            continue;
+        }
         if (value.runtime || right.runtime)
             cf_die(op.line, "V: runtime map entries must be direct constant references");
         if (!enum_type(value.type)) value.type = underlying(value.type);
@@ -872,6 +1071,8 @@ static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec
             value.type = right.type = underlying(type);
             value = fold_integer(value, right, op);
             value.type = type;
+        } else if (static_comparison(op.kind)) {
+            value = compare_static_values(value, right, op);
         } else if (op.kind == V_AND || op.kind == V_OR) {
             if (value.type != VT_BOOL || right.type != VT_BOOL)
                 cf_die(op.line, "V: logical constant operators require bool operands");
@@ -907,6 +1108,7 @@ static void skip_constant_fallback(VParser *p) {
 static void set_static_constant(VConstant *entry, VStaticValue value) {
     entry->type = value.type;
     entry->untyped_float = value.untyped_float;
+    entry->untyped_integer = value.untyped_integer;
     entry->value = value.value;
     entry->array_first = value.first;
     entry->array_count = value.count;
@@ -941,7 +1143,50 @@ static void register_constant(VParser *p, bool public, bool markused) {
     uint16_t module = current_module(p);
     VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public, .markused = markused};
     VLexer expression = p->lex;
-    if (kind(p) == V_NAME && !c_constant_reference(p->lex) &&
+    if (kind(p) == '&' && peek(p) == V_NAME) {
+        VLexer target = p->lex;
+        v_advance(&target);
+        v_advance(&target);
+        if (target.token.kind == '.') {
+            v_advance(&target);
+            v_advance(&target);
+        }
+        if (target.token.kind == '[') {
+            VLexer saved = p->lex;
+            skip_alias_target(p);
+            if (kind(p) == '{') {
+                skip_block(&p->lex);
+                entry.expression = expression;
+            } else p->lex = saved;
+        } else if (target.token.kind != '(') {
+            if (target.token.kind == '{') skip_block(&target);
+            p->lex = target;
+            entry.expression = expression;
+        }
+    } else if (kind(p) == V_UNSAFE || (kind(p) == '&' && peek(p) == '{')) {
+        entry.expression = expression;
+        v_advance(&p->lex);
+        skip_block(&p->lex);
+    } else if (take(p, V_CT_EMBED)) {
+        entry.expression = expression;
+        expect(p, '(', "'(' after $embed_file");
+        skip_constant_args(p);
+        expect_embed_to_string(p);
+        entry.type = VT_STRING;
+        while (take(p, '.')) {
+            VToken trim = expect_member_name(p, "a string method");
+            if (!string_trim_method(trim.text)) cf_die(trim.line, "V: unsupported embedded string method");
+            expect(p, '(', "'(' after trim method");
+            skip_constant_args(p);
+        }
+    } else if (take(p, V_CSTRING)) {
+        entry.type = VT_C_STRING;
+        entry.expression = expression;
+    } else if (take(p, V_INTERPOLATED_STRING)) {
+        entry.type = VT_STRING;
+        entry.expression = expression;
+    } else if (kind(p) == V_NAME && !c_constant_reference(p->lex) &&
+        !cf_str_eq(token(p).text, CF_STR_LIT("typeof")) &&
         !cf_str_eq(token(p).text, CF_STR_LIT("sizeof")) && !cf_str_eq(token(p).text, CF_STR_LIT("__offsetof")) &&
         !constant_cast_type(token(p))) {
         VToken target = expect(p, V_NAME, "a constant initializer");
@@ -965,7 +1210,7 @@ static void register_constant(VParser *p, bool public, bool markused) {
             skip_block(&p->lex);
         } else if (arith_op(kind(p)) && (!member.kind || imported || flag_bit_operation(arith_op(kind(p))))) {
             p->lex = expression;
-        } else if (member.kind && (!imported || kind(p) == '.')) {
+        } else if (kind(p) == '[' || (member.kind && (!imported || kind(p) == '.'))) {
             entry.expression = expression;
         } else {
             entry.reference = member.kind ? member : target;
@@ -973,6 +1218,8 @@ static void register_constant(VParser *p, bool public, bool markused) {
         }
         if (entry.expression.token.kind) {
             while (take(p, '.')) expect(p, V_NAME, "a field name in the constant initializer");
+            if (kind(p) == '[' && !v_skip_group(&p->lex, '['))
+                cf_die(name.line, "V: unterminated constant subscript");
             if (take(p, '+')) {
                 p->scanning_static = true;
                 parse_static_value(p, name.text);
@@ -1051,8 +1298,12 @@ static void resolve_constant(VParser *p, VConstant *value) {
     enter(p);
     uint16_t file = p->file;
     VLexer after = p->lex;
+    uint16_t bindings = p->bindings;
+    VComptimeFrame *frame = p->comptime_frame;
     const char *path = g_cf.diagnostic_file;
     p->file = value->file;
+    p->bindings = 0;
+    p->comptime_frame = NULL;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     if (pending) {
         bool saving = p->saving_static, resolving_map = p->resolving_constant_map;
@@ -1082,6 +1333,8 @@ static void resolve_constant(VParser *p, VConstant *value) {
     }
     value->resolving = false;
     p->file = file;
+    p->bindings = bindings;
+    p->comptime_frame = frame;
     p->lex = after;
     g_cf.diagnostic_file = path;
     p->depth--;

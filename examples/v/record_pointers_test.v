@@ -36,6 +36,9 @@ fn test_record_pointer_types() {
 	assert Link{}.next == unsafe { nil }
 	generic := make_link[int](7)
 	assert generic.value == 7 && generic.next == unsafe { nil }
+	assert generic.next == nil && nil == generic.next
+	node := &Link{}
+	assert node != nil && nil != node
 }
 
 fn test_global_optional_pointer() {
@@ -108,7 +111,29 @@ fn test_record_reference_defaults_are_independent() {
 	first := ReferenceDefaults{}
 	second := ReferenceDefaults{}
 	assert first.ptr.low == 11 && second.ptr.low == 11
-	assert first.ptr != second.ptr
+	assert first.ptr == second.ptr
+	assert voidptr(first.ptr) != voidptr(second.ptr)
+}
+
+fn equal_nodes[T](left T, right T) bool {
+	return left == right
+}
+
+fn same_node[T](left &T, right &T) bool {
+	return left == right
+}
+
+fn test_struct_pointer_equality() {
+	a := &WordPair{low: 11}
+	b := &WordPair{low: 11}
+	c := &WordPair{low: 12}
+	missing := unsafe { &WordPair(nil) }
+	assert a == b && a != c
+	assert equal_nodes(a, b) && !same_node(a, b) && same_node(a, a)
+	assert a != missing && missing != a && missing == missing
+	left := WordPair{}
+	right := WordPair{}
+	unsafe { assert &left != &right }
 }
 
 const words = [u64(0), u64(5), u64(9)]
@@ -308,4 +333,34 @@ fn test_implicit_record_borrow() {
 	first := new_row_reference(21)
 	second := new_row_reference(42)
 	assert first.items[0].value == 21 && second.items[0].value == 42
+}
+
+struct CallbackRef {
+	call &fn (int) int = unsafe { nil }
+}
+
+struct CallbackStorage {
+	call fn (int) int
+}
+
+fn test_indirect_callback_field() {
+	s := CallbackStorage{call: fn (x int) int { return x + 3 }}
+	r := CallbackRef{call: &s.call}
+	assert r.call(2) == 5
+	assert sizeof(&&&int) == sizeof(voidptr)
+}
+
+struct Point {
+	x int
+}
+
+fn test_struct_pointer_value_equality() {
+	p := &Point{1}
+	value := Point{1}
+	absent := unsafe { &Point(nil) }
+	assert p == value
+	assert value == p
+	assert Point{2} != p
+	assert absent != value
+	assert value != absent
 }

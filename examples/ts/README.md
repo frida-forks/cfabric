@@ -21,6 +21,14 @@ the ARM64 and x86-64 native backends. Use `--lang=ts` to select it explicitly,
 including for inline source. Use `--lang=microjs` for the legacy translator.
 The default build includes the C frontend used to compile the runtime.
 
+For [32-bit MS-DOS](../../docs/dos32-target.md#typescript-and-console-output),
+run `./cfabric --target=i386-dos -o hello.exe examples/ts/hello.ts`.
+The greeting uses 7 real-mode instructions in a 62-byte MZ file.
+For a 28-byte DOS or CP/M `.COM` use `--arch=8086` or `--arch=z80` with
+`-o hello.com`. These two targets support constant output and exit.
+IA-32 also supports typed control flow with up to 192 bytes of buffered
+output in protected mode.
+
 ## Building a command
 
 Use `./cfabric path/to/main.ts --help` to run a command directly. Build a
@@ -47,8 +55,8 @@ syntax error with a source location. Pass every file you want checked.
 A minimal `make FRONTENDS=ts` build supports this mode.
 
 The parser accepts a wider subset than native compilation, including classes,
-arrow functions, async functions, `await`, destructuring, spread, regular
-expression literals, `for...of` and `try` statements. It does not implement the
+arrow functions, async functions and generators, `await`, destructuring, spread,
+regular expression literals, `for await...of` and `try` statements. It does not implement the
 entire TypeScript grammar. Use `--emit-only` to check the native compilation
 path, which still requires supported operations and resolvable imports.
 
@@ -102,6 +110,26 @@ and other collections. Spread, `Array.from`, iterator `next()` and `for...of`
 work with these collections. Loops can bind a single variable or unpack an
 entry, as in `for (const [key, value] of Object.entries(obj))`. The frontend
 also supports `Object.fromEntries`, `Object.keys`, `Object.values` and `Array.isArray`.
+
+Synchronous generators run on demand. Calling a generator creates an
+iterator. Each `next()` resumes the body up to its next yield or return.
+
+```ts
+function* counts(n: number): Generator<number> {
+    for (let i = 0; i < n; i++) yield i;
+    yield* [n, n + 1];
+}
+const it = counts(2);
+console.log(it.next().value); // 0
+console.log([...it].join(",")); // 1,2,3
+```
+
+Native code supports generator declarations, function expressions and named
+methods. A `Symbol.iterator` property can hold a generator function. Use
+`yield` and `yield*` as statements, local initializers or return values.
+`const answer = yield question;` receives the argument to the next `next()`.
+Async generators, arbitrary nested yield expressions, suspension through
+`finally`, and the iterator methods `throw()` and `return()` are unsupported.
 
 `WeakMap` and `WeakSet` accept object keys and expose no enumeration or
 size. The runtime drops an entry when its key's last strong reference goes
@@ -394,10 +422,16 @@ and `default` conditions, then `main` or `index` when `exports` is absent.
 It checks for a TypeScript sibling before loading a `.js` file. JavaScript
 dependencies use this same native frontend. For a JavaScript entry file
 select it explicitly with `./cfabric --lang=ts path/to/entry.js`. Packages
-must use the compiler's supported source subset. Wildcard exports and
-declaration files alone do not provide executable implementations.
+must use the compiler's supported source subset. Package export patterns
+and declaration files alone do not provide executable implementations.
 Named re-exports such as `export {default as read} from "./reader.js";`
-share the original binding.
+share the original binding. `export * from "./reader.js";` forwards named
+exports and excludes the default. Explicit exports take priority. If two
+stars expose different bindings under one name, explicitly re-export the
+one you want. `export * as reader from "./reader.js";` exposes the module
+namespace, including `reader.default`. Qualified reads resolve the original
+bindings. Passing the namespace as an object takes a snapshot of its values
+at module initialization.
 
 Static CommonJS modules can bind a literal `require("pkg")` or
 `require("./file").name` at file scope. Package resolution selects the

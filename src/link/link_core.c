@@ -109,12 +109,13 @@ static void nset_add(NameSet *h, const char *k) {
 }
 
 
-void cf_link_select_archive_members(CfLinkModule **mods_p, uint32_t *count_p) {
+static void select_archive_members(CfLinkModule **mods_p, uint32_t *count_p, const char *entry) {
     CfLinkModule *mods = *mods_p;
     uint32_t n = *count_p;
     bool *inc = calloc(n ? n : 1, sizeof(*inc));
     if (!inc) return;
     NameSet defined = {0}, needed = {0};
+    if (entry) nset_add(&needed, entry);
     for (uint32_t i = 0; i < n; i++) {
         inc[i] = !mods[i].from_archive;
         if (!inc[i]) continue;
@@ -164,6 +165,10 @@ void cf_link_select_archive_members(CfLinkModule **mods_p, uint32_t *count_p) {
     free(inc);
 }
 
+void cf_link_select_archive_members(CfLinkModule **mods, uint32_t *count) {
+    select_archive_members(mods, count, NULL);
+}
+
 /* --- Driver ---------------------------------------------------------------- */
 bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
                  const char *out_path, char *err, size_t errcap) {
@@ -171,7 +176,6 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
     if (!count) { snprintf(err, errcap, "link: no input objects"); return false; }
 
     uint16_t machine = mods[0].machine;
-    bool is64 = mods[0].is64;
     for (uint32_t i = 1; i < count; i++) {
         if (mods[i].machine != machine) {
             snprintf(err, errcap, "link: mixed architectures (%u vs %u)",
@@ -184,7 +188,13 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
         snprintf(err, errcap, "link: no relocation support for ELF machine %u", machine);
         return false;
     }
-    (void)is64;
+    for (uint32_t i = 0; i < count; i++) {
+        if (mods[i].is64 != target->is64 || mods[i].big_endian != target->big_endian) {
+            snprintf(err, errcap, "link: %s: wrong ELF class or byte order for %s",
+                     mods[i].name, target->name);
+            return false;
+        }
+    }
 
     glob_reset();
 
@@ -210,7 +220,7 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
             } else if (rank == 1 && e->common) {
                 if (s->size > e->size) e->size = s->size;
                 if (s->value > e->alignv) e->alignv = s->value;
-            } else if (rank == e->rank && rank >= 2) {
+            } else if (rank == e->rank && rank == 3) {
                 snprintf(err, errcap, "link: multiple definition of '%s'", s->name);
                 glob_reset();
                 return false;
@@ -218,17 +228,26 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
         }
     }
 
+    /* A provider's deck describes every externally visible definition.
+     * It needs neither a program entry nor a final memory layout. */
+    if (opts->export_dll) {
+        const CfLinkSymbol **symbols = calloc(g_nglob ? g_nglob : 1, sizeof(*symbols));
+        if (symbols) {
+            for (uint32_t i = 0; i < g_nglob; i++)
+                symbols[i] = &mods[g_glob[i].module].symbols[g_glob[i].sym];
+            ok = cf_link_write_side_deck(opts->export_dll, symbols, g_nglob, out_path, err, errcap);
+            free(symbols);
+        } else snprintf(err, errcap, "link: out of memory");
+        glob_reset();
+        return ok;
+    }
+
     /* 2. Optional garbage collection: drop sections unreachable from the entry. */
     if (opts->gc) {
         const char *entry = opts->entry_name ? opts->entry_name : "_start";
-        int start_m = -1, start_s = -1;
-        for (uint32_t mi = 0; mi < count && start_m < 0; mi++)
-            for (uint32_t si = 0; si < mods[mi].symbol_count; si++)
-                if (strcmp(mods[mi].symbols[si].name, entry) == 0 &&
-                    mods[mi].symbols[si].shndx != CF_LINK_SHN_UNDEF) {
-                    start_m = (int)mi; start_s = (int)si; break;
-                }
-        if (start_m >= 0) {
+        int root = glob_find(entry);
+        if (root >= 0) {
+            int start_m = g_glob[root].module, start_s = g_glob[root].sym;
             /* worklist of (module, section) */
             uint32_t cap = 64, n = 0;
             uint64_t *wl = malloc(cap * sizeof(*wl));
@@ -264,11 +283,10 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
                     if (rl->sym >= m->symbol_count) continue;
                     CfLinkSymbol *sy = &m->symbols[rl->sym];
                     uint16_t ts = sy->shndx;
-                    if (ts == CF_LINK_SHN_COMMON || ts == CF_LINK_SHN_ABS) continue;
-                    if (ts != CF_LINK_SHN_UNDEF) {
+                    if (sy->bind == CF_LINK_LOCAL) {
                         if (ts < m->section_count && (m->sections[ts].flags & CF_LINK_ALLOC))
                             MARK(mi, ts);
-                    } else if (sy->bind != CF_LINK_LOCAL) {
+                    } else {
                         int gi = glob_find(sy->name);
                         if (gi >= 0 && g_glob[gi].module >= 0 && !g_glob[gi].common) {
                             int tm = g_glob[gi].module;
@@ -318,6 +336,8 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
             sc->out_addr = dcur;
             dcur += sc->size;
         }
+    /* The s390x writer advertises 16-byte alignment for the output .bss. */
+    if (machine == CF_LINK_EM_S390) dcur = align_up(dcur, 16);
     uint64_t data_progbits_end = dcur;
     for (uint32_t mi = 0; mi < count; mi++)
         for (uint32_t s = 0; s < mods[mi].section_count; s++) {
@@ -376,6 +396,11 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
         }
         if (e->common) { e->resolvable = true; continue; }
         CfLinkSymbol *s = &mods[e->module].symbols[e->sym];
+        if (s->shndx == CF_LINK_SHN_ABS) {
+            e->addr = s->value;
+            e->resolvable = true;
+            continue;
+        }
         CfLinkSection *sc = (s->shndx < mods[e->module].section_count)
                           ? &mods[e->module].sections[s->shndx] : NULL;
         if (!sc || sc->discarded) { e->resolvable = false; continue; }
@@ -432,26 +457,40 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
             CfLinkReloc *rl = &m->relocs[r];
             if (rl->sect >= m->section_count) continue;
             CfLinkSection *sc = &m->sections[rl->sect];
-            if (!sec_kept(sc)) continue;
+            if (!sec_kept(sc) || !rl->type) continue;
             if (rl->sym >= m->symbol_count) {
                 snprintf(err, errcap, "link: %s: relocation references symbol %u out of range",
                          m->name, rl->sym);
                 goto done;
             }
             CfLinkSymbol *sy = &m->symbols[rl->sym];
-            if (!sy->defined) {
-                if (sy->bind == CF_LINK_WEAK) continue;
-                snprintf(err, errcap, "link: %s: undefined symbol '%s'",
-                         m->name, sy->name[0] ? sy->name : "?");
+            bool relative = machine == CF_LINK_EM_S390 && rl->type == 12;
+            if (relative && rl->sym != 0) {
+                snprintf(err, errcap, "link: %s: R_390_RELATIVE requires symbol zero", m->name);
                 goto done;
             }
-            uint64_t need = target->is64 ? 8u : 4u;
-            if (rl->offset + need > sc->size) {
+            uint64_t need = target->field_size ? target->field_size(rl->type) : (target->is64 ? 8u : 4u);
+            if (!need) {
+                snprintf(err, errcap, "link: %s: unsupported %s relocation type %u",
+                         m->name, target->name, rl->type);
+                goto done;
+            }
+            if (sc->type == CF_LINK_SEC_NOBITS || rl->offset > sc->size || need > sc->size - rl->offset) {
                 snprintf(err, errcap, "link: %s: relocation at %llu outside section",
                          m->name, (unsigned long long)rl->offset);
                 goto done;
             }
             uint64_t P = sc->out_addr + rl->offset;
+            if (!relative && !sy->defined && sy->bind != CF_LINK_WEAK) {
+                if (opts->imports && sy->bind == CF_LINK_GLOBAL) {
+                    if (!cf_link_import_reloc(opts->imports, sy, rl, P, sec_is_text(sc),
+                                              err, errcap)) goto done;
+                    continue;
+                }
+                snprintf(err, errcap, "link: %s: undefined symbol '%s'",
+                         m->name, sy->name[0] ? sy->name : "?");
+                goto done;
+            }
             uint8_t *loc = (sec_is_text(sc) ? text + (sc->out_addr - text_base)
                                            : data + (sc->out_addr - data_base)) + rl->offset;
             if (getenv("CF_LINK_DEBUG"))
@@ -459,9 +498,10 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
                         m->name, rl->sect, (unsigned long long)rl->offset, rl->sym,
                         sy->name, rl->type, (long long)rl->addend,
                         (unsigned long long)P, (unsigned long long)sy->resolved);
-            if (!target->apply(loc, rl->type, sy->resolved, rl->addend, P)) {
-                snprintf(err, errcap, "link: %s: unsupported %s relocation type %u",
-                         m->name, target->name, rl->type);
+            if (!target->apply(loc, rl->type, relative ? text_base : sy->resolved, rl->addend, P)) {
+                snprintf(err, errcap, "link: %s: %s %s relocation type %u",
+                         m->name, target->field_size ? "misaligned or out-of-range" : "unsupported",
+                         target->name, rl->type);
                 goto done;
             }
         }
@@ -472,7 +512,7 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
     {
         const char *cands[5]; int nc = 0;
         if (opts->entry_name) cands[nc++] = opts->entry_name;
-        cands[nc++] = "_start"; cands[nc++] = "kmain"; cands[nc++] = "main";
+        else { cands[nc++] = "_start"; cands[nc++] = "kmain"; cands[nc++] = "main"; }
         for (int c = 0; c < nc && !entry; c++) {
             int gi = glob_find(cands[c]);
             if (gi >= 0 && g_glob[gi].resolvable) entry = g_glob[gi].addr;
@@ -485,41 +525,52 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
 
     /* 8. Symbol table for the output (locals first, then globals). */
     CfLinkOutSym *outs = NULL; uint32_t nouts = 0, couts = 0;
-    #define ADD_OUT(nm, ad, sz, bd, ty) do { \
+    #define ADD_OUT(nm, ad, sz, bd, ty, vis) do { \
         if (nouts == couts) { couts = couts ? couts * 2 : 64; outs = realloc(outs, couts * sizeof(*outs)); } \
         outs[nouts].name = (nm); outs[nouts].addr = (ad); outs[nouts].size = (sz); \
-        outs[nouts].bind = (bd); outs[nouts].type = (ty); nouts++; } while (0)
+        outs[nouts].bind = (bd); outs[nouts].type = (ty); outs[nouts].visibility = (vis); nouts++; } while (0)
     for (uint32_t mi = 0; mi < count; mi++)
         for (uint32_t si = 0; si < mods[mi].symbol_count; si++) {
             CfLinkSymbol *s = &mods[mi].symbols[si];
             if (s->bind != CF_LINK_LOCAL || !s->defined || !s->name[0]) continue;
             if (s->type == CF_LINK_SECTION || s->type == CF_LINK_FILE) continue;
-            ADD_OUT(s->name, s->resolved, s->size, s->bind, s->type);
+            ADD_OUT(s->name, s->resolved, s->size, s->bind, s->type, s->visibility);
         }
     for (uint32_t mi = 0; mi < count; mi++)
         for (uint32_t si = 0; si < mods[mi].symbol_count; si++) {
             CfLinkSymbol *s = &mods[mi].symbols[si];
             if (s->bind == CF_LINK_LOCAL || !s->defined || !s->name[0]) continue;
+            if (machine == CF_LINK_EM_S390) {
+                int gi = glob_find(s->name);
+                if (gi >= 0 && g_glob[gi].module == (int)mi && g_glob[gi].sym == (int)si)
+                    ADD_OUT(s->name, s->resolved, g_glob[gi].size, s->bind, s->type, s->visibility);
+                continue;
+            }
             bool dup = false;
             for (uint32_t k = 0; k < nouts; k++)
-                if (strcmp(outs[k].name, s->name) == 0) { dup = true; break; }
-            if (!dup) ADD_OUT(s->name, s->resolved, s->size, s->bind, s->type);
+                if (outs[k].bind != CF_LINK_LOCAL && strcmp(outs[k].name, s->name) == 0) { dup = true; break; }
+            if (!dup) ADD_OUT(s->name, s->resolved, s->size, s->bind, s->type, s->visibility);
         }
     for (uint32_t i = 0; i < opts->ndefsyms; i++) {
         int gi = glob_find(opts->defsyms[i].name);
         if (gi >= 0 && g_glob[gi].resolvable)
-            ADD_OUT(opts->defsyms[i].name, g_glob[gi].addr, 0, CF_LINK_GLOBAL, CF_LINK_NOTYPE);
+            ADD_OUT(opts->defsyms[i].name, g_glob[gi].addr, 0, CF_LINK_GLOBAL, CF_LINK_NOTYPE, 0);
     }
     #undef ADD_OUT
 
     CfLinkImage img;
     memset(&img, 0, sizeof(img));
     img.target = target;
+    if (machine == CF_LINK_EM_S390) {
+        img.osabi = mods[0].osabi;
+        for (uint32_t mi = 0; mi < count; mi++) img.flags |= mods[mi].flags;
+    }
     img.entry = entry;
     img.text_addr = text_base; img.text = text; img.text_size = text_size;
     img.data_addr = data_base; img.data = data; img.data_file_size = data_file_size;
     img.bss_addr = bss_start; img.bss_size = bss_size;
     img.syms = outs; img.nsyms = nouts;
+    if (opts->imports && opts->imports->nrel) img.imports = opts->imports;
     ok = cf_link_write_elf_image(&img, out_path, err, errcap);
     free(outs);
 
@@ -533,15 +584,22 @@ done:
 int cf_link_objects_cli(char *const inputs[], int count, const char *out_path) {
     char err[512] = {0};
     CfLinkModule *mods = NULL; uint32_t nmods = 0;
+    CfLinkImports imports = {0};
+    bool ok = false, side_decks = false;
     CfLinkDefSym defs[32];
     char defnames[32][128];
     uint32_t ndefs = 0;
     const char *keeps[32];
     char keepnames[32][128];
     uint32_t nkeeps = 0;
-    bool gc_sections = false;
+    bool gc_sections = false, nostdlib = false;
+    const char *entry = NULL, *export_dll = NULL;
     for (int i = 0; i < count; i++) {
         if (!inputs[i]) continue;
+        if (!strncmp(inputs[i], "--side-deck=", 12)) { export_dll = inputs[i] + 12; continue; }
+        if (!strcmp(inputs[i], "-nostdlib")) { nostdlib = true; continue; }
+        if (!strncmp(inputs[i], "--entry=", 8)) { entry = inputs[i] + 8; continue; }
+        if (!strcmp(inputs[i], "--entry") && i + 1 < count) { entry = inputs[++i]; continue; }
         if (!strcmp(inputs[i], "--gc-sections")) { gc_sections = true; continue; }
         if (strncmp(inputs[i], "--keep-section=", 15) == 0 && nkeeps < 32) {
             snprintf(keepnames[nkeeps], sizeof(keepnames[nkeeps]), "%s", inputs[i] + 15);
@@ -573,20 +631,26 @@ int cf_link_objects_cli(char *const inputs[], int count, const char *out_path) {
         if ((ilen > 3 && !strcmp(inputs[i] + ilen - 3, ".ld")) ||
             (ilen > 4 && !strcmp(inputs[i] + ilen - 4, ".lds")) ||
             (ilen > 4 && !strcmp(inputs[i] + ilen - 4, ".map"))) continue;
-        if (!cf_link_read_file(inputs[i], &mods, &nmods, err, sizeof(err))) {
-            fprintf(stderr, "cfabric: %s\n", err);
-            cf_link_free_modules(mods, nmods);
-            return 1;
-        }
+        if (cf_link_is_side_deck(inputs[i])) {
+            side_decks = true;
+            if (!cf_link_read_side_deck(&imports, inputs[i], err, sizeof(err))) goto done;
+        } else if (!cf_link_read_file(inputs[i], &mods, &nmods, err, sizeof(err))) goto done;
     }
     if (!nmods) {
-        fprintf(stderr, "cfabric: --linker=cfabric: no object inputs\n");
-        return 1;
+        snprintf(err, sizeof(err), "--linker=cfabric: no object inputs");
+        goto done;
     }
-    cf_link_select_archive_members(&mods, &nmods);
+    const char *root = entry;
+    if (mods[0].machine == CF_LINK_EM_S390)
+        root = cf_link_s390x_archive_root(mods, nmods, entry, nostdlib);
+    if (!export_dll) select_archive_members(&mods, &nmods, root);
     if (!nmods) {
-        fprintf(stderr, "cfabric: --linker=cfabric: no object inputs after archive selection\n");
-        return 1;
+        snprintf(err, sizeof(err), "--linker=cfabric: no object inputs after archive selection");
+        goto done;
+    }
+    if (g_cf.target_arch == ARCH_S390X && mods[0].machine != CF_LINK_EM_S390) {
+        snprintf(err, sizeof(err), "link: expected an s390x object, got ELF machine %u", mods[0].machine);
+        goto done;
     }
     if (getenv("CF_LINK_DEBUG"))
         for (uint32_t i = 0; i < nmods; i++)
@@ -596,20 +660,41 @@ int cf_link_objects_cli(char *const inputs[], int count, const char *out_path) {
     memset(&opts, 0, sizeof(opts));
     switch (mods[0].machine) {
     case 3:   opts.text_base = 0x00100000; break;   /* EM_386   */
+    case CF_LINK_EM_S390: opts.text_base = 0x01000000; break;
     case 183: opts.text_base = 0x40000000; break;   /* EM_AARCH64 */
     case 243: opts.text_base = 0x80000000; break;   /* EM_RISCV */
     default:
-        fprintf(stderr, "cfabric: --linker=cfabric: unsupported ELF machine %u\n", mods[0].machine);
-        cf_link_free_modules(mods, nmods);
-        return 1;
+        snprintf(err, sizeof(err), "--linker=cfabric: unsupported ELF machine %u", mods[0].machine);
+        goto done;
     }
     opts.gc = gc_sections || (g_cf.cli_flags & CLI_GC_FUNCTIONS) != 0;
+    opts.entry_name = entry;
     opts.defsyms = defs;
     opts.ndefsyms = ndefs;
     opts.keep_sections = keeps;
     opts.nkeep = nkeeps;
-    bool ok = cf_link_run(mods, nmods, &opts, out_path, err, sizeof(err));
+    if (side_decks || export_dll) {
+        if (mods[0].machine != CF_LINK_EM_S390 || mods[0].osabi != CF_LINK_OSABI_STANDALONE) {
+            snprintf(err, sizeof(err), "link: side decks require s390x-zos objects");
+            goto done;
+        }
+        if (side_decks && export_dll) {
+            snprintf(err, sizeof(err), "link: --side-deck expects provider objects or archives");
+            goto done;
+        }
+        if (side_decks) opts.imports = &imports;
+        opts.export_dll = export_dll;
+    }
+    if (mods[0].machine == CF_LINK_EM_S390) {
+        bool zos = g_cf.target_arch == ARCH_S390X ? g_cf.target_os == CF_OS_ZOS
+                                                  : mods[0].osabi == CF_LINK_OSABI_STANDALONE;
+        ok = cf_link_s390x(mods, nmods, &opts, zos, nostdlib, out_path, err, sizeof(err));
+    } else {
+        ok = cf_link_run(mods, nmods, &opts, out_path, err, sizeof(err));
+    }
+done:
     if (!ok) fprintf(stderr, "cfabric: %s\n", err);
+    cf_link_free_imports(&imports);
     cf_link_free_modules(mods, nmods);
     return ok ? 0 : 1;
 }

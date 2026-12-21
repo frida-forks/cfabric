@@ -2,6 +2,7 @@
  * CFabric — Dual-OS / Dual-ISA Runtime Fabric, W^X JIT Slab, Timer & dlsym FFI
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "api_internal.h"
 #if CF_FRONTEND_TS
 #include "frontend/ts/ts_runtime.h"
 #endif
@@ -39,32 +40,74 @@ CFState g_cf;
 
 /* --- JIT thread-local storage -------------------------------------------
  * The JIT data arena is shared by every thread, so a defined _Thread_local
- * needs a private copy per thread.  Each thread keeps one block per
- * compilation unit (keyed by that unit's data arena), allocated lazily on
- * first access; the tail is copied from the shared arena, which always holds
- * the initial image because JIT TLS accesses never write it. */
+ * needs a private copy per thread. Key copies by the object's template
+ * address so local accesses and linked imports share the same copy.
+ * Copy only the TLS object's initial image, since other globals in the
+ * same arena can be modified by the running program. */
 typedef struct JitTlsBlock {
     struct JitTlsBlock *next;
-    uint8_t *unit;
-    uint8_t *block;
-    uint32_t size, generation;
+    uint8_t *image;
+    size_t size;
+    uint8_t block[];
 } JitTlsBlock;
 
-static _Thread_local JitTlsBlock *s_jit_tls_blocks;
+typedef struct JitThread {
+    struct JitThread *next;
+    JitTlsBlock *blocks;
+} JitThread;
+
+static _Thread_local JitThread *s_thread;
+static JitThread *s_threads;
+static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t s_jit_tls_key;
 static pthread_once_t s_jit_tls_once = PTHREAD_ONCE_INIT;
-static uint32_t s_jit_tls_generation;
 
-void cf_jit_tls_invalidate(void) { s_jit_tls_generation++; }
+/* Generated code may run after a different session has compiled. Identify
+ * retired TLS templates by address, independent of the active compiler. */
+void cf_retire_tls(uint8_t *base, size_t size) {
+    if (!base || !size) return;
+    pthread_mutex_lock(&tls_lock);
+    for (JitThread *t = s_threads; t; t = t->next) {
+        JitTlsBlock **slot = &t->blocks;
+        while (*slot) {
+            JitTlsBlock *entry = *slot;
+            if ((uintptr_t)entry->image - (uintptr_t)base >= size) {
+                slot = &entry->next;
+                continue;
+            }
+            *slot = entry->next;
+            free(entry);
+        }
+    }
+    pthread_mutex_unlock(&tls_lock);
+}
+
+/* Refresh existing copies without changing addresses held by the host. */
+void cf_reset_tls(uint8_t *base, size_t size) {
+    pthread_mutex_lock(&tls_lock);
+    for (JitThread *t = s_threads; t; t = t->next)
+        for (JitTlsBlock *b = t->blocks; b; b = b->next)
+            if ((uintptr_t)b->image - (uintptr_t)base < size)
+                memcpy(b->block, b->image, b->size);
+    pthread_mutex_unlock(&tls_lock);
+}
+
+void cf_jit_tls_invalidate(void) { cf_retire_tls(g_cf.jit_unit_data, g_cf.data_used); }
 
 static void jit_tls_release(void *value) {
-    JitTlsBlock *entry = value;
-    while (entry) {
-        JitTlsBlock *next = entry->next;
-        free(entry->block);
+    JitThread *t = value;
+    pthread_mutex_lock(&tls_lock);
+    JitThread **slot = &s_threads;
+    while (*slot != t) slot = &(*slot)->next;
+    *slot = t->next;
+    pthread_mutex_unlock(&tls_lock);
+    while (t->blocks) {
+        JitTlsBlock *entry = t->blocks;
+        t->blocks = entry->next;
         free(entry);
-        entry = next;
     }
+    free(t);
+    s_thread = NULL;
 }
 
 static void jit_tls_key_init(void) {
@@ -72,33 +115,37 @@ static void jit_tls_key_init(void) {
 }
 
 uint8_t *cf_jit_tls_addr(uint8_t *unit, uint32_t offset, uint32_t size) {
-    pthread_once(&s_jit_tls_once, jit_tls_key_init);
-    JitTlsBlock *entry = s_jit_tls_blocks;
-    while (entry && entry->unit != unit) entry = entry->next;
-    if (entry && entry->generation != s_jit_tls_generation) {
-        free(entry->block);
-        entry->block = NULL;
-        entry->size = 0;
-        entry->generation = s_jit_tls_generation;
+    if (!s_thread) {
+        pthread_once(&s_jit_tls_once, jit_tls_key_init);
+        s_thread = calloc(1, sizeof(*s_thread));
+        if (!s_thread || pthread_setspecific(s_jit_tls_key, s_thread)) {
+            free(s_thread);
+            s_thread = NULL;
+            cf_die(0, "cannot register thread-local data");
+        }
+        pthread_mutex_lock(&tls_lock);
+        s_thread->next = s_threads;
+        s_threads = s_thread;
+        pthread_mutex_unlock(&tls_lock);
     }
+    uint8_t *image = unit + offset;
+    pthread_mutex_lock(&tls_lock);
+    JitTlsBlock *entry = s_thread->blocks;
+    while (entry && entry->image != image) entry = entry->next;
     if (!entry) {
-        entry = calloc(1, sizeof(*entry));
-        if (!entry) cf_die(0, "cannot allocate thread-local data");
-        entry->unit = unit;
-        entry->generation = s_jit_tls_generation;
-        entry->next = s_jit_tls_blocks;
-        s_jit_tls_blocks = entry;
-        pthread_setspecific(s_jit_tls_key, entry);
+        entry = malloc(sizeof(*entry) + size);
+        if (!entry) {
+            pthread_mutex_unlock(&tls_lock);
+            cf_die(0, "cannot allocate thread-local data");
+        }
+        entry->size = size;
+        entry->image = image;
+        memcpy(entry->block, image, size);
+        entry->next = s_thread->blocks;
+        s_thread->blocks = entry;
     }
-    uint32_t need = offset + size;
-    if (need > entry->size) {
-        uint8_t *block = realloc(entry->block, need);
-        if (!block) cf_die(0, "cannot allocate thread-local data");
-        memcpy(block + entry->size, unit + entry->size, need - entry->size);
-        entry->block = block;
-        entry->size = need;
-    }
-    return entry->block + offset;
+    pthread_mutex_unlock(&tls_lock);
+    return entry->block;
 }
 
 void cf_grow_core_slots(IPCore *core) {
@@ -199,10 +246,11 @@ const char *cf_load_source(const char *path) {
     static char initial[SRC_BUF_INITIAL_SIZE];
     static char *buf = initial;
     static size_t capacity = sizeof(initial);
-    int fd = open_source(path);
+    bool from_stdin = !strcmp(path, "-");
+    int fd = from_stdin ? STDIN_FILENO : open_source(path);
     if (fd < 0) return NULL;
-    bool ok = read_source(fd, path, &buf, initial, &capacity);
-    close(fd);
+    bool ok = read_source(fd, from_stdin ? "<stdin>" : path, &buf, initial, &capacity);
+    if (!from_stdin) close(fd);
     if (!ok) return NULL;
 
     /* Resolve quoted includes relative to the translation unit first. */
@@ -481,25 +529,7 @@ int64_t cf_now_ns(void) {
  * and the calling thread participates as a worker to save one spawn.
  * ============================================================================ */
 #define CF_PAR_MAX_THREADS  64
-#define CF_PAR_MIN_PER_THR  16   /* below this, run the region inline */
-
-static pthread_t      s_par_tids[CF_PAR_MAX_THREADS];
-static pthread_mutex_t s_par_lock = PTHREAD_MUTEX_INITIALIZER;      /* region owner */
-static pthread_mutex_t s_par_next_lock = PTHREAD_MUTEX_INITIALIZER; /* chunk ticket */
-
-static struct {
-    cf_par_fn fn;
-    int64_t   nchunks;
-    void     *ctx;
-} s_par_job;
-
-/* The ticket counter and the nesting state used to be `atomic_int` and
- * `_Thread_local`.  Both are C11, and a mutex is all this needs: the counter is a
- * single int incremented between chunks (never held across user code), and the
- * nesting check is already answered by s_par_lock -- a thread that is inside a
- * region either owns the lock or watches someone else own it, so its trylock
- * fails either way and the nested region runs inline. */
-static int s_par_next;
+bool cf_par_trace;
 static int s_par_cap;     /* 0 = use all online CPUs */
 
 void cf_set_par_threads(int n) { s_par_cap = (n > 0) ? n : 0; }
@@ -514,66 +544,43 @@ int cf_hw_threads(void) {
     return s_cached;
 }
 
-static int cf_par_take_chunk(void) {
-    pthread_mutex_lock(&s_par_next_lock);
-    int c = s_par_next++;
-    pthread_mutex_unlock(&s_par_next_lock);
-    return c;
+#define CF_PAR_SOURCE(...) __VA_ARGS__
+#include "parallel_dispatch.inc"
+#undef CF_PAR_SOURCE
+
+void cf_diagnostic_begin(CfDiagnosticStage stage, const char *path) {
+    cf_link_result->stage = stage;
+    cf_link_result->path = path;
+    cf_link_result->reported = false;
 }
 
-static void *cf_par_worker(void *arg) {
-    (void)arg;
-    for (;;) {
-        int c = cf_par_take_chunk();
-        if ((int64_t)c >= s_par_job.nchunks) break;
-        s_par_job.fn((int64_t)c, s_par_job.nchunks, s_par_job.ctx);
-    }
-    return NULL;
+void cf_diagnostic_report(const char *path, int line, const char *message) {
+    if (!cf_link_result->handler) return;
+    CfDiagnostic d = {cf_link_result->stage, path ? path : cf_link_result->path,
+                      line > 0 ? line : 0, message};
+    cf_link_result->reported = true;
+    cf_link_result->handler(&d, cf_link_result->user);
 }
 
-void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {
-    if (!fn || nchunks <= 0) return;
-
-    /* Too little work to pay for a spawn: run inline. */
-    int hw = cf_hw_threads();
-    int nt  = (int)(trips / CF_PAR_MIN_PER_THR);
-    if (nt > nchunks) nt = nchunks;
-    if (nt > hw)      nt = hw;
-    if (nt <= 1) {
-        for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);
-        return;
-    }
-    /* A region is already running -- this thread is inside it (owner), or
-     * another host thread is (nested region from a caller).  Degrade to inline
-     * rather than deadlock or spawn a second wave. */
-    if (pthread_mutex_trylock(&s_par_lock) != 0) {
-        for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);
-        return;
-    }
-
-    s_par_job.fn      = fn;
-    s_par_job.nchunks = nchunks;
-    s_par_job.ctx     = ctx;
-    s_par_next        = 0;   /* no worker from the previous region is alive */
-
-    int spawned = 0;
-    for (int i = 0; i < nt - 1; i++) {
-        if (pthread_create(&s_par_tids[spawned], NULL, cf_par_worker, NULL) == 0) spawned++;
-    }
-    cf_par_worker(NULL);                     /* the calling thread works too */
-    for (int i = 0; i < spawned; i++) pthread_join(s_par_tids[i], NULL);
-
-    pthread_mutex_unlock(&s_par_lock);
+int cf_diagnostic_finish(int rc) {
+    if (rc && !cf_link_result->reported)
+        cf_diagnostic_report(NULL, 0, g_cf.last_err);
+    cf_link_result->path = NULL;
+    return rc;
 }
 
 void cf_die(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    const char *path = g_cf.diagnostic_file;
+    int location = line;
     if (line > 0) {
         int first = 0;
         const char *region = g_cf.diagnostic_file ? NULL : cf_diag_region_find(line, &first);
         int n;
         if (region) {
+            path = region;
+            location = line - first + 1;
             n = snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s:%d: ",
                          region, line - first + 1);
         } else {
@@ -593,6 +600,7 @@ void cf_die(int line, const char *fmt, ...) {
         }
     }
     va_end(ap);
+    cf_diagnostic_report(path, location, g_cf.last_err);
     g_cf.diagnostic_file = NULL;
 
     if (g_cf.lib_mode) {
@@ -777,10 +785,17 @@ void *cf_resolve_extern_quiet(const char *name) { return cf_resolve_internal(nam
 /* Bucket count for the symbol index; a power of two so the hash can be masked. */
 #define CF_LINK_HASH_BUCKETS CF_LINK_MAX_SYMS
 
-typedef struct { char name[CF_IDENT_SIZE]; uint32_t value; uint32_t body_value; uint8_t is_code; } CfLinkSym;
+typedef struct {
+    char name[CF_IDENT_SIZE];
+    uint32_t value;
+    uint32_t body_value;  /* function body offset, TLS byte size, or zero for ordinary data */
+    uint8_t is_code;
+    uint8_t strong;
+    const char *path; /* borrowed until definition checks finish */
+} CfLinkSym;
 typedef struct { uint32_t patch_off; char name[CF_IDENT_SIZE]; } CfLinkReloc;
 
-typedef struct {
+struct CfLinkState {
     CfLinkSym   syms[CF_LINK_MAX_SYMS];
     uint32_t    sym_count;
     /* FNV-1a index over syms[]: sym_head[b] is entry index + 1 (0 = empty) and
@@ -797,15 +812,33 @@ typedef struct {
     uint32_t    inits[CF_LINK_MAX_INITS];
     uint32_t    init_count;
     uint32_t    data_end;      /* next free byte in the data arena */
-    int         active;
-} CfLinkState;
+    int         active, resolving;
+    uint8_t    *code;
+};
 
-static CfLinkState s_link;
+static CfLinkState default_link_state;
+static CfLinkState *link_state = &default_link_state;
+
+CfLinkState *cf_new_link_state(void) { return calloc(1, sizeof(CfLinkState)); }
+
+CfLinkState *cf_select_link_state(CfLinkState *state) {
+    CfLinkState *previous = link_state;
+    link_state = state;
+    return previous;
+}
 
 void cf_link_begin(void) {
     g_cf.jit_unit_data = NULL;
-    memset(&s_link, 0, sizeof(s_link));
-    s_link.active = 1;
+    cf_retire_tls(g_cf.data_arena, DATA_ARENA_SIZE);
+    /* A worker starts a fresh table for every scheduled TU. Entries are
+     * overwritten on insertion, so only reset the index and live extents. */
+    memset(link_state->sym_head, 0, sizeof(link_state->sym_head));
+    link_state->sym_count = link_state->sym_indexed = 0;
+    link_state->reloc_count = link_state->init_count = 0;
+    link_state->data_end = 0;
+    link_state->resolving = 0;
+    link_state->active = 1;
+    link_state->code = g_cf.jit_buf;
 }
 
 /* Leave link mode.  The symbol/reloc tables are deliberately kept (cf_link_get_fn
@@ -817,13 +850,13 @@ void cf_link_begin(void) {
  * where OP_STR_ADDR resolves.  Leaving it set made a cf_compile() *after* a
  * link skip the W^X transition entirely, emit `blr` to address 0 for any
  * extern it could not resolve, and read string literals from the wrong place. */
-void cf_link_end(void) { s_link.active = 0; }
+void cf_link_end(void) { link_state->active = 0; }
 
-int cf_link_active(void) { return s_link.active; }
+int cf_link_active(void) { return link_state->active; }
 
-uint32_t cf_link_data_end(void) { return s_link.data_end; }
-uint32_t cf_link_reloc_count(void) { return s_link.reloc_count; }
-void cf_link_set_data_end(uint32_t end) { s_link.data_end = end; }
+uint32_t cf_link_data_end(void) { return link_state->data_end; }
+uint32_t cf_link_reloc_count(void) { return link_state->reloc_count; }
+void cf_link_set_data_end(uint32_t end) { link_state->data_end = end; }
 
 /* CF_LINK_TRACE gates a per-symbol trace, so it must not cost a getenv() per
  * symbol; read it once per process. */
@@ -838,9 +871,9 @@ void cf_link_add_sym(const char *name, int is_code, uint32_t value, uint32_t bod
      * never entered the table, so a later reference fell through to the host
      * dlsym() and bound to whatever same-named libc/Host symbol existed -- or
      * was reported as undefined. */
-    if (s_link.sym_count >= CF_LINK_MAX_SYMS)
+    if (link_state->sym_count >= CF_LINK_MAX_SYMS)
         cf_die(0, "too many link symbols (max %d)", CF_LINK_MAX_SYMS);
-    CfLinkSym *sy = &s_link.syms[s_link.sym_count++];
+    CfLinkSym *sy = &link_state->syms[link_state->sym_count++];
     memset(sy, 0, sizeof(*sy));
     snprintf(sy->name, sizeof(sy->name), "%s", name);
     sy->is_code = (uint8_t)(is_code ? 1 : 0);
@@ -862,21 +895,44 @@ static uint32_t link_hash(const char *s) {
  * emit, interleaved with the per-TU cf_link_add_sym() calls, so the index is
  * built lazily rather than at insert time. */
 static void link_index_sync(void) {
-    for (uint32_t i = s_link.sym_indexed; i < s_link.sym_count; i++) {
-        uint32_t b = link_hash(s_link.syms[i].name) & (CF_LINK_HASH_BUCKETS - 1);
-        s_link.sym_next[i] = s_link.sym_head[b];
-        s_link.sym_head[b] = i + 1;
+    if (link_state->sym_indexed == link_state->sym_count) return;
+    for (uint32_t i = link_state->sym_indexed; i < link_state->sym_count; i++) {
+        uint32_t b = link_hash(link_state->syms[i].name) & (CF_LINK_HASH_BUCKETS - 1);
+        link_state->sym_next[i] = link_state->sym_head[b];
+        link_state->sym_head[b] = i + 1;
     }
-    s_link.sym_indexed = s_link.sym_count;
+    link_state->sym_indexed = link_state->sym_count;
+}
+
+void cf_link_definition(const char *path, int strong) {
+    CfLinkSym *sym = &link_state->syms[link_state->sym_count - 1];
+    sym->path = path;
+    sym->strong = strong;
+}
+
+int cf_link_strong(uint32_t index) { return link_state->syms[index].strong; }
+
+/* Check the merged table after worker mappings have been released. */
+void cf_link_check_definitions(void) {
+    link_index_sync();
+    for (uint32_t i = 0; i < link_state->sym_count; i++) {
+        const CfLinkSym *a = &link_state->syms[i];
+        for (uint32_t e = link_state->sym_next[i]; e; e = link_state->sym_next[e - 1]) {
+            const CfLinkSym *b = &link_state->syms[e - 1];
+            if (strcmp(a->name, b->name)) continue;
+            if (a->is_code != b->is_code || (a->strong && b->strong))
+                cf_die(0, "duplicate definition of '%s' in %s and %s", a->name, b->path, a->path);
+        }
+    }
 }
 
 /* Lowest index whose name matches; code_only skips data symbols.  Returns -1. */
 static int link_find(const char *name, int code_only) {
     link_index_sync();
     int found = -1;
-    for (uint32_t e = s_link.sym_head[link_hash(name) & (CF_LINK_HASH_BUCKETS - 1)];
-         e; e = s_link.sym_next[e - 1]) {
-        const CfLinkSym *sy = &s_link.syms[e - 1];
+    for (uint32_t e = link_state->sym_head[link_hash(name) & (CF_LINK_HASH_BUCKETS - 1)];
+         e; e = link_state->sym_next[e - 1]) {
+        const CfLinkSym *sy = &link_state->syms[e - 1];
         if (strcmp(sy->name, name) == 0 && (!code_only || sy->is_code))
             found = (int)(e - 1);   /* keep scanning: last hit is the lowest index */
     }
@@ -887,17 +943,21 @@ static int link_find(const char *name, int code_only) {
  * reference to a symbol that nothing has defined yet. CORE capabilities are
  * compiled from that signal, so they cost nothing when unused. */
 int cf_link_reloc_pending(const char *name) {
-    for (uint32_t i = 0; i < s_link.reloc_count; i++)
-        if (strcmp(s_link.relocs[i].name, name) == 0) return 1;
+    for (uint32_t i = 0; i < link_state->reloc_count; i++)
+        if (strcmp(link_state->relocs[i].name, name) == 0) return 1;
     return 0;
 }
 
 void *cf_link_lookup(const char *name) {
     int i = link_find(name, 0);
     if (i < 0) return NULL;
-    return s_link.syms[i].is_code
-         ? (void *)(g_cf.jit_buf + s_link.syms[i].value)
-         : (void *)(g_cf.data_arena + s_link.syms[i].value);
+    /* The linker needs the shared initial image, but an API caller asking
+     * for the same object after linking needs its own thread's instance. */
+    if (!link_state->active && !link_state->syms[i].is_code && link_state->syms[i].body_value)
+        return cf_jit_tls_addr(g_cf.data_arena, link_state->syms[i].value, link_state->syms[i].body_value);
+    return link_state->syms[i].is_code
+         ? (void *)(link_state->code + link_state->syms[i].value)
+         : (void *)(g_cf.data_arena + link_state->syms[i].value);
 }
 
 /* Layout-independent lookup for the Windows image writer.  A code symbol's
@@ -906,8 +966,8 @@ void *cf_link_lookup(const char *name) {
 int cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset) {
     int i = link_find(name, 0);
     if (i < 0) return 0;
-    if (is_code) *is_code = s_link.syms[i].is_code;
-    if (offset) *offset = s_link.syms[i].value;
+    if (is_code) *is_code = link_state->syms[i].is_code;
+    if (offset) *offset = link_state->syms[i].value;
     return 1;
 }
 
@@ -916,14 +976,14 @@ int cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset) {
 void *cf_link_lookup_body(const char *name) {
     int i = link_find(name, 1);
     if (i < 0) return NULL;
-    return (void *)(g_cf.jit_buf + s_link.syms[i].body_value);
+    return (void *)(link_state->code + link_state->syms[i].body_value);
 }
 
 void cf_link_record_reloc(uint32_t patch_off, const char *name) {
-    if (s_link.reloc_count >= CF_LINK_MAX_RELOCS) {
+    if (link_state->reloc_count >= CF_LINK_MAX_RELOCS) {
         cf_die(0, "link: too many relocations (max %d)", CF_LINK_MAX_RELOCS);
     }
-    CfLinkReloc *r = &s_link.relocs[s_link.reloc_count++];
+    CfLinkReloc *r = &link_state->relocs[link_state->reloc_count++];
     r->patch_off = patch_off;
     snprintf(r->name, sizeof(r->name), "%s", name);
 }
@@ -931,12 +991,12 @@ void cf_link_record_reloc(uint32_t patch_off, const char *name) {
 /* Read-only views of the link tables, used by the parallel linker to import a
  * forked worker's symbols and relocations.  The structs themselves stay private
  * to this file. */
-uint32_t cf_link_sym_count(void) { return s_link.sym_count; }
+uint32_t cf_link_sym_count(void) { return link_state->sym_count; }
 
 void cf_link_sym_get(uint32_t i, char *name, size_t cap,
                      int *is_code, uint32_t *value, uint32_t *body_value) {
-    if (i >= s_link.sym_count) { name[0] = '\0'; return; }
-    const CfLinkSym *sy = &s_link.syms[i];
+    if (i >= link_state->sym_count) { name[0] = '\0'; return; }
+    const CfLinkSym *sy = &link_state->syms[i];
     size_t n = strlen(sy->name);
     if (n >= cap) n = cap - 1;
     memcpy(name, sy->name, n);
@@ -947,8 +1007,8 @@ void cf_link_sym_get(uint32_t i, char *name, size_t cap,
 }
 
 void cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t cap) {
-    if (i >= s_link.reloc_count) { name[0] = '\0'; if (patch_off) *patch_off = 0; return; }
-    const CfLinkReloc *r = &s_link.relocs[i];
+    if (i >= link_state->reloc_count) { name[0] = '\0'; if (patch_off) *patch_off = 0; return; }
+    const CfLinkReloc *r = &link_state->relocs[i];
     size_t n = strlen(r->name);
     if (n >= cap) n = cap - 1;
     memcpy(name, r->name, n);
@@ -959,10 +1019,10 @@ void cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t cap) 
 void cf_link_note_init(uint32_t jit_off) {
     /* One entry per TU that has a global-initializer core.  Skipping one left
      * that TU's globals zero-initialised with no diagnostic. */
-    if (s_link.init_count >= CF_LINK_MAX_INITS)
+    if (link_state->init_count >= CF_LINK_MAX_INITS)
         cf_die(0, "too many translation units with global initializers (max %d)",
                CF_LINK_MAX_INITS);
-    s_link.inits[s_link.init_count++] = jit_off;
+    link_state->inits[link_state->init_count++] = jit_off;
 }
 
 /* Patch the 4-insn movz/movk sequence that a_mov_imm64 emitted with a zero
@@ -978,27 +1038,49 @@ static void link_patch_mov64(uint32_t off, uint64_t addr) {
 
 /* Set while cf_link_finalize() is patching: the host fallback must be available
  * then, even though the link is still active. */
-static int s_link_resolving;
-int cf_link_resolving(void) { return s_link_resolving; }
+
+int cf_link_resolving(void) { return link_state->resolving; }
+
+static void link_error(const char *format, const char *name, int previous) {
+    char message[sizeof(g_cf.last_err)];
+    snprintf(message, sizeof(message), format, name);
+    if (!previous) strcpy(g_cf.last_err, message);
+    if (cf_link_result->handler) cf_diagnostic_report(NULL, 0, message);
+    else if (previous) fprintf(stderr, "%s\n", message);
+}
 
 /* Resolve every recorded reference and patch it.  Returns the number of
  * symbols that are still undefined (0 = the program is fully linked). */
 int cf_link_finalize(void) {
+    link_index_sync();
     int64_t fin_t0 = cf_now_ns();
     int unresolved = 0;
     struct { uint64_t addr; uint32_t off; } veneers[512];
     uint32_t veneer_cnt = 0;
-    if (g_cf.target_arch == ARCH_ARM64 && s_link.reloc_count > 0) {
+    if (g_cf.target_arch == ARCH_ARM64 && link_state->reloc_count > 0) {
         cf_fabric_write_enable();
     }
-    s_link_resolving = 1;   /* allow the host fallback for libc symbols */
-    for (uint32_t i = 0; i < s_link.reloc_count; i++) {
-        CfLinkReloc *r = &s_link.relocs[i];
+    link_state->resolving = 1;   /* allow the host fallback for libc symbols */
+    for (uint32_t i = 0; i < link_state->reloc_count; i++) {
+        CfLinkReloc *r = &link_state->relocs[i];
         void *addr = cf_link_lookup(r->name);
         if (!addr) addr = cf_resolve_extern_quiet(r->name);
         if (!addr) {
-            fprintf(stderr, "cfabric: undefined symbol '%s'\n", r->name);
+            link_error("cfabric: undefined symbol '%s'", r->name, unresolved);
             unresolved++;
+            continue;
+        }
+        if (r->patch_off & CF_LINK_TLS_RELOC) {
+            int sid = link_find(r->name, 0);
+            if (sid < 0) continue;  /* validated host import, resolve per thread */
+            const CfLinkSym *sym = &link_state->syms[sid];
+            if (sym->is_code || !sym->body_value) {
+                link_error("cfabric: TLS reference '%s' resolves to a non-TLS symbol", r->name, unresolved);
+                unresolved++;
+                continue;
+            }
+            CfJitTlsRef ref = {addr, sym->body_value};
+            memcpy(g_cf.data_arena + (r->patch_off & ~CF_LINK_TLS_RELOC), &ref, sizeof(ref));
             continue;
         }
         uint64_t value = (uint64_t)(uintptr_t)addr;
@@ -1046,21 +1128,21 @@ int cf_link_finalize(void) {
             }
         }
     }
-    s_link_resolving = 0;
+    link_state->resolving = 0;
     if (link_trace_enabled()) {
         fprintf(stderr, "[link] finalize %.3f ms, %u symbols, %u relocs\n",
                 (double)(cf_now_ns() - fin_t0) / 1e6,
-                s_link.sym_count, s_link.reloc_count);
+                link_state->sym_count, link_state->reloc_count);
     }
     return unresolved;
 }
 
 void cf_link_run_inits(void) {
-    for (uint32_t i = 0; i < s_link.init_count; i++) {
-        void (*fn)(void) = (void (*)(void))(void *)(g_cf.jit_buf + s_link.inits[i]);
+    for (uint32_t i = 0; i < link_state->init_count; i++) {
+        void (*fn)(void) = (void (*)(void))(void *)(link_state->code + link_state->inits[i]);
         fn();
     }
 }
 
-uint32_t cf_link_init_count(void) { return s_link.init_count; }
-uint32_t cf_link_init_at(uint32_t i) { return i < s_link.init_count ? s_link.inits[i] : 0u; }
+uint32_t cf_link_init_count(void) { return link_state->init_count; }
+uint32_t cf_link_init_at(uint32_t i) { return i < link_state->init_count ? link_state->inits[i] : 0u; }

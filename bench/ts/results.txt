@@ -1,0 +1,83 @@
+# TypeScript benchmark matrix (CFabric vs Bun)
+
+- Host: arm64 · Darwin 27.2.0
+- CFabric: cfabric 1.6.0 (ARM64)
+- Bun: 1.5.0
+- Method: probe timings are medians of 5 process runs; program execution timings are medians of 7 process runs; build timings are medians of 3 builds; startup baseline is the fastest of 15 runs: CFabric 2.85 ms, Bun run 11.90 ms, Bun `--compile` 11.49 ms, Bun `--compile --aot` 10.87 ms
+- Probe source: `bench/ts/codegen.ts`, `bench/ts/codegen.c`, `bench/ts/codegen_bun.ts`
+
+## Probe execution (bench/ts/codegen.ts)
+
+| Probe | Unit | CFabric | Bun run | Bun `--compile` | Bun `--compile --aot` |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| `choice` | call | 1.29 | 1.13 | 1.13 | 0.61 |
+| `branch` | call | 1.29 | 1.13 | 1.14 | 0.63 |
+| `truth` | call | 1.29 | 0.67 | 0.65 | 0.36 |
+| `textLength` | call | 1.29 | 0.33 | 0.33 | 0.04 |
+| `sumFor` | iteration | 0.25 | 0.33 | 0.33 | 0.32 |
+| `sumWhile` | iteration | 0.25 | 0.32 | 0.33 | 0.33 |
+| `sumClosure` | iteration | 0.26 | 0.39 | 0.39 | 0.33 |
+| `sumArray` | iteration | 0.12 | 0.66 | 0.68 | 0.10 |
+| `sumDynamic` | iteration | 0.12 | 0.49 | 0.49 | 0.10 |
+
+Times are nanoseconds per call or iteration. Lower is better.
+
+## Probe build and artifact
+
+| Build | Wall (ms) | Artifact (bytes) |
+| :--- | ---: | ---: |
+| CFabric `-shared` | 88.03 | 197,632 |
+| Bun `--compile` | 272.00 | 139,496,658 |
+| Bun `--compile --aot` | 179.27 | 53,865,442 |
+
+## Program build time (ms, median of 3)
+
+| Program | CFabric `--exe` | Bun `--compile` | Bun `--compile --aot` |
+| :--- | ---: | ---: | ---: |
+| `bigint` | 41.96 | 172.73 | 128.45 |
+| `fib` | 41.10 | 226.72 | 224.09 |
+| `json` | 41.75 | 214.94 | 171.93 |
+| `mandelbrot` | 41.05 | 193.29 | 143.94 |
+| `primes` | 36.03 | 220.66 | 90.14 |
+| `sort` | 36.56 | 148.79 | 259.35 |
+| `strings` | 35.64 | 180.58 | 117.36 |
+
+## Program binary size (bytes)
+
+| Program | CFabric `--exe` | Bun `--compile` | Bun `--compile --aot` |
+| :--- | ---: | ---: | ---: |
+| `bigint` | 172,120 | 139,496,658 | 53,452,642 |
+| `fib` | 172,056 | 139,496,658 | 53,271,010 |
+| `json` | 190,216 | 139,496,658 | 53,535,202 |
+| `mandelbrot` | 172,096 | 139,496,658 | 53,271,010 |
+| `primes` | 172,664 | 139,496,658 | 53,436,130 |
+| `sort` | 172,824 | 139,496,658 | 53,667,298 |
+| `strings` | 172,216 | 139,496,658 | 53,436,130 |
+
+## Program execution time (ms, startup-subtracted)
+
+| Program | CFabric | Bun run | Bun `--compile` | Bun `--compile --aot` |
+| :--- | ---: | ---: | ---: | ---: |
+| `bigint` | 1.79 | 10.95 | 11.64 | 6.59 |
+| `fib` | 130.52 | 214.30 | 213.24 | 107.22 |
+| `json` | 21.45 | 19.85 | 19.99 | 16.78 |
+| `mandelbrot` | 27.26 | 61.93 | 61.91 | 41.99 |
+| `primes` | 1.41 | 4.22 | 4.52 | 2.62 |
+| `sort` | 6.02 | 7.67 | 7.52 | 2.91 |
+| `strings` | 6.25 | 9.78 | 9.93 | 6.25 |
+
+Startup baselines subtracted above (fastest wall time of `examples/ts/hello.ts` built/run the same way): CFabric 2.85 ms, Bun run 11.90 ms, Bun `--compile` 11.49 ms, Bun `--compile --aot` 10.87 ms.
+
+## Gap vs fastest Bun (execution; higher = larger CFabric gap)
+
+| Program | Fastest Bun | CFabric / best Bun |
+| :--- | :--- | ---: |
+| `sort` | Bun `--compile --aot` | **2.07×** |
+| `json` | Bun `--compile --aot` | **1.28×** |
+| `fib` | Bun `--compile --aot` | **1.22×** |
+| `strings` | Bun `--compile --aot` | **1.00×** |
+| `mandelbrot` | Bun `--compile --aot` | **0.65×** |
+| `primes` | Bun `--compile --aot` | **0.54×** |
+| `bigint` | Bun `--compile --aot` | **0.27×** |
+
+Correctness: all 7 programs produced byte-identical stdout across CFabric and all three Bun modes.

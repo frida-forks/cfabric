@@ -6,10 +6,7 @@
 #include "pkgconfig/pkgconfig.h"
 #include "util.h"
 
-#include <spawn.h>
 #include <unistd.h>
-
-extern char **environ;
 
 typedef enum { V_QUOTED_HEADER, V_SYSTEM_HEADER, V_DEFINE, V_INSERT } VDirectiveKind;
 
@@ -22,7 +19,7 @@ typedef struct {
 typedef struct {
     char name[CF_IDENT_SIZE];
     char initializer[CF_IDENT_SIZE];
-    char (*arguments)[CF_IDENT_SIZE];
+    char (*arguments)[CF_IDENT_SIZE + 16]; /* Callback name or ((typedef *)aN). */
     uint16_t external, file;
     bool constant, address, c_typedef;
 } VBridge;
@@ -31,13 +28,14 @@ static CF_VEC(VDirective) directives;
 static CF_VEC(VBridge) bridges;
 static uint16_t units[V_MAX_FILES];
 static size_t unit_count;
-static bool linked_files[V_MAX_FILES];
+static uint16_t file_modules[V_MAX_FILES];
+static char library_hooks[2][CF_IDENT_SIZE];
 
 void v_reset_header_bridges(void) {
     for (size_t i = 0; i < directives.count; i++) free(directives.data[i].text);
     for (size_t i = 0; i < bridges.count; i++) free(bridges.data[i].arguments);
     directives.count = bridges.count = unit_count = 0;
-    memset(linked_files, 0, sizeof(linked_files));
+    library_hooks[0][0] = library_hooks[1][0] = 0;
 }
 
 static void add_directive(uint16_t file, VDirectiveKind kind, CfStr text, int line) {
@@ -74,26 +72,48 @@ static VBridge *add_bridge(uint16_t file, uint16_t external, CfStr name, int lin
     VBridge *bridge = &data[bridges.count++];
     *bridge = (VBridge){.external = external, .file = file};
     cf_str_terminate(bridge->name, name);
-    if (!linked_files[file]) {
-        units[unit_count++] = file;
-        linked_files[file] = true;
-    }
     return bridge;
 }
 
-void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, bool address, int line) {
+/* Collect after the layout probes, which need file-local directives. A
+ * declaration in one V file may use a static function included by another
+ * file in that module. Compile their wrappers in a single translation unit. */
+void v_group_header_bridges(const VProgram *program) {
+    bool linked[V_BUILTIN_NAMESPACE + 1] = {0};
+    /* A test entry is loaded first, but its headers can use the module's declarations. */
+    for (size_t i = 0; i < directives.count; i++) {
+        VDirective directive = directives.data[i];
+        if (v_is_test_file(program->files[directive.file].path)) continue;
+        size_t j = i;
+        while (j && v_is_test_file(program->files[directives.data[j - 1].file].path)) {
+            directives.data[j] = directives.data[j - 1];
+            j--;
+        }
+        directives.data[j] = directive;
+    }
+    for (uint16_t i = 0; i < program->file_count; i++) file_modules[i] = program->files[i].module;
+    for (size_t i = 0; i < bridges.count; i++) {
+        uint16_t module = file_modules[bridges.data[i].file];
+        if (!linked[module]) units[unit_count++] = module;
+        linked[module] = true;
+    }
+}
+
+void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, bool address,
+                         const VBridgeArgument *arguments, int line) {
     VBridge *bridge = add_bridge(file, external, name, line);
     bridge->constant = constant;
     bridge->address = address;
-}
-
-void v_use_bound_header_bridge(uint16_t file, uint16_t external, CfStr name, const CfStr *arguments, int line) {
-    VBridge *bridge = add_bridge(file, external, name, line);
     uint8_t count = g_cf.externs[external].num_params;
-    bridge->arguments = calloc(count, sizeof(*bridge->arguments));
-    if (!bridge->arguments) cf_die(line, "V: cannot allocate bound C callback arguments");
-    for (uint8_t i = 0; i < count; i++)
-        if (arguments[i].len) cf_str_terminate(bridge->arguments[i], arguments[i]);
+    for (uint8_t i = 0; i < count; i++) {
+        if (!arguments[i].name.len) continue;
+        if (!bridge->arguments) bridge->arguments = calloc(count, sizeof(*bridge->arguments));
+        if (!bridge->arguments) cf_die(line, "V: cannot allocate C bridge arguments");
+        if (arguments[i].typedef_pointer)
+            snprintf(bridge->arguments[i], sizeof(*bridge->arguments), "((%.*s *)a%u)",
+                     CF_STR_FMT(arguments[i].name), i);
+        else cf_str_terminate(bridge->arguments[i], arguments[i].name);
+    }
 }
 
 void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initializer, bool c_typedef, int line) {
@@ -102,14 +122,20 @@ void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initiali
     bridge->c_typedef = c_typedef;
 }
 
-size_t v_header_bridge_units(void) { return unit_count; }
+void v_add_library_hook(const char *name, bool startup) {
+    strcpy(library_hooks[startup ? 0 : 1], name);
+}
 
-bool v_spawn_native_c(const char *source, const char *object, pid_t *pid) {
+size_t v_header_bridge_units(void) {
+    return unit_count + (library_hooks[0][0] || library_hooks[1][0]);
+}
+
+bool v_spawn_native_c(const char *source, const char *object, VCCJob *job) {
     size_t includes = g_cf.inc_dir_count, defines = g_cf.cli_def_count;
     size_t flag_count, pkg_count;
     char *const *flags = v_source_cflags(&flag_count);
     char *const *pkg_flags = cf_pkg_config_cflags(g_cf.packages, &pkg_count);
-    char **args = calloc(12 + includes * 2 + defines + flag_count + pkg_count, sizeof(*args));
+    char **args = calloc(16 + includes * 2 + defines + flag_count + pkg_count, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate V C header compiler arguments");
     size_t argc = 0;
     args[argc++] = "cc";
@@ -136,27 +162,19 @@ bool v_spawn_native_c(const char *source, const char *object, pid_t *pid) {
     argc += pkg_count;
     if (flag_count) memcpy(args + argc, flags, flag_count * sizeof(*args));
     argc += flag_count;
-    args[argc++] = "-c";
-    args[argc++] = (char *)source;
-    args[argc++] = "-o";
-    args[argc++] = (char *)object;
-    int error = posix_spawnp(pid, args[0], NULL, NULL, args, environ);
+    bool started = v_start_cc(job, args, argc, source, object, true);
     free(args);
-    return error == 0;
-}
-
-bool v_wait_native_c(pid_t pid) {
-    return cf_wait_child(pid);
+    return started;
 }
 
 bool v_compile_native_c(const char *source, const char *object) {
-    pid_t pid;
-    return v_spawn_native_c(source, object, &pid) && v_wait_native_c(pid);
+    VCCJob job;
+    return v_spawn_native_c(source, object, &job) && v_finish_cc(&job);
 }
 
 typedef struct {
     char *source, *object;
-    pid_t pid;
+    VCCJob job;
     uint64_t flags;
     bool ok;
 } VLinkSourceCompile;
@@ -166,7 +184,10 @@ static CF_VEC(VLinkSourceCompile) link_source_compiles;
 static uint64_t hash_flags(char *const *flags, size_t count) {
     uint64_t hash = 1469598103934665603ull;
     for (size_t i = 0; i < count; i++)
-        for (const char *c = flags[i]; *c; c++) hash = (hash ^ (unsigned char)*c) * 1099511628211ull;
+        for (const char *c = flags[i];; c++) {
+            hash = (hash ^ (unsigned char)*c) * 1099511628211ull;
+            if (!*c) break;
+        }
     return hash;
 }
 
@@ -196,14 +217,10 @@ void v_start_link_source_compiles(void) {
         if (fd < 0) continue;
         close(fd);
         snprintf(object, sizeof(object), "%s", pattern);
-        char **args = calloc(8 + flags, sizeof(*args));
+        char **args = calloc(13 + flags, sizeof(*args));
         if (!args) cf_die(0, "cannot allocate V C link source arguments");
         size_t argc = 0;
         args[argc++] = "cc";
-        args[argc++] = "-c";
-        args[argc++] = (char *)source;
-        args[argc++] = "-o";
-        args[argc++] = object;
         for (size_t f = 0; f < flags; f++) args[argc++] = cflags[f];
 #ifdef __APPLE__
         if (g_cf.target_arch == ARCH_X64) {
@@ -211,16 +228,16 @@ void v_start_link_source_compiles(void) {
             args[argc++] = "x86_64";
         }
 #endif
-        pid_t pid;
-        int error = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+        VCCJob job;
+        bool started = v_start_cc(&job, args, argc, source, object, false);
         free(args);
-        if (error) { unlink(object); continue; }
+        if (!started) { unlink(object); continue; }
         VLinkSourceCompile *data = cf_vec_reserve(link_source_compiles.data, &link_source_compiles.capacity,
                                                   link_source_compiles.count + 1, sizeof(*data));
         if (!data) cf_die(0, "V: cannot track compiled C link sources");
         link_source_compiles.data = data;
         data[link_source_compiles.count++] = (VLinkSourceCompile){
-            .source = strdup(source), .object = strdup(object), .pid = pid, .flags = flag_hash,
+            .source = strdup(source), .object = strdup(object), .job = job, .flags = flag_hash,
         };
     }
 }
@@ -232,11 +249,7 @@ bool v_wait_link_source_compiles(void) {
     bool all = true;
     for (size_t i = 0; i < link_source_compiles.count; i++) {
         VLinkSourceCompile *compile = &link_source_compiles.data[i];
-        if (compile->pid > 0) {
-            compile->ok = cf_wait_child(compile->pid);
-            compile->pid = 0;
-        }
-        if (compile->flags != flag_hash) compile->ok = false;
+        compile->ok = v_finish_cc(&compile->job) && compile->flags == flag_hash;
         if (!compile->ok) all = false;
     }
     return all;
@@ -251,6 +264,7 @@ const char *v_link_source_object(const char *source) {
 
 void v_cleanup_link_source_compiles(void) {
     for (size_t i = 0; i < link_source_compiles.count; i++) {
+        v_finish_cc(&link_source_compiles.data[i].job);
         unlink(link_source_compiles.data[i].object);
         free(link_source_compiles.data[i].source);
         free(link_source_compiles.data[i].object);
@@ -347,14 +361,24 @@ static bool write_insert(FILE *out, const char *path) {
 static void standard_headers(FILE *out) {
     /* V's hosted C preamble exposes these standard declarations. */
     fputs("#include <stdint.h>\n#include <signal.h>\n"
-          "#ifndef _WIN32\n#include <termios.h>\n#include <unistd.h>\n#include <sys/stat.h>\n"
+          "#ifndef _WIN32\n#include <pthread.h>\n#include <sys/select.h>\n"
+          "#include <termios.h>\n#include <unistd.h>\n#include <sys/stat.h>\n"
           "#include <sys/socket.h>\n#include <netdb.h>\n#include <arpa/inet.h>\n#endif\n", out);
 }
 
-static bool write_directives(FILE *out, uint16_t file) {
+static bool write_directives(FILE *out, uint16_t id, bool module) {
     for (size_t i = 0; i < directives.count; i++) {
         const VDirective *directive = &directives.data[i];
-        if (directive->file != file) continue;
+        if ((module ? file_modules[directive->file] : directive->file) != id) continue;
+        if (module) {
+            size_t j = 0;
+            for (; j < i; j++) {
+                const VDirective *other = &directives.data[j];
+                if (file_modules[other->file] == id && other->kind == directive->kind &&
+                    !strcmp(other->text, directive->text)) break;
+            }
+            if (j < i) continue;
+        }
         switch (directive->kind) {
         case V_DEFINE: fprintf(out, "#define %s\n", directive->text); break;
         case V_SYSTEM_HEADER: fprintf(out, "#include <%s>\n", directive->text); break;
@@ -368,19 +392,29 @@ static bool write_directives(FILE *out, uint16_t file) {
 }
 
 bool v_write_header_bridges(FILE *out, size_t unit) {
-    uint16_t file = units[unit];
+    if (unit == unit_count) {
+        for (unsigned i = 0; i < 2; i++) {
+            const char *name = library_hooks[i];
+            if (!*name) continue;
+            fprintf(out, "__attribute__((visibility(\"hidden\"))) extern void %s(void);\n"
+                         "__attribute__((%s)) static void hook_%u(void) { %s(); }\n",
+                    name, i ? "destructor" : "constructor", i, name);
+        }
+        return !ferror(out);
+    }
+    uint16_t module = units[unit];
     standard_headers(out);
     for (size_t i = 0; i < bridges.count; i++) {
-        if (bridges.data[i].file != file || !bridges.data[i].initializer[0]) continue;
-        fputs("#ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n", out);
+        if (file_modules[bridges.data[i].file] != module || !bridges.data[i].initializer[0]) continue;
+        fputs("#ifdef _WIN32\n#include <windows.h>\n#endif\n", out);
         break;
     }
-    if (!write_directives(out, file)) return false;
+    if (!write_directives(out, module, true)) return false;
     if (g_cf.fn_sig_count) {
         bool *used = calloc(g_cf.fn_sig_count + 1, sizeof(*used));
         if (!used) return false;
         for (size_t i = 0; i < bridges.count; i++) {
-            if (bridges.data[i].file != file) continue;
+            if (file_modules[bridges.data[i].file] != module) continue;
             const ExternFn *external = &g_cf.externs[bridges.data[i].external];
             used[external->ret_type.fn_sig] = true;
             for (uint8_t j = 0; j < external->num_params; j++)
@@ -393,7 +427,7 @@ bool v_write_header_bridges(FILE *out, size_t unit) {
         if (!ok) return false;
     }
     for (size_t i = 0; i < bridges.count; i++)
-        if (bridges.data[i].file == file && !write_bridge(out, &bridges.data[i])) return false;
+        if (file_modules[bridges.data[i].file] == module && !write_bridge(out, &bridges.data[i])) return false;
     return !ferror(out);
 }
 
@@ -411,7 +445,7 @@ static bool write_c_layout(FILE *out, void *data) {
     const VCRecordProbe *probe = data;
     standard_headers(out);
     for (size_t i = 0; i < probe->file_count; i++)
-        if (!write_directives(out, probe->files[i])) return false;
+        if (!write_directives(out, probe->files[i], false)) return false;
     if (fputs("#include <stddef.h>\n"
               "#define CF_U32(x) ((x)&255), (((x)>>8)&255), (((x)>>16)&255), (((x)>>24)&255)\n", out) == EOF ||
         !cf_c_probe_begin(out)) return false;
@@ -460,7 +494,7 @@ static bool write_c_integer(FILE *out, void *data) {
     const VCIntegerProbe *probe = data;
     standard_headers(out);
     for (size_t i = 0; i < probe->count; i++)
-        if (!write_directives(out, probe->files[i])) return false;
+        if (!write_directives(out, probe->files[i], false)) return false;
     fprintf(out, "#define CFABRIC_V_PROBE_VALUE ((%.*s) | 0)\n", CF_STR_FMT(probe->name));
     if (!cf_c_probe_begin(out)) return false;
     for (unsigned shift = 0; shift < 64; shift += 8)

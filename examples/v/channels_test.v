@@ -178,3 +178,141 @@ fn test_builtin_channel_status() {
 	}
 	assert code == 2
 }
+
+fn double_job(n int) int {
+	return n * 2
+}
+
+fn optional_job(n int) ?int {
+	if n < 0 {
+		return none
+	}
+	return n
+}
+
+fn checked_job(n int) !int {
+	if n < 0 {
+		return error_with_code('failed', -n)
+	}
+	return n
+}
+
+fn test_typed_worker_results() {
+	mut workers := []thread int{}
+	for i in 0 .. 4 {
+		workers << if i == 0 { spawn double_job(5) } else { spawn double_job(i) }
+	}
+	assert workers.wait() == [10, 2, 4, 6]
+	present := [spawn optional_job(3), spawn optional_job(4)]
+	assert present.wait()? == [3, 4]
+	missing := [spawn optional_job(-1), spawn optional_job(2)]
+	assert missing.wait() == none
+	failed := [spawn checked_job(-3), spawn checked_job(-7)]
+	failed.wait() or {
+		assert err.code() == 3
+		return
+	}
+	assert false
+}
+
+struct SharedCounter {
+mut:
+	value int
+}
+
+fn (shared counter SharedCounter) increment(shared values []int) {
+	for _ in 0 .. 100 {
+		lock counter; rlock values {
+			counter.value += values[0]
+		}
+		values[1]++
+	}
+}
+
+fn counter_snapshot(shared counter SharedCounter) int {
+	rlock counter {
+		return counter.value
+	}
+}
+
+fn test_ordered_shared_locks_and_automatic_updates() {
+	shared counter := SharedCounter{}
+	shared values := [2, 0]
+	worker := spawn counter.increment(shared values)
+	for _ in 0 .. 100 {
+		lock values, counter {
+			counter.value += values[0]
+			values[1]++
+		}
+	}
+	worker.wait()
+	assert counter_snapshot(shared counter) == 400
+	lock counter {
+		counter.value++
+	}
+	total := rlock counter, values {
+		counter.value + values[1]
+	}
+	assert total == 601
+}
+
+fn merge_shared(shared left SharedCounter, shared right SharedCounter) {
+	lock left; rlock right {
+		left.value += right.value
+	}
+}
+
+fn test_shared_parameter_aliases() {
+	shared number := SharedCounter{value: 3}
+	merge_shared(shared number, shared number)
+	assert counter_snapshot(shared number) == 6
+}
+
+struct SharedFields {
+	counter shared SharedCounter
+	items shared []int = [4]
+}
+
+fn test_shared_field_identity_and_defaults() {
+	first := SharedFields{}
+	second := first
+	shared alias := second.counter
+	lock alias {
+		alias.value = 6
+	}
+	lock first.items, first.counter {
+		first.items << first.counter.value
+	}
+	rlock second.items {
+		assert second.items == [4, 6]
+	}
+	lock second.items {
+		second.items = []int{}
+	}
+	rlock first.items {
+		assert first.items == []
+	}
+}
+
+fn test_channel_description() {
+	c := chan int{cap: 2}
+	assert c.str() == 'chan int{\n    cap: 2, closed: false\n}'
+	c.close()
+	assert '${c}' == 'chan int{\n    cap: 2, closed: true\n}'
+}
+
+fn test_select_timeout_and_ready_precedence() {
+	empty := chan int{}
+	mut seen := 0
+	select {
+		_ := <-empty { assert false }
+		1000 { seen++ }
+	}
+	ready := chan int{cap: 1}
+	ready <- 3
+	select {
+		n := <-ready { seen += n }
+		0 { assert false }
+	}
+	assert seen == 4
+}

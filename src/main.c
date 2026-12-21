@@ -14,8 +14,10 @@
 #include "cfabric_ir.h"
 #include "rt_caps.h"
 #include "rt_core.h"
+#include "runtime/pyhost/pyhost_core.h"
 #include "frontend/frontend.h"
 #include "arch/object.h"
+#include "arch/dwarf.h"
 #include "arch/i8086_enc.h"
 #if CF_FRONTEND_VALA
 #include "frontend/vala/cli.h"
@@ -27,9 +29,14 @@
 #include "pkgconfig/pkgconfig.h"
 #include "link.h"
 #include "util.h"
+#if CF_LEGACY_MICRO
+#include "micro/micro_common.h"
+#endif
 
 static CfLanguage g_language = CF_LANG_AUTO;
 static bool g_verilog_tb = false;
+static const char *debug_path;
+static bool g_linker_force_system = false;
 
 static CfLanguage input_language(const char *path) {
     if (g_language != CF_LANG_AUTO) return g_language;
@@ -51,6 +58,9 @@ static CfLanguage input_language(const char *path) {
 
 #if defined(__linux__) || defined(__APPLE__)
 #define CF_HOSTED_POSIX 1
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #include <limits.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -70,17 +80,21 @@ static bool i8086_exe_path(const char *path) {
 
 static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
-    if (arch == ARCH_X86)   return g_cf.target_cpu == CF_CPU_X86_I686 ? "i686" : "i386";
+    if (arch == ARCH_X86)
+        return g_cf.target_os == CF_OS_DOS ? "i386/MS-DOS"
+             : (g_cf.target_cpu == CF_CPU_X86_I686 ? "i686" : "i386");
     if (arch == ARCH_RV64)  return "RV64";
     if (arch == ARCH_RV32)  return "RV32";
     if (arch == ARCH_PPC32) return "PPC32";
     if (arch == ARCH_MIPS32) return "MIPS32";
     if (arch == ARCH_OR1K) return "OpenRISC";
+    if (arch == ARCH_S390X) return "s390x";
     if (arch == ARCH_XTENSA) return "Xtensa/ESP32";
     if (arch == ARCH_Z80)    return "Z80";
     if (arch == ARCH_6502)   return "6502";
     if (arch == ARCH_M68K)   return "68000";
-    if (arch == ARCH_I8086)  return "8086/MS-DOS";
+    if (arch == ARCH_I8086)
+        return g_cf.target_cpu == CF_CPU_DOS_8086 ? "8086/MS-DOS" : "386/MS-DOS";
     if (arch == ARCH_PDP11)  return "PDP-11";
     if (arch == ARCH_ARM32)  return "ARM32";
     if (arch == ARCH_CUDA)  return "CUDA/PTX";
@@ -94,7 +108,7 @@ static bool is_ignored_option(const char *arg) {
      * dependency flags do not write depfiles and codegen uses its normal settings. */
     static const char *const ignored[] = {
         "-MD", "-MMD", "-MP",
-        "-g", "-w", "-pipe",
+        "-w", "-pipe",
         "-fno-common", "-fvisibility=hidden", "-fwrapv",
         /* Freestanding bare-metal builds: CFabric always compiles without a
          * hosted runtime, and its own codegen already omits frame pointers and
@@ -113,6 +127,77 @@ static bool is_ignored_option(const char *arg) {
         if (strcmp(arg, ignored[i]) == 0) return true;
     }
     return false;
+}
+
+typedef struct { uint32_t id, offset, size; } SizeEntry;
+
+static int size_by_offset(const void *a, const void *b) {
+    const SizeEntry *x = a, *y = b;
+    return x->offset != y->offset ? (x->offset < y->offset ? -1 : 1) : (x->id < y->id ? -1 : 1);
+}
+
+static int size_by_bytes(const void *a, const void *b) {
+    const SizeEntry *x = a, *y = b;
+    return x->size != y->size ? (x->size > y->size ? -1 : 1) : (x->id < y->id ? -1 : 1);
+}
+
+static const char *size_path(const char *path) {
+    static char cwd[PATH_MAX];
+    if (!cwd[0] && !getcwd(cwd, sizeof(cwd))) cwd[0] = 0;
+    size_t len = strlen(cwd);
+    return len && !strncmp(path, cwd, len) && path[len] == '/' ? path + len + 1 : path;
+}
+
+/* Rank the emitted functions by machine-code bytes, then total them per
+ * source file. A function's size runs to the next function's prologue, so
+ * literal pools and jump tables count toward the function that owns them. */
+static void dump_size_report(void) {
+    SizeEntry *entries = malloc((g_cf.core_count + 1) * sizeof(*entries));
+    if (!entries) cf_die(0, "cannot allocate the size report");
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        const IPCore *core = &g_cf.cores[i];
+        if (g_cf.console_code_len && (int)i != g_cf.main_core_id) continue;
+        if (core->is_defined && core->jit_offset < g_cf.jit_len)
+            entries[count++] = (SizeEntry){i, core->jit_offset, 0};
+    }
+    qsort(entries, count, sizeof(*entries), size_by_offset);
+    for (uint32_t i = 0; i < count; i++)
+        entries[i].size = (i + 1 < count ? entries[i + 1].offset : g_cf.jit_len) - entries[i].offset;
+    qsort(entries, count, sizeof(*entries), size_by_bytes);
+    while (count && !entries[count - 1].size) count--;
+
+    double total = g_cf.jit_len ? g_cf.jit_len : 1;
+    fprintf(stderr, "=== Code size by function (%u bytes, %u functions) ===\n", g_cf.jit_len, count);
+    for (uint32_t i = 0; i < count; i++) {
+        const IPCore *core = &g_cf.cores[entries[i].id];
+        fprintf(stderr, "%9u %5.1f%%  %s", entries[i].size, 100.0 * entries[i].size / total,
+                core->origin ? core->origin : core->name);
+        if (core->origin_file) fprintf(stderr, "  %s:%u", size_path(core->origin_file), core->origin_line);
+        fputc('\n', stderr);
+    }
+
+    /* Per file: reuse the entries, keyed by the first core seen from each file. */
+    uint32_t files = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *file = g_cf.cores[entries[i].id].origin_file;
+        uint32_t j = 0;
+        while (j < files) {
+            const char *other = g_cf.cores[entries[j].id].origin_file;
+            if (file == other || (file && other && !strcmp(file, other))) break;
+            j++;
+        }
+        if (j == files) entries[files++] = (SizeEntry){entries[i].id, 1, entries[i].size};
+        else entries[j].size += entries[i].size, entries[j].offset++;
+    }
+    qsort(entries, files, sizeof(*entries), size_by_bytes);
+    fprintf(stderr, "=== Code size by file ===\n");
+    for (uint32_t i = 0; i < files; i++) {
+        const char *file = g_cf.cores[entries[i].id].origin_file;
+        fprintf(stderr, "%9u %5.1f%%  %5u fn  %s\n", entries[i].size, 100.0 * entries[i].size / total,
+                entries[i].offset, file ? size_path(file) : "(no source location)");
+    }
+    free(entries);
 }
 
 static void dump_disasm(void) {
@@ -135,27 +220,83 @@ static void dump_disasm(void) {
     }
 }
 
+extern int g_wasm_wasi;
+static int g_wasm_js = 0;
+
+static void write_wasm_js_glue(const char *wasm_path) {
+    char js_path[PATH_MAX];
+    size_t n = strlen(wasm_path);
+    if (n > 5 && !strcmp(wasm_path + n - 5, ".wasm"))
+        snprintf(js_path, sizeof(js_path), "%.*s.mjs", (int)(n - 5), wasm_path);
+    else
+        snprintf(js_path, sizeof(js_path), "%s.mjs", wasm_path);
+    FILE *fp = fopen(js_path, "w");
+    if (!fp) {
+        fprintf(stderr, "cfabric: warning: cannot write WASM JS glue '%s'\n", js_path);
+        return;
+    }
+    fprintf(fp,
+        "// Generated by CFabric --wasm-js (works in Cloudflare Workers, browsers, Node, and Bun)\n"
+        "export async function instantiate(wasmSource, extraEnv = {}) {\n"
+        "  let memory = null;\n"
+        "  const decoder = new TextDecoder('utf-8');\n"
+        "  const readCString = (ptr) => {\n"
+        "    if (!memory) return '';\n"
+        "    const u8 = new Uint8Array(memory.buffer);\n"
+        "    let i = Number(ptr), end = i;\n"
+        "    while (end < u8.length && u8[end] !== 0) end++;\n"
+        "    return decoder.decode(u8.subarray(i, end));\n"
+        "  };\n"
+        "  const env = {\n"
+        "    printf: (fmtPtr) => { const s = readCString(fmtPtr); return s.length; },\n"
+        "    sin: Math.sin, cos: Math.cos, tan: Math.tan,\n"
+        "    asin: Math.asin, acos: Math.acos, atan: Math.atan, atan2: Math.atan2,\n"
+        "    exp: Math.exp, log: Math.log, pow: Math.pow,\n"
+        "    sqrt: Math.sqrt, floor: Math.floor, ceil: Math.ceil,\n"
+        "    fabs: Math.abs, fmod: (a, b) => a %% b,\n"
+        "    ...extraEnv,\n"
+        "  };\n"
+        "  const mod = wasmSource instanceof WebAssembly.Module\n"
+        "    ? wasmSource\n"
+        "    : await WebAssembly.compile(wasmSource);\n"
+        "  const inst = await WebAssembly.instantiate(mod, { env });\n"
+        "  memory = inst.exports.memory || null;\n"
+        "  return { instance: inst, exports: inst.exports, memory };\n"
+        "}\n");
+    fclose(fp);
+}
+
 static void print_usage(void) {
     fprintf(stderr,
         "CFabric — Quad-target (ARM64, x86-64, RISC-V 64 & wasm32) C99 Compiler & Micro-JIT\n"
-        "Usage: cfabric [options] <file.c|file.s> [prog_args...]\n"
+        "Usage: cfabric [options] <file.c|file.ts|file.s|-> [prog_args...]\n"
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
+        "  --arch=llvm, --llvm     Emit textual LLVM IR to -o file.ll or stdout\n"
         "  --arch=i686|i386          32-bit IA-32 (i686 adds cmov/bswap/fcmov)\n"
         "  --cpu=i686|i386           IA-32 instruction level\n"
         "  --target=x86_64-windows   Cross-compile Windows x64 (PE32+/COFF)\n"
-        "  --os=windows              Target the Windows ABI (use with --arch=x64)\n"
+        "  --target=i386-dos         MS-DOS MZ .EXE (direct console or IA-32 protected mode)\n"
+        "  --target=<arch>-<os>[-abi] Select a target triple (e.g. aarch64-freebsd)\n"
+        "  --os=windows|linux|macos|freebsd|netbsd|openbsd|dragonfly|dos|zos\n"
+        "                            Target the named operating system ABI\n"
+        "  --print-target            Print the resolved architecture and OS\n"
         "  --arch=xtensa           ESP32/S2/S3 (Xtensa LX6/LX7); requires --bare-metal\n"
         "  --arch=z80              Zilog Z80 (CP/M .COM, ZX Spectrum .SNA, MSX1 .ROM)\n"
+        "  --cpc                   Amstrad CPC 464/664 (.SNA snapshot or .DSK disk)\n"
+        "  --msx2                  MSX2/V9938 (.ROM cartridge or .DSK MSX-DOS disk)\n"
         "  --arch=6502             MOS 6502 (C64 .prg, Apple II .a2, Apple I .a1/.mon)\n"
-        "  --arch=8086             Intel 8086 MS-DOS real-mode .COM (run in DOSBox)\n"
+        "  --arch=8086             Intel 8086 MS-DOS real-mode .COM/.EXE (run in DOSBox)\n"
+        "  --cpu=386|8086          MS-DOS instruction level (default: 386)\n"
         "  --arch=pdp11            Digital PDP-11 raw image (DL11 console, 01000)\n"
         "  --arch=arm32            ARM 32-bit (ARMv7-A A32, AAPCS); requires --bare-metal\n"
         "  --arch=rv32             RISC-V 32-bit (RV32IMAFD, ILP32); requires --bare-metal\n"
         "  --arch=ppc32            PowerPC 32-bit (big-endian ILP32); requires --bare-metal\n"
         "  --arch=mips32           MIPS32 (big-endian O32); requires --bare-metal\n"
         "  --arch=or1k             OpenRISC 1000 (big-endian); requires --bare-metal\n"
+        "  --arch=s390x            Linux s390x ELF64 image, object (-c) or static link (--link)\n"
+        "  --target=s390x-zos     Experimental EBCDIC ELF64 objects and static links (--zos)\n"
         "  --jvm                   Emit one CFProgram.class through the typed stack IR\n"
         "  --gpu=cuda|hip|metal    Emit PTX, HIP C or MSL kernel source (in-process)\n"
         "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
@@ -165,7 +306,10 @@ static void print_usage(void) {
         "  --gpu-persistent-dump   Emit the persistent kernel form (testing)\n"
         "  --gpu-auto-loop         Rewrite simple counted loops as per-thread GPU work\n"
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
+        "  -                      Read source from stdin (default C, --lang=ts for TypeScript)\n"
         "  --lang=<name>          Select frontend (auto by extension, asm for assembly)\n"
+        "  --lang=wrenvm          Run full Wren on the embedded upstream VM (hosted baseline)\n"
+        "  --lang=wren-native     Compile the closed-world dynamic Wren slice natively\n"
 #if CF_LEGACY_MICRO
         "  -ea / -da              Enable / disable Java assertions (default disabled)\n"
 #endif
@@ -173,11 +317,14 @@ static void print_usage(void) {
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
+        "  -g                     Embed DWARF source lines in ELF or Mach-O output (-g0 disables)\n"
+        "  --debug-file=PATH      Write DWARF to a separate file instead (implies -g)\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --timing[=<ns>]        Print static timing (longest/shortest path) per IP core\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
+        "  --size-report          Rank emitted functions and source files by code size\n"
         "  --rt-list              List the runtime capabilities the compiler can synthesize\n"
         "  --rt=embedded|synth    How a capability is provided: the frontend's own\n"
         "                         runtime, or the C the catalog carries (see --rt-list)\n"
@@ -187,10 +334,13 @@ static void print_usage(void) {
         "  --tforth-direct        Lower the supported Typed Forth subset directly\n"
         "  --parse-only           Check TypeScript syntax without loading imports or generating code\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
-        "  --link a.c b.s ...     Compile each file separately and link them (native or Windows x64)\n"
+        "  --link a.c b.s ...     Compile each file separately and link them (native, Windows or s390x)\n"
+        "  --entry=SYMBOL         Set the static ELF linker's entry point\n"
+        "  --side-deck=DLL        Write a z/OS IMPORT deck for public definitions\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
         "  --gc-functions        Discard unreachable functions from generated programs\n"
         "  --keep-function=NAME  Keep a function and its dependencies with --gc-functions\n"
+        "  --explain-parallel    Explain C loops and report runtime worker counts\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -203,6 +353,7 @@ static void print_usage(void) {
         "  <object> ...           Link native objects and libraries into an executable\n"
         "  -M [-MT target]       Print C source and header dependencies as a make rule\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
+        "  -mtls-dialect=desc     Emit TLSDESC TLS accesses (x86-64/AArch64/RV64 ELF)\n"
         "  --grow-buffers         Allow larger sources, headers, and label tables (default: static)\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
         "  -I <dir>               Add #include search directory\n"
@@ -216,7 +367,7 @@ static bool link_option_has_arg(const char *arg) {
     if (strcmp(arg, "-install_name") == 0) return true;
 #endif
     return strcmp(arg, "-L") == 0 || strcmp(arg, "-l") == 0 || strcmp(arg, "-Xlinker") == 0 ||
-           strcmp(arg, "-T") == 0;
+           strcmp(arg, "-T") == 0 || !strcmp(arg, "--entry");
 }
 
 static bool is_link_option(const char *arg) {
@@ -225,7 +376,8 @@ static bool is_link_option(const char *arg) {
 #endif
     return !strncmp(arg, "-l", 2) || !strncmp(arg, "-L", 2) || !strncmp(arg, "-Wl,", 4) ||
            !strncmp(arg, "--defsym=", 9) || !strncmp(arg, "--keep-section=", 15) ||
-           !strcmp(arg, "--gc-sections") ||
+           !strcmp(arg, "--gc-sections") || !strcmp(arg, "--entry") || !strncmp(arg, "--entry=", 8) ||
+           !strncmp(arg, "--side-deck=", 12) ||
            !strcmp(arg, "--no-warn-rwx-segments") || !strcmp(arg, "-T") ||
            !strcmp(arg, "-Xlinker") || !strcmp(arg, "-pthread") || !strcmp(arg, "-rdynamic") ||
            !strcmp(arg, "-nostdlib") || !strcmp(arg, "-nodefaultlibs") || !strcmp(arg, "-pie") ||
@@ -303,7 +455,7 @@ static void configure_packages(void) {
 static bool prog_arg_is_input_file(const char *arg) {
     return is_link_artifact(arg) || source_suffix(arg, ".c") || source_suffix(arg, ".i") ||
            source_suffix(arg, ".vala") || source_suffix(arg, ".v") ||
-           source_suffix(arg, ".lisp") || source_suffix(arg, ".s");
+           source_suffix(arg, ".lisp") || source_suffix(arg, ".s") || cf_frontend_detect(arg) == CF_LANG_HOLYC;
 }
 
 static void die_trailing_args(int argc, char **argv, int start) {
@@ -314,18 +466,34 @@ static void die_trailing_args(int argc, char **argv, int start) {
     cf_die(0, "pass program arguments to the generated executable");
 }
 
-static bool needs_native_link(int argc, char **argv, bool *compile_only, bool *windows_link) {
+static bool is_s390x_arch(const char *s, size_t n) {
+    return (n == 5 && (!strncmp(s, "s390x", n) || !strncmp(s, "zarch", n))) ||
+           (n == 4 && !strncmp(s, "s390", n)) || (n == 7 && !strncmp(s, "systemz", n));
+}
+
+static bool needs_native_link(int argc, char **argv, bool *compile_only, bool *link_mode) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
+    bool s390x = false, cf_linker = false;
     bool vala_source = false, v_source = false, c_source = false, ts_source = false, typed_forth_source = false;
-    bool asm_source = false, gc_functions = false, windows = false;
+    bool asm_source = false, holyc_source = false, gc_functions = false, windows = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--")) break;
         if (!files && !strcmp(arg, "-M")) return false;
-        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg") || cf_frontend_option_has_arg(arg)) { i++; continue; }
+        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg") || !strcmp(arg, "--crate-graph") || !strcmp(arg, "--py-pkg-graph") || !strcmp(arg, "--cfg") || cf_frontend_option_has_arg(arg)) { i++; continue; }
         if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
-        if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
+        if (!strcmp(arg, "-e")) return false;
+        if (!strcmp(arg, "--link")) {
+            /* Link options such as --entry can precede --link. */
+            if (!files) *link_mode = true;
+            return false;
+        }
+        if (!strcmp(arg, "--linker=cfabric")) cf_linker = true;
+        if (!strcmp(arg, "--linker=system")) cf_linker = false;
+        if (!strcmp(arg, "--zos")) s390x = true;
+        if (!strncmp(arg, "--arch=", 7)) s390x = is_s390x_arch(arg + 7, strlen(arg + 7));
+        if (!strncmp(arg, "--target=", 9)) s390x = is_s390x_arch(arg + 9, strcspn(arg + 9, "-"));
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
         if (!strcmp(arg, "--exe")) output = true;
         if (!strcmp(arg, "--gc-functions")) gc_functions = true;
@@ -351,6 +519,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only, bool *w
                 vala_source |= source_suffix(arg, ".vala");
                 v_source |= CF_FRONTEND_V && cf_frontend_detect(arg) == CF_LANG_V;
                 c_source |= source_suffix(arg, ".c") || source_suffix(arg, ".i");
+                holyc_source |= CF_FRONTEND_HOLYC && cf_frontend_detect(arg) == CF_LANG_HOLYC;
                 asm_source |= source_suffix(arg, ".s");
                 ts_source |= CF_FRONTEND_TS && source_suffix(arg, ".ts");
                 typed_forth_source |= CF_FRONTEND_TYPED_FORTH && cf_frontend_detect(arg) == CF_LANG_TYPED_FORTH;
@@ -359,23 +528,498 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only, bool *w
         }
     }
     if (windows) {
-        *windows_link = gc_functions && output && files > 1 && !artifact && !link_flag;
+        *link_mode = gc_functions && output && files > 1 && !artifact && !link_flag;
         return false;
     }
-    return first_artifact || link_flag ||
+    return first_artifact || link_flag || (s390x && cf_linker && files) ||
            (output && (artifact || ((vala_source || v_source) && c_source) ||
-                       ((jobs || gc_functions || ts_source || typed_forth_source || asm_source) && files > 1)));
+                       ((jobs || gc_functions || ts_source || typed_forth_source || holyc_source || asm_source) && files > 1)));
 }
+
+#if CF_FRONTEND_RUST
+static const char *g_rust_crate_graph = NULL;
+static const char *g_rust_cfg_specs[64];
+static size_t g_rust_cfg_count = 0;
+static int g_rust_test_mode = 0;
+#endif
+#if CF_FRONTEND_PYTHON
+static const char *g_py_pkg_graph = NULL;
+static int g_py_test_mode = 0;
+static int g_py_hybrid_mode = 0;
+static int g_py_jit_threshold = 10;
+static int g_py_jit_all = 0;
+static int g_py_jit_stats = 0;
+static int g_py_jit_stats_json = 0;
+static const char *g_py_jit_allowlist = NULL;
+static int g_py_build_ext = 0;
+static const char *g_py_site_packages = NULL;
+
+#if CF_FRONTEND_PYTHON
+static int64_t cfabric_py_jit_compile_cb(const char *src, const char *fn_name,
+                                         int *out_arity, uint32_t *out_fp_mask, int *out_ret_fp) {
+    if (!src || !fn_name) return 0;
+    if (cf_fabric_init() != 0) return 0;
+    if (!g_cf.jit_slab_cur) g_cf.jit_slab_cur = g_cf.jit_buf;
+    uint8_t *slot_buf = g_cf.jit_slab_cur;
+    uint32_t saved_flags = g_cf.cli_flags;
+    int saved_lib = g_cf.lib_mode;
+    uint32_t saved_data0 = g_cf.data_base;
+    jmp_buf saved_jmp;
+    memcpy(&saved_jmp, &g_cf.err_jmpbuf, sizeof(jmp_buf));
+
+    if (setjmp(g_cf.err_jmpbuf) != 0) {
+        g_cf.cli_flags = saved_flags;
+        g_cf.lib_mode = saved_lib;
+        g_cf.data_base = saved_data0;
+        memcpy(&g_cf.err_jmpbuf, &saved_jmp, sizeof(jmp_buf));
+        return 0;
+    }
+
+    g_cf.jit_buf = slot_buf;
+    g_cf.jit_len = 0;
+    g_cf.jit_unit_data = NULL;
+    g_cf.lib_mode = 1;
+    g_cf.data_base = 0;
+    g_cf.cli_flags &= ~(CLI_VERILOG | CLI_BARE_METAL | CLI_HOSTED |
+                        CLI_EMIT_ONLY | CLI_GPU_DUMP | CLI_GC_FUNCTIONS);
+
+    python_set_jit_mode(1);
+    cf_frontend_compile(CF_LANG_PYTHON, src, "<py-autojit>");
+    cf_fabric_flush_icache(slot_buf, g_cf.jit_len);
+
+    char sym[160];
+    snprintf(sym, sizeof(sym), "__cf_py_%s", fn_name);
+    int64_t addr = 0;
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->jit_offset == UINT32_MAX) continue;
+        if (!strcmp(core->name, sym)) {
+            addr = (int64_t)(uintptr_t)(slot_buf + core->jit_offset);
+            if (out_arity) *out_arity = (int)core->num_params;
+            if (out_fp_mask) {
+                uint32_t mask = 0;
+                for (uint32_t p = 0; p < core->num_params && p < 32; p++) {
+                    if (core->slots[p].is_fp) mask |= (1u << p);
+                }
+                *out_fp_mask = mask;
+            }
+            if (out_ret_fp) *out_ret_fp = (core->ret_type.base == TY_F64) ? 1 : 0;
+            break;
+        }
+    }
+    if (addr) {
+        uint32_t adv = (g_cf.jit_len + 15u) & ~15u;
+        g_cf.jit_slab_cur = slot_buf + adv;
+    }
+
+    g_cf.cli_flags = saved_flags;
+    g_cf.lib_mode = saved_lib;
+    g_cf.data_base = saved_data0;
+    memcpy(&g_cf.err_jmpbuf, &saved_jmp, sizeof(jmp_buf));
+    return addr;
+}
+
+static void py_ext_mod_name(const char *path, char *out, size_t cap) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    size_t n = strlen(base);
+    if (n > 3 && !strcmp(base + n - 3, ".py")) n -= 3;
+    else if (n > 3 && !strcmp(base + n - 3, ".so")) n -= 3;
+    else if (n > 6 && !strcmp(base + n - 6, ".dylib")) n -= 6;
+    const char *dot = memchr(base, '.', n);
+    if (dot) n = (size_t)(dot - base);
+    if (n >= cap) n = cap - 1;
+    for (size_t i = 0; i < n; i++) {
+        char c = base[i];
+        out[i] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_') ? c : '_';
+    }
+    out[n] = '\0';
+    if (!out[0]) snprintf(out, cap, "cf_ext");
+}
+
+static int write_standalone_object(const char *path);
+
+static char *py_ext_read_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[nr] = '\0';
+    return buf;
+}
+
+static int cfabric_py_build_ext(const char *input_path, const char *out_path) {
+    char mod_name[128];
+    py_ext_mod_name(out_path ? out_path : input_path, mod_name, sizeof(mod_name));
+    char final_out[PATH_MAX];
+    if (out_path && out_path[0]) snprintf(final_out, sizeof(final_out), "%s", out_path);
+    else snprintf(final_out, sizeof(final_out), "%s.so", mod_name);
+
+    char *src = py_ext_read_file(input_path);
+    if (!src) {
+        fprintf(stderr, "cfabric: cannot read '%s'\n", input_path);
+        return 1;
+    }
+
+    if (cf_fabric_init() != 0) {
+        free(src);
+        fprintf(stderr, "cfabric: failed to initialize codegen fabric\n");
+        return 1;
+    }
+    g_cf.lib_mode = 1;
+    g_cf.cli_flags |= CLI_HOSTED;
+    g_cf.cli_flags &= ~(CLI_VERILOG | CLI_BARE_METAL | CLI_EMIT_ONLY | CLI_GPU_DUMP);
+    python_set_jit_mode(0);
+    cf_frontend_compile(CF_LANG_PYTHON, src, input_path);
+    free(src);
+
+    char td_tmpl[] = "/tmp/cf_pyext_XXXXXX";
+    char *td = mkdtemp(td_tmpl);
+    if (!td) {
+        fprintf(stderr, "cfabric: mkdtemp failed\n");
+        return 1;
+    }
+    char obj_path[PATH_MAX], shim_path[PATH_MAX];
+    snprintf(obj_path, sizeof(obj_path), "%s/mod.o", td);
+    snprintf(shim_path, sizeof(shim_path), "%s/shim.c", td);
+
+    if (write_standalone_object(obj_path) != 0) {
+        fprintf(stderr, "cfabric: failed to emit object '%s'\n", obj_path);
+        unlink(obj_path);
+        rmdir(td);
+        return 1;
+    }
+
+    FILE *fp = fopen(shim_path, "w");
+    if (!fp) {
+        fprintf(stderr, "cfabric: failed to write shim '%s'\n", shim_path);
+        unlink(obj_path);
+        rmdir(td);
+        return 1;
+    }
+
+    fprintf(fp,
+        "#include <stdint.h>\n"
+        "#include <stddef.h>\n"
+        "typedef struct { intptr_t ob_refcnt; void *ob_type; } PyObj;\n"
+        "typedef PyObj *(*PyCFunction)(PyObj *, PyObj *const *, intptr_t);\n"
+        "typedef struct { const char *ml_name; void *ml_meth; int ml_flags; const char *ml_doc; } PyMethodDef;\n"
+        "typedef struct {\n"
+        "    intptr_t ob_refcnt; void *ob_type; void *m_init; intptr_t m_index; PyObj *m_copy;\n"
+        "} PyModuleDef_Base;\n"
+        "typedef struct {\n"
+        "    PyModuleDef_Base m_base; const char *m_name; const char *m_doc; intptr_t m_size;\n"
+        "    PyMethodDef *m_methods; void *m_slots; void *m_traverse; void *m_clear; void *m_free;\n"
+        "} PyModuleDef;\n"
+        "#define METH_FASTCALL 0x0080\n"
+        "extern void *PyLong_Type;\n"
+        "extern void *PyFloat_Type;\n"
+        "extern void *PyExc_TypeError;\n"
+        "extern void *PyExc_OverflowError;\n"
+        "extern long long PyLong_AsLongLong(PyObj *);\n"
+        "extern PyObj *PyLong_FromLongLong(long long);\n"
+        "extern double PyFloat_AsDouble(PyObj *);\n"
+        "extern PyObj *PyFloat_FromDouble(double);\n"
+        "extern PyObj *PyErr_Occurred(void);\n"
+        "extern void PyErr_SetString(void *, const char *);\n"
+        "extern PyObj *PyModule_Create2(PyModuleDef *, int);\n"
+        "static int _cf_i64(PyObj *o, int64_t *out) {\n"
+        "    if (o->ob_type != &PyLong_Type) { PyErr_SetString(PyExc_TypeError, \"expected int\"); return 0; }\n"
+        "    long long v = PyLong_AsLongLong(o);\n"
+        "    if (v == -1 && PyErr_Occurred()) return 0;\n"
+        "    *out = (int64_t)v;\n"
+        "    return 1;\n"
+        "}\n"
+        "static int _cf_f64(PyObj *o, double *out) {\n"
+        "    if (o->ob_type == &PyFloat_Type) { *out = PyFloat_AsDouble(o); return 1; }\n"
+        "    if (o->ob_type == &PyLong_Type) {\n"
+        "        long long v = PyLong_AsLongLong(o);\n"
+        "        if (v == -1 && PyErr_Occurred()) return 0;\n"
+        "        *out = (double)v; return 1;\n"
+        "    }\n"
+        "    PyErr_SetString(PyExc_TypeError, \"expected float or int\");\n"
+        "    return 0;\n"
+        "}\n");
+
+    const char *exported[128];
+    int nexp = 0;
+    for (uint32_t c = 0; c < g_cf.core_count && nexp < 128; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined) continue;
+        if (strncmp(core->name, "__cf_py_", 8) != 0) continue;
+        const char *fn = core->name + 8;
+        if (!fn[0] || fn[0] == '_' || !strcmp(fn, "main")) continue;
+        if (core->num_params > 6) continue;
+        int ret_fp = (core->ret_type.base == TY_F64);
+        fprintf(fp, "extern %s %s(", ret_fp ? "double" : "int64_t", core->name);
+        if (core->num_params == 0) fprintf(fp, "void");
+        for (uint32_t p = 0; p < core->num_params; p++) {
+            fprintf(fp, "%s%s", p ? ", " : "", core->slots[p].is_fp ? "double" : "int64_t");
+        }
+        fprintf(fp, ");\n");
+        fprintf(fp, "static PyObj *_cfw_%s(PyObj *self, PyObj *const *args, intptr_t nargs) {\n"
+                    "    (void)self;\n"
+                    "    if (nargs != %u) { PyErr_SetString(PyExc_TypeError, \"wrong argument count\"); return NULL; }\n",
+                fn, (unsigned)core->num_params);
+        for (uint32_t p = 0; p < core->num_params; p++) {
+            if (core->slots[p].is_fp)
+                fprintf(fp, "    double a%u = 0.0; if (!_cf_f64(args[%u], &a%u)) return NULL;\n", p, p, p);
+            else
+                fprintf(fp, "    int64_t a%u = 0; if (!_cf_i64(args[%u], &a%u)) return NULL;\n", p, p, p);
+        }
+        fprintf(fp, "    %s r = %s(", ret_fp ? "double" : "int64_t", core->name);
+        for (uint32_t p = 0; p < core->num_params; p++) fprintf(fp, "%sa%u", p ? ", " : "", p);
+        fprintf(fp, ");\n");
+        if (ret_fp) fprintf(fp, "    return PyFloat_FromDouble(r);\n}\n");
+        else fprintf(fp, "    return PyLong_FromLongLong((long long)r);\n}\n");
+        exported[nexp++] = fn;
+    }
+
+    fprintf(fp, "static PyMethodDef _cf_methods[] = {\n");
+    for (int i = 0; i < nexp; i++) {
+        fprintf(fp, "    {\"%s\", (void *)_cfw_%s, METH_FASTCALL, \"CFabric AOT native function\"},\n",
+                exported[i], exported[i]);
+    }
+    fprintf(fp,
+        "    {NULL, NULL, 0, NULL}\n"
+        "};\n"
+        "static PyModuleDef _cf_module = {\n"
+        "    { 1, NULL, NULL, 0, NULL }, \"%s\", \"CFabric AOT Python extension\", -1, _cf_methods,\n"
+        "    NULL, NULL, NULL, NULL\n"
+        "};\n"
+        "PyObj *PyInit_%s(void) { return PyModule_Create2(&_cf_module, 1013); }\n",
+        mod_name, mod_name);
+    fclose(fp);
+
+    if (nexp == 0) {
+        fprintf(stderr, "cfabric: --py-build-ext: no exportable pure scalar functions found in '%s'\n", input_path);
+        unlink(shim_path);
+        unlink(obj_path);
+        rmdir(td);
+        return 1;
+    }
+
+    char cmd[PATH_MAX * 3 + 256];
+#ifdef __APPLE__
+    snprintf(cmd, sizeof(cmd),
+             "cc -O2 -shared -undefined dynamic_lookup -o \"%s\" \"%s\" \"%s\"",
+             final_out, shim_path, obj_path);
+#else
+    snprintf(cmd, sizeof(cmd),
+             "cc -O2 -shared -fPIC -o \"%s\" \"%s\" \"%s\"",
+             final_out, shim_path, obj_path);
+#endif
+    int rc = system(cmd);
+    unlink(shim_path);
+    unlink(obj_path);
+    rmdir(td);
+    if (rc != 0) {
+        fprintf(stderr, "cfabric: --py-build-ext link failed (rc=%d)\n", rc);
+        return 1;
+    }
+    fprintf(stderr, "[cfabric py-ext] built %s (%d native function%s)\n",
+            final_out, nexp, nexp == 1 ? "" : "s");
+    return 0;
+}
+#endif
+#endif
 
 static enum {
     OS_SEL_HOST, OS_SEL_LINUX, OS_SEL_MACOS,
-    OS_SEL_FREEBSD, OS_SEL_NETBSD, OS_SEL_OPENBSD, OS_SEL_ANDROID, OS_SEL_IOS
+    OS_SEL_FREEBSD, OS_SEL_NETBSD, OS_SEL_OPENBSD, OS_SEL_ANDROID, OS_SEL_IOS,
+    OS_SEL_DRAGONFLY, OS_SEL_ZOS
 } g_os_sel = OS_SEL_HOST;
+
+/* Target triples.  Canonical triples and common vendor spellings accepted by
+ * clang (<arch>-<vendor>-<os>[-<abi>]) resolve to CFabric's architecture and
+ * operating-system selectors. */
+static const char *target_arch_name(int arch) {
+    switch (arch) {
+    case ARCH_ARM64: return "aarch64";
+    case ARCH_X64: return "x86_64";
+    case ARCH_X86: return "i386";
+    case ARCH_RV64: return "riscv64";
+    case ARCH_RV32: return "riscv32";
+    case ARCH_ARM32: return "armv7";
+    case ARCH_PPC32: return "powerpc";
+    case ARCH_MIPS32: return "mips";
+    case ARCH_OR1K: return "or1k";
+    case ARCH_S390X: return "s390x";
+    case ARCH_WASM: return "wasm32";
+    case ARCH_LLVM: return "llvm";
+    case ARCH_XTENSA: return "xtensa";
+    case ARCH_M68K: return "m68k";
+    default: return "unknown";
+    }
+}
+
+static const char *target_os_name(int os) {
+    switch (os) {
+    case CF_OS_LINUX: return "linux";
+    case CF_OS_DARWIN: return "macos";
+    case CF_OS_WINDOWS: return "windows";
+    case CF_OS_FREEBSD: return "freebsd";
+    case CF_OS_NETBSD: return "netbsd";
+    case CF_OS_OPENBSD: return "openbsd";
+    case CF_OS_DRAGONFLY: return "dragonfly";
+    case CF_OS_DOS: return "dos";
+    case CF_OS_ZOS: return "zos";
+    default: return "unknown";
+    }
+}
+
+static bool parse_arch_token(const char *s, int *arch, int *cpu) {
+    *cpu = CF_CPU_DEFAULT;
+    if (!strcmp(s, "aarch64") || !strcmp(s, "arm64") || !strcmp(s, "arm64e")) {
+        *arch = ARCH_ARM64; return true;
+    }
+    if (!strcmp(s, "x86_64") || !strcmp(s, "x86-64") || !strcmp(s, "amd64") || !strcmp(s, "x64")) {
+        *arch = ARCH_X64; return true;
+    }
+    if (!strcmp(s, "i386") || !strcmp(s, "i486") || !strcmp(s, "i586") || !strcmp(s, "i686") ||
+        !strcmp(s, "x86") || !strcmp(s, "ia32")) {
+        *arch = ARCH_X86;
+        *cpu = (!strcmp(s, "i686")) ? CF_CPU_X86_I686 : CF_CPU_X86_I386;
+        return true;
+    }
+    if (!strcmp(s, "riscv64") || !strcmp(s, "rv64") || !strcmp(s, "riscv")) {
+        *arch = ARCH_RV64; return true;
+    }
+    if (!strcmp(s, "riscv32") || !strcmp(s, "rv32")) {
+        *arch = ARCH_RV32; return true;
+    }
+    if (!strcmp(s, "arm") || !strcmp(s, "armv7") || !strcmp(s, "armv7a") ||
+        !strcmp(s, "arm32") || !strcmp(s, "aarch32") || !strcmp(s, "armv6")) {
+        *arch = ARCH_ARM32; return true;
+    }
+    if (!strcmp(s, "powerpc") || !strcmp(s, "powerpc32") || !strcmp(s, "ppc") || !strcmp(s, "ppc32")) {
+        *arch = ARCH_PPC32; return true;
+    }
+    if (!strcmp(s, "mips") || !strcmp(s, "mips32") || !strcmp(s, "mipsel")) {
+        *arch = ARCH_MIPS32; return true;
+    }
+    if (!strcmp(s, "or1k") || !strcmp(s, "openrisc")) {
+        *arch = ARCH_OR1K; return true;
+    }
+    if (is_s390x_arch(s, strlen(s))) {
+        *arch = ARCH_S390X; return true;
+    }
+    if (!strcmp(s, "wasm32") || !strcmp(s, "wasm")) {
+        *arch = ARCH_WASM; return true;
+    }
+    return false;
+}
+
+/* Returns false when the token is not a target-OS spelling. */
+static bool parse_os_token(const char *s, int *os, int *sel) {
+    if (!strcmp(s, "linux") || !strcmp(s, "gnu") || !strcmp(s, "musl")) {
+        *os = CF_OS_LINUX; *sel = OS_SEL_LINUX; return true;
+    }
+    if (!strcmp(s, "android")) {
+        *os = CF_OS_LINUX; *sel = OS_SEL_ANDROID; return true;
+    }
+    if (!strcmp(s, "darwin") || !strcmp(s, "macos") || !strcmp(s, "macosx") ||
+        !strcmp(s, "apple")) {
+        *os = CF_OS_DARWIN; *sel = OS_SEL_MACOS; return true;
+    }
+    if (!strcmp(s, "ios") || !strcmp(s, "ios-simulator")) {
+        *os = CF_OS_DARWIN; *sel = OS_SEL_IOS; return true;
+    }
+    if (!strcmp(s, "windows") || !strcmp(s, "win32") || !strcmp(s, "mingw") ||
+        !strcmp(s, "msvc") || !strcmp(s, "cygwin")) {
+        *os = CF_OS_WINDOWS; *sel = OS_SEL_HOST; return true;
+    }
+    if (!strcmp(s, "freebsd")) {
+        *os = CF_OS_FREEBSD; *sel = OS_SEL_FREEBSD; return true;
+    }
+    if (!strcmp(s, "netbsd")) {
+        *os = CF_OS_NETBSD; *sel = OS_SEL_NETBSD; return true;
+    }
+    if (!strcmp(s, "openbsd")) {
+        *os = CF_OS_OPENBSD; *sel = OS_SEL_OPENBSD; return true;
+    }
+    if (!strcmp(s, "dragonfly") || !strcmp(s, "dragonflybsd")) {
+        *os = CF_OS_DRAGONFLY; *sel = OS_SEL_DRAGONFLY; return true;
+    }
+    if (!strcmp(s, "dos") || !strcmp(s, "msdos")) {
+        *os = CF_OS_DOS; *sel = OS_SEL_HOST; return true;
+    }
+    if (!strcmp(s, "zos") || !strcmp(s, "z/os") || !strcmp(s, "os390")) {
+        *os = CF_OS_ZOS; *sel = OS_SEL_ZOS; return true;
+    }
+    return false;
+}
+
+static void select_arch(int arch, int cpu) {
+    g_cf.target_arch = arch;
+    if (arch == ARCH_X86)
+        g_cf.target_cpu = cpu == CF_CPU_DEFAULT ? CF_CPU_X86_I386 : cpu;
+    if (arch == ARCH_OR1K || arch == ARCH_MIPS32 || arch == ARCH_PPC32 ||
+        arch == ARCH_RV32 || arch == ARCH_ARM32 || arch == ARCH_S390X)
+        g_cf.cli_flags |= CLI_BARE_METAL;
+}
+
+static void apply_target_triple(const char *triple) {
+    char copy[192];
+    if (strlen(triple) >= sizeof(copy)) cf_die(0, "target triple is too long");
+    strcpy(copy, triple);
+    char *parts[8];
+    int nparts = 0;
+    char *p = copy;
+    while (*p && nparts < 8) {
+        parts[nparts++] = p;
+        char *dash = strchr(p, '-');
+        if (!dash) break;
+        *dash = '\0';
+        p = dash + 1;
+    }
+    int arch = ARCH_ARM64, cpu = CF_CPU_DEFAULT;
+    if (!parse_arch_token(parts[0], &arch, &cpu))
+        cf_die(0, "unknown architecture in target triple '%s'", triple);
+    int os = -1, sel = OS_SEL_HOST;
+    for (int i = 1; i < nparts; i++) {
+        int candidate_os = 0, candidate_sel = OS_SEL_HOST;
+        if (parse_os_token(parts[i], &candidate_os, &candidate_sel)) {
+            os = candidate_os;
+            sel = candidate_sel;
+            break;
+        }
+    }
+    if (os < 0) cf_die(0, "unknown operating system in target triple '%s'", triple);
+    if (os == CF_OS_WINDOWS && arch != ARCH_X64 && arch != ARCH_X86 && arch != ARCH_ARM64)
+        cf_die(0, "Windows does not support architecture '%s'", target_arch_name(arch));
+    if (os == CF_OS_DARWIN && arch != ARCH_ARM64 && arch != ARCH_X64)
+        cf_die(0, "macOS does not support architecture '%s'", target_arch_name(arch));
+    if (os == CF_OS_DOS && arch != ARCH_X86)
+        cf_die(0, "MS-DOS 32-bit target requires IA-32 (use --target=i386-dos)");
+    select_arch(arch, cpu);
+    g_cf.target_os = os;
+    g_os_sel = sel;
+}
 
 static bool same_file(const char *input, const char *output) {
     struct stat src, dst;
     return stat(input, &src) == 0 && stat(output, &dst) == 0 &&
            src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
+}
+
+static void check_debug_output(const char *output) {
+    if (!debug_path) return;
+    const char *a = strrchr(output, '/'), *b = strrchr(debug_path, '/');
+    if (!strcmp(a ? a + 1 : output, b ? b + 1 : debug_path)) {
+        char x[PATH_MAX], y[PATH_MAX];
+        snprintf(x, sizeof(x), "%.*s.", a ? (int)(a + 1 - output) : 0, output);
+        snprintf(y, sizeof(y), "%.*s.", b ? (int)(b + 1 - debug_path) : 0, debug_path);
+        if (same_file(x, y)) cf_die(0, "debug output must differ from the program output");
+    }
+    if (same_file(output, debug_path)) cf_die(0, "debug output must differ from the program output");
 }
 
 #ifdef CF_HOSTED_POSIX
@@ -386,11 +1030,59 @@ static bool uses_macho_objects(void) {
     return g_os_sel == OS_SEL_MACOS || g_os_sel == OS_SEL_IOS;
 }
 
+static bool g_self_contained_shared;
+static bool g_windows_dll;
+
+static bool self_contained_macho_exe(void) {
+    return uses_macho_objects() && g_os_sel != OS_SEL_IOS &&
+           g_cf.target_arch == ARCH_ARM64 && !cf_target_windows();
+}
+
+static bool self_contained_macho_x64_exe(void) {
+    return uses_macho_objects() && g_os_sel != OS_SEL_IOS &&
+           g_cf.target_arch == ARCH_X64 && !cf_target_windows();
+}
+
+static bool self_contained_elf_target(void) {
+    if (uses_macho_objects() || cf_target_windows()) return false;
+    if (cf_target_bsd()) return true;
+    return g_cf.target_os == CF_OS_LINUX &&
+           (g_os_sel == OS_SEL_HOST || g_os_sel == OS_SEL_LINUX);
+}
+
+static bool self_contained_elf_arm64_exe(void) {
+    return self_contained_elf_target() && g_cf.target_arch == ARCH_ARM64;
+}
+
+static bool self_contained_elf_rv64_exe(void) {
+    return self_contained_elf_target() && g_cf.target_arch == ARCH_RV64;
+}
+
+static bool self_contained_elf_x64_exe(void) {
+    return self_contained_elf_target() && g_cf.target_arch == ARCH_X64;
+}
+
+static bool self_contained_elf_x86_exe(void) {
+    return !uses_macho_objects() && g_cf.target_os == CF_OS_LINUX &&
+           (g_os_sel == OS_SEL_HOST || g_os_sel == OS_SEL_LINUX) &&
+           g_cf.target_arch == ARCH_X86 && !cf_target_windows();
+}
+
+static bool self_contained_elf32_exe(void) {
+    if (uses_macho_objects() || cf_target_windows()) return false;
+    if (g_cf.target_os != CF_OS_LINUX) return false;
+    if (!(g_os_sel == OS_SEL_HOST || g_os_sel == OS_SEL_LINUX)) return false;
+    return g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_RV32 ||
+           g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 ||
+           g_cf.target_arch == ARCH_OR1K;
+}
+
 static bool native_object_target(void) {
     return g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
            g_cf.target_arch == ARCH_X86 || g_cf.target_arch == ARCH_ARM32 ||
            g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_PPC32 ||
            g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K ||
+           g_cf.target_arch == ARCH_S390X ||
            (g_cf.target_arch == ARCH_RV64 && !uses_macho_objects());
 }
 
@@ -479,7 +1171,7 @@ static bool uses_system_cc(void) {
 #include "macos_link_plan.inc"
 
 static NativeLink start_native_link(char **args, char **object, const char *source) {
-    if (!uses_system_cc() || strpbrk(*object, "\r\n")) return (NativeLink){0};
+    if ((g_cf.cli_flags & CLI_DEBUG) || !uses_system_cc() || strpbrk(*object, "\r\n")) return (NativeLink){0};
     FILE *log = tmpfile();
     if (!log) return (NativeLink){0};
     int fd[2];
@@ -586,56 +1278,15 @@ static int write_par_runtime_c(const char *path, int max_threads) {
         return 1;
     }
     fprintf(f,
-        "#include <stdint.h>\n"
-        "#include <stdlib.h>\n"
-        "#include <unistd.h>\n"
-        "#include <pthread.h>\n"
+        "#include <stdint.h>\n#include <stdio.h>\n#include <pthread.h>\n"
         "typedef void (*cf_par_fn)(int64_t, int64_t, void *);\n"
-        "static pthread_mutex_t s_par_lock = PTHREAD_MUTEX_INITIALIZER;\n"
-        "static pthread_mutex_t s_par_next_lock = PTHREAD_MUTEX_INITIALIZER;\n"
-        "static struct { cf_par_fn fn; int64_t nchunks; void *ctx; } s_par_job;\n"
-        "static int s_par_next;\n"
-        "static int cf_par_threads(void) {\n"
-        "    int cap = %d;\n"
-        "    if (cap <= 0) {\n"
-        "        long n = sysconf(_SC_NPROCESSORS_ONLN);\n"
-        "        cap = (n > 0) ? (int)n : 4;\n"
-        "    }\n"
-        "    if (cap > 64) cap = 64;\n"
-        "    return cap;\n"
-        "}\n"
-        "static void *cf_par_worker(void *arg) {\n"
-        "    (void)arg;\n"
-        "    for (;;) {\n"
-        "        pthread_mutex_lock(&s_par_next_lock);\n"
-        "        int c = s_par_next++;\n"
-        "        pthread_mutex_unlock(&s_par_next_lock);\n"
-        "        if ((int64_t)c >= s_par_job.nchunks) break;\n"
-        "        s_par_job.fn((int64_t)c, s_par_job.nchunks, s_par_job.ctx);\n"
-        "    }\n"
-        "    return NULL;\n"
-        "}\n"
-        "void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {\n"
-        "    if (!fn || nchunks <= 0) return;\n"
-        "    int hw = cf_par_threads();\n"
-        "    int nt = (int)(trips / 16);\n"
-        "    if (nt > nchunks) nt = nchunks;\n"
-        "    if (nt > hw) nt = hw;\n"
-        "    if (nt <= 1 || pthread_mutex_trylock(&s_par_lock) != 0) {\n"
-        "        for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);\n"
-        "        return;\n"
-        "    }\n"
-        "    pthread_t tids[64];\n"
-        "    s_par_job.fn = fn; s_par_job.nchunks = nchunks; s_par_job.ctx = ctx;\n"
-        "    s_par_next = 0;\n"
-        "    int spawned = 0;\n"
-        "    for (int i = 0; i < nt - 1; i++) {\n"
-        "        if (pthread_create(&tids[spawned], NULL, cf_par_worker, NULL) == 0) spawned++;\n"
-        "    }\n"
-        "    cf_par_worker(NULL);\n"
-        "    for (int i = 0; i < spawned; i++) pthread_join(tids[i], NULL);\n"
-        "    pthread_mutex_unlock(&s_par_lock);\n"
-        "}\n", max_threads);
+        "static int cf_hw_threads(void) { return %d; }\n"
+        "static const int cf_par_trace = %d;\n", max_threads, g_cf.explain_parallel);
+#define CF_PAR_SOURCE(...) #__VA_ARGS__
+    fputs(
+#include "parallel_dispatch.inc"
+        "\n", f);
+#undef CF_PAR_SOURCE
     int err = ferror(f);
     if (fclose(f) != 0 || err) {
         fprintf(stderr, "cfabric: cannot write parallel runtime helper '%s'\n", path);
@@ -740,6 +1391,62 @@ static bool read_v_link_manifest(const char *object, NativeLinkArgs *args) {
     return ok;
 }
 
+static void remove_v_bridges(char **objects, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (!objects[i]) continue;
+        unlink(objects[i]);
+        free(objects[i]);
+    }
+}
+
+static int compile_v_bridges(const char *directory, size_t count, char **objects) {
+    int result = 0;
+    size_t written = 0;
+    for (; written < count; written++) {
+        char source[PATH_MAX + 32], object[PATH_MAX + 32];
+        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, written);
+        snprintf(object, sizeof(object), "%s/headers_%zu.o", directory, written);
+        FILE *out = fopen(source, "w");
+        bool ok = out && v_write_header_bridges(out, written);
+        if (out && fclose(out) != 0) ok = false;
+        if (!ok) {
+            fprintf(stderr, "cfabric: cannot write V C header bridge '%s'\n", source);
+            unlink(source);
+            result = 1;
+            break;
+        }
+        objects[written] = strdup(object);
+        if (!objects[written]) cf_die(0, "cannot allocate V C header object path");
+    }
+    /* The bridge units are independent: compile them concurrently. */
+    enum { BRIDGE_JOBS = 8 };
+    VCCJob jobs[BRIDGE_JOBS];
+    size_t active = 0, next = 0;
+    while ((!result && next < written) || active) {
+        while (!result && next < written && active < BRIDGE_JOBS) {
+            char source[PATH_MAX + 32];
+            snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, next);
+            if (!v_spawn_native_c(source, objects[next], &jobs[active])) result = 1;
+            else active++;
+            next++;
+        }
+        if (active) {
+            if (!v_finish_cc(&jobs[0])) result = 1;
+            memmove(jobs, jobs + 1, (active - 1) * sizeof(*jobs));
+            active--;
+        }
+    }
+    for (size_t i = 0; i < written; i++) {
+        char source[PATH_MAX + 32];
+        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, i);
+        unlink(source);
+    }
+    if (result) fprintf(stderr, "cfabric: could not compile a V C header bridge\n");
+    return result;
+}
+
+/* Object output and link workers must deliver one relocatable object.
+ * A direct executable link can consume the bridge objects as they are. */
 static int merge_v_header_bridges(const char *path, size_t count) {
     char directory[PATH_MAX];
     stage_output(path, directory);
@@ -761,71 +1468,14 @@ static int merge_v_header_bridges(const char *path, size_t count) {
     args[argc++] = "-Wl,-r";
     args[argc++] = (char *)path;
     size_t first_object = argc;
-    int result = 0;
-    char **objects = calloc(count, sizeof(*objects));
-    if (!objects) cf_die(0, "cannot allocate V C header object paths");
-    size_t written = 0;
-    for (; written < count; written++) {
-        char source[PATH_MAX + 32], object[PATH_MAX + 32];
-        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, written);
-        snprintf(object, sizeof(object), "%s/headers_%zu.o", directory, written);
-        FILE *out = fopen(source, "w");
-        bool ok = out && v_write_header_bridges(out, written);
-        if (out && fclose(out) != 0) ok = false;
-        if (!ok) {
-            fprintf(stderr, "cfabric: cannot write V C header bridge '%s'\n", source);
-            unlink(source);
-            result = 1;
-            break;
-        }
-        objects[written] = strdup(object);
-        if (!objects[written]) cf_die(0, "cannot allocate V C header object path");
-    }
-    /* The bridge units are independent: compile them concurrently. */
-    enum { BRIDGE_JOBS = 8 };
-    pid_t pids[BRIDGE_JOBS];
-    size_t active = 0, next = 0;
-    while (result == 0 && (next < written || active)) {
-        while (result == 0 && next < written && active < BRIDGE_JOBS) {
-            char source[PATH_MAX + 32];
-            snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, next);
-            pid_t pid;
-            if (!v_spawn_native_c(source, objects[next], &pid)) result = 1;
-            else pids[active++] = pid;
-            next++;
-        }
-        if (active) {
-            if (!v_wait_native_c(pids[0])) result = 1;
-            memmove(pids, pids + 1, (active - 1) * sizeof(*pids));
-            active--;
-        }
-    }
-    while (active) {
-        v_wait_native_c(pids[0]);
-        memmove(pids, pids + 1, (active - 1) * sizeof(*pids));
-        active--;
-    }
-    for (size_t i = 0; i < written; i++) {
-        char source[PATH_MAX + 32];
-        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, i);
-        unlink(source);
-    }
-    if (result) fprintf(stderr, "cfabric: could not compile a V C header bridge\n");
-    for (size_t i = 0; i < written; i++) {
-        if (!objects[i]) continue;
-        args[argc++] = objects[i];
-    }
-    free(objects);
-    size_t object_end = argc;
+    int result = compile_v_bridges(directory, count, args + first_object);
+    argc += count;
     if (!result) {
         args[argc++] = "-o";
         args[argc++] = output;
         result = publish_output(run_cc(args, "merge V C header bridges"), output, path);
     }
-    for (size_t i = first_object; i < object_end; i++) {
-        unlink(args[i]);
-        free(args[i]);
-    }
+    remove_v_bridges(args + first_object, count);
     free(args);
     unlink(output);
     rmdir(directory);
@@ -975,21 +1625,41 @@ static int write_arm32_object(const char *path) {
 
 static int write_hosted_object(const char *path) {
     int result = g_cf.target_arch == ARCH_ARM64 ? write_arm64_object(path)
+               : g_cf.target_arch == ARCH_X64 && uses_macho_objects()
+                 ? cf_x64_write_macho_object(path)
+               : g_cf.target_arch == ARCH_X64 ? cf_x64_write_elf_object(path)
                : g_cf.target_arch == ARCH_X86 ? write_x86_object(path)
                : g_cf.target_arch == ARCH_ARM32 ? write_arm32_object(path)
                : g_cf.target_arch == ARCH_RV32 ? write_rv32_object(path)
                : g_cf.target_arch == ARCH_PPC32 ? write_ppc32_object(path)
                : g_cf.target_arch == ARCH_MIPS32 ? write_mips32_object(path)
                : g_cf.target_arch == ARCH_OR1K ? write_or1k_object(path)
+               : g_cf.target_arch == ARCH_S390X ? cf_s390x_write_elf_object(path)
+               : g_cf.target_arch == ARCH_RV64 && !uses_macho_objects()
+                 ? cf_rv64_write_elf_object(path)
                : assemble_hosted_object(path);
 #if CF_FRONTEND_VALA
     if (!result && vala_has_header_bridges()) return merge_vala_header_bridges(path);
 #endif
+    return result;
+}
+
+static int write_standalone_object(const char *path) {
+    int result = write_hosted_object(path);
 #if CF_FRONTEND_V
     size_t bridges = v_header_bridge_units();
     if (!result && bridges) return merge_v_header_bridges(path, bridges);
 #endif
     return result;
+}
+
+/* During a system link the assembler can split C functions and data into
+ * individual ELF sections for --gc-sections. Keep debug ranges together. */
+static int write_link_object(const char *path, CfLanguage lang) {
+    if (lang == CF_LANG_C && g_cf.target_arch == ARCH_X64 && !uses_macho_objects() &&
+        (g_cf.cli_flags & CLI_GC_FUNCTIONS) && !CF_DEBUG)
+        return assemble_hosted_object(path);
+    return write_hosted_object(path);
 }
 
 static void require_native_package(const char *name) {
@@ -1000,42 +1670,54 @@ static void require_native_package(const char *name) {
 }
 
 
+#include "arch/debug_link.inc"
+
 static int link_hosted(char *const base[], const char *dir) {
     if (g_cf.required_libraries & CF_RUNTIME_GOBJECT) require_native_package("gobject-2.0");
     if (g_cf.required_libraries & CF_RUNTIME_GLIB) require_native_package("glib-2.0");
     size_t count;
     char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
-    size_t artifacts = 0, cflags = 0;
+    size_t artifacts = 0, cflags = 0, bridges = 0;
 #if CF_FRONTEND_V
-    v_wait_link_source_compiles();
+    bridges = v_header_bridge_units();
     char *const *v_inputs = v_link_artifacts(&artifacts);
     char *const *v_flags = v_cflags_for_link(v_inputs, artifacts, &cflags);
 #endif
     (void)dir;
     unsigned roots = native_root_count();
-    if (!count && !roots && !artifacts) return run_cc(base, "link executable");
+    if (!count && !roots && !artifacts && !bridges) return link_program(base, "link executable", dir);
     size_t argc = 0;
     while (base[argc]) argc++;
-    char **args = calloc(argc + artifacts + cflags + count + roots + 2, sizeof(*args));
+    char **args = calloc(argc + artifacts + cflags + count + roots + bridges + 2, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate package linker arguments");
     size_t first_lib = 0;
     while (first_lib < argc && strcmp(base[first_lib], "-lm")) first_lib++;
     memcpy(args, base, first_lib * sizeof(*args));
 #if CF_FRONTEND_V
     if (cflags) memcpy(args + first_lib, v_flags, cflags * sizeof(*args));
-    if (artifacts) {
-        for (size_t i = 0; i < artifacts; i++) {
-            const char *object = v_link_source_object(v_inputs[i]);
-            args[first_lib + cflags + i] = (char *)(object ? object : v_inputs[i]);
-        }
+    char **bridge_inputs = args + first_lib + cflags;
+    if (bridges && compile_v_bridges(dir, bridges, bridge_inputs)) {
+        remove_v_bridges(bridge_inputs, bridges);
+        free(args);
+        return 1;
     }
+    v_wait_link_source_compiles();
+    size_t used = bridges;
+    for (size_t i = 0; i < artifacts; i++) {
+        /* V's math module also requests the driver's default math library. */
+        if (first_lib < argc && !strcmp(v_inputs[i], "-lm")) continue;
+        const char *object = v_link_source_object(v_inputs[i]);
+        args[first_lib + cflags + used++] = (char *)(object ? object : v_inputs[i]);
+    }
+    artifacts = used;
 #endif
     memcpy(args + first_lib + cflags + artifacts, base + first_lib, (argc - first_lib) * sizeof(*args));
     argc += cflags + artifacts;
     native_root_flags(args + argc, roots);
     if (count) memcpy(args + argc + roots, libs, count * sizeof(*args));
-    int rc = run_cc(args, "link executable");
+    int rc = link_program(args, "link executable", dir);
 #if CF_FRONTEND_V
+    remove_v_bridges(bridge_inputs, bridges);
     v_cleanup_link_source_compiles();
 #endif
     for (unsigned i = 0; i < roots; i++) free(args[argc + i]);
@@ -1053,6 +1735,7 @@ typedef struct {
     /* A CORE capability adds a second object to the link, which the early link
      * below cannot know about; its presence also disables that early start. */
     bool rt_core;
+    const char *source;
     CfLanguage lang;
     char temp_dir[PATH_MAX];
     char object_path[PATH_MAX + sizeof("/program.o")];
@@ -1064,11 +1747,55 @@ typedef struct {
 #endif
 } HostedPending;
 
+/* The built-in image writers only link against system libraries. A package
+ * with just compiler flags can still use them. */
+static bool has_package_libs(void) {
+    size_t count;
+    cf_pkg_config_libs(g_cf.packages, &count);
+    return count != 0;
+}
+
+/* Lisp has no companion object, even on the LOWERED VM path. Opt in to the
+ * smaller ELF64 writer with --density, keeping normal host links PIE. */
+static bool hosted_image_language(CfLanguage lang) {
+    if (lang == CF_LANG_C || lang == CF_LANG_RUST) return !has_package_libs();
+    return lang == CF_LANG_LISP && (g_cf.cli_flags & CLI_DENSITY) &&
+           !(g_cf.cli_flags & (CLI_PIC | CLI_GC_FUNCTIONS)) &&
+           !g_cf.packages && !native_root_count() &&
+           (self_contained_elf_x64_exe() || self_contained_elf_arm64_exe());
+}
+
 static void hosted_pending_begin(HostedPending *p, const char *input, const char *output,
                                  CfLanguage lang, bool object, bool rt_core) {
     memset(p, 0, sizeof(*p));
     p->rt_core = rt_core;
     p->lang = lang;
+    /* Only the self-contained x86-64 executable writers apply image fixups.
+     * Programs sent to the host linker need relocatable references instead.
+     * Internal CORE links for Wren-native/C/TS keep image mode because x64
+     * snapshots and CORE-source fusion consume fixed-up code before merging the
+     * runtime in-process. */
+    if ((g_cf.cli_flags & CLI_HOSTED_EXE) && !cf_target_windows() &&
+        (g_cf.target_arch != ARCH_ARM64 || uses_macho_objects() ||
+         (g_cf.cli_flags & CLI_GC_FUNCTIONS) || self_contained_elf_arm64_exe())) {
+        bool internal_x64 = rt_core && !g_linker_force_system &&
+                            !g_self_contained_shared &&
+                            !(g_cf.par_threads > 0 && !g_cf.par_unroll) &&
+                            (lang == CF_LANG_C || lang == CF_LANG_TS ||
+                             lang == CF_LANG_WRENNATIVE) &&
+                            (self_contained_macho_x64_exe() ||
+                             self_contained_elf_x64_exe());
+        bool self_x64 = (hosted_image_language(lang) && !rt_core && !g_self_contained_shared &&
+                         ((self_contained_macho_x64_exe() &&
+                           !(g_cf.cli_flags & CLI_GC_FUNCTIONS)) ||
+                          self_contained_elf_x64_exe()) &&
+                         !(g_cf.par_threads > 0 && !g_cf.par_unroll)) ||
+                        internal_x64;
+        if (!self_x64) {
+            g_cf.cli_flags &= ~CLI_HOSTED_EXE;
+            g_cf.cli_flags |= CLI_HOSTED_OBJ;
+        }
+    }
 #ifdef __APPLE__
     if (object || !output || lang != CF_LANG_C) return;
     if (rt_core) return;   /* the CORE unit is a second object, unknown here */
@@ -1076,11 +1803,13 @@ static void hosted_pending_begin(HostedPending *p, const char *input, const char
      * resolved output kind (object==false) plus CLI_HOSTED instead. */
     if (!(g_cf.cli_flags & CLI_HOSTED) || (g_cf.cli_flags & CLI_EMIT_ONLY)) return;
     if (cf_target_windows()) return;
+    if ((self_contained_macho_exe() || self_contained_macho_x64_exe() ||
+         self_contained_elf_arm64_exe() || self_contained_elf_x64_exe() ||
+         self_contained_elf_rv64_exe()) &&
+        !(g_cf.par_threads > 0 && !g_cf.par_unroll)) return;
     if (g_cf.par_threads > 0 && !g_cf.par_unroll) return;
     if (!(g_cf.cli_flags & CLI_INLINE_CODE) && same_file(input, output)) return;
-    size_t pkg_n = 0;
-    (void)cf_pkg_config_libs(g_cf.packages, &pkg_n);
-    if (pkg_n != 0 || native_root_count() != 0) return;
+    if (has_package_libs() || native_root_count() != 0) return;
     stage_output(output, p->temp_dir);
     snprintf(p->object_path, sizeof(p->object_path), "%s/program.o", p->temp_dir);
     snprintf(p->binary, sizeof(p->binary), "%s/program", p->temp_dir);
@@ -1095,21 +1824,204 @@ static void hosted_pending_begin(HostedPending *p, const char *input, const char
 #endif
 }
 
+/* In-process hosted linking: capture the current frontend image as an opaque
+ * object (arm64 Mach-O/ELF object aggregate or x86-64 image snapshot), merge
+ * one or more captured objects, and write the final Mach-O/ELF image. */
+enum {
+    HOST_OBJ_NONE = 0,
+    HOST_OBJ_ARM64_MACHO,
+    HOST_OBJ_ARM64_ELF,
+    HOST_OBJ_X64_MACHO,
+    HOST_OBJ_X64_ELF
+};
+
+static int internal_host_object_kind(void) {
+    if (self_contained_macho_exe()) return HOST_OBJ_ARM64_MACHO;
+    if (self_contained_elf_arm64_exe()) return HOST_OBJ_ARM64_ELF;
+    if (self_contained_macho_x64_exe()) return HOST_OBJ_X64_MACHO;
+    if (self_contained_elf_x64_exe()) return HOST_OBJ_X64_ELF;
+    return HOST_OBJ_NONE;
+}
+
+static void *internal_host_capture_object(int kind) {
+    switch (kind) {
+        case HOST_OBJ_ARM64_MACHO:
+        case HOST_OBJ_ARM64_ELF:
+            return cf_arm64_capture_object();
+        case HOST_OBJ_X64_MACHO:
+        case HOST_OBJ_X64_ELF:
+            return cf_x64_capture_object();
+        default:
+            return NULL;
+    }
+}
+
+static void internal_host_release_object(int kind, void *object) {
+    if (!object) return;
+    switch (kind) {
+        case HOST_OBJ_ARM64_MACHO:
+        case HOST_OBJ_ARM64_ELF:
+            cf_arm64_release_object(object);
+            break;
+        case HOST_OBJ_X64_MACHO:
+        case HOST_OBJ_X64_ELF:
+            cf_x64_release_object(object);
+            break;
+        default:
+            break;
+    }
+}
+
+static int internal_host_link_objects(int kind, void *const *objects, int count,
+                                      const char *path, const char *identifier,
+                                      bool shared, CfDwarf *dbg) {
+    switch (kind) {
+        case HOST_OBJ_ARM64_MACHO:
+        case HOST_OBJ_ARM64_ELF:
+            return cf_arm64_link_objects(objects, count, path, identifier, shared,
+                                         kind == HOST_OBJ_ARM64_ELF, dbg);
+        case HOST_OBJ_X64_MACHO:
+        case HOST_OBJ_X64_ELF:
+            return cf_x64_link_objects(objects, count, path, identifier, shared,
+                                       kind == HOST_OBJ_X64_ELF, dbg);
+        default:
+            fprintf(stderr, "cfabric: internal hosted linker does not support this target\n");
+            return 1;
+    }
+}
+
+/* Select the CORE source for a frontend-owned runtime group. TypeScript and
+ * Wren-native link their runtime groups explicitly; C programs still scan
+ * their source for cfrt_* capability mentions. */
+static char *core_runtime_text(const char *input, const char *source_text, CfLanguage lang) {
+    if (lang == CF_LANG_TS) {
+        uint32_t g = 1u << CF_RT_GROUP_TS;
+#if CF_RT_HTTP
+        if (source_text && strstr(source_text, "cf_http.")) g |= (1u << CF_RT_GROUP_HTTP);
+#endif
+        return cf_rt_core_groups_text(g);
+    }
+    if (lang == CF_LANG_PYTHON) {
+        extern uint32_t g_cf_py_core_groups;
+        if (!g_cf_py_core_groups) return NULL;
+        return cf_rt_core_groups_text(g_cf_py_core_groups);
+    }
+    if (lang == CF_LANG_WRENNATIVE) {
+        extern uint32_t g_cf_wren_core_groups;
+        uint32_t groups = g_cf_wren_core_groups ? g_cf_wren_core_groups
+            : ((1u << CF_RT_GROUP_GC) | (1u << CF_RT_GROUP_FIBER) |
+               (1u << CF_RT_GROUP_MAP) | (1u << CF_RT_GROUP_STR) |
+               (1u << CF_RT_GROUP_IC) | (1u << CF_RT_GROUP_WREN));
+        return cf_rt_core_groups_text(groups);
+    }
+    const char *source = source_text;
+    if (!source && !(g_cf.cli_flags & CLI_INLINE_CODE)) source = cf_load_source(input);
+    if (!source) return NULL;
+    return cf_rt_core_unit_text(source);
+}
+
+/* Compile the selected language's CORE C unit and capture it as an in-memory
+ * hosted object. The caller must have captured the program object first since
+ * compiling this unit resets CFabric's frontend state. */
+/* Compile a reduced CORE unit containing only the capabilities across
+ * `groups` that define or transitively depend on the compiled program's
+ * extern symbols. */
+static char *core_runtime_symbols_text(uint32_t groups, bool all_externs) {
+    if (!groups) return NULL;
+    int count = (int)g_cf.extern_count;
+    const char **names = count ? calloc((size_t)count, sizeof(*names)) : NULL;
+    if (count && !names) cf_die(0, "out of memory collecting runtime symbols");
+    int nnames = 0;
+    for (int i = 0; i < count; i++) {
+        if (all_externs || !strncmp(g_cf.externs[i].name, "cfrt_", 5))
+            names[nnames++] = g_cf.externs[i].name;
+    }
+    char *unit = nnames ? cf_rt_core_symbols_groups_text(groups, names, nnames) : NULL;
+    free(names);
+    return unit;
+}
+
+static uint32_t core_runtime_groups_for_lang(CfLanguage lang) {
+    if (lang == CF_LANG_TS) return 1u << CF_RT_GROUP_TS;
+    if (lang == CF_LANG_PYTHON) {
+        extern uint32_t g_cf_py_core_groups;
+        return g_cf_py_core_groups;
+    }
+    if (lang == CF_LANG_WRENNATIVE) {
+        extern uint32_t g_cf_wren_core_groups;
+        return g_cf_wren_core_groups ? g_cf_wren_core_groups
+            : ((1u << CF_RT_GROUP_GC) | (1u << CF_RT_GROUP_FIBER) |
+               (1u << CF_RT_GROUP_MAP) | (1u << CF_RT_GROUP_STR) |
+               (1u << CF_RT_GROUP_IC) | (1u << CF_RT_GROUP_WREN));
+    }
+    return 0;
+}
+
+static int capture_core_object(const char *input, const char *source_text,
+                               CfLanguage lang, int kind, void **out_object) {
+    *out_object = NULL;
+    char *unit = NULL;
+    uint32_t groups = core_runtime_groups_for_lang(lang);
+    if (groups) {
+        unit = core_runtime_symbols_text(groups, lang == CF_LANG_TS);
+        if (!unit && lang != CF_LANG_PYTHON)
+            unit = cf_rt_core_groups_text(groups);
+    } else if (lang != CF_LANG_PYTHON) {
+        unit = core_runtime_text(input, source_text, lang);
+    }
+    if (cf_fabric_init() != 0) return 1;
+    if (!unit) return 1;
+    int saved_main = g_cf.main_core_id;
+    uint32_t saved_libs = g_cf.required_libraries;
+    uint32_t saved_flags = g_cf.cli_flags;
+    int saved_par = g_cf.par_threads;
+    int saved_unr = g_cf.par_unroll;
+    /* x64 captures image snapshots, so emit fixed-up image code; arm64
+     * captures relocatable object aggregates instead. */
+    bool x64_snapshot = kind == HOST_OBJ_X64_MACHO || kind == HOST_OBJ_X64_ELF;
+    if (x64_snapshot) {
+        /* The reduced TS runtime includes the shared prelude. Discard its
+         * unused static helpers before snapshotting their optional imports. */
+        g_cf.cli_flags = (g_cf.cli_flags & ~(CLI_HOSTED_OBJ | CLI_DEBUG)) |
+                         CLI_HOSTED_EXE | CLI_GC_FUNCTIONS;
+        g_cf.function_gc_keep_exports = true;
+    } else {
+        g_cf.cli_flags = (g_cf.cli_flags & ~(CLI_HOSTED_EXE | CLI_DEBUG)) | CLI_HOSTED_OBJ;
+    }
+    g_cf.par_threads = 0;
+    g_cf.par_unroll = 0;
+    cf_frontend_compile(CF_LANG_C, unit, "<cfrt core>");
+    free(unit);
+    void *obj = internal_host_capture_object(kind);
+    g_cf.function_gc_keep_exports = false;
+    g_cf.cli_flags = saved_flags;
+    g_cf.par_threads = saved_par;
+    g_cf.par_unroll = saved_unr;
+    g_cf.main_core_id = saved_main;
+    g_cf.required_libraries = saved_libs;
+    if (!obj) return 1;
+    *out_object = obj;
+    return 0;
+}
+
 /* A CORE capability is compiled C with no netlist body. For --exe it becomes a
  * second object: bound by the host linker rather than by cf_add_symbol(), which
  * is what --link and the JIT do. Returns 1 on failure and leaves `path` empty
  * when the program names no CORE capability. */
-static int write_core_object(const char *input, CfLanguage lang, const char *dir,
+static int write_core_object(const char *source, CfLanguage lang, const char *dir,
                              char *path, size_t capacity) {
     /* The object writer re-emits through the same bitstream, which needs the
      * fabric slab; a multi-input link never initialised it. */
     if (cf_fabric_init() != 0) return 1;
     char *unit = NULL;
-    if (lang == CF_LANG_TS) {
-        unit = cf_rt_core_group_text(CF_RT_GROUP_TS);
+    uint32_t groups = core_runtime_groups_for_lang(lang);
+    if (lang == CF_LANG_PYTHON && !groups) return 0;
+    if (groups) {
+        unit = core_runtime_symbols_text(groups, lang == CF_LANG_TS);
+        if (!unit && lang != CF_LANG_PYTHON)
+            unit = cf_rt_core_groups_text(groups);
     } else {
-        const char *source = (g_cf.cli_flags & CLI_INLINE_CODE) ? input : cf_load_source(input);
-        if (!source) return 1;
+        /* Reuse the translation unit. A pipe cannot be opened a second time. */
         unit = cf_rt_core_unit_text(source);
     }
     if (!unit) return 0;
@@ -1118,24 +2030,163 @@ static int write_core_object(const char *input, CfLanguage lang, const char *dir
     /* The link below chooses the archive/objects from what the *program* needs,
      * and compiling the unit resets that set. */
     uint32_t saved_libs = g_cf.required_libraries;
-    /* Compiled as a relocatable object, whatever the final output is: the unit
-     * is one more -c input on the link line, so the emitter must produce
-     * relocations rather than an executable layout or absolute addresses. */
+    /* Keep object mode through emission. The assembler writer still needs it
+     * to select GOT references for preemptible functions in shared libraries. */
     uint32_t saved_flags = g_cf.cli_flags;
-    g_cf.cli_flags = (g_cf.cli_flags & ~CLI_HOSTED_EXE) | CLI_HOSTED_OBJ;
+    int saved_par = g_cf.par_threads;
+    int saved_unr = g_cf.par_unroll;
+    g_cf.cli_flags = (g_cf.cli_flags & ~(CLI_HOSTED_EXE | CLI_DEBUG)) | CLI_HOSTED_OBJ;
+    g_cf.par_threads = 0;
+    g_cf.par_unroll = 0;
     cf_frontend_compile(CF_LANG_C, unit, "<cfrt core>");
-    g_cf.cli_flags = saved_flags;
     free(unit);
     int rc = write_hosted_object(path);
+    g_cf.cli_flags = saved_flags;
+    g_cf.par_threads = saved_par;
+    g_cf.par_unroll = saved_unr;
     g_cf.main_core_id = saved_main;   /* the program's entry, for anything later */
     g_cf.required_libraries = saved_libs;
     return rc;
 }
 
+#if CF_LEGACY_MICRO
+/* For x86-64 hosted self-contained images we can avoid a multi-object link by
+ * fusing a C-generating frontend with its CORE C unit into one translation
+ * unit. The program and CORE definitions share the same IR state, so the
+ * direct Mach-O/ELF image writers resolve all calls and data references
+ * internally without an object model or external assembler/linker. */
+static int compile_core_fused(const char *input, const char *source_text, CfLanguage lang) {
+    const char *source = source_text;
+    if (!source && !(g_cf.cli_flags & CLI_INLINE_CODE)) source = cf_load_source(input);
+    if (!source) return 1;
+    if (cf_fabric_init() != 0) return 1;
+    MicroBuf generated;
+    mb_init(&generated);
+    const char *body = source;
+    size_t body_len = strlen(source);
+    if (lang == CF_LANG_WRENNATIVE) {
+        micro_wren_native_to_c(source, (g_cf.cli_flags & CLI_INLINE_CODE) ? NULL : input,
+                               &generated);
+        body = generated.data ? generated.data : "";
+        body_len = generated.len;
+    } else if (lang != CF_LANG_C) {
+        mb_free(&generated);
+        return 1;
+    }
+    char *core = core_runtime_text(input, source, lang);
+    if (!core) {
+        mb_free(&generated);
+        return 1;
+    }
+    static const char basic_types[] =
+        "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
+        "#define CF_RT_BASIC_TYPES 1\n";
+    size_t total = sizeof(basic_types) - 1 + body_len + 1 + strlen(core) + 1;
+    char *combined = (char *)malloc(total);
+    if (!combined) cf_die(0, "cannot allocate fused C source");
+    size_t at = 0;
+    memcpy(combined + at, basic_types, sizeof(basic_types) - 1);
+    at += sizeof(basic_types) - 1;
+    if (body_len) memcpy(combined + at, body, body_len);
+    at += body_len;
+    combined[at++] = '\n';
+    size_t core_len = strlen(core);
+    memcpy(combined + at, core, core_len);
+    at += core_len;
+    combined[at] = '\0';
+    bool saved_growth = g_cf.allow_buffer_growth;
+    if (lang == CF_LANG_WRENNATIVE) g_cf.allow_buffer_growth = true;
+    cf_frontend_compile(CF_LANG_C, combined, "<core fused>");
+    g_cf.allow_buffer_growth = saved_growth;
+    free(combined);
+    free(core);
+    mb_free(&generated);
+    return 0;
+}
+#endif
+
+#if CF_FRONTEND_V && defined(__APPLE__) && defined(__aarch64__)
+/* V discovers C inputs during lowering. Decide only once the final set is
+ * known. The ARM64 image writer binds all imports to libSystem, so leave
+ * unknown symbols to the system linker for its normal diagnostics. */
+static bool v_macho_executable(void) {
+    if (g_linker_force_system || g_cf.main_core_id < 0 ||
+        (g_cf.cli_flags & (CLI_SHARED | CLI_DEBUG | CLI_GC_FUNCTIONS)) ||
+        native_root_count() || has_package_libs() || v_header_bridge_units()) return false;
+    size_t count;
+    char *const *inputs = v_link_artifacts(&count);
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(inputs[i], "-lm")) return false;
+    void *lib = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return false;
+    bool used[MAX_EXTERNS];
+    cf_arm64_referenced_externs(used);
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < g_cf.extern_count; i++)
+        if (used[i]) ok = dlsym(lib, g_cf.externs[i].name) != NULL;
+    dlclose(lib);
+    return ok;
+}
+#endif
+
 static int write_hosted(const char *input, const char *output, bool object,
                         HostedPending *pending) {
+    check_debug_output(output);
     bool pre = (pending && pending->active && !object);
-    if (!object) {
+    int internal_kind = internal_host_object_kind();
+    size_t internal_pkg_n = 0;
+    (void)cf_pkg_config_libs(g_cf.packages, &internal_pkg_n);
+    CfLanguage host_lang = pending ? pending->lang
+        : ((g_cf.cli_flags & CLI_INLINE_CODE) ? g_language : input_language(input));
+    bool self_lang_c = (g_cf.cli_flags & CLI_INLINE_CODE)
+        ? (g_language == CF_LANG_AUTO || g_language == CF_LANG_C)
+        : input_language(input) == CF_LANG_C;
+    bool self_lang_supported = self_lang_c ||
+        (host_lang != CF_LANG_VALA && host_lang != CF_LANG_V &&
+         host_lang != CF_LANG_ASM && host_lang != CF_LANG_WRENVM &&
+         host_lang != CF_LANG_AUTO);
+    bool internal_core = !object && !pre && !g_linker_force_system &&
+                         !g_self_contained_shared && internal_kind != HOST_OBJ_NONE &&
+                         pending && pending->rt_core && self_lang_supported &&
+                         !(g_cf.cli_flags & CLI_EMIT_ONLY) &&
+                         !(g_cf.par_threads > 0 && !g_cf.par_unroll) &&
+                         internal_pkg_n == 0 && native_root_count() == 0;
+    bool self_ok = pending && hosted_image_language(pending->lang) && !pending->rt_core;
+#if CF_FRONTEND_V && defined(__APPLE__) && defined(__aarch64__)
+    if (!object && pending && pending->lang == CF_LANG_V && self_contained_macho_exe())
+        self_ok = v_macho_executable();
+#endif
+    bool shared_image = !object && self_ok && self_contained_macho_exe() && g_self_contained_shared;
+    bool x64_shared_image = !object && self_ok && self_contained_macho_x64_exe() &&
+                            g_self_contained_shared;
+    bool elf_shared = !object && self_ok && self_contained_elf_arm64_exe() && g_self_contained_shared;
+    bool elf_x64_shared = !object && self_ok && self_contained_elf_x64_exe() && g_self_contained_shared;
+    bool elf_rv64_shared = !object && self_ok && self_contained_elf_rv64_exe() &&
+                           g_self_contained_shared;
+    bool elf_rv64 = !object && self_ok && self_contained_elf_rv64_exe() &&
+                    !elf_rv64_shared && !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool elf_x86 = !object && self_ok && self_contained_elf_x86_exe() && !g_self_contained_shared &&
+                   !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool elf_x86_shared = !object && self_ok && self_contained_elf_x86_exe() &&
+                          g_self_contained_shared;
+    bool elf32_image = !object && self_ok && self_contained_elf32_exe() &&
+                       !g_self_contained_shared &&
+                       !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool elf32_shared = !object && self_ok && self_contained_elf32_exe() &&
+                        g_self_contained_shared;
+    bool elf_image = !object && self_ok && self_contained_elf_arm64_exe() && !shared_image && !elf_shared &&
+                     !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    /* Match the fixup mode selected by hosted_pending_begin. */
+    bool x64_image = !object && !internal_core && (g_cf.cli_flags & CLI_HOSTED_EXE) &&
+                     self_contained_macho_x64_exe();
+    bool elf_x64 = !object && !internal_core && (g_cf.cli_flags & CLI_HOSTED_EXE) &&
+                   self_contained_elf_x64_exe();
+    bool macho_image = !object && self_ok && self_contained_macho_exe() &&
+                       !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    if (!object && !shared_image && !x64_shared_image && !x64_image && !elf_image &&
+        !elf_x64 && !elf_rv64 && !elf_rv64_shared &&
+        !elf_x86 && !elf_x86_shared && !elf32_image && !elf32_shared &&
+        !elf_shared && !elf_x64_shared && !macho_image) {
         g_cf.main_core_id = -1;
         for (uint32_t i = 0; i < g_cf.core_count; i++) {
             const IPCore *core = &g_cf.cores[i];
@@ -1171,8 +2222,147 @@ static int write_hosted(const char *input, const char *output, bool object,
     else snprintf(binary, sizeof(binary), "%s/program", temp_dir);
 
     int rc;
-    if (object) {
-        rc = write_hosted_object(binary);
+    if (elf_x64_shared) {
+        rc = cf_x64_write_elf_shared(binary, output);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf_rv64_shared) {
+        rc = cf_rv64_write_elf_shared(binary, output);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf_rv64) {
+        rc = cf_rv64_write_elf_executable(binary);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf_shared) {
+        rc = cf_arm64_write_elf_shared(binary, output);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf_x86_shared) {
+        rc = cf_x86_write_elf_shared(binary, output);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf_x86) {
+        rc = cf_x86_write_elf_executable(binary);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf32_shared) {
+        rc = cf_elf32_hosted_write_shared(binary, output);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf32_image) {
+        rc = cf_elf32_hosted_write(binary);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf_image) {
+        rc = cf_arm64_write_elf_executable(binary);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (x64_shared_image) {
+        const char *ident = strrchr(output, '/');
+        ident = ident ? ident + 1 : output;
+        if (!ident[0]) ident = "a.out";
+        rc = cf_x64_write_macho_dylib(binary, ident, output);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (elf_x64 || x64_image) {
+        const char *ident = strrchr(output, '/');
+        ident = ident ? ident + 1 : output;
+        if (!ident[0]) ident = "a.out";
+        CfDwarf dw;
+        CfDwarf *debug = CF_DEBUG ? &dw : NULL;
+        if (debug) cf_dwarf_build(debug, 0);
+        rc = elf_x64 ? cf_x64_write_elf_executable(binary, debug)
+                     : cf_macho_x64_write(binary, ident, debug);
+        if (debug) cf_dwarf_free(debug);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (macho_image || shared_image) {
+        const char *ident = strrchr(output, '/');
+        ident = ident ? ident + 1 : output;
+        if (!ident[0]) ident = "a.out";
+        rc = shared_image ? (cf_arm64_write_macho_dylib(binary, ident, output) ? 0 : 1)
+                          : (cf_arm64_write_macho_executable(binary, ident) ? 0 : 1);
+        if (rc == 0) chmod(binary, 0755);
+        if (CF_DEBUG) cf_debug_end();
+    } else if (object) {
+        rc = 0;
+        if (debug_path) {
+            /* Preserve the relocatable file's section and symbol layout for
+             * consumers that need to relocate the companion independently. */
+            char dir[PATH_MAX], companion[PATH_MAX + 16];
+            stage_output(debug_path, dir);
+            snprintf(companion, sizeof(companion), "%s/debug.o", dir);
+            rc = write_standalone_object(companion);
+            cf_debug_end();
+            if (!rc) rc = write_standalone_object(binary);
+            rc = publish_output(rc, companion, debug_path);
+            unlink(companion);
+            rmdir(dir);
+        } else {
+            rc = write_standalone_object(binary);
+            if (CF_DEBUG) cf_debug_end();
+        }
+    } else if (internal_core) {
+        rc = 0;
+        /* x86-64 Wren/C links fuse the CORE C unit into the program translation
+         * unit and write the image directly; TypeScript and arm64 links capture
+         * program and CORE as separate in-memory objects and merge them here. */
+        if ((internal_kind == HOST_OBJ_X64_MACHO || internal_kind == HOST_OBJ_X64_ELF) &&
+            (host_lang == CF_LANG_WRENNATIVE || host_lang == CF_LANG_C)) {
+#if CF_LEGACY_MICRO
+            uint32_t saved_flags = g_cf.cli_flags;
+            g_cf.cli_flags = (g_cf.cli_flags & ~(CLI_HOSTED_OBJ | CLI_DEBUG | CLI_GC_FUNCTIONS)) |
+                             CLI_HOSTED_EXE;
+            rc = compile_core_fused(input, pending ? pending->source : NULL, host_lang);
+            if (rc == 0) {
+                if (internal_kind == HOST_OBJ_X64_MACHO) {
+                    const char *ident = strrchr(output, '/');
+                    ident = ident ? ident + 1 : output;
+                    if (!ident[0]) ident = "a.out";
+                    rc = cf_macho_x64_write(binary, ident, NULL);
+                } else {
+                    rc = cf_x64_write_elf_executable(binary, NULL);
+                }
+                if (rc == 0) chmod(binary, 0755);
+            }
+            g_cf.cli_flags = saved_flags;
+#else
+            rc = 1;
+#endif
+        } else {
+            void *objects[2];
+            int nobj = 0;
+            objects[nobj] = internal_host_capture_object(internal_kind);
+            if (!objects[nobj]) rc = 1;
+            else nobj++;
+            /* Snapshot the program's line table before compiling the CORE
+             * runtime, whose compilation reuses CF_DEBUG and g_cf.cores. */
+            CfDwarf program_dbg;
+            cf_dwarf_init(&program_dbg);
+            bool program_debug = rc == 0 && CF_DEBUG;
+            if (program_debug) {
+                cf_dwarf_build(&program_dbg, 0);
+                cf_debug_end();
+            }
+            void *core_obj = NULL;
+            if (rc == 0 &&
+                capture_core_object(input, pending ? pending->source : NULL, host_lang,
+                                    internal_kind, &core_obj) != 0)
+                rc = 1;
+            if (rc == 0) objects[nobj++] = core_obj;
+            if (rc == 0) {
+                const char *ident = strrchr(output, '/');
+                ident = ident ? ident + 1 : output;
+                if (!ident[0]) ident = "a.out";
+                rc = internal_host_link_objects(internal_kind, objects, nobj, binary,
+                                                ident, false,
+                                                program_debug ? &program_dbg : NULL);
+            }
+            if (program_debug) cf_dwarf_free(&program_dbg);
+            for (int i = 0; i < nobj; i++)
+                internal_host_release_object(internal_kind, objects[i]);
+        }
     } else {
 #ifdef __APPLE__
         if (g_os_sel == OS_SEL_LINUX) cf_die(0, "--os=linux only supports -c (object emission) on macOS");
@@ -1192,10 +2382,11 @@ static int write_hosted(const char *input, const char *output, bool object,
 #ifdef __APPLE__
         bool link_done = false;
 #endif
-        rc = write_hosted_object(object_path);
+        rc = write_link_object(object_path, pending ? pending->lang : CF_LANG_AUTO);
+        if (CF_DEBUG) cf_debug_end();
         char core_object[PATH_MAX + sizeof("/cf_rt_core.o")] = "";
         if (rc == 0 && pending && pending->rt_core)
-            rc = write_core_object(input, pending->lang, temp_dir,
+            rc = write_core_object(pending->source, pending->lang, temp_dir,
                                    core_object, sizeof core_object);
         if (rc == 0 && want_par) {
             snprintf(par_rt_path, sizeof(par_rt_path), "%s/cf_par_rt.c", temp_dir);
@@ -1306,6 +2497,7 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
         cf_die(0, "could not configure native link worker");
     g_cf.cli_flags |= CLI_HOSTED_OBJ;
     if (cf_fabric_init() != 0) cf_die(0, "failed to initialize JIT fabric");
+    if (g_cf.cli_flags & CLI_DEBUG) cf_debug_begin(source);
 #if CF_FRONTEND_VALA
     if (vala_count > 1) {
         vala_compile_files(vala_paths, vala_count);
@@ -1317,21 +2509,36 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
 #endif
     CfLanguage language = input_language(source);
 #if CF_FRONTEND_V
-    if (language == CF_LANG_V) v_set_output_path(object, false);
+    if (language == CF_LANG_V) v_set_output_path(object, false, true);
 #endif
     const char *text = language == CF_LANG_V ? NULL : cf_load_source(source);
     if (!text && language != CF_LANG_V) {
         fprintf(stderr, "%s\n", g_cf.last_err);
         _exit(1);
     }
+#if CF_FRONTEND_RUST
+    rust_set_crate_graph_path(g_rust_crate_graph);
+    rust_set_cfg(g_rust_cfg_specs, g_rust_cfg_count);
+    rust_set_test_mode(g_rust_test_mode);
+#endif
+#if CF_FRONTEND_PYTHON
+    python_set_pkg_graph_path(g_py_pkg_graph);
+    python_set_test_mode(g_py_test_mode);
+#endif
     cf_frontend_compile(language, text, source);
 #if CF_FRONTEND_V
-    if (language == CF_LANG_V && !write_v_link_manifest(object)) _exit(1);
+    if (language == CF_LANG_V) {
+        if (!write_v_link_manifest(object)) _exit(1);
+        _exit(write_standalone_object(object));
+    }
 #endif
-    _exit(write_hosted_object(object));
+    _exit(write_link_object(object, language));
 }
 
 static int link_native(char *const inputs[], int count, const char *output, bool shared, int jobs) {
+    check_debug_output(output);
+    /* Each worker compiling a shared library input must emit PIC. */
+    if (shared) g_cf.cli_flags |= CLI_PIC | CLI_SHARED;
     bool has_input = false;
     for (int i = 0; i < count; i++) {
         if (strncmp(inputs[i], "-l", 2) == 0) has_input = true;
@@ -1427,7 +2634,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     if (!vala_paths) cf_die(0, "cannot allocate Vala linker inputs");
 #ifdef __APPLE__
     int source_index = 0;
-    bool can_overlap = pkg_count == 0;
+    bool can_overlap = pkg_count == 0 && g_cf.target_arch != ARCH_S390X;
 #endif
     for (int i = 0; i < count && rc == 0; i++) {
 #ifdef __APPLE__
@@ -1442,7 +2649,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
             can_overlap = false;
 #endif
         if (link_option_has_arg(inputs[i])) { i++; continue; }
-        if (inputs[i][0] == '-' || is_link_artifact(inputs[i])) continue;
+        if (inputs[i][0] == '-' || is_link_artifact(inputs[i]) ||
+            (g_cf.target_os == CF_OS_ZOS && cf_link_is_side_deck(inputs[i]))) continue;
         const char *suffix = strrchr(inputs[i], '.');
         bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
         CfLanguage language = input_language(inputs[i]);
@@ -1451,7 +2659,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         if (language == CF_LANG_V) can_overlap = false;
 #endif
         if (!c_source && language != CF_LANG_VALA && language != CF_LANG_V && language != CF_LANG_TS &&
-            language != CF_LANG_FAB && language != CF_LANG_TYPED_FORTH && language != CF_LANG_ASM)
+            language != CF_LANG_FAB && language != CF_LANG_TYPED_FORTH && language != CF_LANG_HOLYC &&
+            language != CF_LANG_ASM)
             continue;
         if (language == CF_LANG_VALA) {
             vala_paths[vala_count++] = inputs[i];
@@ -1479,7 +2688,10 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     char core_object[PATH_MAX + sizeof("/cf_rt_core.o")] = "";
     if (rc == 0 && ts_input) {
         rc = write_core_object(NULL, CF_LANG_TS, temp_dir, core_object, sizeof core_object);
-        if (rc == 0 && core_object[0]) args[link_arg_count++] = core_object;
+        if (rc == 0 && core_object[0]) {
+            args[link_arg_count++] = core_object;
+            args[link_arg_count++] = "-lm";  /* fmod and pow in the TS runtime */
+        }
     }
 #ifdef __APPLE__
     NativeLink link = {0};
@@ -1520,8 +2732,10 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #ifdef __APPLE__
     if (link.pid) linked = wait_native_link(link, args[source_index], rc == 0);
 #endif
-    if (rc == 0 && !linked && vala_count <= 1 && !v_arg_count) {
-        rc = run_cc(args, shared ? "link shared library" : "link executable");
+    if (rc == 0 && g_cf.target_arch == ARCH_S390X) {
+        rc = cf_link_objects_cli(args + first, count, binary);
+    } else if (rc == 0 && !linked && vala_count <= 1 && !v_arg_count) {
+        rc = link_program(args, shared ? "link shared library" : "link executable", temp_dir);
     } else if (rc == 0 && !linked) {
         char **link_args = calloc((size_t)link_arg_count + v_arg_count + 1, sizeof(*link_args));
         if (!link_args) {
@@ -1537,7 +2751,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #endif
             for (int i = arg_end; i < link_arg_count; i++)
                 if (args[i]) link_args[used++] = args[i];
-            rc = run_cc(link_args, shared ? "link shared library" : "link executable");
+            rc = link_program(link_args, shared ? "link shared library" : "link executable", temp_dir);
             free(link_args);
         }
     }
@@ -1580,12 +2794,13 @@ static int link_native(char *const inputs[], int count, const char *output, bool
  * the JIT slab / data arena, then the recorded cross-TU references are
  * resolved and patched.  This is what turns 80 Doom TUs into one program. */
 static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog_start,
-                    const char *out_path) {
+                    const char *out_path, bool shared) {
     int64_t t0 = cf_now_ns();
 
     if (g_cf.target_os == CF_OS_WINDOWS) {
-        if (g_cf.target_arch != ARCH_X64) {
-            fprintf(stderr, "cfabric: Windows support currently targets x86-64 only\n");
+        if (g_cf.target_arch != ARCH_X64 && g_cf.target_arch != ARCH_ARM64 &&
+            g_cf.target_arch != ARCH_X86) {
+            fprintf(stderr, "cfabric: Windows supports x86-64, ARM64 and IA-32\n");
             return 1;
         }
     } else if (g_cf.target_arch != HOST_ARCH ||
@@ -1636,7 +2851,8 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
     if (emit_only) return 0;
 
     if (g_cf.target_os == CF_OS_WINDOWS)
-        return cf_pe_x64_write(out_path, true);
+        return shared ? cf_pe_x64_write_dll(out_path, true)
+                      : cf_pe_x64_write(out_path, true);
 
     void *entry = cf_link_entry();
     if (!entry) {
@@ -1656,6 +2872,8 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
 
 int main(int argc, char **argv) {
     g_cf.lib_mode    = 0;
+    g_self_contained_shared = false;
+    g_windows_dll = false;
     g_cf.cli_flags   = 0;
     g_cf.target_arch = HOST_ARCH;
     g_cf.target_os   = HOST_OS;
@@ -1669,6 +2887,7 @@ int main(int argc, char **argv) {
     int      gpu_nargs = 0;
     unsigned gpu_threads = 1;
     const char *input_arg = NULL;
+    CfLanguage stdin_language = CF_LANG_AUTO;
     const char *out_path  = NULL;
     int prog_arg_start    = argc;
     char *link_inputs[256];
@@ -1681,8 +2900,8 @@ int main(int argc, char **argv) {
     bool  parse_only = false;
     bool  shared = false;
     bool  compile_only = false;
-    bool  checked_no_opt = false;
     bool link_mode = false;
+    bool print_target = false;
     bool cf_linker = false;   /* --linker=cfabric: link native inputs in-process */
     if (needs_native_link(argc, argv, &compile_only, &link_mode)) {
         native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
@@ -1724,12 +2943,19 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (link_mode && strcmp(a, "--") == 0) { prog_arg_start = i + 1; break; }
-        if (link_mode && a[0] != '-') {
+        if (link_mode && (a[0] != '-' || !strcmp(a, "--gc-sections") ||
+                          !strncmp(a, "--side-deck=", 12) ||
+                          !strncmp(a, "--keep-section=", 15) || !strncmp(a, "--defsym=", 9) ||
+                          !strcmp(a, "-nostdlib") || !strncmp(a, "--entry=", 8) || !strcmp(a, "--entry"))) {
             if (link_count >= 256) {
                 fprintf(stderr, "cfabric: too many input files (max 256)\n");
                 return 1;
             }
             link_inputs[link_count++] = argv[i];
+            if (!strcmp(a, "--entry")) {
+                if (i + 1 >= argc || link_count == 256) cf_die(0, "--entry requires a symbol");
+                link_inputs[link_count++] = argv[++i];
+            }
             continue;
         }
         if (input_arg && !(g_cf.cli_flags & CLI_INLINE_CODE) &&
@@ -1751,8 +2977,8 @@ int main(int argc, char **argv) {
             prog_arg_start = i + vala_separator;
             break;
         }
-        /* In ordinary mode these remain compiler-driver compatibility flags. */
-        if (strcmp(a, "-O0") == 0) { checked_no_opt = true; continue; }
+        /* V and checked C honor -O0. Other frontends accept it for compatibility. */
+        if (strcmp(a, "-O0") == 0) { g_cf.cli_no_opt = true; continue; }
         if (strcmp(a, "--gc-functions") == 0) { g_cf.cli_flags |= CLI_GC_FUNCTIONS; continue; }
         if (strncmp(a, "--keep-function=", 16) == 0) {
             cf_function_gc_add_root(a + 16);
@@ -1760,7 +2986,16 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "-O1") == 0 || strcmp(a, "-O2") == 0 || strcmp(a, "-O3") == 0 ||
             strcmp(a, "-Os") == 0 || strcmp(a, "-Og") == 0) {
-            checked_no_opt = false;
+            g_cf.cli_no_opt = false;
+            continue;
+        }
+        if (!strcmp(a, "-g")) { g_cf.cli_flags |= CLI_DEBUG; continue; }
+        if (!strcmp(a, "-g0")) { g_cf.cli_flags &= ~CLI_DEBUG; debug_path = NULL; cf_debug_set_file_path(NULL); continue; }
+        if (!strncmp(a, "--debug-file=", 13)) {
+            debug_path = a + 13;
+            cf_debug_set_file_path(debug_path);
+            if (!*debug_path) cf_die(0, "--debug-file requires a path");
+            g_cf.cli_flags |= CLI_DEBUG;
             continue;
         }
         if (is_ignored_option(a)) continue;
@@ -1780,7 +3015,8 @@ int main(int argc, char **argv) {
                 if (i + 1 >= argc || argv[i + 1][0] == '-') cf_die(0, "-x requires a language");
                 i++;
             }
-            /* Consume the language switch and keep the usual input detection. */
+            /* Keep extension detection for files. A stream has no suffix. */
+            stdin_language = cf_frontend_parse(a[2] ? a + 2 : argv[i]);
             continue;
         }
         if ((compile_only || dependency_scan) && !native_inputs && is_link_option(a)) {
@@ -1788,8 +3024,12 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(a, "--link") == 0) { link_mode = true; continue; }
-        if (strcmp(a, "--linker=cfabric") == 0) { cf_linker = true;  continue; }
-        if (strcmp(a, "--linker=system")  == 0) { cf_linker = false; continue; }
+        if (strcmp(a, "--linker=cfabric") == 0) {
+            cf_linker = true; g_linker_force_system = false; continue;
+        }
+        if (strcmp(a, "--linker=system")  == 0) {
+            cf_linker = false; g_linker_force_system = true; continue;
+        }
         if (strcmp(a, "--jobs") == 0) {
             if (i + 1 >= argc) cf_die(0, "--jobs requires a worker count");
             link_jobs = atoi(argv[++i]);
@@ -1817,6 +3057,7 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
+        if (strcmp(a, "--size-report") == 0) { g_cf.size_report = true;           continue; }
         if (strcmp(a, "--checked") == 0)    { g_cf.cli_flags |= CLI_CHECKED;      continue; }
         if (strcmp(a, "--overflow-checks") == 0) { g_cf.cli_flags |= CLI_OVERFLOW; continue; }
         if (strcmp(a, "--tforth-unsafe") == 0) { g_cf.cli_flags |= CLI_TFORTH_UNSAFE; continue; }
@@ -1843,6 +3084,76 @@ int main(int argc, char **argv) {
             cf_pkg_config_add(g_cf.packages, name);
             continue;
         }
+#if CF_FRONTEND_RUST
+        if (!strcmp(a, "--crate-graph") || !strncmp(a, "--crate-graph=", 14)) {
+            const char *value = a[13] == '=' ? a + 14 : (i + 1 < argc ? argv[++i] : "");
+            if (!*value) cf_die(0, "--crate-graph requires a path");
+            g_rust_crate_graph = value;
+            continue;
+        }
+        if (!strcmp(a, "--cfg") || !strncmp(a, "--cfg=", 6)) {
+            const char *value = a[5] == '=' ? a + 6 : (i + 1 < argc ? argv[++i] : "");
+            if (!*value) cf_die(0, "--cfg requires a name[=value]");
+            if (g_rust_cfg_count < sizeof(g_rust_cfg_specs) / sizeof(g_rust_cfg_specs[0]))
+                g_rust_cfg_specs[g_rust_cfg_count++] = value;
+            continue;
+        }
+        if (!strcmp(a, "--rust-test")) {
+            g_rust_test_mode = 1;
+            continue;
+        }
+#endif
+#if CF_FRONTEND_PYTHON
+        if (!strcmp(a, "--py-pkg-graph") || !strncmp(a, "--py-pkg-graph=", 15)) {
+            const char *value = a[14] == '=' ? a + 15 : (i + 1 < argc ? argv[++i] : "");
+            if (!*value) cf_die(0, "--py-pkg-graph requires a path");
+            g_py_pkg_graph = value;
+            continue;
+        }
+        if (!strcmp(a, "--py-test")) {
+            g_py_test_mode = 1;
+            continue;
+        }
+        if (!strcmp(a, "--py-hybrid")) {
+            g_py_hybrid_mode = 1;
+            continue;
+        }
+        if (!strcmp(a, "--py-jit-all")) {
+            g_py_jit_all = 1;
+            continue;
+        }
+        if (!strcmp(a, "--py-jit-stats")) {
+            g_py_jit_stats = 1;
+            continue;
+        }
+        if (!strcmp(a, "--py-jit-stats-json")) {
+            g_py_jit_stats = 1;
+            g_py_jit_stats_json = 1;
+            continue;
+        }
+        if (!strcmp(a, "--py-jit-allowlist") || !strncmp(a, "--py-jit-allowlist=", 19)) {
+            const char *value = a[18] == '=' ? a + 19 : (i + 1 < argc ? argv[++i] : "");
+            if (!*value) cf_die(0, "--py-jit-allowlist requires a comma-separated module list");
+            g_py_jit_allowlist = value;
+            continue;
+        }
+        if (!strcmp(a, "--py-build-ext")) {
+            g_py_build_ext = 1;
+            continue;
+        }
+        if (!strcmp(a, "--py-site-packages") || !strncmp(a, "--py-site-packages=", 19)) {
+            const char *value = a[18] == '=' ? a + 19 : (i + 1 < argc ? argv[++i] : "");
+            if (!*value) cf_die(0, "--py-site-packages requires a directory");
+            g_py_site_packages = value;
+            continue;
+        }
+        if (!strcmp(a, "--py-jit-threshold") || !strncmp(a, "--py-jit-threshold=", 19)) {
+            const char *value = a[18] == '=' ? a + 19 : (i + 1 < argc ? argv[++i] : "");
+            if (!*value) cf_die(0, "--py-jit-threshold requires an integer");
+            g_py_jit_threshold = atoi(value);
+            continue;
+        }
+#endif
         CfFrontendOption frontend_option = cf_frontend_option(argc, argv, &i);
         if (frontend_option == CF_FRONTEND_EXIT) {
             free(native_inputs);
@@ -1867,6 +3178,9 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
         if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }
         if (strcmp(a, "-fPIC") == 0)        { g_cf.cli_flags |= CLI_PIC;         continue; }
+        if (strcmp(a, "-mtls-dialect=desc") == 0) { g_cf.tls_desc = true; continue; }
+        if (strcmp(a, "-mtls-dialect=gnu") == 0)  { g_cf.tls_desc = false; continue; }
+        if (strcmp(a, "-mtls-dialect=gnu2") == 0) { g_cf.tls_desc = true; continue; }
         if (strncmp(a, "-std=", 5) == 0) {
             const char *s = a + 5;
             if (strcmp(s, "c99") == 0 || strcmp(s, "gnu99") == 0 || strcmp(s, "iso9899:1999") == 0) {
@@ -1888,10 +3202,13 @@ int main(int argc, char **argv) {
         }
         if (is_shared_option(a)) {
             shared = true;
-            if (!native_inputs) native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
-            if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
+            if (!link_mode) {
+                if (!native_inputs) native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
+                if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
+            }
             continue;
         }
+        if (strcmp(a, "--print-target") == 0) { print_target = true; continue; }
         if (strcmp(a, "--arch=arm64") == 0 || strcmp(a, "--arch=aarch64") == 0) {
             g_cf.target_arch = ARCH_ARM64; continue;
         }
@@ -1904,6 +3221,12 @@ int main(int argc, char **argv) {
             if (g_cf.target_cpu == CF_CPU_DEFAULT)
                 g_cf.target_cpu = strcmp(a, "--arch=i686") == 0 ? CF_CPU_X86_I686 : CF_CPU_X86_I386;
             continue;
+        }
+        if (strcmp(a, "--cpu=386") == 0 || strcmp(a, "--cpu=80386") == 0) {
+            g_cf.target_cpu = CF_CPU_DOS_386; continue;
+        }
+        if (strcmp(a, "--cpu=8086") == 0 || strcmp(a, "--cpu=i8086") == 0) {
+            g_cf.target_cpu = CF_CPU_DOS_8086; continue;
         }
         if (strcmp(a, "--cpu=i686") == 0 || strcmp(a, "--cpu=pentiumpro") == 0) {
             g_cf.target_arch = ARCH_X86; g_cf.target_cpu = CF_CPU_X86_I686; continue;
@@ -1930,29 +3253,58 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--os=windows") == 0 || strcmp(a, "--windows") == 0) {
             g_cf.target_os = CF_OS_WINDOWS; continue;
         }
+        if (strcmp(a, "--os=dos") == 0 || strcmp(a, "--os=msdos") == 0) {
+            g_cf.target_os = CF_OS_DOS;
+            if (g_cf.target_arch != ARCH_X86) g_cf.target_arch = ARCH_X86;
+            continue;
+        }
+        if (strcmp(a, "--arch=i686-dos") == 0 || strcmp(a, "--arch=i386-dos") == 0 ||
+            strcmp(a, "--target=i386-dos") == 0 || strcmp(a, "--target=i686-dos") == 0) {
+            g_cf.target_arch = ARCH_X86;
+            g_cf.target_os = CF_OS_DOS;
+            if (g_cf.target_cpu == CF_CPU_DEFAULT)
+                g_cf.target_cpu = strcmp(a, "--target=i686-dos") == 0 ||
+                                  strcmp(a, "--arch=i686-dos") == 0 ? CF_CPU_X86_I686 : CF_CPU_X86_I386;
+            continue;
+        }
         if (strcmp(a, "--os=host") == 0) {
             g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_HOST; continue;
         }
         if (strcmp(a, "--os=linux") == 0) {
-            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_LINUX; continue;
+            g_cf.target_os = CF_OS_LINUX; g_os_sel = OS_SEL_LINUX; continue;
         }
         if (strcmp(a, "--os=macos") == 0) {
-            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_MACOS; continue;
+            g_cf.target_os = CF_OS_DARWIN; g_os_sel = OS_SEL_MACOS; continue;
         }
         if (strcmp(a, "--os=ios") == 0) {
-            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_IOS; continue;
+            g_cf.target_os = CF_OS_DARWIN; g_os_sel = OS_SEL_IOS; continue;
         }
         if (strcmp(a, "--os=freebsd") == 0) {
-            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_FREEBSD; continue;
+            g_cf.target_os = CF_OS_FREEBSD; g_os_sel = OS_SEL_FREEBSD; continue;
         }
         if (strcmp(a, "--os=netbsd") == 0) {
-            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_NETBSD; continue;
+            g_cf.target_os = CF_OS_NETBSD; g_os_sel = OS_SEL_NETBSD; continue;
         }
         if (strcmp(a, "--os=openbsd") == 0) {
-            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_OPENBSD; continue;
+            g_cf.target_os = CF_OS_OPENBSD; g_os_sel = OS_SEL_OPENBSD; continue;
+        }
+        if (strcmp(a, "--os=dragonfly") == 0) {
+            g_cf.target_os = CF_OS_DRAGONFLY; g_os_sel = OS_SEL_DRAGONFLY; continue;
         }
         if (strcmp(a, "--os=android") == 0) {
-            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_ANDROID; continue;
+            g_cf.target_os = CF_OS_LINUX; g_os_sel = OS_SEL_ANDROID; continue;
+        }
+        if (!strcmp(a, "--zos")) { apply_target_triple("s390x-zos"); continue; }
+        if (!strcmp(a, "--os=zos")) {
+            g_cf.target_os = CF_OS_ZOS; g_os_sel = OS_SEL_ZOS; continue;
+        }
+        if (!strncmp(a, "--arch=", 7) && is_s390x_arch(a + 7, strlen(a + 7))) {
+            select_arch(ARCH_S390X, CF_CPU_DEFAULT);
+            if (g_os_sel == OS_SEL_HOST) {
+                g_cf.target_os = CF_OS_LINUX;
+                g_os_sel = OS_SEL_LINUX;
+            }
+            continue;
         }
         if (strcmp(a, "--arch=or1k") == 0 || strcmp(a, "--arch=openrisc") == 0 ||
             strcmp(a, "--target=or1k-bare") == 0) {
@@ -1997,6 +3349,21 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_BARE_METAL;
             continue;
         }
+        if (strcmp(a, "--cpc") == 0 || strcmp(a, "--arch=cpc") == 0 ||
+            strcmp(a, "--target=cpc") == 0 ||
+            strcmp(a, "--target=cpc464") == 0 || strcmp(a, "--target=cpc664") == 0) {
+            g_cf.target_arch = ARCH_Z80;
+            g_cf.z80_machine = CF_Z80_MACHINE_CPC;
+            g_cf.cli_flags |= CLI_BARE_METAL;
+            continue;
+        }
+        if (strcmp(a, "--msx2") == 0 || strcmp(a, "--arch=msx2") == 0 ||
+            strcmp(a, "--target=msx2") == 0) {
+            g_cf.target_arch = ARCH_Z80;
+            g_cf.z80_machine = CF_Z80_MACHINE_MSX2;
+            g_cf.cli_flags |= CLI_BARE_METAL;
+            continue;
+        }
         if (strcmp(a, "--arch=6502") == 0) {
             g_cf.target_arch = ARCH_6502;
             g_cf.cli_flags |= CLI_BARE_METAL;
@@ -2028,8 +3395,33 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_BARE_METAL;
             continue;
         }
+        if (strcmp(a, "--target=wasm") == 0 || strcmp(a, "--target=wasm32") == 0) {
+            g_cf.target_arch = ARCH_WASM;
+            continue;
+        }
+        if (strcmp(a, "--target=wasm32-wasi") == 0) {
+            g_cf.target_arch = ARCH_WASM;
+            g_wasm_wasi = 1;
+            continue;
+        }
+        if (strncmp(a, "--target=", 9) == 0) {
+            apply_target_triple(a + 9);
+            continue;
+        }
+        if (!strcmp(a, "--arch=llvm") || !strcmp(a, "--llvm")) {
+            g_cf.target_arch = ARCH_LLVM; continue;
+        }
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
+        }
+        if (strcmp(a, "--wasm-wasi") == 0) {
+            g_cf.target_arch = ARCH_WASM;
+            g_wasm_wasi = 1;
+            continue;
+        }
+        if (strcmp(a, "--wasm-js") == 0) {
+            g_wasm_js = 1;
+            continue;
         }
         if (strcmp(a, "--jvm") == 0 || strcmp(a, "--arch=jvm") == 0) {
             g_cf.target_arch = ARCH_JVM; continue;
@@ -2069,6 +3461,11 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--wasm-names") == 0) {
             g_cf.target_arch = ARCH_WASM;
             g_cf.cli_flags |= CLI_WASM_NAMES;
+            continue;
+        }
+        if (strcmp(a, "--explain-parallel") == 0) {
+            g_cf.explain_parallel = true;
+            if (!g_cf.par_threads) g_cf.par_threads = cf_hw_threads();
             continue;
         }
         if (strcmp(a, "--parallel") == 0) {
@@ -2130,7 +3527,7 @@ int main(int argc, char **argv) {
             }
             continue;
         }
-        if ((g_cf.cli_flags & CLI_HOSTED_OBJ) && a[0] == '-') cf_die(0, "unsupported option '%s'", a);
+        if ((g_cf.cli_flags & CLI_HOSTED_OBJ) && a[0] == '-' && a[1]) cf_die(0, "unsupported option '%s'", a);
         if (input_arg) cf_die(0, "-c expects a single input");
         input_arg = a;
     }
@@ -2139,10 +3536,34 @@ int main(int argc, char **argv) {
     static const char *const platform_names[] = {
         [OS_SEL_LINUX] = "linux", [OS_SEL_MACOS] = "macos", [OS_SEL_IOS] = "ios",
         [OS_SEL_FREEBSD] = "freebsd", [OS_SEL_NETBSD] = "netbsd", [OS_SEL_OPENBSD] = "openbsd",
-        [OS_SEL_ANDROID] = "android",
+        [OS_SEL_ANDROID] = "android", [OS_SEL_DRAGONFLY] = "dragonfly",
+        [OS_SEL_ZOS] = "zos",
     };
     g_cf.target_platform = cf_target_windows() ? "windows" : platform_names[g_os_sel];
 #endif
+    if (g_cf.target_os == CF_OS_DOS && g_cf.target_arch != ARCH_X86)
+        cf_die(0, "MS-DOS 32-bit target requires IA-32 (use --target=i386-dos)");
+    if (g_cf.target_os == CF_OS_ZOS && g_cf.target_arch != ARCH_S390X)
+        cf_die(0, "z/OS requires s390x (use --target=s390x-zos)");
+    if (g_cf.target_arch == ARCH_S390X &&
+        !((g_cf.target_os == CF_OS_LINUX && g_os_sel == OS_SEL_LINUX) ||
+          (g_cf.target_os == CF_OS_ZOS && g_os_sel == OS_SEL_ZOS)))
+        cf_die(0, "s390x supports Linux and experimental z/OS ELF output");
+    if (print_target) {
+        printf("target=%s-%s\n", target_arch_name(g_cf.target_arch),
+               target_os_name(g_cf.target_os));
+        free(native_inputs);
+        return 0;
+    }
+    /* A redirected regular file or a pipe can supply the sole translation
+     * unit. An interactive invocation still shows usage unless given '-'. */
+    if (!input_arg && !native_inputs && !link_mode) {
+        struct stat st;
+        if (fstat(STDIN_FILENO, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISREG(st.st_mode)))
+            input_arg = "-";
+    }
+    bool stdin_source = input_arg && !(g_cf.cli_flags & CLI_INLINE_CODE) && !strcmp(input_arg, "-");
+    if (stdin_source && g_language == CF_LANG_AUTO) g_language = stdin_language;
     bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
                      g_cf.target_arch == ARCH_METAL);
 #if CF_FRONTEND_VALA
@@ -2152,7 +3573,7 @@ int main(int argc, char **argv) {
         cf_die(0, "--overflow-checks requires ARM64, x86-64, RV64 or wasm");
     if (g_cf.cli_flags & CLI_CHECKED) {
         if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");
-        g_cf.no_opt = checked_no_opt;
+        g_cf.no_opt = g_cf.cli_no_opt;
         bool native_arch = g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64;
         bool trailing_rtl_path = (g_cf.cli_flags & CLI_VERILOG) && !out_path &&
                                  prog_arg_start == argc - 2 && prog_arg_start >= 0 &&
@@ -2166,12 +3587,16 @@ int main(int argc, char **argv) {
             cf_die(0, "--checked requires --emit-only, native ARM64 -c, or --verilog on a single C input");
     }
     if (g_cf.target_os == CF_OS_WINDOWS) {
-        if (g_cf.target_arch != ARCH_X64)
-            cf_die(0, "Windows support currently targets x86-64 only");
+        if (g_cf.target_arch != ARCH_X64 && g_cf.target_arch != ARCH_ARM64 &&
+            g_cf.target_arch != ARCH_X86)
+            cf_die(0, "Windows supports x86-64, ARM64 and IA-32");
         if (g_cf.par_threads > 0)
             cf_die(0, "--parallel is not available for the Windows target yet");
-        if (shared || native_inputs)
-            cf_die(0, "Windows DLL/shared-library output is not implemented yet");
+        bool win_dll_src = shared && native_inputs && native_count == 1 && !link_mode &&
+                           !(g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) &&
+                           input_language(native_inputs[0]) == CF_LANG_C;
+        if ((shared || native_inputs) && !win_dll_src && !(link_mode && shared))
+            cf_die(0, "Windows DLL/shared-library output requires one C source or --link");
         if (g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG) ||
             g_cf.target_arch == ARCH_WASM || g_cf.target_arch == ARCH_CUDA ||
             g_cf.target_arch == ARCH_HIP || g_cf.target_arch == ARCH_METAL ||
@@ -2192,10 +3617,24 @@ int main(int argc, char **argv) {
      * object. */
     if ((g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_RV32 ||
          g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 ||
-         g_cf.target_arch == ARCH_OR1K) &&
-        (g_cf.cli_flags & CLI_HOSTED_OBJ))
+         g_cf.target_arch == ARCH_OR1K || g_cf.target_arch == ARCH_S390X) &&
+        ((g_cf.cli_flags & CLI_HOSTED) || shared))
         g_cf.cli_flags &= ~CLI_BARE_METAL;
+    if (g_cf.target_os == CF_OS_DOS) {
+        if (g_cf.target_arch != ARCH_X86)
+            cf_die(0, "MS-DOS target requires --arch=i686 (IA-32 protected mode)");
+        g_cf.cli_flags |= CLI_BARE_METAL;
+    }
+    bool s390x_link = g_cf.target_arch == ARCH_S390X && (link_mode || native_inputs);
+    if (s390x_link) {
+        if (g_linker_force_system || shared || g_cf.par_threads || (g_cf.cli_flags &
+            (CLI_HOSTED_OBJ | CLI_VERILOG | CLI_INLINE_CODE | CLI_EMIT_ONLY | CLI_DEBUG)))
+            cf_die(0, "s390x linking requires static ELF output with the built-in linker");
+        g_cf.cli_flags &= ~CLI_BARE_METAL;
+    } else if (g_cf.target_os == CF_OS_ZOS && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !parse_only)
+        cf_die(0, "use -c for a z/OS ELF object or --link for an experimental static ELF image");
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
+                          g_cf.target_arch == ARCH_LLVM ||
                           g_cf.target_arch == ARCH_JVM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
     if (parse_only) {
@@ -2208,14 +3647,14 @@ int main(int argc, char **argv) {
          * Here each argument is an independent translation unit. */
         const char *input = input_arg;
         for (;;) {
-            if (input_language(input) != CF_LANG_TS || (!inlined && input[0] == '-'))
+            if (input_language(input) != CF_LANG_TS || (!inlined && input[0] == '-' && input[1]))
                 cf_die(0, "--parse-only requires TypeScript input");
             const char *text = inlined ? input : cf_load_source(input);
             if (!text) {
                 fprintf(stderr, "%s\n", g_cf.last_err);
                 return 1;
             }
-            ts_parse_file(text, inlined ? NULL : input);
+            ts_parse_file(text, inlined ? NULL : !strcmp(input, "-") ? "<stdin>" : input);
             if (prog_arg_start == argc) break;
             input = argv[prog_arg_start++];
         }
@@ -2224,6 +3663,11 @@ int main(int argc, char **argv) {
         cf_die(0, "--parse-only requires the TypeScript frontend");
 #endif
     }
+    if (g_cf.target_arch == ARCH_LLVM &&
+        (link_mode || native_inputs || g_cf.par_threads || g_cf.par_unroll ||
+         (g_cf.cli_flags & (CLI_HOSTED | CLI_BARE_METAL | CLI_VERILOG | CLI_DUMP_DISASM))))
+        cf_die(0, "--arch=llvm emits a single .ll module and cannot be combined with "
+                  "--link, -c, --exe, --bare-metal, --verilog, --parallel or --disasm");
     if (g_cf.target_arch == ARCH_JVM &&
         (link_mode || native_inputs ||
          (g_cf.cli_flags & (CLI_HOSTED | CLI_BARE_METAL | CLI_VERILOG))))
@@ -2252,31 +3696,46 @@ int main(int argc, char **argv) {
      * in-process A32 JIT on a 64-bit host. It can also emit ELF32 objects;
      * -c wins over the bare-metal default that --arch=arm32 implies. */
     if (g_cf.target_arch == ARCH_ARM32) {
-        if (g_cf.cli_flags & CLI_HOSTED_OBJ) g_cf.cli_flags &= ~CLI_BARE_METAL;
-        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
-            cf_die(0, "ARM32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
+        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)) &&
+            !((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_os == CF_OS_LINUX) &&
+            !(link_mode && g_cf.target_os == CF_OS_LINUX) &&
+            !(shared && g_cf.target_os == CF_OS_LINUX))
+            cf_die(0, "ARM32 requires --bare-metal -o <output.elf>, --exe, or -c -o <output.o>");
     }
     if (g_cf.target_arch == ARCH_RV32) {
-        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
-            cf_die(0, "RV32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
+        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)) &&
+            !((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_os == CF_OS_LINUX) &&
+            !(link_mode && g_cf.target_os == CF_OS_LINUX) &&
+            !(shared && g_cf.target_os == CF_OS_LINUX))
+            cf_die(0, "RV32 requires --bare-metal -o <output.elf>, --exe, or -c -o <output.o>");
     }
     if (g_cf.target_arch == ARCH_PPC32) {
-        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
-            cf_die(0, "PPC32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
+        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)) &&
+            !((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_os == CF_OS_LINUX) &&
+            !(link_mode && g_cf.target_os == CF_OS_LINUX) &&
+            !(shared && g_cf.target_os == CF_OS_LINUX))
+            cf_die(0, "PPC32 requires --bare-metal -o <output.elf>, --exe, or -c -o <output.o>");
     }
     if (g_cf.target_arch == ARCH_MIPS32) {
-        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
-            cf_die(0, "MIPS32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
+        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)) &&
+            !((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_os == CF_OS_LINUX) &&
+            !(link_mode && g_cf.target_os == CF_OS_LINUX) &&
+            !(shared && g_cf.target_os == CF_OS_LINUX))
+            cf_die(0, "MIPS32 requires --bare-metal -o <output.elf>, --exe, or -c -o <output.o>");
     }
     if (g_cf.target_arch == ARCH_OR1K) {
-        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
-            cf_die(0, "OpenRISC requires --bare-metal -o <output.elf> or -c -o <output.o>");
+        if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)) &&
+            !((g_cf.cli_flags & CLI_HOSTED_EXE) && g_cf.target_os == CF_OS_LINUX) &&
+            !(link_mode && g_cf.target_os == CF_OS_LINUX) &&
+            !(shared && g_cf.target_os == CF_OS_LINUX))
+            cf_die(0, "OpenRISC requires --bare-metal -o <output.elf>, --exe, or -c -o <output.o>");
     }
     /* IA-32 is available as a bare-metal Multiboot image or (-c) as an
      * ELF32 relocatable object; there is no in-process IA-32 JIT. */
-    if (g_cf.target_arch == ARCH_X86 && !cf_linker &&
-        !(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
-        cf_die(0, "IA-32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
+    if (g_cf.target_arch == ARCH_X86 && !cf_linker && !cf_target_windows() && !link_mode &&
+        !(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ | CLI_HOSTED_EXE)) &&
+        !(g_cf.target_os == CF_OS_LINUX))
+        cf_die(0, "IA-32 requires --bare-metal -o <output.elf>, --exe, or -c -o <output.o>");
     /* 8086 is a real-mode MS-DOS .COM target; there is no hosted path. */
     if (g_cf.target_arch == ARCH_I8086 && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "8086 requires -o <output.com> (MS-DOS real-mode image)");
@@ -2290,19 +3749,6 @@ int main(int argc, char **argv) {
         g_cf.pdp11_rt11 = (out_path != NULL &&
                            (path_ends_with(out_path, ".sav") ||
                             path_ends_with(out_path, ".SAV"))) ? 1u : 0u;
-    if (g_cf.target_arch == ARCH_Z80) {
-        g_cf.z80_code_base = 0x010Cu;
-        if (out_path) {
-            size_t olen = strlen(out_path);
-            if (olen >= 4 && strcmp(out_path + olen - 4, ".sna") == 0)
-                g_cf.z80_code_base = 0x8000u;
-            else if (olen >= 4 && strcmp(out_path + olen - 4, ".rom") == 0)
-                g_cf.z80_code_base = 0x4011u;
-            else if (olen >= 3 && strcmp(out_path + olen - 3, ".gb") == 0)
-                g_cf.z80_is_gb = 1u;
-        }
-        if (g_cf.z80_is_gb) g_cf.z80_code_base = 0x015Du;
-    }
     if (g_cf.target_arch == ARCH_6502) {
         g_cf.m6502_target = 0u;
         g_cf.m6502_code_base = 0x0810u;
@@ -2340,9 +3786,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (g_cf.target_arch == ARCH_I8086)
-        g_cf.i8086_code_base = i8086_exe_path(out_path) ? I8086_EXE_CODE_ORG
-                                                        : I8086_COM_CODE_ORG;
 #if CF_FRONTEND_VALA
     bool vala_source = (input_arg && input_language(input_arg) == CF_LANG_VALA) ||
         ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
@@ -2382,8 +3825,77 @@ int main(int argc, char **argv) {
         (void)dependency_target;
         cf_die(0, "-M requires the C frontend");
     }
+    if (g_cf.cli_flags & CLI_DEBUG) {
+        if (g_cf.cli_flags & CLI_BARE_METAL) {
+            switch (g_cf.target_arch) {
+            case ARCH_ARM64:
+                if (!debug_path) cf_die(0, "raw arm64 kernels require --debug-file=PATH");
+                break;
+            case ARCH_X64: case ARCH_X86: case ARCH_RV64: case ARCH_RV32: case ARCH_ARM32:
+            case ARCH_MIPS32: case ARCH_OR1K: case ARCH_PPC32: case ARCH_XTENSA:
+                break;
+            default: cf_die(0, "this bare-metal format does not support ELF debug output");
+            }
+        }
+        if (cf_target_windows() ||
+            (link_mode && !(self_contained_macho_exe() || self_contained_macho_x64_exe() ||
+                            self_contained_elf_arm64_exe() ||
+                            self_contained_elf_rv64_exe())) ||
+            (cf_linker && native_inputs) ||
+            (g_cf.cli_flags & (CLI_VERILOG | CLI_EMIT_ONLY)) ||
+            (special_output && !(g_cf.cli_flags & CLI_BARE_METAL)) ||
+            (!native_inputs && !out_path && !(g_cf.cli_flags & CLI_HOSTED)))
+            cf_die(0, "-g requires ELF or Mach-O file output (-c, --exe, -shared or bare-metal ELF)");
+        if (debug_path) {
+            if (input_arg && !(g_cf.cli_flags & CLI_INLINE_CODE) && same_file(input_arg, debug_path))
+                cf_die(0, "debug output is the input source file");
+            for (int i = 0; i < native_count; i++)
+                if (same_file(native_inputs[i], debug_path)) cf_die(0, "debug output is a link input");
+            for (int i = 0; i < vala_input_count; i++)
+                if (same_file(vala_inputs[i], debug_path)) cf_die(0, "debug output is a Vala input");
+        }
+    }
     /* CF_OBJECT_JOBS also opts x86-64 into serial object-IR batching. */
     if (getenv("CF_OBJECT_JOBS")) g_cf.object_batching = true;
+    if (shared && cf_target_windows() &&
+        (g_cf.target_arch == ARCH_X64 || g_cf.target_arch == ARCH_ARM64 ||
+         g_cf.target_arch == ARCH_X86) &&
+        native_inputs && native_count == 1 && !link_mode &&
+        !(g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) &&
+        input_language(native_inputs[0]) == CF_LANG_C) {
+        input_arg = native_inputs[0];
+        free(native_inputs);
+        native_inputs = NULL;
+        native_count = 0;
+        g_windows_dll = true;
+        if (!out_path) out_path = "a.dll";
+    }
+    if (shared && (self_contained_macho_exe() || self_contained_macho_x64_exe() ||
+                   self_contained_elf_arm64_exe() || self_contained_elf_x64_exe() ||
+                   self_contained_elf_rv64_exe() ||
+                   self_contained_elf_x86_exe() || self_contained_elf32_exe()) &&
+        native_inputs && native_count == 1 && !is_link_artifact(native_inputs[0]) &&
+        !link_mode && !(g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) &&
+        input_language(native_inputs[0]) == CF_LANG_C && !has_package_libs()) {
+        input_arg = native_inputs[0];
+        free(native_inputs);
+        native_inputs = NULL;
+        native_count = 0;
+        g_self_contained_shared = true;
+        g_cf.cli_flags |= CLI_PIC | CLI_SHARED;
+        if (!out_path) out_path = "a.out";
+    }
+    if (s390x_link) {
+#ifdef CF_HOSTED_POSIX
+        int rc = link_native(link_mode ? link_inputs : native_inputs,
+                             link_mode ? link_count : native_count,
+                             out_path ? out_path : "a.out", false, link_jobs);
+        free(native_inputs);
+        return rc;
+#else
+        cf_die(0, "s390x linking requires a Linux or macOS build host");
+#endif
+    }
     if (native_inputs) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
             (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))
@@ -2395,9 +3907,6 @@ int main(int argc, char **argv) {
         }
 #ifdef CF_HOSTED_POSIX
         if (!native_link_target()) cf_die(0, "native linking requires the host architecture and object format");
-        /* A shared library's C sources must be compiled position-independent,
-         * whether the serial system-cc path or the --jobs worker compiles them. */
-        if (shared) g_cf.cli_flags |= CLI_PIC | CLI_SHARED;
         int rc = link_native(native_inputs, native_count, out_path ? out_path : "a.out", shared, link_jobs);
         free(native_inputs);
         return rc;
@@ -2412,6 +3921,44 @@ int main(int argc, char **argv) {
         prog_arg_start = argc;
         if (gpu_mode) g_cf.cli_flags |= CLI_GPU_DUMP;
     }
+    if (g_cf.target_arch == ARCH_Z80) {
+        g_cf.z80_code_base = 0u;
+        if (!out_path && g_cf.z80_machine == CF_Z80_MACHINE_CPC) out_path = "a.sna";
+        if (!out_path && g_cf.z80_machine == CF_Z80_MACHINE_MSX2) out_path = "a.rom";
+        if (out_path) {
+            size_t olen = strlen(out_path);
+            bool sna_out = olen >= 4 && strcmp(out_path + olen - 4, ".sna") == 0;
+            bool dsk_out = olen >= 4 && strcmp(out_path + olen - 4, ".dsk") == 0;
+            bool rom_out = olen >= 4 && strcmp(out_path + olen - 4, ".rom") == 0;
+            if (sna_out) {
+                if (g_cf.z80_machine == CF_Z80_MACHINE_MSX2)
+                    cf_die(0, "--msx2 does not produce .sna snapshots; use .rom or .dsk");
+                /* A .sna is a ZX Spectrum snapshot unless --cpc selected. */
+                g_cf.z80_code_base = (g_cf.z80_machine == CF_Z80_MACHINE_CPC) ? 0x4010u : 0x8000u;
+            } else if (dsk_out) {
+                if (g_cf.z80_machine == CF_Z80_MACHINE_MSX2) {
+                    g_cf.z80_code_base = 0u;       /* MSX-DOS .COM at 0x0100 */
+                } else {
+                    g_cf.z80_machine = CF_Z80_MACHINE_CPC;
+                    g_cf.z80_code_base = 0x4010u;
+                }
+            } else if (rom_out) {
+                g_cf.z80_code_base = 0x4012u;
+                if (g_cf.z80_machine == CF_Z80_MACHINE_GENERIC)
+                    g_cf.z80_machine = CF_Z80_MACHINE_MSX1;
+            } else if (olen >= 3 && strcmp(out_path + olen - 3, ".gb") == 0) {
+                g_cf.z80_is_gb = 1u;
+            }
+        }
+        if (g_cf.z80_is_gb) g_cf.z80_code_base = 0x015Du;
+    }
+    if (cf_target_8086()) g_cf.i8086_exe = i8086_exe_path(out_path);
+    if (cf_target_dos32() && !out_path) out_path = "a.exe";
+    if (g_cf.target_arch == ARCH_LLVM && prog_arg_start < argc)
+        cf_die(0, "--arch=llvm accepts one input and no program arguments");
+    if ((g_cf.target_arch == ARCH_LLVM || cf_target_dos32()) && out_path && input_arg &&
+        !(g_cf.cli_flags & CLI_INLINE_CODE) && same_file(input_arg, out_path))
+        cf_die(0, "output '%s' is the input source file", out_path);
     CfLanguage rt_lang = (g_cf.cli_flags & CLI_INLINE_CODE) ? g_language
                        : (input_arg ? input_language(input_arg) : CF_LANG_AUTO);
     /* The TypeScript runtime has one form now: the catalog's. */
@@ -2423,10 +3970,35 @@ int main(int argc, char **argv) {
     if (link_mode && (g_cf.cli_flags & CLI_HOSTED)) {
         cf_die(0, "--link does not write an object or executable in this mode");
     }
-    if (link_mode && out_path && g_cf.target_os != CF_OS_WINDOWS)
+    bool self_macho_link = link_mode && out_path && g_cf.target_os != CF_OS_WINDOWS &&
+                           (self_contained_macho_exe() || self_contained_macho_x64_exe()) &&
+                           !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+                           !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool self_elf_arm64_link = link_mode && out_path && g_cf.target_os != CF_OS_WINDOWS &&
+                               self_contained_elf_arm64_exe() &&
+                               !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+                               !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool self_elf_x64_link = link_mode && out_path && g_cf.target_os != CF_OS_WINDOWS &&
+                             self_contained_elf_x64_exe() &&
+                             !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+                             !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool self_elf_rv64_link = link_mode && out_path && g_cf.target_os != CF_OS_WINDOWS &&
+                              self_contained_elf_rv64_exe() &&
+                              !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+                              !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool self_elf_x86_link = link_mode && out_path && g_cf.target_os == CF_OS_LINUX &&
+                             g_cf.target_arch == ARCH_X86 &&
+                             !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+                             !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    bool self_elf32_link = link_mode && out_path && self_contained_elf32_exe() &&
+                           !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+                           !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    if (link_mode && out_path && g_cf.target_os != CF_OS_WINDOWS &&
+        !self_macho_link && !self_elf_arm64_link && !self_elf_x64_link && !self_elf_rv64_link &&
+        !self_elf_x86_link && !self_elf32_link)
         cf_die(0, "--link does not write an output file");
     if (link_mode && g_cf.target_os == CF_OS_WINDOWS && !out_path)
-        out_path = "a.exe";
+        out_path = shared ? "a.dll" : "a.exe";
     if (out_path && !link_mode && !special_output && !(g_cf.cli_flags & CLI_HOSTED_OBJ))
         g_cf.cli_flags |= CLI_HOSTED_EXE;
 #if CF_FRONTEND_VALA
@@ -2445,10 +4017,12 @@ int main(int argc, char **argv) {
         if ((g_cf.cli_flags & CLI_HOSTED) == CLI_HOSTED) cf_die(0, "-c and --exe are mutually exclusive");
         if (special_output) cf_die(0, "%s cannot be combined with --wasm, --jvm, --verilog or --bare-metal", hosted_mode);
         if (g_cf.target_os == CF_OS_WINDOWS) {
-            if (g_cf.target_arch != ARCH_X64) cf_die(0, "Windows support currently targets x86-64 only");
+            if (g_cf.target_arch != ARCH_X64 && g_cf.target_arch != ARCH_ARM64 &&
+                g_cf.target_arch != ARCH_X86)
+                cf_die(0, "Windows supports x86-64, ARM64 and IA-32");
             die_trailing_args(argc, argv, prog_arg_start);
             if (!out_path && input_arg && object) {
-                const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
+                const char *source_name = (stdin_source || (g_cf.cli_flags & CLI_INLINE_CODE)) ? "a" : input_arg;
                 const char *slash = strrchr(source_name, '/');
                 const char *name = slash ? slash + 1 : source_name;
                 const char *suffix = strrchr(name, '.');
@@ -2460,11 +4034,16 @@ int main(int argc, char **argv) {
             if (!out_path && !object) out_path = "a.exe";
         } else {
 #ifdef CF_HOSTED_POSIX
-        if (object ? !native_object_target() : !native_link_target())
+        if (object ? !native_object_target() :
+            !(native_link_target() || (!(g_cf.par_threads > 0 && !g_cf.par_unroll) &&
+                                      (self_contained_macho_exe() || self_contained_macho_x64_exe() ||
+                                       self_contained_elf_arm64_exe() || self_contained_elf_x64_exe() ||
+                                       self_contained_elf_rv64_exe() ||
+                                       self_contained_elf_x86_exe() || self_contained_elf32_exe()))))
             cf_die(0, "%s is unavailable for this architecture and object format", hosted_mode);
         die_trailing_args(argc, argv, prog_arg_start);
         if (!out_path && input_arg && object) {
-            const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
+            const char *source_name = (stdin_source || (g_cf.cli_flags & CLI_INLINE_CODE)) ? "a" : input_arg;
             const char *slash = strrchr(source_name, '/');
             const char *name = slash ? slash + 1 : source_name;
             const char *suffix = strrchr(name, '.');
@@ -2485,6 +4064,10 @@ int main(int argc, char **argv) {
          * is exactly one TU, so accepting it would silently do nothing. */
         cf_die(0, "--jobs requires --link or a hosted link");
     }
+    /* --link without -o uses the JIT. For file output, loading a package
+     * into the compiler cannot supply the generated program's dependencies. */
+    if (link_mode && out_path && link_count && has_package_libs())
+        return link_native(link_inputs, link_count, out_path, shared, link_jobs);
     if (!(g_cf.cli_flags & CLI_HOSTED)) cf_pkg_config_load(g_cf.packages);
     if (link_mode && link_count > 0) {
         /* The parallel linker needs MAP_SHARED slab/arena mappings, which can
@@ -2519,8 +4102,40 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cfabric: failed to initialize JIT fabric\n");
             return 1;
         }
+        if (self_macho_link) {
+            if (g_cf.target_arch == ARCH_X64)
+                return cf_x64_link_macho_files((const char *const *)link_inputs, link_count,
+                                               out_path, shared);
+            return cf_arm64_link_files((const char *const *)link_inputs, link_count,
+                                       out_path, shared);
+        }
+        if (self_elf_arm64_link)
+            return cf_arm64_link_elf_files((const char *const *)link_inputs, link_count,
+                                           out_path, shared);
+        if (self_elf_x64_link)
+            return cf_x64_link_elf_files((const char *const *)link_inputs, link_count,
+                                         out_path, shared);
+        if (self_elf_rv64_link)
+            return cf_rv64_link_files((const char *const *)link_inputs, link_count,
+                                      out_path, shared);
+        if (self_elf_x86_link)
+            return cf_x86_link_elf_files((const char *const *)link_inputs, link_count,
+                                         out_path, shared);
+        if (self_elf32_link)
+            return cf_elf32_hosted_link_files((const char *const *)link_inputs, link_count,
+                                              out_path, shared);
+        if (cf_target_windows() && g_cf.target_arch == ARCH_ARM64 &&
+            !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+            !(g_cf.par_threads > 0 && !g_cf.par_unroll))
+            return cf_arm64_link_pe_files((const char *const *)link_inputs, link_count,
+                                          out_path, shared);
+        if (cf_target_windows() && g_cf.target_arch == ARCH_X86 &&
+            !(g_cf.cli_flags & CLI_GC_FUNCTIONS) &&
+            !(g_cf.par_threads > 0 && !g_cf.par_unroll))
+            return cf_x86_link_pe_files((const char *const *)link_inputs, link_count,
+                                        out_path, shared);
         return run_link(link_inputs, link_count, argc, argv,
-                        prog_arg_start < argc ? prog_arg_start : argc, out_path);
+                        prog_arg_start < argc ? prog_arg_start : argc, out_path, shared);
     }
     if (!input_arg) {
         if (object) cf_die(0, "-c requires an input file");
@@ -2528,31 +4143,66 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-#ifdef CF_HOSTED_POSIX
-    /* The TS program and its catalog runtime are linked as separate objects.
-     * Let the host linker keep only the runtime code the executable reaches. */
-    if (rt_lang == CF_LANG_TS && (g_cf.cli_flags & CLI_HOSTED_EXE) && !cf_target_windows())
-        g_cf.cli_flags |= CLI_GC_FUNCTIONS;
-
-    /* The requested output kind is still tracked by object. */
-    if ((g_cf.cli_flags & CLI_HOSTED_EXE) && !cf_target_windows() &&
-        (g_cf.target_arch != ARCH_ARM64 || uses_macho_objects() ||
-         (g_cf.cli_flags & CLI_GC_FUNCTIONS))) {
-        g_cf.cli_flags &= ~CLI_HOSTED_EXE;
-        g_cf.cli_flags |= CLI_HOSTED_OBJ;
+#if CF_FRONTEND_PYTHON
+    if (g_py_build_ext) {
+        return cfabric_py_build_ext(input_arg, out_path);
+    }
+    if (g_py_hybrid_mode) {
+        const char *env_jit = getenv("CFABRIC_PY_JIT");
+        int jit_enabled = !(env_jit && strcmp(env_jit, "0") == 0);
+        if (jit_enabled && cf_fabric_init() != 0)
+            cf_die(0, "failed to initialize JIT fabric for hybrid Python");
+        if (cf_py_init(NULL, g_py_site_packages) != 0)
+            return 1;
+        if (jit_enabled) {
+            cf_py_set_allowlist(g_py_jit_allowlist);
+            cf_py_set_stats_json(g_py_jit_stats_json);
+            if (cf_py_install_autojit(cfabric_py_jit_compile_cb, g_py_jit_threshold,
+                                        g_py_jit_all, g_py_jit_stats) != 0) {
+                cf_py_finalize();
+                return 1;
+            }
+        }
+        int py_argc = (prog_arg_start < argc) ? (argc - prog_arg_start) : 0;
+        const char **py_argv = (prog_arg_start < argc) ? (const char **)(argv + prog_arg_start) : NULL;
+        int rc = cf_py_exec_file(input_arg, py_argc, py_argv);
+        cf_py_finalize();
+        return rc == 0 ? 0 : 1;
     }
 #endif
 
-    /* Batched TS programs can fill more than a single IR unit's slab.
-     * Reserve virtual address space before binding the runtime by address. */
-    if (rt_lang == CF_LANG_TS && !(g_cf.cli_flags & CLI_HOSTED))
-        g_cf.jit_slab_size = 4u * JIT_BUF_SIZE;
+#ifdef CF_HOSTED_POSIX
+    /* The TS program and its catalog runtime are linked as separate objects.
+     * Let the host linker keep only the runtime code the executable reaches.
+     * For an x86-64 internal hosted link we keep the direct image mode instead
+     * (the in-memory merger links the two image snapshots itself). */
+    bool ts_x64_internal = !g_linker_force_system &&
+        (self_contained_macho_x64_exe() || self_contained_elf_x64_exe()) &&
+        !g_self_contained_shared &&
+        !(g_cf.par_threads > 0 && !g_cf.par_unroll);
+    if (rt_lang == CF_LANG_TS && (g_cf.cli_flags & CLI_HOSTED_EXE) &&
+        !cf_target_windows() && !ts_x64_internal)
+        g_cf.cli_flags |= CLI_GC_FUNCTIONS;
+#endif
+
+    /* Only JIT programs bind the TS runtime by address. Freestanding
+     * images cannot call into the compiler's slab. */
+    bool ts_jit = rt_lang == CF_LANG_TS && !special_output && !(g_cf.cli_flags & CLI_HOSTED) &&
+                  (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64);
+    if (ts_jit) g_cf.jit_slab_size = 4u * JIT_BUF_SIZE;
+    bool py_jit = rt_lang == CF_LANG_PYTHON && !special_output && !(g_cf.cli_flags & CLI_HOSTED) &&
+                  (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64);
+    if (py_jit) g_cf.jit_slab_size = 4u * JIT_BUF_SIZE;
     if (cf_fabric_init() != 0) {
         fprintf(stderr, "cfabric: failed to initialize JIT fabric\n");
         return 1;
     }
 
     CfLanguage lang = input_language(input_arg);
+    if (lang == CF_LANG_WRENNATIVE) {
+        g_cf.allow_buffer_growth = true;
+        g_cf.cli_flags |= CLI_GC_FUNCTIONS;
+    }
     const char *source = input_arg;
     if (lang == CF_LANG_V && !(g_cf.cli_flags & CLI_INLINE_CODE)) {
         source = NULL; /* The V loader owns its files and accepts directories. */
@@ -2563,6 +4213,24 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+#if CF_LEGACY_MICRO
+    if (lang == CF_LANG_WRENNATIVE && special_output)
+        cf_die(0, "--lang=wren-native emits hosted native code only; "
+                  "use --lang=wren for the static MicroWren HLS profile");
+#endif
+#if CF_LEGACY_MICRO
+    if (lang == CF_LANG_WRENVM) {
+        if (g_cf.cli_flags & CLI_INLINE_CODE)
+            cf_die(0, "--lang=wrenvm expects a .wren file, not inline -e source");
+        if (out_path || object || special_output || (g_cf.cli_flags & CLI_EMIT_ONLY))
+            cf_die(0, "--lang=wrenvm is the hosted baseline runner and runs directly; "
+                      "native/object/Verilog output is not implemented yet "
+                      "(use --lang=wren for the static MicroWren profile)");
+        if (g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS)
+            cf_die(0, "--lang=wrenvm currently runs on the host target only");
+        return cf_wrenvm_run(input_arg, source);
+    }
+#endif
     if ((g_cf.cli_flags & CLI_GPU_AUTOLOOP) && lang == CF_LANG_C) {
         const char *rewritten = cf_gpu_autoloop(source);
         if (rewritten == source && g_cf.target_arch == ARCH_METAL)
@@ -2575,12 +4243,26 @@ int main(int argc, char **argv) {
         memset(g_cf_pgo_core_counts, 0, sizeof(g_cf_pgo_core_counts));
         memset(g_cf_pgo_lbl_counts,  0, sizeof(g_cf_pgo_lbl_counts));
     }
+    if (g_cf.cli_flags & CLI_DEBUG) cf_debug_begin((g_cf.cli_flags & CLI_INLINE_CODE) ? NULL : input_arg);
     HostedPending pending;
-    bool rt_core_used = (lang == CF_LANG_C && source && cf_rt_core_used(source)) ||
-                        lang == CF_LANG_TS;
+    bool rt_core_used = !object && (g_cf.cli_flags & CLI_HOSTED) &&
+                        ((lang == CF_LANG_C && source && cf_rt_core_used(source)) ||
+                         lang == CF_LANG_TS || lang == CF_LANG_WRENNATIVE);
     hosted_pending_begin(&pending, input_arg, out_path, lang, object, rt_core_used);
+    pending.source = source;
+    /* A HolyC #exe block can print during compilation. Keep stdout a valid
+     * LLVM module when piping it to a file or another tool. */
+    int llvm_stdout = -1;
+    if (g_cf.target_arch == ARCH_LLVM && (!out_path || !strcmp(out_path, "-"))) {
+        llvm_stdout = dup(STDOUT_FILENO);
+        if (llvm_stdout < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+            cf_die(0, "cannot reserve stdout for LLVM IR: %s", strerror(errno));
+    }
 #if CF_FRONTEND_V
-    if (lang == CF_LANG_V) v_set_output_path(out_path, object);
+    if (lang == CF_LANG_V) {
+        v_set_output_path(out_path, object, false);
+        atexit(v_cleanup_link_source_compiles);
+    }
 #endif
 #if CF_FRONTEND_VALA
     if (vala_input_count) {
@@ -2596,18 +4278,43 @@ int main(int argc, char **argv) {
     {
 #if CF_FRONTEND_C
         /* Executables bind a second object, while the JIT binds by address. */
-        cf_rt_core_set_supported(!object);
+        cf_rt_core_set_supported(!object || lang == CF_LANG_WRENNATIVE);
         if (lang == CF_LANG_C && !(g_cf.cli_flags & CLI_HOSTED))
             cf_rt_core_prepare(source, (g_cf.cli_flags & CLI_INLINE_CODE) ? "<inline>" : input_arg);
 #endif
 #if CF_FRONTEND_TS
-        if (lang == CF_LANG_TS && !(g_cf.cli_flags & CLI_HOSTED))
+        if (ts_jit) {
             cf_rt_core_prepare_group(CF_RT_GROUP_TS, "<ts runtime>");
+#if CF_RT_HTTP
+            if (source && strstr(source, "cf_http."))
+                cf_rt_core_prepare_group(CF_RT_GROUP_HTTP, "<http runtime>");
 #endif
-        cf_frontend_compile(lang, source, (g_cf.cli_flags & CLI_INLINE_CODE) ? NULL : input_arg);
+        }
+#endif
+#if CF_FRONTEND_RUST
+        rust_set_crate_graph_path(g_rust_crate_graph);
+        rust_set_cfg(g_rust_cfg_specs, g_rust_cfg_count);
+        rust_set_test_mode(g_rust_test_mode);
+#endif
+#if CF_FRONTEND_PYTHON
+        python_set_jit_mode(py_jit ? 1 : 0);
+        python_set_pkg_graph_path(g_py_pkg_graph);
+        python_set_test_mode(g_py_test_mode);
+#endif
+        cf_frontend_compile(lang, source, (g_cf.cli_flags & CLI_INLINE_CODE) ? NULL :
+                            stdin_source ? "<stdin>" : input_arg);
     }
     /* A typed TS unit can lower entirely to native operations. Only the
      * runtime helpers registered during lowering require a second object. */
+    if (lang == CF_LANG_PYTHON && (g_cf.cli_flags & CLI_HOSTED)) {
+        pending.rt_core = false;
+        for (uint32_t i = 0; i < g_cf.extern_count; i++) {
+            if (!strncmp(g_cf.externs[i].name, "cfrt_", 5)) {
+                pending.rt_core = true;
+                break;
+            }
+        }
+    }
     if (lang == CF_LANG_TS && (g_cf.cli_flags & CLI_HOSTED)) {
         pending.rt_core = false;
         for (uint32_t i = 0; i < g_cf.extern_count; i++) {
@@ -2620,20 +4327,61 @@ int main(int argc, char **argv) {
             break;
         }
     }
+    cf_par_trace = g_cf.explain_parallel;
     cf_set_par_threads(g_cf.par_threads);
 
     bool batched_object = g_cf.object_ir_batched;
     if ((g_cf.cli_flags & CLI_DUMP_NETLIST) && !batched_object) cf_netlist_dump(stderr, NULL);
     if ((g_cf.cli_flags & CLI_HEATMAP) && !batched_object) cf_dump_heatmap();
     if ((g_cf.cli_flags & CLI_TIMING) && !batched_object) cf_dump_timing();
+    if (g_cf.target_arch == ARCH_LLVM) {
+        int64_t before = cf_now_ns();
+        size_t length;
+        char *text = cf_llvm_ir(&length);
+        g_cf.codegen_ns = cf_now_ns() - before;
+        g_cf.compile_ns += g_cf.codegen_ns;
+        if (llvm_stdout >= 0) {
+            if (fflush(stdout) || dup2(llvm_stdout, STDOUT_FILENO) < 0)
+                cf_die(0, "cannot restore stdout for LLVM IR: %s", strerror(errno));
+            close(llvm_stdout);
+            if (fwrite(text, 1, length, stdout) != length || fflush(stdout))
+                cf_die(0, "cannot write LLVM IR to stdout");
+        } else if (!cf_write_file(out_path, text, length)) {
+            cf_die(0, "cannot write '%s': %s", out_path, strerror(errno));
+        }
+        free(text);
+        if (g_cf.cli_flags & CLI_DUMP_STATS)
+            fprintf(stderr, "[CFabric LLVM] compile=%.1f us | module=%zu B\n",
+                    (double)g_cf.compile_ns / 1000.0, length);
+        return 0;
+    }
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
+    if (g_cf.size_report && !(g_cf.cli_flags & CLI_VERILOG) && !gpu_mode &&
+        g_cf.target_arch != ARCH_WASM && g_cf.target_arch != ARCH_JVM) dump_size_report();
 
     if (g_cf.target_os == CF_OS_WINDOWS && (g_cf.cli_flags & CLI_HOSTED)) {
         if (g_cf.cli_flags & CLI_EMIT_ONLY) return 0;
         if (lang == CF_LANG_ASM && !(g_cf.cli_flags & CLI_INLINE_CODE) && same_file(input_arg, out_path))
             cf_die(0, "output '%s' is the input source file", out_path);
-        int rc = object ? cf_coff_x64_write(out_path) : cf_pe_x64_write(out_path, false);
+        if (object) {
+            for (uint32_t i = 0; i < g_cf.global_count; i++)
+                if (g_cf.globals[i].thread_local && !g_cf.globals[i].replacement)
+                    cf_die(0, "TLS is not supported in Windows COFF objects");
+        }
+        int rc;
+        if (g_cf.target_arch == ARCH_ARM64)
+            rc = object ? (int)cf_coff_arm64_write(out_path) :
+                 g_windows_dll ? cf_pe_arm64_write_dll(out_path, false) :
+                 cf_pe_arm64_write(out_path, false);
+        else if (g_cf.target_arch == ARCH_X86)
+            rc = object ? cf_coff_x86_write(out_path) :
+                 g_windows_dll ? cf_pe_x86_write_dll(out_path, false) :
+                 cf_pe_x86_write(out_path, false);
+        else
+            rc = object ? cf_coff_x64_write(out_path) :
+                 g_windows_dll ? cf_pe_x64_write_dll(out_path, false) :
+                 cf_pe_x64_write(out_path, false);
         if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))
             fprintf(stderr, "[CFabric Windows x64 %s] compile=%.1f us | code=%u B | out=%s\n",
                     object ? "object" : "executable",
@@ -2721,9 +4469,12 @@ int main(int argc, char **argv) {
     }
 
     /* Mode 2: WebAssembly module emission */
-    if (g_cf.target_arch == ARCH_WASM) {        if (!out_path) cf_die(0, "--wasm requires -o <output.wasm>");
+    if (g_cf.target_arch == ARCH_WASM) {
+        if (!out_path) cf_die(0, "--wasm requires -o <output.wasm>");
         if (!cf_write_file(out_path, g_cf.jit_buf, g_cf.jit_len))
             cf_die(0, "cannot write '%s': %s", out_path, strerror(errno));
+        if (g_wasm_js)
+            write_wasm_js_glue(out_path);
         if (g_cf.cli_flags & CLI_DUMP_STATS) {
             fprintf(stderr, "[CFabric WASM] compile=%.1f us | module=%u B | out=%s\n",
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
@@ -2734,7 +4485,10 @@ int main(int argc, char **argv) {
     /* Mode 2: Bare-Metal Kernel Emission (ARM64 EL1, x86-64 Long Mode, or RISC-V 64 M-Mode) */
     if (g_cf.cli_flags & CLI_BARE_METAL) {
         if (!out_path) cf_die(0, "--bare-metal requires -o <output_path>");
-        if (g_cf.target_arch == ARCH_ARM64) {
+        check_debug_output(out_path);
+        if (g_cf.console_code_len) {
+            cf_write_console_program(out_path);
+        } else if (g_cf.target_arch == ARCH_ARM64) {
             if (!cf_write_file(out_path, g_cf.jit_buf, g_cf.jit_len))
                 cf_die(0, "cannot write '%s': %s", out_path, strerror(errno));
         } else if (g_cf.target_arch == ARCH_RV64) {
@@ -2799,6 +4553,13 @@ int main(int argc, char **argv) {
                                   g_cf.cores[g_cf.main_core_id].jit_offset,
                                   init_off, g_cf.init_core_id >= 0,
                                   (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+        } else if (g_cf.target_arch == ARCH_S390X) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--arch=s390x requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_s390x_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                  g_cf.cores[g_cf.main_core_id].jit_offset,
+                                  init_off, g_cf.init_core_id >= 0,
+                                  (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else if (g_cf.target_arch == ARCH_OR1K) {
             if (g_cf.main_core_id < 0) cf_die(0, "--arch=or1k requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
@@ -2830,10 +4591,16 @@ int main(int argc, char **argv) {
         } else if (g_cf.target_arch == ARCH_X86) {
             if (g_cf.main_core_id < 0) cf_die(0, "--arch=i686 requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
-            cf_bm_x86_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
-                                g_cf.cores[g_cf.main_core_id].jit_offset,
-                                init_off, g_cf.init_core_id >= 0,
-                                (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+            if (g_cf.target_os == CF_OS_DOS)
+                cf_bm_x86_dos32_write(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                      g_cf.cores[g_cf.main_core_id].jit_offset,
+                                      init_off, g_cf.init_core_id >= 0,
+                                      (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+            else
+                cf_bm_x86_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                    g_cf.cores[g_cf.main_core_id].jit_offset,
+                                    init_off, g_cf.init_core_id >= 0,
+                                    (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
@@ -2841,7 +4608,28 @@ int main(int argc, char **argv) {
                                 g_cf.cores[g_cf.main_core_id].jit_offset, init_off, g_cf.init_core_id >= 0,
                                 (const uint8_t *)g_cf.str_pool, g_cf.str_used);
         }
-        if (g_cf.cli_flags & CLI_DUMP_STATS) {
+        if (CF_DEBUG) {
+#ifdef CF_HOSTED_POSIX
+            if (debug_path) {
+                char dir[PATH_MAX], companion[PATH_MAX + 16];
+                stage_output(debug_path, dir);
+                snprintf(companion, sizeof(companion), "%s/debug.elf", dir);
+                cf_dwarf_image(out_path, companion);
+                int rc = publish_output(0, companion, debug_path);
+                unlink(companion);
+                rmdir(dir);
+                if (rc) return rc;
+            } else
+#endif
+                cf_dwarf_image(out_path, debug_path);
+            cf_debug_end();
+        }
+        if ((g_cf.cli_flags & CLI_DUMP_STATS) && g_cf.console_code_len) {
+            unsigned header = (cf_target_dos32() || g_cf.i8086_exe) ? 32 : 0;
+            fprintf(stderr, "[CFabric %s] compile=%.1f us | code=%u B | text=%u B | header=%u B | file=%u B | out=%s\n",
+                    arch_label(g_cf.target_arch), (double)g_cf.compile_ns / 1000.0, g_cf.console_code_len,
+                    g_cf.jit_len - g_cf.console_code_len, header, g_cf.jit_len + header, out_path);
+        } else if (g_cf.cli_flags & CLI_DUMP_STATS) {
             fprintf(stderr, "[CFabric Bare-Metal %s] compile=%.1f us | code=%u B | cores=%u | out=%s\n",
                     arch_label(g_cf.target_arch),
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, g_cf.core_count, out_path);

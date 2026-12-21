@@ -215,6 +215,84 @@ def main():
         else:
             print("  [PASS] cross-TU function-pointer table")
 
+        # Both object references and their initializers must survive import
+        # when the definition is in another worker or a later TU.
+        tls_def = os.path.join(td, "tls_def.c")
+        tls_use = os.path.join(td, "tls_use.c")
+        open(tls_def, "w").write("__thread int t = 9; int *slot(void) { return &t; }\n")
+        open(tls_use, "w").write("""
+#include <pthread.h>
+extern __thread int t;
+extern __thread int errno;
+int *slot(void);
+static void *worker(void *creator_errno) {
+    if (creator_errno == &errno || &t != slot() || t != 9) return (void *)1;
+    ++t;
+    return *slot() == 10 ? 0 : (void *)1;
+}
+int main(void) {
+    pthread_t th;
+    void *result;
+    *slot() = 17;
+    if (slot() != &t || t != 17) return 1;
+    if (pthread_create(&th, 0, worker, &errno) || pthread_join(th, &result)) return 2;
+    return result || t != 17;
+}
+""")
+        for jobs, order in ((1, [tls_def, tls_use]), (1, [tls_use, tls_def]), (2, [tls_use, tls_def])):
+            r = run([CF, "--jobs", str(jobs), "--link"] + order + files, cwd=td,
+                    env={"CF_LINK_TRACE": "1"})
+            if r.returncode or (jobs > 1 and "[par] linked" not in r.stderr):
+                print(f"  [FAIL] cross-TU TLS --jobs {jobs}: {r.returncode} {r.stderr[-300:]}")
+                fails += 1
+                break
+        else:
+            print("  [PASS] serial and parallel cross-TU TLS and host errno")
+
+        # Heavy files at multiples of four used to pile up on worker zero.
+        # Similar long names also check that the parent receives full symbols
+        # and deferred relocations when inputs are compiled out of order.
+        uneven = []
+        prefix = "long_symbol_" + "x" * 64
+        heavy = (0, 4, 8, 12)
+        for i in range(16):
+            path = os.path.join(td, f'skew{i}.c')
+            with open(path, 'w') as f:
+                if i in heavy:
+                    f.write("/*" + "x" * 8000 + "*/\n")
+                f.write(f'int {prefix}{i}(void){{return {i};}}\n')
+            uneven.append(path)
+        driver = os.path.join(td, 'skew_main.c')
+        with open(driver, 'w') as f:
+            for i in range(16):
+                f.write(f'int {prefix}{i}(void);\n')
+            f.write('int main(void){return (' + '+'.join(f'{prefix}{i}()' for i in range(16))
+                    + ') != 120;}\n')
+        for order in (uneven, sorted(uneven, key=os.path.getsize, reverse=True)):
+            r = run([CF, '--link', *order, driver, '--jobs=4'], cwd=td,
+                    env={'CF_LINK_TRACE': '1'})
+            assigned = {int(i): int(w) for w, i in re.findall(r'\[w(\d+)\] tu (\d+) [0-9.]+ ms', r.stderr)}
+            owners = {assigned.get(order.index(uneven[i])) for i in heavy}
+            if r.returncode or '[par] linked' not in r.stderr or owners != set(range(4)):
+                print(f'  [FAIL] heavy TU distribution: {owners} {r.stderr[-300:]}')
+                fails += 1
+                break
+        else:
+            print('  [PASS] heavy TUs distributed evenly in both input orders')
+
+        # Input order, not scheduling order, controls duplicate diagnostics.
+        first, last = uneven[1], uneven[0]
+        with open(first, 'a') as f:
+            f.write('int duplicate(void){return 1;}\n')
+        with open(last, 'a') as f:
+            f.write('int duplicate(void){return 2;}\n')
+        r = run([CF, '--link', first, *uneven[2:], last, driver, '--jobs=4'], cwd=td)
+        if not r.returncode or f"{first} and {last}" not in r.stderr:
+            print(f'  [FAIL] duplicate diagnostic order: {r.stderr[-300:]}')
+            fails += 1
+        else:
+            print('  [PASS] duplicate diagnostic follows input order')
+
         # A genuinely broken TU must still be diagnosed (the parallel worker's
         # output is suppressed; the sequential retry must report it).
         bad = os.path.join(td, "bad.c")

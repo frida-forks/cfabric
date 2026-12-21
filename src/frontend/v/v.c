@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -35,16 +36,25 @@
 #include <mach/mach_time.h>
 #endif
 
+#if defined(__clang__)
+#define V_HOST_CC "clang"
+#elif defined(__GNUC__)
+#define V_HOST_CC "gcc"
+#else
+#define V_HOST_CC "cc"
+#endif
+
 /* Strings are immutable, NUL-terminated literals. Arrays are borrowed
  * descriptors over immutable elements stored in the creating frame. */
 enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
-    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
+    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_U32 = TY_U32,
     VT_I16 = TY_I16, VT_U16 = TY_U16, VT_I64 = TY_I64,
-    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE,
-    VT_RECORD_BASE = 32, VT_ARRAY_VIEW = VT_RECORD_BASE + 1, VT_ALIAS_BASE = VT_RECORD_BASE + 1024,
+    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE, VT_THREAD, VT_RUNE,
+    VT_RECORD_BASE = 32, VT_ARRAY_VIEW = VT_RECORD_BASE + 1, VT_I128, VT_U128, VT_MESSAGE_ERROR,
+    VT_ALIAS_BASE = VT_RECORD_BASE + 1024,
     VT_CHANNEL_BASE = 4096, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
-    VT_ARRAY_BASE = UINT16_MAX + 1,
+    VT_ARRAY_BASE = UINT16_MAX + 1, VT_THREAD_BASE = 1u << 30,
 };
 enum {
     V_MAX_TYPE_PARAMS = 8, V_MAX_TUPLE_ITEMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
@@ -52,7 +62,8 @@ enum {
     V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_FLAGS = 16, V_ARRAY_ELEMENT_SIZE = 20,
     V_ARRAY_OFFSET = 24, V_ARRAY_DESCRIPTOR_SIZE = 32,
     V_ARRAY_FIELD_OWNER = V_ARRAY_DESCRIPTOR_SIZE, V_ARRAY_FIELD_WRITER = 40,
-    V_ARRAY_SLICE_MARKER = 48, V_ARRAY_HAS_SLICES = 56, V_ARRAY_EXTERNAL_DATA = 57, V_ARRAY_HEADER = 64,
+    V_ARRAY_SLICE_MARKER = 48, V_ARRAY_HAS_SLICES = 56, V_ARRAY_EXTERNAL_DATA = 57,
+    V_ARRAY_DATA_OWNER = 64, V_ARRAY_HEADER = 72,
     V_ARRAY_NOSLICES = 1 << 0, V_ARRAY_NOGROW = 1 << 2, V_ARRAY_NOFREE = 1 << 3,
     V_ARRAY_MANAGED = 1 << 4, V_ARRAY_NOSCAN_DATA = 1 << 5, V_ARRAY_IS_SLICE = 1 << 6,
     V_C_NAMESPACE = V_MAX_MODULES + 1,
@@ -73,29 +84,40 @@ typedef struct {
 } VTypeBindings;
 
 typedef struct {
+    const CfStr *names;
+    const VType *types;
+    unsigned count;
+} VInferenceNames;
+
+typedef struct {
     VType type;
-    uint16_t wire, string_binding;
+    uint16_t wire, string_binding, shared_address;
     uint16_t string_size; /* Byte-count wire plus one, or zero when absent. */
     uint16_t string_address; /* Address of a string binding, plus one. */
+    uint16_t iteration_address; /* Address of a mutable iteration element, plus one. */
     uint16_t enum_slot, enum_address; /* Writable enum slot or address wire, plus one. */
     uint16_t array_binding; /* Wire to a writable array header, plus one. */
+    uint16_t option_address; /* Original field address before an interface read, plus one. */
     uint16_t snapshot_data; /* Data pointer saved when copying an array header, plus one. */
     uint16_t array_slot, element_owner; /* Indexed array's slot and allocation owner, plus one. */
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
     uint32_t narrow_if_true, narrow_if_false;
-    bool writable, terminates, shared_owner, borrowed_array, addressable_record, stable_record, reference_result;
-    bool slice_view, sort_reference;
+    CfStr numeric_spelling;
+    bool shared, writable, terminates, shared_owner, borrowed_array, addressable_record, stable_record, reference_result;
+    bool boxed_argument, fresh_array, slice_view, fixed_slice, sort_reference, untyped_float, untyped_integer, pointer_identity, local_method;
 } VValue;
 
 typedef struct {
     CfStr name;
     int previous;
+    unsigned block_depth;
     VType type;
-    uint32_t string_offset, scalar_offset;
-    uint16_t buffer_slot, string_size, scalar_address_slot, element_owner;
-    bool mutable, element_ref, borrowed_array, array_binding, addressable_record;
-    bool array_parameter, stable_record, element_borrow, borrowed_record, sort_reference;
+    uint32_t string_offset, scalar_offset, literal_path;
+    CfStr numeric_spelling;
+    uint16_t buffer_slot, string_size, scalar_address_slot, element_owner, aggregate_slot;
+    bool shared, mutable, element_ref, iteration_ref, borrowed_array, array_binding, addressable_record;
+    bool array_parameter, stable_record, element_borrow, borrowed_record, sort_reference, reference_parameter, local_method;
 } VLocal;
 
 typedef struct VLoop {
@@ -110,6 +132,8 @@ typedef struct {
     VLexer body;
     int locals;
     bool unsafe;
+    uint16_t unlock, locked_local, skip_unlock;
+    uint32_t locked_field;
 } VDefer;
 
 typedef struct {
@@ -119,34 +143,46 @@ typedef struct {
 } VLabel;
 
 typedef struct VComptimeField VComptimeField;
+typedef struct VComptimeFrame VComptimeFrame;
 
 typedef struct {
     VLexer lex;
+    const char *html_source;
     IPCore *core;
     VProgram *program;
     CfPkgConfig *packages;
     uint16_t file, bindings;
     bool bridge_context;
     VLocal locals[MAX_LOCALS];
+    const VInferenceNames *inference_names;
     int local;
+    VType local_record;
+    uint16_t reuse_slot, reuse_end;
+    uint64_t retained_slots[PNR_WORDS];
     VLoop *loop;
     const VComptimeField *comptime_field;
+    VComptimeFrame *comptime_frame;
     VDefer defers[V_MAX_DEPTH];
     VDefer function_defers[V_MAX_DEPTH], root_defers[V_MAX_DEPTH];
     VLabel labels[MAX_LOCALS];
     unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth, guard_depth;
     unsigned pointer_argument_depth, discard_expression_depth, expected_branch_depth, match_subject_depth;
+    unsigned result_return_depth;
     uint32_t narrowing;
     uint32_t return_label, return_targets[V_MAX_DEPTH];
+    struct { uint32_t message, target; } panic_blocks[64];
+    unsigned panic_count;
+    bool share_panics;
     uint32_t exit_label;
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
     uint16_t exit_slot, array_owner_slot;
     VType exit_type;
     VValue array_scope;
-    int startup_core, exit_core, failure_core;
+    int startup_core, exit_core, failure_core, interface_equal_core;
+    int string_alloc_core, literal_size_core;
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
-    uint32_t workers_offset;
+    uint32_t workers_offset, sentinel_offset, none_error_offset;
     VType result_type, expected_enum, expected_integer, expected_record_reference, expected_branch;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used, load_builtin_declarations, short_record_argument;
@@ -157,8 +193,8 @@ typedef struct {
 typedef struct {
     uint16_t slot, buffer_slot, string_size_slot;
     VType type, expected, fallback_payload;
-    uint32_t offset, pending_enum;
-    bool has_string_size, discard;
+    uint32_t offset, pending_enum, none_label;
+    bool has_string_size, discard, returns_result;
 } VJoin;
 
 typedef struct {
@@ -176,11 +212,11 @@ typedef struct {
     uint64_t words[CF_PARAM_WORDS];
 } VParameterMask;
 
-static void set_parameter_mutable(VParameterMask *mask, unsigned index) {
+static void set_parameter_bit(VParameterMask *mask, unsigned index) {
     mask->words[index / 64] |= UINT64_C(1) << (index % 64);
 }
 
-static bool parameter_is_mutable(VParameterMask mask, unsigned index) {
+static bool parameter_bit(VParameterMask mask, unsigned index) {
     return (mask.words[index / 64] & (UINT64_C(1) << (index % 64))) != 0;
 }
 
@@ -193,14 +229,22 @@ static bool has_mutable_parameters(VParameterMask mask) {
 }
 
 typedef struct {
+    uint32_t start, count;
+} VMemberAttributes;
+
+typedef struct {
     CfStr name, owner;
+    VMemberAttributes attributes;
     VLexer body;
+    const char *expression_end;
     uint16_t file, generic, bindings;
     uint32_t capture_start, capture_size, capture_alignment;
     uint16_t capture_count;
     VType result, receiver, params[MAX_CALL_ARGS];
-    VParameterMask mutable_params;
+    VParameterMask mutable_params, reference_params, shared_params;
     uint8_t param_count;
+    uint16_t sized_variant;
+    bool sized_params;
     bool public, direct_array_access, unsafe_call, inactive, borrow_receiver, noreturn, variadic, markused;
     VDeprecation deprecated;
 } VFunction;
@@ -208,7 +252,7 @@ typedef struct {
 typedef struct {
     VType result, params[MAX_CALL_ARGS];
     VParameterMask mutable_params;
-    uint16_t c_signature;
+    uint16_t c_signature, adapter;
     uint8_t count;
     bool variadic;
 } VCallback;
@@ -243,50 +287,49 @@ typedef struct {
 typedef union {
     int64_t integer;
     double real;
-    uint32_t string;
+    uint32_t string, function;
 } VScalar;
-
-typedef struct {
-    uint32_t start, count;
-} VMemberAttributes;
 
 typedef struct {
     CfStr name;
     uint32_t offset, default_expression;
     VMemberAttributes attributes;
     VType type;
-    bool public, mutable, embedded, inline_array, array_binding, required, borrowed_record;
-    bool has_default, reference, unsafe_call;
+    bool shared, public, mutable, embedded, inline_array, array_binding, required, borrowed_record, reference_parameter;
+    bool has_default, reference, unsafe_call, interface_field, sized_string;
     VScalar initial;
 } VField;
 
 typedef struct {
     CfStr name;
-    VToken argument;
+    VToken argument, quoted;
     uint32_t literal_plus_one;
 } VFieldAttribute;
 
 typedef struct {
     char name[CF_IDENT_SIZE];
     VLexer body;
+    VMemberAttributes attributes;
+    const char *anonymous_source;
     VField *fields;
     size_t field_capacity;
-    uint32_t size, alignment, field_count, union_default;
-    VType type;
+    uint32_t size, alignment, field_count, union_default, requested_size;
+    VType type, previous_local;
     uint16_t module, file, generic, bindings;
     uint8_t pack;
-    bool public, has_array, params, noinit, heap, laid_out, laying_out;
-    bool is_union, is_sum, is_option, is_interface, is_map, is_tuple, opaque_c;
+    bool public, has_array, params, noinit, heap, laid_out, laying_out, explicit_layout;
+    bool is_union, is_sum, is_option, is_interface, is_map, is_tuple, opaque_c, local;
 } VRecord;
 
 typedef struct {
     CfStr name;
     VTypeParams type_params;
     VLexer body;
+    VMemberAttributes attributes;
     uint32_t alignment;
     uint16_t module, file;
     uint8_t pack;
-    bool public, params, noinit, heap;
+    bool public, params, noinit, heap, is_sum, is_interface, is_alias, direct_variant;
 } VGenericRecord;
 
 typedef struct {
@@ -299,8 +342,8 @@ typedef struct {
     char name[CF_IDENT_SIZE];
     VLexer target;
     VType base, aliased, enum_base;
-    uint16_t module, file;
-    size_t enum_first, enum_count;
+    uint16_t module, file, generic, bindings;
+    size_t enum_first, enum_count, enum_values;
     VMemberAttributes attributes;
     bool public, resolving, flag_enum;
 } VNamedType;
@@ -327,9 +370,9 @@ typedef struct {
     VType type;
     uint16_t module, file, initializer_id, getter;
     uint32_t value_offset, state_offset;
-    uint32_t array_first, array_count, array_storage_plus_one;
+    uint32_t array_first, array_count, array_storage_plus_one, array_header_plus_one;
     size_t aliased_constant;
-    bool public, process_arguments, resolving, markused, untyped_float, array_repeated;
+    bool public, process_arguments, resolving, markused, untyped_float, untyped_integer, array_repeated;
 } VConstant;
 
 typedef struct {
@@ -364,6 +407,7 @@ static VFunction functions[MAX_CORES];
 static uint16_t function_heads[MAX_CORES], function_next[MAX_CORES];
 static VForeign foreign_functions[MAX_EXTERNS];
 static CF_VEC(VType) foreign_params;
+static CF_VEC(VType) interface_tags;
 static unsigned foreign_count;
 /* Layout can register more types while retaining pointers to earlier records. */
 static VRecord *record_blocks[V_MAX_RECORDS / V_RECORD_BLOCK];
@@ -378,7 +422,7 @@ static CF_VEC(VLiteralField) literal_fields;
 static CF_VEC(VGenericRecord) generic_records;
 typedef struct {
     CfStr name;
-    bool field, explicit_address;
+    bool field, explicit_address, direct, mutable_capture, escapes_array;
 } VAddressedName;
 
 static CF_VEC(VAddressedName) addressed_names;
@@ -398,18 +442,21 @@ static CF_VEC(VPendingEnum) pending_enums;
 static VType array_flags_type, channel_state_type;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
+typedef struct { uint32_t offset, length; } VBinaryLiteral;
+static CF_VEC(VBinaryLiteral) binary_literals;
 static CF_VEC(VStaticValue) array_constants;
 static CF_VEC(VStaticValue) static_array_items;
 static CF_VEC(VValue) array_items;
 static CF_VEC(VGlobal) globals;
 static CF_VEC(VCallback) callbacks;
-static CF_VEC(VResultType) results;
+static CF_VEC(VResultType) results, threads;
 static CF_VEC(VChannelType) channels;
 static CF_VEC(VPointerType) pointer_types;
 static uint32_t empty_array_offset, empty_string_offset;
 static const char *output_path;
-static bool cli_input, cli_object;
+static bool cli_input, cli_object, cli_worker;
 static CF_VEC(char *) link_artifacts;
+static size_t link_object_count;
 static CF_VEC(char *) source_cflags;
 typedef struct {
     CfStr name;
@@ -426,10 +473,11 @@ typedef struct {
 } VCIntegerConstant;
 static CF_VEC(VCIntegerConstant) c_integer_constants;
 
-void v_set_output_path(const char *path, bool object) {
+void v_set_output_path(const char *path, bool object, bool worker) {
     output_path = path;
     cli_input = true;
     cli_object = object;
+    cli_worker = worker;
 }
 
 char *const *v_link_artifacts(size_t *count) {
@@ -464,6 +512,12 @@ static bool flag_enum_type(VType type) {
     return definition && definition->flag_enum;
 }
 static VType underlying(VType type) { return alias_type(type) ? alias_of(type)->base : type; }
+/* The scalar IR holds one machine word. Keep both halves of a 128-bit
+ * integer together using the same indirect storage as a record. */
+static bool int128_type(VType type) {
+    type = underlying(type);
+    return type == VT_I128 || type == VT_U128;
+}
 static bool record_type(VType type) {
     type = underlying(type);
     return type >= VT_RECORD_BASE && type < VT_ALIAS_BASE;
@@ -511,11 +565,15 @@ static void mark_field_initialized(const VRecord *record, size_t position, int a
     initialized_fields.data[position] = true;
 }
 static bool option_type(VType type) { return record_type(type) && record_of(type)->is_option; }
+static bool void_option(VType type) { return option_type(type) && record_of(type)->fields[0].type == VT_VOID; }
 static bool interface_type(VType type) { return record_type(type) && record_of(type)->is_interface; }
 static bool map_type(VType type) { return record_type(type) && record_of(type)->is_map; }
 static bool tuple_type(VType type) { return record_type(type) && record_of(type)->is_tuple; }
 static bool sum_type(VType type) {
     return record_type(type) && record_of(type)->is_sum && !record_of(type)->is_option;
+}
+static bool variant_destination(VType type) {
+    return record_type(type) && (record_of(type)->is_sum || record_of(type)->is_interface);
 }
 static bool embeds_error(VType type) {
     if (!record_type(type)) return false;
@@ -527,7 +585,16 @@ static bool embeds_error(VType type) {
 }
 
 static bool array_type(VType type) {
-    return underlying(type) >= VT_ARRAY_BASE;
+    type = underlying(type);
+    return type >= VT_ARRAY_BASE && type < VT_THREAD_BASE;
+}
+static bool thread_type(VType type) {
+    type = underlying(type);
+    return type == VT_THREAD || (type >= VT_THREAD_BASE && type - VT_THREAD_BASE < threads.count);
+}
+static VType thread_result(VType type) {
+    type = underlying(type);
+    return type == VT_THREAD ? VT_VOID : threads.data[type - VT_THREAD_BASE].payload;
 }
 static bool channel_type(VType type) {
     type = underlying(type);
@@ -597,7 +664,7 @@ static uint8_t native_parameter_count(VType result, uint8_t count, int at) {
 static VRecord *find_record(uint16_t module, CfStr name) {
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
         VRecord *record = record_of(type);
-        if (!record->generic && record->module == module && cf_str_eq(cf_str_cstr(record->name), name))
+        if (!record->local && !record->generic && record->module == module && cf_str_eq(cf_str_cstr(record->name), name))
             return record;
     }
     return NULL;
@@ -688,6 +755,10 @@ static int peek(const VParser *p) {
     return next.token.kind;
 }
 
+static bool shared_modifier(const VParser *p) {
+    return kind(p) == V_NAME && peek(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("shared"));
+}
+
 static void skip_block(VLexer *lex) {
     int start = lex->token.line;
     if (!v_skip_group(lex, '{')) cf_die(start, "V: unterminated block");
@@ -720,18 +791,30 @@ static unsigned integer_width(VType type) {
     switch (type) {
     case VT_I8: case VT_BYTE: return 8;
     case VT_I16: case VT_U16: return 16;
-    case VT_INT: case VT_RUNE: return 32;
+    case VT_INT: case VT_RUNE: case VT_U32: return 32;
     case VT_I64: case VT_USIZE: return 64;
     default: return 0;
     }
 }
 
+static bool unsigned_word(VType type) { return type == VT_U32 || type == VT_RUNE; }
+
 static bool unsigned_integer(VType type) {
-    return type == VT_BYTE || type == VT_U16 || type == VT_RUNE || type == VT_USIZE;
+    return type == VT_BYTE || type == VT_U16 || unsigned_word(type) || type == VT_USIZE;
+}
+
+static VType unsigned_integer_type(VType type) {
+    switch (integer_width(type)) {
+    case 8: return VT_BYTE;
+    case 16: return VT_U16;
+    case 32: return VT_U32;
+    case 64: return VT_USIZE;
+    default: return VT_VOID;
+    }
 }
 
 static bool wide_integer(VType type) {
-    return type == VT_I64 || type == VT_USIZE || type == VT_RUNE;
+    return type == VT_I64 || type == VT_USIZE || unsigned_word(type);
 }
 
 static VType numeric_base(VType type) {
@@ -742,7 +825,8 @@ static VType numeric_base(VType type) {
 static bool rune_integer_pair(VType a, VType b) {
     a = numeric_base(a);
     b = numeric_base(b);
-    return (a == VT_RUNE && integer_width(b)) || (b == VT_RUNE && integer_width(a));
+    return (unsigned_word(a) && integer_width(b)) ||
+           (unsigned_word(b) && integer_width(a));
 }
 
 static bool c_integer_conversion(VType target, VType source) {
@@ -751,7 +835,7 @@ static bool c_integer_conversion(VType target, VType source) {
 }
 
 static bool vlib_scalar_receiver(VType type) {
-    return type == VT_STRING || type == VT_BOOL || integer_width(type) || floating(type);
+    return type == VT_STRING || type == VT_BOOL || type == VT_POINTER || integer_width(type) || floating(type);
 }
 
 static bool fits_narrow_integer(VType type, int64_t value, bool explicit) {
@@ -784,6 +868,15 @@ static uint16_t op(VParser *p, uint8_t code, uint16_t a, uint16_t b) {
 
 static VValue constant(VParser *p, VType type, int64_t n) {
     uint8_t attrs = FLAG_PURE | flags(type) | (!floating(type) && n >= 0 ? FLAG_NONNEG : 0);
+    if (g_cf.node_count - p->core->start_node > MAX_NODES / 8) {
+        uint32_t first = g_cf.node_count - 64;
+        for (uint32_t i = g_cf.node_count; i-- > first;) {
+            const Node *node = &g_cf.nodes[i];
+            if (node->op == OP_LABEL) break;
+            if (node->op == OP_CONST && node->flags == attrs && g_cf.consts[node->imm] == n)
+                return (VValue){.type = type, .wire = (uint16_t)i};
+        }
+    }
     return (VValue){.type = type, .wire = emit(p, OP_CONST, attrs,
                                              0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(n))};
 }
@@ -804,6 +897,12 @@ static VValue float_constant(VParser *p, VType type, double value) {
     return constant(p, type, float_bits(type, value));
 }
 
+static VValue untyped_float_constant(VParser *p, double number) {
+    VValue value = float_constant(p, VT_F64, number);
+    value.untyped_float = true;
+    return value;
+}
+
 static uint32_t label(VParser *p) {
     if (!g_cf.lib_mode && g_cf.label_count == STATIC_LABELS) g_cf.allow_buffer_growth = true;
     return cf_new_label(line(p));
@@ -816,9 +915,30 @@ static void branch(VParser *p, uint8_t code, uint16_t cond, uint32_t dest) {
 static void jump(VParser *p, uint32_t dest) { branch(p, OP_JMP, WIRE_NONE, dest); }
 static void mark(VParser *p, uint32_t dest) { branch(p, OP_LABEL, WIRE_NONE, dest); }
 
+static void retain_slot(VParser *p, uint16_t index) {
+    p->retained_slots[index / 64] |= UINT64_C(1) << (index % 64);
+}
+
+static void retain_local_slots(VParser *p) {
+    for (int i = p->local; i >= 0; i = p->locals[i].previous) {
+        const VLocal *local = &p->locals[i];
+        retain_slot(p, i);
+        if (local->buffer_slot) retain_slot(p, local->buffer_slot - 1);
+        if (local->string_size) retain_slot(p, local->string_size - 1);
+        if (local->scalar_address_slot) retain_slot(p, local->scalar_address_slot - 1);
+    }
+}
+
 static uint16_t typed_slot(VParser *p, VType type) {
-    if (p->core->num_locals >= MAX_LOCALS) cf_die(line(p), "V: too many local slots");
     bool fp = floating(type);
+    while (p->reuse_slot < p->reuse_end) {
+        uint16_t index = p->reuse_slot++;
+        const FlopSlot *slot = &p->core->slots[index];
+        if (index != p->exit_slot && slot->is_fp == fp && slot->is_f32 == (underlying(type) == VT_F32) &&
+            !(p->retained_slots[index / 64] & (UINT64_C(1) << (index % 64))))
+            return index;
+    }
+    if (p->core->num_locals >= MAX_LOCALS) cf_die(line(p), "V: too many local slots");
     cf_flop_count(p->core, fp);
     return cf_add_core_slot(p->core, (FlopSlot){.is_fp = fp, .is_f32 = underlying(type) == VT_F32});
 }
@@ -839,6 +959,7 @@ static const char *type_name(VType type) {
     if (record_type(type)) return record_of(type)->name;
     if (array_type(type)) return array_of(type).name;
     if (channel_type(type)) return channel_of(type)->name;
+    if (type >= VT_THREAD_BASE && thread_type(type)) return threads.data[type - VT_THREAD_BASE].name;
     if (callback_type(type)) return "function";
     if (result_type(type)) return results.data[type - VT_RESULT_BASE].name;
     if (pointer_type(type)) return pointer_types.data[type - VT_POINTER_BASE].name;
@@ -854,12 +975,15 @@ static const char *type_name(VType type) {
     case VT_I16: return "i16";
     case VT_U16: return "u16";
     case VT_I64: return "i64";
+    case VT_U32: return "u32";
     case VT_RUNE: return "rune";
     case VT_C_STRING: return "&char";
     case VT_POINTER: return "voidptr";
     case VT_NIL: return "nil";
     case VT_ERROR: return "IError";
     case VT_NONE: return "none";
+    case VT_THREAD: return "thread";
+
     default: return "void";
     }
 }
@@ -889,18 +1013,19 @@ static VType channel_tag(VType element, int at) {
 
 static VType pointer_tag(VToken name_token, unsigned depth, bool opaque, VType target) {
     char name[sizeof(pointer_types.data[0].name)];
-    int n = snprintf(name, sizeof(name), "%s%s%.*s", depth == 2 ? "&&" : "&", opaque ? "C." : "",
-                     CF_STR_FMT(name_token.text));
-    if (n < 0 || (size_t)n >= sizeof(name)) cf_die(name_token.line, "V: pointer type name is too long");
+    if (depth > V_MAX_DEPTH || depth >= sizeof(name)) cf_die(name_token.line, "V: pointer nesting too deep");
+    memset(name, '&', depth);
+    int n = snprintf(name + depth, sizeof(name) - depth, "%s%.*s", opaque ? "C." : "", CF_STR_FMT(name_token.text));
+    if (n < 0 || (size_t)n >= sizeof(name) - depth) cf_die(name_token.line, "V: pointer type name is too long");
     for (size_t i = 0; i < pointer_types.count; i++) {
         const VPointerType *type = &pointer_types.data[i];
         if (type->target == target && type->depth == depth && !strcmp(type->name, name))
             return (VType)(VT_POINTER_BASE + i);
     }
     VType pointee = target;
-    if (depth == 2) {
-        bool c_string = !opaque && !target && cf_str_eq(name_token.text, CF_STR_LIT("char"));
-        pointee = c_string ? VT_C_STRING : pointer_tag(name_token, 1, opaque, target);
+    if (depth > 1) {
+        bool c_string = depth == 2 && !opaque && !target && cf_str_eq(name_token.text, CF_STR_LIT("char"));
+        pointee = c_string ? VT_C_STRING : pointer_tag(name_token, depth - 1, opaque, target);
     }
     if (pointer_types.count >= VT_CALLBACK_BASE - VT_POINTER_BASE) cf_die(name_token.line, "V: too many pointer types");
     VPointerType *data = V_RESERVE(pointer_types, pointer_types.count + 1, name_token.line, "V: cannot allocate pointer types");
@@ -910,6 +1035,13 @@ static VType pointer_tag(VToken name_token, unsigned depth, bool opaque, VType t
 }
 
 static VType typed_pointer_tag(VType target, unsigned depth, int at) {
+    if (!alias_type(target) && pointer_type(target)) {
+        const VPointerType *inner = &pointer_types.data[target - VT_POINTER_BASE];
+        if (inner->target) {
+            depth += inner->depth;
+            target = inner->target;
+        }
+    }
     const VRecord *shape = record_type(target) ? record_of(target) : NULL;
     if (shape && shape->module == V_C_NAMESPACE) {
         VToken name = {cf_str_cstr(shape->name + 2), V_NAME, at};
@@ -926,9 +1058,9 @@ static VType array_tag(VType element, uint32_t length, int at) {
         cf_die(at, "V: unsupported array element type '%s'", type_name(element));
     for (size_t i = 0; i < arrays.count; i++)
         if (arrays.data[i].element == element && arrays.data[i].length == length) return (VType)(VT_ARRAY_BASE + i);
-    if (arrays.count > UINT32_MAX - VT_ARRAY_BASE) cf_die(at, "V: too many array types");
+    if (arrays.count >= VT_THREAD_BASE - VT_ARRAY_BASE) cf_die(at, "V: too many array types");
     VArrayType *data = V_RESERVE(arrays, arrays.count + 1, at, "V: cannot allocate array types");
-    const char *element_name = type_name(element);
+    const char *element_name = element == VT_USIZE ? "u64" : type_name(element);
     char prefix[sizeof("[4294967295]")] = "[]";
     if (length) snprintf(prefix, sizeof(prefix), "[%u]", length);
     size_t size = strlen(prefix) + strlen(element_name) + 1;
@@ -972,6 +1104,7 @@ static VType map_tag(VType key, VType value, int at) {
 }
 
 static void require_type(int at, VType expected, VValue value) {
+    if (expected == VT_BOOL && underlying(value.type) == VT_BOOL) return;
     if (value.type != expected) cf_die(at, "V: expected %s, got %s", type_name(expected), type_name(value.type));
 }
 
@@ -986,6 +1119,7 @@ static bool c_abi_scalar(VType type);
 static bool c_abi_type(VType type);
 static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver);
 static int field_index(const VRecord *record, CfStr name);
+static int sum_variant_index(const VRecord *sum, VType type, CfStr spelling);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
 static VValue pack_interface(VParser *p, VType type, VValue value, int at, bool borrow);
@@ -993,75 +1127,192 @@ static VValue pack_record_error(VParser *p, VValue value, int at);
 static VValue foreign_callback_value(VParser *p, VValue value);
 static VValue borrow_array_view(VParser *p, VType type, VValue array);
 static VValue retain_record_storage(VParser *p, VValue value, int at);
+static bool narrowed_option(const VParser *p, VValue value);
 static VValue narrow_option_member(VParser *p, VValue value);
+static VValue narrow_variant_value(VParser *p, VValue value, int at);
+
+static bool translated_file(const VParser *p) {
+    return p->program->files[p->file].translated;
+}
+
+static uint16_t array_data(VParser *p, VValue array);
+
+static VValue convert_anonymous(VParser *p, VType type, VValue value, int at);
+static VValue load_field(VParser *p, VValue base, const VField *field);
+static VType scalar_pointer_target(VType type);
+static VValue convert_array_elements(VParser *p, VType type, VValue source, int at);
+
+static bool compatible_callback(VType left, VType right, unsigned depth) {
+    if (underlying(left) == underlying(right)) return true;
+    if (depth == V_MAX_DEPTH || !callback_type(left) || !callback_type(right)) return false;
+    const VCallback *a = callback_of(left), *b = callback_of(right);
+    if (a->count != b->count || a->variadic != b->variadic ||
+        !same_parameter_mask(a->mutable_params, b->mutable_params) ||
+        underlying(a->result) != underlying(b->result)) return false;
+    for (uint8_t i = 0; i < a->count; i++) {
+        VType x = underlying(a->params[i]), y = underlying(b->params[i]);
+        if (x == y) continue;
+        if (parameter_bit(a->mutable_params, i)) return false;
+        if ((x == VT_POINTER && c_pointer(y)) || (y == VT_POINTER && c_pointer(x))) continue;
+        VType xt = single_pointer_target(x), yt = single_pointer_target(y);
+        if (xt && yt && underlying(xt) == underlying(yt)) continue;
+        if (!compatible_callback(x, y, depth + 1)) return false;
+    }
+    return true;
+}
+
+static VValue none_error(VParser *p);
+static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (option_type(value.type) && !option_type(type)) value = narrow_option_member(p, value);
     if (value.type == type) return value;
+    if (!explicit && value.iteration_address && single_pointer_target(type) == value.type)
+        return (VValue){.type = type, .wire = value.iteration_address - 1};
+    if (!explicit && value.pointer_identity && type && type == scalar_pointer_target(value.type))
+        return load_field(p, value, &(VField){.type = type});
+    if (record_type(type) && record_type(value.type)) {
+        const VRecord *a = record_of(type), *b = record_of(value.type);
+        if (a->anonymous_source && b->anonymous_source && a->field_count == b->field_count &&
+            !a->is_union && !b->is_union) return convert_anonymous(p, type, value, at);
+    }
     if (enum_type(type) && enum_identity(type) == enum_identity(value.type)) {
         value.type = type;
         return value;
     }
     if (underlying(type) == VT_ERROR) {
-        if (value.type == VT_NONE) return constant(p, type, 0);
+        if (value.type == VT_NONE) value = none_error(p);
         if (underlying(value.type) != VT_ERROR) value = pack_record_error(p, value, at);
         if (!value.type) cf_die(at, "V: value does not implement IError");
         value.type = type;
         return value;
     }
-    if ((record_type(type) || channel_type(type)) && underlying(type) == underlying(value.type)) {
+    if (channel_type(type) && channel_type(value.type) &&
+        underlying(channel_of(type)->element) == underlying(channel_of(value.type)->element)) {
+        value.type = type;
+        return value;
+    }
+    if ((record_type(type) || array_type(type) ||
+         underlying(type) == VT_STRING || underlying(type) == VT_BOOL) && underlying(type) == underlying(value.type)) {
         value.type = type;
         return value;
     }
     if (record_type(type) && underlying(type) == underlying(single_pointer_target(value.type))) {
+        if (sum_type(type) && sum_variant_index(record_of(type), value.type, (CfStr){0}) >= 0)
+            return pack_sum(p, type, value, at);
         value.type = type;
         value.addressable_record = true;
+        if (record_of(type)->heap) value.stable_record = true;
         return value;
     }
-    if (record_type(value.type) && record_of(value.type)->heap &&
-        underlying(single_pointer_target(type)) == underlying(value.type)) {
-        if (!value.addressable_record) value = retain_record_storage(p, value, at);
+    VType target = single_pointer_target(type);
+    if (underlying(value.type) == VT_C_STRING && integer_width(underlying(target)) == 8) {
         value.type = type;
         return value;
     }
-    if (underlying(type) == VT_ARRAY_VIEW && array_type(value.type) && !array_of(value.type).length)
-        return borrow_array_view(p, type, value);
-    if (array_type(type) && array_type(value.type)) {
-        VArrayType expected = array_of(type), actual = array_of(value.type);
-        if (expected.length == actual.length && record_type(expected.element) &&
-            underlying(expected.element) == underlying(actual.element)) {
-            value.type = type;
-            return value;
-        }
+    if (translated_file(p) && target && array_type(value.type) &&
+        underlying(array_of(value.type).element) == underlying(target))
+        return (VValue){.type = type, .wire = array_data(p, value)};
+    if (underlying(type) == VT_C_STRING && integer_width(underlying(single_pointer_target(value.type))) == 8) {
+        value.type = type;
+        return value;
     }
     if (pointer_type(type) && pointer_type(value.type)) {
         const VPointerType *expected = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
         const VPointerType *actual = &pointer_types.data[underlying(value.type) - VT_POINTER_BASE];
         if (expected->pointee && underlying(expected->pointee) == underlying(actual->pointee)) {
             value.type = type;
+            if (explicit && alias_type(type) && (interface_type(target) || sum_type(target)))
+                value.pointer_identity = false;
             return value;
+        }
+    }
+    if (interface_type(target) &&
+        (record_type(single_pointer_target(value.type)) ||
+         (record_type(value.type) && record_of(value.type)->heap) ||
+         (interface_type(value.type) && value.addressable_record && value.writable))) {
+        /* The interface header may outlive this call. Keep the concrete
+         * receiver when it already has stable storage. */
+        VValue view = pack_interface(p, target, value, at, value.stable_record);
+        VValue storage = retain_record_storage(p, view, at);
+        storage.type = type;
+        storage.writable = value.writable;
+        return storage;
+    }
+    if (record_type(value.type) && (record_of(value.type)->heap || value.addressable_record) &&
+        underlying(target) == underlying(value.type)) {
+        if (!value.addressable_record) value = retain_record_storage(p, value, at);
+        value.type = type;
+        return value;
+    }
+    if (underlying(type) == VT_ARRAY_VIEW && array_type(value.type) && !array_of(value.type).length)
+        return borrow_array_view(p, type, value);
+    if (map_type(type) && map_type(value.type) && (alias_type(type) || alias_type(value.type))) {
+        const VRecord *to = record_of(type), *from = record_of(value.type);
+        if (to->fields[0].type == from->fields[0].type &&
+            underlying(array_of(to->fields[1].type).element) == underlying(array_of(from->fields[1].type).element)) {
+            value.type = type;
+            return value;
+        }
+    }
+    if (array_type(type) && array_type(value.type)) {
+        VArrayType expected = array_of(type), actual = array_of(value.type);
+        if (explicit && expected.length == actual.length && underlying(expected.element) == VT_POINTER &&
+            pointer_type(actual.element)) {
+            value.type = type;
+            return value;
+        }
+        if (expected.length == actual.length && underlying(actual.element) == VT_C_STRING &&
+            integer_width(underlying(single_pointer_target(expected.element))) == 8) {
+            value.type = type;
+            return value;
+        }
+        if (expected.length == actual.length &&
+            underlying(expected.element) == underlying(actual.element)) {
+            value.type = type;
+            return value;
+        }
+        if (explicit && expected.length && !actual.length &&
+            underlying(expected.element) == underlying(actual.element))
+            return convert_array_elements(p, type, value, at);
+        if (!expected.length) {
+            if (actual.length && underlying(expected.element) == underlying(actual.element))
+                return convert_array_elements(p, type, value, at);
+            VType leaf = expected.element;
+            while (array_type(leaf) && !array_of(leaf).length) leaf = array_of(leaf).element;
+            if (interface_type(leaf) || sum_type(leaf))
+                return convert_array_elements(p, type, value, at);
         }
     }
     if (option_type(type)) return pack_option(p, type, value, at);
     if (sum_type(type)) return pack_sum(p, type, value, at);
     if (interface_type(type)) return pack_interface(p, type, value, at, false);
     if (callback_type(type) &&
-        (underlying(type) == underlying(value.type) || value.type == VT_NIL ||
-         (explicit && underlying(value.type) == VT_POINTER && c_abi_type(type)))) {
+        (compatible_callback(type, value.type, 0) || value.type == VT_NIL ||
+         (explicit && underlying(value.type) == VT_POINTER))) {
         if (value.type == VT_POINTER) value = foreign_callback_value(p, value);
         value.type = type;
         return value;
     }
-    if (type == VT_POINTER && explicit && callback_type(value.type) && c_abi_type(value.type)) {
+    if (type == VT_POINTER && callback_type(value.type)) {
         value = foreign_callback_value(p, value);
         value.type = type;
         return value;
     }
+    if (type == VT_POINTER && explicit && record_type(value.type) && value.addressable_record)
+        return (VValue){.type = VT_POINTER, .wire = value.wire};
     if (explicit && enum_type(type) && !p->unsafe)
         cf_die(at, "V: conversions to enum types require unsafe");
     if (explicit && (alias_type(type) || alias_type(value.type))) {
         value.type = underlying(value.type);
         value = coerce(p, underlying(type), value, at, true);
+        value.type = type;
+        return value;
+    }
+    if (type == VT_RUNE || value.type == VT_RUNE) {
+        if (value.type == VT_RUNE) value.type = VT_U32;
+        bool int_to_rune = type == VT_RUNE && value.type == VT_INT;
+        value = coerce(p, type == VT_RUNE ? VT_U32 : type, value, at, explicit || int_to_rune);
         value.type = type;
         return value;
     }
@@ -1075,8 +1326,14 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     }
     if (explicit && value.type == VT_BOOL && integer_width(type))
         return (VValue){.type = type, .wire = value.wire};
-    if (type == VT_INT && narrow_integer(value.type)) {
-        value.type = VT_INT;
+    if (explicit && type == VT_BOOL && (integer_width(value.type) || floating(value.type))) {
+        if (!p->unsafe) cf_die(at, "V: casting a number to bool requires unsafe");
+        return compare(p, CC_NE, value, constant(p, value.type, 0));
+    }
+    if ((type == VT_INT && narrow_integer(value.type)) ||
+        (type == VT_U16 && value.type == VT_BYTE) ||
+        (type == VT_I16 && (value.type == VT_BYTE || value.type == VT_I8))) {
+        value.type = type;
         return value;
     }
     if (explicit && (type == VT_I64 || type == VT_USIZE) && c_pointer(value.type)) {
@@ -1088,18 +1345,18 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         return value;
     }
     if (type == VT_I64 && (value.type == VT_INT || narrow_integer(value.type) ||
-                          value.type == VT_RUNE || (explicit && value.type == VT_USIZE))) {
+                          value.type == VT_U32 || value.type == VT_USIZE)) {
         value.type = type;
         return value;
     }
-    if (type == VT_RUNE &&
+    if (type == VT_U32 &&
         (value.type == VT_INT || narrow_integer(value.type) ||
          (explicit && (value.type == VT_I64 || value.type == VT_USIZE)))) {
         const Node *node = &g_cf.nodes[value.wire];
         if (explicit || unsigned_integer(value.type) || node->op == OP_CONST)
-            return (VValue){.type = VT_RUNE, .wire = op(p, OP_UXTW, value.wire, WIRE_NONE)};
+            return (VValue){.type = VT_U32, .wire = op(p, OP_UXTW, value.wire, WIRE_NONE)};
     }
-    if (type == VT_INT && value.type == VT_RUNE) {
+    if (type == VT_INT && value.type == VT_U32) {
         const Node *node = &g_cf.nodes[value.wire];
         if (node->op == OP_CONST && g_cf.consts[node->imm] <= INT32_MAX) {
             value.type = VT_INT;
@@ -1107,14 +1364,14 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         }
     }
     if (type == VT_INT && explicit &&
-        (value.type == VT_RUNE || value.type == VT_I64 || value.type == VT_USIZE))
+        (value.type == VT_U32 || value.type == VT_I64 || value.type == VT_USIZE))
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, value.wire, WIRE_NONE)};
-    if (type == VT_BYTE && value.type == VT_RUNE)
+    if (type == VT_BYTE && value.type == VT_U32)
         return normalize_register(p, (VValue){.type = VT_BYTE, .wire = value.wire});
-    if (narrow_integer(type) && (value.type == VT_INT || value.type == VT_RUNE ||
+    if (narrow_integer(type) && (value.type == VT_INT || value.type == VT_U32 ||
         (explicit && (narrow_integer(value.type) || value.type == VT_USIZE || value.type == VT_I64)))) {
         const Node *node = &g_cf.nodes[value.wire];
-        if ((value.type == VT_INT || (value.type == VT_RUNE && !explicit)) && node->op == OP_CONST) {
+        if ((value.type == VT_INT || (value.type == VT_U32 && !explicit)) && node->op == OP_CONST) {
             int64_t n = g_cf.consts[node->imm];
             if (!fits_narrow_integer(type, n, explicit))
                 cf_die(at, "V: integer literal overflows %s", type_name(type));
@@ -1134,9 +1391,9 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
                g_cf.consts[g_cf.nodes[value.wire].imm] >= 0))) {
         value.type = type;
         return value;
-    } else if ((type == VT_POINTER && c_pointer(value.type)) ||
+    } else if ((type == VT_POINTER && (c_pointer(value.type) || is_int_zero(value))) ||
                ((pointer_type(type) || underlying(type) == VT_C_STRING) && underlying(value.type) == VT_POINTER) ||
-               (c_pointer(type) && (value.type == VT_NIL ||
+               (c_pointer(type) && (value.type == VT_NIL || (translated_file(p) && is_int_zero(value)) ||
                                     (explicit && (c_pointer(value.type) || is_int_zero(value)))))) {
         value.type = type;
         return value;
@@ -1157,9 +1414,10 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
 static CType abi_type(VType type) {
     type = underlying(type);
     if (indirect_result(type) || array_type(type) || channel_type(type) || callback_type(type) || pointer_type(type) ||
-        type == VT_POINTER || type == VT_NIL || type == VT_ERROR)
+        type == VT_POINTER || type == VT_NIL || type == VT_ERROR || thread_type(type))
         return (CType){.base = TY_VOID, .ptr_depth = 1};
     if (type == VT_C_STRING) return (CType){.base = TY_I8, .ptr_depth = 1};
+    if (type == VT_RUNE) return (CType){.base = TY_U32};
     if (type == VT_I8) return (CType){.base = TY_I8};
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
 }
@@ -1198,7 +1456,7 @@ static VValue normalize_register(VParser *p, VValue value) {
     if (type == VT_I8) value.wire = op(p, OP_SXTB, value.wire, WIRE_NONE);
     if (type == VT_I16) value.wire = op(p, OP_SXTH, value.wire, WIRE_NONE);
     if (type == VT_U16) value.wire = op(p, OP_UXTH, value.wire, WIRE_NONE);
-    if (type == VT_RUNE) value.wire = op(p, OP_UXTW, value.wire, WIRE_NONE);
+    if (unsigned_word(type)) value.wire = op(p, OP_UXTW, value.wire, WIRE_NONE);
     if (type == VT_BOOL || type == VT_BYTE) {
         unsigned mask = type == VT_BOOL ? 1 : UINT8_MAX;
         value.wire = emit(p, OP_AND_IMM, FLAG_PURE | flags(type), 0,
@@ -1258,7 +1516,7 @@ static uint8_t field_memory(VType type) {
     case VT_I8: return MEM_I8;
     case VT_I16: return MEM_I16;
     case VT_U16: return MEM_U16;
-    case VT_RUNE: return MEM_U32;
+    case VT_RUNE: case VT_U32: return MEM_U32;
     case VT_BOOL: case VT_BYTE: return MEM_U8;
     default: return MEM_I64; /* Word-sized values and borrowed pointers. */
     }
@@ -1270,7 +1528,6 @@ static VValue record_at(VParser *p, VValue base, VType type, uint32_t offset) {
 }
 
 static uint32_t element_stride(VType element);
-static uint16_t array_data(VParser *p, VValue array);
 static void init_array(VParser *p, VValue array, uint16_t data, VValue length);
 static VValue snapshot_array(VParser *p, VValue array);
 static uint16_t store_array_binding(VParser *p, VValue binding, VValue array, VValue owner);
@@ -1278,7 +1535,22 @@ static void replace_array_binding(VParser *p, VValue binding, VValue value);
 static VValue native_call(VParser *p, const char *name, VType result,
                           const VValue *args, uint8_t count, uint8_t fixed);
 
+static VValue shared_payload(VParser *p, VValue value, int at);
+
 static VValue load_field(VParser *p, VValue base, const VField *field) {
+    if (field->shared) {
+        VValue data = load_field(p, base, &(VField){.type = VT_POINTER, .offset = field->offset});
+        VValue value;
+        if (array_type(field->type)) {
+            data.type = field->type;
+            value = snapshot_array(p, data);
+            value.array_binding = data.wire + 1;
+        } else value = load_field(p, data, &(VField){.type = field->type});
+        value.shared_address = data.wire + 1;
+        value.shared = value.writable = true;
+        value.stable_record = value.addressable_record = record_type(field->type);
+        return value;
+    }
     if (field->array_binding) {
         VValue binding = record_at(p, base, field->type, field->offset);
         VValue value = snapshot_array(p, binding);
@@ -1311,6 +1583,10 @@ static VValue load_field(VParser *p, VValue base, const VField *field) {
     }
     if (underlying(field->type) == VT_STRING)
         value.string_address = record_at(p, base, VT_POINTER, field->offset).wire + 1;
+    if (field->sized_string) {
+        VField size = {.type = VT_INT, .offset = field->offset + 8};
+        value.string_size = load_field(p, base, &size).wire + 1;
+    }
     return value;
 }
 
@@ -1323,6 +1599,11 @@ static void copy_bytes(VParser *p, VValue to, VValue from, uint32_t size) {
 }
 
 static void store_field(VParser *p, VValue base, const VField *field, VValue value) {
+    if (field->shared) {
+        VValue data = shared_payload(p, value, line(p));
+        store_field(p, base, &(VField){.type = VT_POINTER, .offset = field->offset}, data);
+        return;
+    }
     if (field->array_binding) {
         p->array_scope_used = true;
         store_array_binding(p, record_at(p, base, field->type, field->offset), value, p->array_scope);
@@ -1341,6 +1622,12 @@ static void store_field(VParser *p, VValue base, const VField *field, VValue val
     }
     emit(p, OP_MEM_ST, flags(field->type), field_memory(field->type), base.wire,
          WIRE_NONE, value.wire, (int32_t)field->offset);
+    if (field->sized_string) {
+        VField size = {.type = VT_INT, .offset = field->offset + 8};
+        VValue length = value.string_size ? (VValue){.type = VT_INT, .wire = value.string_size - 1}
+                                          : constant(p, VT_INT, -1);
+        store_field(p, base, &size, length);
+    }
 }
 
 static const VField array_field_owner = {.type = VT_POINTER, .offset = V_ARRAY_FIELD_OWNER};
@@ -1350,11 +1637,31 @@ static const VField array_offset_field = {.type = VT_USIZE, .offset = V_ARRAY_OF
 static const VField array_slice_marker = {.type = VT_POINTER, .offset = V_ARRAY_SLICE_MARKER};
 static const VField array_has_slices = {.type = VT_BOOL};
 static const VField array_external_data = {.type = VT_BOOL, .offset = V_ARRAY_EXTERNAL_DATA};
+static const VField array_data_owner = {.type = VT_POINTER, .offset = V_ARRAY_DATA_OWNER};
+
+static void clear_array_writers(VParser *p, VValue to, const VRecord *record, uint32_t offset) {
+    if (!record->has_array || record->is_sum || record->is_union || record->type == VT_ARRAY_VIEW) return;
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &record->fields[i];
+        if (field->array_binding) {
+            VField writer = array_field_writer;
+            writer.offset += offset + field->offset;
+            store_field(p, to, &writer, constant(p, VT_POINTER, 0));
+        } else if (!field->shared && record_type(field->type)) {
+            clear_array_writers(p, to, record_of(field->type), offset + field->offset);
+        }
+    }
+}
 
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
+    if (record->size >= 32 && !record->is_union && !record->is_sum && record->module != V_C_NAMESPACE) {
+        emit(p, OP_MEM_BLOCK, 0, 0, to.wire, from.wire, WIRE_NONE, record->size);
+        clear_array_writers(p, to, record, 0);
+        return;
+    }
     if (record->type == VT_ARRAY_VIEW || record->is_sum || record->is_union || record->is_interface ||
-        record->module == V_C_NAMESPACE || record->pack) {
+        record->module == V_C_NAMESPACE || record->pack || int128_type(record->type)) {
         copy_bytes(p, to, from, record->size);
         return;
     }
@@ -1376,12 +1683,18 @@ static const VField interface_data_field = {.type = VT_POINTER, .offset = 8};
 static VType interface_tag(VType type) {
     if (pointer_type(type)) {
         const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
-        if (pointer->depth == 1 && record_type(pointer->target)) return pointer->target;
+        if (pointer->depth == 1 && (record_type(pointer->target) || array_type(pointer->target))) return pointer->target;
     }
     return type;
 }
 
 static VValue interface_value(VParser *p, VType type, VType tag, VValue payload) {
+    size_t i = 0;
+    while (i < interface_tags.count && interface_tags.data[i] != tag) i++;
+    if (i == interface_tags.count) {
+        V_RESERVE(interface_tags, i + 1, line(p), "V: cannot record interface types");
+        interface_tags.data[interface_tags.count++] = tag;
+    }
     VValue value = new_record(p, type);
     store_field(p, value, &sum_tag_field, constant(p, VT_INT, tag));
     VField field = {.type = payload.type, .offset = 8};
@@ -1391,27 +1704,85 @@ static VValue interface_value(VParser *p, VType type, VType tag, VValue payload)
     return value;
 }
 
-static const VField *interface_method_match(const VRecord *source, const VField *method) {
+static const VRecord *select_field(const VRecord *record, VToken name, VField *field);
+
+static bool implementation_field(VType type, const VField *required, VField *actual, int at) {
+    if (!record_type(type) || interface_type(type) || sum_type(type)) return false;
+    VToken name = {required->name, V_NAME, at};
+    return select_field(record_of(type), name, actual) && actual->type == required->type &&
+           (!required->mutable || actual->mutable) && actual->inline_array == required->inline_array &&
+           (!required->mutable || !required->array_binding || actual->array_binding);
+}
+
+static const VField *interface_member_match(const VRecord *source, const VField *method) {
     int index = field_index(source, method->name);
     if (index < 0) return NULL;
     const VField *match = &source->fields[index];
-    return match->type == method->type && match->mutable == method->mutable ? match : NULL;
+    if (match->interface_field != method->interface_field || match->type != method->type) return NULL;
+    if (method->interface_field) return !method->mutable || match->mutable ? match : NULL;
+    return match->mutable == method->mutable &&
+           (!match->unsafe_call || method->unsafe_call) ? match : NULL;
+}
+
+static VField interface_field_slot(const VField *field) {
+    return (VField){.type = VT_POINTER, .offset = field->offset};
 }
 
 static VField interface_method_safety(const VField *method) {
     return (VField){.type = VT_BOOL, .offset = method->offset + 8};
 }
 
-static int implementation_method(const VParser *p, VType receiver, uint16_t module, const VField *method) {
+typedef struct {
+    int function;
+    VType receiver;
+    uint32_t offset;
+    unsigned depth;
+    bool ambiguous;
+} VEmbeddedMethod;
+
+static VEmbeddedMethod find_embedded_method(VParser *p, VType type, VToken name);
+
+/* The receiver displacement fits beside the safety flag in each method slot.
+ * The interface data pointer continues to identify the complete object. */
+static VField interface_receiver_offset(const VField *method) {
+    return (VField){.type = VT_U32, .offset = method->offset + 12};
+}
+
+static VValue interface_receiver(VParser *p, VValue value, const VField *method) {
+    VField offset = interface_receiver_offset(method);
+    VValue data = load_field(p, value, &interface_data_field);
+    data.wire = op(p, OP_ADD, data.wire, load_field(p, value, &offset).wire);
+    return data;
+}
+
+static int specialize_interface_method(VParser *p, uint16_t module, CfStr name, VType receiver);
+
+static int implementation_method(VParser *p, VType receiver, uint16_t module, const VField *method,
+                                 uint32_t *offset, bool mutable_borrow) {
     int id = find_function(p, module, method->name, receiver);
+    if (id < 0 && alias_type(receiver) && record_type(receiver)) {
+        receiver = underlying(receiver);
+        module = record_of(receiver)->module;
+        id = find_function(p, module, method->name, receiver);
+    }
+    if (id < 0 && record_type(receiver) && record_of(receiver)->generic)
+        id = specialize_interface_method(p, module, method->name, receiver);
+    if (id < 0 && record_type(receiver)) {
+        VToken name = {method->name, V_NAME, line(p)};
+        VEmbeddedMethod promoted = find_embedded_method(p, receiver, name);
+        if (promoted.ambiguous) return -1;
+        if (offset) *offset = promoted.offset;
+        id = promoted.function;
+    }
     if (id < 0) return -1;
     const VCallback *signature = callback_of(method->type);
     const VFunction *function = &functions[id];
     VParameterMask expected = signature->mutable_params;
-    if (method->mutable && parameter_is_mutable(function->mutable_params, 0))
-        set_parameter_mutable(&expected, 0);
+    if ((method->mutable || mutable_borrow) && parameter_bit(function->mutable_params, 0))
+        set_parameter_bit(&expected, 0);
     if (function->result != signature->result || function->param_count != signature->count ||
         function->variadic != signature->variadic ||
+        (function->unsafe_call && !method->unsafe_call) ||
         !same_parameter_mask(function->mutable_params, expected) ||
         function->inactive ||
         memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
@@ -1426,10 +1797,17 @@ static VValue project_interface(VParser *p, VType type, VValue source, int at) {
     store_field(p, value, &interface_data_field, load_field(p, source, &interface_data_field));
     for (uint32_t i = 0; i < target->field_count; i++) {
         const VField *method = &target->fields[i];
-        const VField *match = interface_method_match(original, method);
+        const VField *match = interface_member_match(original, method);
         if (!match)
             cf_die(at, "V: '%s' does not implement %s.%.*s", original->name, target->name, CF_STR_FMT(method->name));
+        if (method->interface_field) {
+            VField from = interface_field_slot(match), to = interface_field_slot(method);
+            store_field(p, value, &to, load_field(p, source, &from));
+            continue;
+        }
         store_field(p, value, method, load_field(p, source, match));
+        VField from = interface_receiver_offset(match), to = interface_receiver_offset(method);
+        store_field(p, value, &to, load_field(p, source, &from));
         VField destination = interface_method_safety(method), source_safety = interface_method_safety(match);
         VValue unsafe_call = method->unsafe_call ? constant(p, VT_BOOL, true) : load_field(p, source, &source_safety);
         store_field(p, value, &destination, unsafe_call);
@@ -1437,6 +1815,10 @@ static VValue project_interface(VParser *p, VType type, VValue source, int at) {
     value.writable = source.writable;
     return value;
 }
+
+static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
+static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
+static VValue application_allocations(VParser *p, int at);
 
 static VValue pack_interface(VParser *p, VType type, VValue payload, int at, bool borrow) {
     if (interface_type(payload.type)) return project_interface(p, type, payload, at);
@@ -1449,7 +1831,20 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at, boo
             payload.type = pointer;
         }
     }
-    if (record_type(payload.type) || array_type(payload.type) || result_type(payload.type) ||
+    if (pointer_type(payload.type)) {
+        const VPointerType *ptr = &pointer_types.data[underlying(payload.type) - VT_POINTER_BASE];
+        if (ptr->depth == 2 && record_type(ptr->target)) {
+            guard_or_panic(p, payload.wire, "cannot box a nil pointer slot");
+            payload = load_field(p, payload, &(VField){.type = ptr->pointee});
+        }
+    }
+    if (array_type(single_pointer_target(payload.type))) {
+        guard_or_panic(p, payload.wire, "cannot box a nil array reference");
+        payload.type = single_pointer_target(payload.type);
+    }
+    if (array_type(payload.type))
+        payload = transfer_array_value(p, payload, application_allocations(p, at));
+    if (record_type(payload.type) || result_type(payload.type) ||
         payload.type == VT_VOID || payload.type == VT_NIL || payload.type == VT_NONE)
         cf_die(at, "V: interface '%s' requires a scalar or an existing pointer", type_name(type));
     VType tag = interface_tag(payload.type);
@@ -1458,9 +1853,36 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at, boo
     const VRecord *interface = record_of(type);
     for (uint32_t i = 0; i < interface->field_count; i++) {
         const VField *method = &interface->fields[i];
-        if (!record_type(tag) || tag == payload.type)
+        bool array = array_type(tag);
+        if (!array && (!record_type(tag) || tag == payload.type))
             cf_die(at, "V: interface '%s' requires a pointer to a struct with methods", interface->name);
-        int id = implementation_method(p, tag, record_of(tag)->module, method);
+        if (method->interface_field) {
+            VField actual;
+            VType layout = array && !array_of(tag).length ? VT_ARRAY_VIEW : tag;
+            if (!implementation_field(layout, method, &actual, at))
+                cf_die(at, "V: '%s' does not implement field %s.%.*s", type_name(tag), interface->name,
+                       CF_STR_FMT(method->name));
+            /* Keep an address into the boxed or borrowed receiver. An immutable
+             * dynamic array field already holds a pointer to its header. */
+            VField slot = interface_field_slot(method);
+            uint32_t done = label(p);
+            store_field(p, value, &slot, constant(p, VT_POINTER, 0));
+            branch(p, OP_BRZ, payload.wire, done);
+            VValue address = record_at(p, payload, VT_POINTER, actual.offset);
+            if (method->array_binding && !actual.array_binding) address = load_field(p, payload, &actual);
+            store_field(p, value, &slot, address);
+            mark(p, done);
+            continue;
+        }
+        uint16_t module = array ? (alias_type(tag) ? alias_of(tag)->module : V_BUILTIN_NAMESPACE)
+                                : record_of(tag)->module;
+        uint32_t displacement = 0;
+        int id = -1;
+        if (alias_type(payload.type) && pointer_type(payload.type))
+            id = implementation_method(p, payload.type, alias_of(payload.type)->module, method, &displacement, borrow);
+        if (id < 0) id = implementation_method(p, tag, module, method, &displacement, borrow && payload.writable);
+        VField offset = interface_receiver_offset(method);
+        store_field(p, value, &offset, constant(p, VT_U32, displacement));
         if (id < 0)
             cf_die(at, "V: '%s' does not implement %s.%.*s", type_name(payload.type), interface->name,
                    CF_STR_FMT(method->name));
@@ -1473,12 +1895,22 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at, boo
     return value;
 }
 
-static int sum_variant_index(const VRecord *sum, VType type, int at) {
+static int sum_variant_index(const VRecord *sum, VType type, CfStr spelling) {
+    /* int and i32 share the same arithmetic representation, but can
+     * occupy different tags in one V sum type. */
     int match = -1;
+    CfStr canonical = cf_str_cstr(type_name(type));
     for (uint8_t i = 0; i < sum->field_count; i++) {
         if (sum->fields[i].type != type) continue;
-        if (match >= 0)
-            cf_die(at, "V: variants of '%s' share the native type '%s'", sum->name, type_name(type));
+        if (spelling.len && cf_str_eq(sum->fields[i].name, spelling)) return i;
+        if (match < 0 || cf_str_eq(sum->fields[i].name, canonical)) match = i;
+    }
+    if (match >= 0) return match;
+    /* An explicit alias variant has its own tag. Only fall back when
+     * the underlying type identifies a single variant. */
+    for (uint8_t i = 0; i < sum->field_count; i++) {
+        if (underlying(sum->fields[i].type) != underlying(type)) continue;
+        if (match >= 0) return -1;
         match = i;
     }
     return match;
@@ -1493,7 +1925,35 @@ static VValue sum_value(VParser *p, VType type, VValue payload, int variant) {
 
 static VValue pack_sum(VParser *p, VType type, VValue payload, int at) {
     const VRecord *sum = record_of(type);
-    int variant = sum_variant_index(sum, payload.type, at);
+    int variant = sum_variant_index(sum, payload.type, payload.numeric_spelling);
+    /* Prefer a pointer variant over implicit dereferencing. */
+    VType target = single_pointer_target(payload.type);
+    if (variant < 0 && target && (record_type(target) || array_type(target) || scalar_pointer_target(payload.type))) {
+        variant = sum_variant_index(sum, target, (CfStr){0});
+        if (variant >= 0) {
+            guard_or_panic(p, payload.wire, "cannot convert a nil reference to a sum value");
+            if (record_type(target) || array_type(target))
+                payload = record_at(p, payload, target, 0);
+            else
+                payload = load_field(p, payload, &(VField){.type = target});
+        }
+    }
+    if (variant < 0 && (payload.type == VT_NIL || array_type(payload.type))) {
+        for (uint32_t i = 0; i < sum->field_count; i++) {
+            VType candidate = sum->fields[i].type;
+            if (payload.type == VT_NIL) {
+                if (!c_pointer(candidate)) continue;
+            } else {
+                if (!array_type(candidate) || array_of(candidate).length) continue;
+                VType element = array_of(candidate).element;
+                if (!sum_type(element) ||
+                    sum_variant_index(record_of(element), array_of(payload.type).element, (CfStr){0}) < 0) continue;
+            }
+            if (variant >= 0) cf_die(at, "V: ambiguous variant of '%s', use an explicit cast", sum->name);
+            variant = (int)i;
+        }
+        if (variant >= 0) payload = coerce(p, sum->fields[variant].type, payload, at, false);
+    }
     if (variant < 0 && callback_type(payload.type) && !alias_type(payload.type)) {
         for (uint32_t i = 0; i < sum->field_count; i++) {
             if (underlying(sum->fields[i].type) != payload.type) continue;
@@ -1509,15 +1969,39 @@ static VValue pack_sum(VParser *p, VType type, VValue payload, int at) {
 
 static VValue pack_option(VParser *p, VType type, VValue payload, int at) {
     const VField *field = &record_of(type)->fields[0];
+    /* A sum may take the entire option as a variant, including none. */
+    if (option_type(payload.type) && !option_type(field->type) &&
+        !(sum_type(field->type) && sum_variant_index(record_of(field->type), payload.type, (CfStr){0}) >= 0)) {
+        const VField *source = &record_of(payload.type)->fields[0];
+        if (!source->type || !field->type) cf_die(at, "V: incompatible void option conversion");
+        VValue value = new_record(p, type);
+        VValue tag = load_field(p, payload, &sum_tag_field);
+        store_field(p, value, &sum_tag_field, tag);
+        /* The payload of none is uninitialized. Convert only on the present path. */
+        uint32_t done = label(p);
+        branch(p, OP_BRZ, tag.wire, done);
+        VValue item = coerce(p, field->type, load_field(p, payload, source), at, false);
+        store_field(p, value, field, item);
+        mark(p, done);
+        return value;
+    }
     bool present = payload.type != VT_NONE;
+    /* A literal zero initializes a present null pointer, not an absent option. */
+    if (pointer_type(field->type) && is_int_zero(payload)) payload.type = VT_NIL;
     if (present) payload = coerce(p, field->type, payload, at, false);
     VValue value = new_record(p, type);
     store_field(p, value, &sum_tag_field, constant(p, VT_INT, present));
-    if (present) store_field(p, value, field, payload);
+    if (present && field->type != VT_VOID) store_field(p, value, field, payload);
     return value;
 }
 
+static VValue load_option_payload(VParser *p, VValue option) {
+    if (void_option(option.type)) return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+    return load_field(p, option, &record_of(option.type)->fields[0]);
+}
+
 static const VField result_error_field = {.type = VT_ERROR};
+static const VField result_string_size = {.type = VT_INT, .offset = 16};
 
 static VField result_payload_field(VType payload) {
     return (VField){.type = payload, .offset = 8};
@@ -1532,7 +2016,10 @@ static VValue load_result_payload(VParser *p, VValue result) {
     if (payload == VT_VOID) return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
     if (record_type(payload)) return result_record_payload(p, result, payload);
     VField field = result_payload_field(payload);
-    return load_field(p, result, &field);
+    VValue value = load_field(p, result, &field);
+    if (underlying(payload) == VT_STRING)
+        value.string_size = load_field(p, result, &result_string_size).wire + 1;
+    return value;
 }
 
 static void store_result_payload(VParser *p, VValue result, VValue payload) {
@@ -1542,15 +2029,27 @@ static void store_result_payload(VParser *p, VValue result, VValue payload) {
     } else {
         VField field = result_payload_field(payload.type);
         store_field(p, result, &field, payload);
+        if (underlying(payload.type) == VT_STRING) {
+            VValue size = payload.string_size ? (VValue){.type = VT_INT, .wire = payload.string_size - 1}
+                                              : constant(p, VT_INT, -1);
+            store_field(p, result, &result_string_size, size);
+        }
     }
 }
 
-static VValue new_result(VParser *p, VType type) {
+static uint32_t result_storage_size(VType type, uint32_t *alignment) {
     VType payload = result_payload_type(type);
     uint32_t size = record_type(payload) ? record_of(payload)->size : cf_type_size(abi_type(payload));
-    uint32_t alignment = storage_alignment(payload);
-    if (alignment < 8) alignment = 8;
-    uint32_t offset = reserve_stack(p, alignment + size, alignment);
+    if (underlying(payload) == VT_STRING) size += 4;
+    *alignment = storage_alignment(payload);
+    if (*alignment < 8) *alignment = 8;
+    return *alignment + size;
+}
+
+static VValue new_result(VParser *p, VType type) {
+    uint32_t alignment;
+    uint32_t size = result_storage_size(type, &alignment);
+    uint32_t offset = reserve_stack(p, size, alignment);
     return align_address(p, stack_value(p, type, offset), alignment);
 }
 
@@ -1566,15 +2065,21 @@ static int find_local(const VParser *p, CfStr name) {
     return -1;
 }
 
-static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
-    if (find_local(p, name.text) >= 0)
+static uint16_t bind_local(VParser *p, VToken name, VType type, bool mutable, bool iteration) {
+    int previous = find_local(p, name.text);
+    if (previous >= 0 && (!iteration || p->locals[previous].block_depth >= p->block_depth))
         cf_die(name.line, "V: redefinition of '%.*s'", CF_STR_FMT(name.text));
     uint16_t index = typed_slot(p, type);
     if (!cf_str_eq(name.text, CF_STR_LIT("_"))) {
-        p->locals[index] = (VLocal){.name = name.text, .previous = p->local, .type = type, .mutable = mutable};
+        p->locals[index] = (VLocal){.name = name.text, .previous = p->local, .type = type,
+                                    .block_depth = p->block_depth ? p->block_depth : 1, .mutable = mutable};
         p->local = index;
     }
     return index;
+}
+
+static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
+    return bind_local(p, name, type, mutable, false);
 }
 
 static void write_buffer_storage(VParser *p, uint16_t slot, VValue value) {
@@ -1595,11 +2100,16 @@ static VAddressedName *addressed_name(CfStr name) {
     return NULL;
 }
 
+static bool has_runtime(void) {
+    return g_cf.main_core_id >= 0 || (g_cf.cli_flags & CLI_SHARED);
+}
+
 static bool retain_local_record(VType type, const VAddressedName *addressed) {
     const VRecord *record = record_of(type);
-    return g_cf.main_core_id >= 0 &&
+    return has_runtime() &&
            (record->heap || (addressed && (addressed->field ||
-                                       (addressed->explicit_address && underlying(type) != VT_ARRAY_VIEW))));
+                                       ((addressed->explicit_address || (!record->is_sum && !record->is_map)) &&
+                                        underlying(type) != VT_ARRAY_VIEW))));
 }
 
 static VValue scalar_local_address(VParser *p, const VLocal *local) {
@@ -1613,7 +2123,7 @@ static void init_scalar_local(VParser *p, uint16_t index, VValue value, bool exp
     local->scalar_offset = reserve_stack(p, size, size) + 1;
     VValue address = stack_value(p, VT_POINTER, local->scalar_offset - 1);
     store_field(p, address, &(VField){.type = value.type}, value);
-    if (explicit_address && g_cf.main_core_id >= 0) {
+    if (explicit_address && has_runtime()) {
         uint16_t storage = typed_slot(p, VT_POINTER);
         write_slot(p, storage, address);
         local->scalar_address_slot = storage + 1;
@@ -1627,6 +2137,7 @@ static VValue local_value(VParser *p, int index) {
     if (local->scalar_offset) {
         VValue address = scalar_local_address(p, local);
         VValue value = load_field(p, address, &(VField){.type = local->type});
+        value.pointer_identity = local->reference_parameter;
         if (local->mutable && enum_type(local->type)) value.enum_address = address.wire + 1;
         value.writable = local->mutable;
         return value;
@@ -1637,6 +2148,7 @@ static VValue local_value(VParser *p, int index) {
         uint16_t address = value.wire;
         value.element_owner = local->element_owner;
         value = load_field(p, value, &(VField){.type = local->type});
+        if (local->iteration_ref && p->unsafe) value.iteration_address = address + 1;
         if (local->mutable && enum_type(local->type)) value.enum_address = address + 1;
     } else if (local->mutable && enum_type(local->type)) {
         value.enum_slot = index + 1;
@@ -1647,10 +2159,15 @@ static VValue local_value(VParser *p, int index) {
         value = snapshot_array(p, value);
         value.array_binding = binding + 1;
     }
-    value.borrowed_array = local->borrowed_array;
+    value.borrowed_array = local->borrowed_array && local->array_parameter;
+    value.numeric_spelling = local->numeric_spelling;
+    value.local_method = local->local_method;
     value.addressable_record = local->addressable_record;
+    value.shared = local->shared;
+    if (local->shared) value.shared_address = read_slot(p, VT_POINTER, index).wire + 1;
     value.stable_record = local->stable_record;
     value.sort_reference = local->sort_reference;
+    value.pointer_identity = local->reference_parameter;
     if (underlying(local->type) == VT_STRING) {
         value.string_binding = (uint16_t)index + 1;
     }
@@ -1661,8 +2178,8 @@ static VValue local_value(VParser *p, int index) {
     return value;
 }
 
-static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
-static VValue application_allocations(VParser *p, int at);
+static VValue snapshot_fixed_array(VParser *p, VValue value);
+static VValue retain_local_array(VParser *p, VValue value, int at, bool retain_backing);
 
 static void init_string_local(VParser *p, uint16_t index, VValue value) {
     uint32_t offset = reserve_stack(p, 8, 8);
@@ -1682,13 +2199,20 @@ static VValue snapshot_array_value(VParser *p, VValue value) {
     return (value.array_slot || value.slice_view) && array_type(value.type) ? snapshot_array(p, value) : value;
 }
 
-static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
+static VValue clone_bound_slice(VParser *p, VValue value, bool mutable);
+
+static void bind_value(VParser *p, VToken name, bool mutable, VValue value, bool iteration) {
     if (value.type == VT_VOID) cf_die(name.line, "V: declaration needs a value");
     if (result_type(value.type)) cf_die(name.line, "V: handle the result with or or !");
     if (value.type == VT_NONE) cf_die(name.line, "V: none requires an option type");
     if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
-    uint16_t index = add_local(p, name, value.type, mutable);
+    value = clone_bound_slice(p, value, mutable);
+    uint16_t index = bind_local(p, name, value.type, mutable, iteration);
+    p->locals[index].numeric_spelling = value.numeric_spelling;
+    p->locals[index].local_method = value.local_method;
     if (underlying(value.type) == VT_STRING) {
+        if (!mutable && g_cf.nodes[value.wire].op == OP_STR_ADDR)
+            p->locals[index].literal_path = g_cf.nodes[value.wire].imm + 1;
         init_string_local(p, index, value);
         return;
     }
@@ -1700,15 +2224,33 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (mutable && map_type(value.type) && !retain_local_record(value.type, addressed)) {
         value = transfer_array_value(p, value, p->array_scope);
         p->array_scope_used = true;
+    } else if (addressed && addressed->escapes_array && array_type(value.type) && !value.slice_view && has_runtime()) {
+        /* Retain the binding before its first use so workers and mapped
+         * element references observe writes through the original array. */
+        value = retain_local_array(p, value, name.line, true);
+        p->locals[index].borrowed_array = !array_of(value.type).length;
+        p->locals[index].stable_record = true;
+    } else if (addressed && addressed->explicit_address && !addressed->field && array_type(value.type) &&
+               !array_of(value.type).length && has_runtime()) {
+        /* The header itself may escape. Give each binding its own address
+         * and use its owner for subsequent growth and replacement. */
+        value = retain_local_array(p, value, name.line, false);
+        p->locals[index].borrowed_array = true;
     } else if (mutable && array_type(value.type) && !array_of(value.type).length) {
         VValue binding = stack_value(p, value.type, reserve_stack(p, V_ARRAY_HEADER, 8));
         store_array_binding(p, binding, value, p->array_scope);
+        if (value.fresh_array) store_field(p, binding, &array_field_writer, binding);
         p->locals[index].array_binding = true;
         p->array_scope_used = true;
         value = binding;
     } else if (array_type(value.type)) {
-        value = snapshot_array_value(p, value);
         VArrayType array = array_of(value.type);
+        if (array.length && addressed && (addressed->explicit_address || addressed->mutable_capture) && has_runtime()) {
+            value = transfer_array_value(p, value, application_allocations(p, name.line));
+            p->locals[index].stable_record = true;
+        } else {
+            value = array.length ? snapshot_fixed_array(p, value) : snapshot_array_value(p, value);
+        }
         if (addressed && addressed->field && !array.length && !pointer_type(array.element))
             value = transfer_array_value(p, value, application_allocations(p, name.line));
     } else if (record_type(value.type)) {
@@ -1718,7 +2260,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
         p->locals[index].addressable_record = retain;
         p->locals[index].stable_record = retain;
     }
-    if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0) {
+    if (byte_buffer_pointer(value.type) && has_runtime()) {
         p->locals[index].buffer_slot = typed_slot(p, VT_POINTER) + 1;
         write_buffer_storage(p, p->locals[index].buffer_slot, value);
     }
@@ -1729,15 +2271,51 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     write_slot(p, index, value);
 }
 
+static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
+    bind_value(p, name, mutable, value, false);
+}
+
 static VValue literal(VParser *p, uint32_t offset) {
     return (VValue){.type = VT_STRING, .wire = emit(p, OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE,
                                                    WIRE_NONE, WIRE_NONE, (int32_t)offset)};
 }
 
-static VValue sized_string_literal(VParser *p, CfStr text, int at) {
-    uint32_t embedded_size;
-    VValue value = literal(p, v_store_sized_string(text, at, &embedded_size));
-    if (embedded_size) value.string_size = constant(p, VT_INT, embedded_size).wire + 1;
+static uint32_t remember_binary_literal(uint32_t offset, uint32_t length, int at) {
+    V_RESERVE(binary_literals, binary_literals.count + 1, at, "V: cannot record binary literal length");
+    binary_literals.data[binary_literals.count++] = (VBinaryLiteral){offset, length};
+    return offset;
+}
+
+static uint32_t store_v_bytes(CfStr bytes, int at) {
+    uint32_t length;
+    uint32_t offset = v_store_sized_string(bytes, at, &length);
+    return length ? remember_binary_literal(offset, length, at) : offset;
+}
+
+static uint32_t store_v_literal(VToken text) {
+    if (text.kind != V_STRING) return v_store_string(text);
+    return store_v_bytes(cf_str(text.text.ptr + 1, text.text.len - 2), text.line);
+}
+
+static uint32_t binary_literal_size(uint32_t offset) {
+    for (size_t i = 0; i < binary_literals.count; i++)
+        if (binary_literals.data[i].offset == offset) return binary_literals.data[i].length;
+    return 0;
+}
+
+static int literal_order(uint32_t a, uint32_t b) {
+    const char *left = g_cf.str_pool + a, *right = g_cf.str_pool + b;
+    uint32_t x = binary_literal_size(a), y = binary_literal_size(b);
+    if (!x && !y) return strcmp(left, right);
+    size_t n = x ? x : strlen(left), m = y ? y : strlen(right);
+    int order = memcmp(left, right, n < m ? n : m);
+    return order ? order : (n > m) - (n < m);
+}
+
+static VValue v_string_literal(VParser *p, uint32_t offset) {
+    VValue value = literal(p, offset);
+    uint32_t length = binary_literal_size(offset);
+    if (length) value.string_size = constant(p, VT_INT, length).wire + 1;
     return value;
 }
 
@@ -1767,14 +2345,14 @@ static uint32_t vexe_literal(VParser *p, int at) {
 }
 
 static uint32_t vmodroot_literal(VParser *p) {
-    const char *root = p->program->root;
-    if (!*root) root = ".";
+    char root[PATH_MAX];
+    v_module_root(p->program, p->file, root);
     return cf_store_literal(root, strlen(root) + 1);
 }
 
 static VValue scalar_value(VParser *p, VType type, VScalar initial) {
     if (underlying(type) == VT_STRING) {
-        VValue value = literal(p, initial.string);
+        VValue value = v_string_literal(p, initial.string);
         value.type = type;
         return value;
     }
@@ -1791,7 +2369,7 @@ static size_t c_header_scope(const VProgram *program, uint16_t module, uint16_t 
         for (uint16_t i = 0; i < program->file_count; i++) {
             const VFile *file = &program->files[i];
             if (file->module != modules[j]) continue;
-            files[file_count++] = i;
+            if (!v_is_test_file(file->path)) files[file_count++] = i;
             for (size_t k = 0; k < file->import_count; k++) {
                 uint16_t dependency = file->imports[k].module;
                 if (dependency > V_BUILTIN_NAMESPACE || seen[dependency]) continue;
@@ -1800,16 +2378,20 @@ static size_t c_header_scope(const VProgram *program, uint16_t module, uint16_t 
             }
         }
     }
+    for (uint16_t i = 0; i < program->file_count; i++) {
+        const VFile *file = &program->files[i];
+        if (seen[file->module] && v_is_test_file(file->path)) files[file_count++] = i;
+    }
     return file_count;
 }
 
-static VStaticValue c_integer_constant(VParser *p, VToken name) {
+static VStaticValue c_numeric_constant(VParser *p, VToken name) {
 #define V_C_INT(symbol) {CF_STR_INIT(#symbol), (int64_t)(symbol)}
     static const struct { CfStr name; int64_t value; } entries[] = {
         V_C_INT(EACCES), V_C_INT(EADDRNOTAVAIL), V_C_INT(EAFNOSUPPORT), V_C_INT(EAGAIN), V_C_INT(EBADF),
         V_C_INT(EEXIST), V_C_INT(EINPROGRESS), V_C_INT(EINTR), V_C_INT(EPROTONOSUPPORT),
         V_C_INT(EINVAL), V_C_INT(EIO), V_C_INT(ENOENT), V_C_INT(ENOMEM), V_C_INT(ENOSYS),
-        V_C_INT(ENOTDIR), V_C_INT(EPERM), V_C_INT(EPIPE), V_C_INT(EWOULDBLOCK),
+        V_C_INT(ENOTDIR), V_C_INT(EPERM), V_C_INT(EPIPE), V_C_INT(ETIMEDOUT), V_C_INT(EWOULDBLOCK),
         V_C_INT(STDIN_FILENO), V_C_INT(STDOUT_FILENO), V_C_INT(STDERR_FILENO),
         V_C_INT(SIGHUP), V_C_INT(SIGINT), V_C_INT(SIGKILL), V_C_INT(SIGPIPE), V_C_INT(SIGSTOP), V_C_INT(SIGTERM),
         V_C_INT(SIGTSTP), V_C_INT(SIGWINCH), V_C_INT(WNOHANG),
@@ -1820,6 +2402,9 @@ static VStaticValue c_integer_constant(VParser *p, VToken name) {
         V_C_INT(O_NONBLOCK),
         V_C_INT(O_RDONLY), V_C_INT(O_WRONLY), V_C_INT(O_RDWR), V_C_INT(O_CREAT),
         V_C_INT(O_EXCL), V_C_INT(O_NOCTTY), V_C_INT(O_TRUNC), V_C_INT(O_APPEND), V_C_INT(O_SYNC),
+#ifdef O_NOFOLLOW
+        V_C_INT(O_NOFOLLOW),
+#endif
 #ifdef O_CLOEXEC
         V_C_INT(O_CLOEXEC),
 #endif
@@ -1855,6 +2440,17 @@ static VStaticValue c_integer_constant(VParser *p, VToken name) {
     };
 #undef V_C_INT
     if (g_cf.target_arch == HOST_ARCH && !strcmp(v_target_platform(), v_host_platform())) {
+        /* C signal handler sentinels are function pointers, not integer macros. */
+        if (cf_str_eq(name.text, CF_STR_LIT("SIG_ERR")))
+            return (VStaticValue){.type = VT_POINTER, .value.integer = (intptr_t)SIG_ERR};
+        if (cf_str_eq(name.text, CF_STR_LIT("SIG_DFL")))
+            return (VStaticValue){.type = VT_POINTER, .value.integer = (intptr_t)SIG_DFL};
+        if (cf_str_eq(name.text, CF_STR_LIT("SIG_IGN")))
+            return (VStaticValue){.type = VT_POINTER, .value.integer = (intptr_t)SIG_IGN};
+        if (cf_str_eq(name.text, CF_STR_LIT("FLT_EPSILON")))
+            return (VStaticValue){.type = VT_F32, .value.real = FLT_EPSILON};
+        if (cf_str_eq(name.text, CF_STR_LIT("DBL_EPSILON")))
+            return (VStaticValue){.type = VT_F64, .value.real = DBL_EPSILON};
         for (size_t i = 0; i < sizeof(entries) / sizeof(*entries); i++) {
             if (!cf_str_eq(name.text, entries[i].name)) continue;
             int64_t value = entries[i].value;
@@ -1874,7 +2470,7 @@ static VStaticValue c_integer_constant(VParser *p, VToken name) {
         if (v_probe_c_integer(files, count, name.text, &bits, &is_unsigned)) {
             int64_t integer = (int64_t)bits;
             VType type = VT_INT;
-            if (is_unsigned && bits > INT32_MAX) type = bits <= UINT32_MAX ? VT_RUNE : VT_USIZE;
+            if (is_unsigned && bits > INT32_MAX) type = bits <= UINT32_MAX ? VT_U32 : VT_USIZE;
             if (!is_unsigned && (integer < INT32_MIN || integer > INT32_MAX)) type = VT_I64;
             VStaticValue value = {.type = type, .value.integer = integer};
             VCIntegerConstant *data = V_RESERVE(c_integer_constants, c_integer_constants.count + 1, name.line, "V: cannot collect C integer constants");
@@ -1895,6 +2491,7 @@ static void register_builtin_constants(void) {
 #define V_LIMIT(label, value_type, bits) { .name = CF_STR_INIT(#label), .type = value_type, \
                                          .value.integer = bits, .module = V_BUILTIN_NAMESPACE, .public = true }
     static const VConstant limits[] = {
+        V_LIMIT(error_sentinel, VT_ERROR, 0),
         V_LIMIT(min_i8, VT_I8, INT8_MIN), V_LIMIT(max_i8, VT_I8, INT8_MAX),
         V_LIMIT(min_i16, VT_I16, INT16_MIN), V_LIMIT(max_i16, VT_I16, INT16_MAX),
         V_LIMIT(min_i32, VT_INT, INT32_MIN), V_LIMIT(max_i32, VT_INT, INT32_MAX),
@@ -1902,7 +2499,7 @@ static void register_builtin_constants(void) {
         V_LIMIT(min_int, VT_INT, INT32_MIN), V_LIMIT(max_int, VT_INT, INT32_MAX),
         V_LIMIT(min_u8, VT_BYTE, 0), V_LIMIT(max_u8, VT_BYTE, UINT8_MAX),
         V_LIMIT(min_u16, VT_U16, 0), V_LIMIT(max_u16, VT_U16, UINT16_MAX),
-        V_LIMIT(min_u32, VT_RUNE, 0), V_LIMIT(max_u32, VT_RUNE, UINT32_MAX),
+        V_LIMIT(min_u32, VT_U32, 0), V_LIMIT(max_u32, VT_U32, UINT32_MAX),
         V_LIMIT(min_u64, VT_USIZE, 0), V_LIMIT(max_u64, VT_USIZE, -1),
     };
 #undef V_LIMIT
@@ -1994,9 +2591,13 @@ static VType infer_constant_type(VParser *p, VConstant *value);
 
 static VValue constant_array_data(VParser *p, const VConstant *value, int at);
 
+static VValue error_sentinel(VParser *p);
+
 static VValue constant_value(VParser *p, const VConstant *value) {
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (value->process_arguments) return program_arguments(p);
+    if (value->type == VT_ERROR && value->module == V_BUILTIN_NAMESPACE &&
+        cf_str_eq(value->name, CF_STR_LIT("error_sentinel"))) return error_sentinel(p);
     if (array_type(value->type) && !runtime_constant(value) && kind(p) == '.') {
         VLexer after = p->lex;
         v_advance(&after);
@@ -2025,7 +2626,10 @@ static VValue constant_value(VParser *p, const VConstant *value) {
     if (array_type(value->type) || map_type(value->type))
         return lower_static_value(p, (VStaticValue){.type = value->type, .first = value->array_first,
                                                   .count = value->array_count, .repeated = value->array_repeated});
-    return scalar_value(p, value->type, value->value);
+    VValue result = scalar_value(p, value->type, value->value);
+    result.untyped_float = value->untyped_float;
+    result.untyped_integer = value->untyped_integer;
+    return result;
 }
 
 static bool same_abi_type(CType a, CType b) {
@@ -2041,8 +2645,27 @@ static bool same_abi_type(CType a, CType b) {
     return true;
 }
 
+/* Direct V declarations bypass the Darwin headers. On Intel the unsuffixed
+ * functions use legacy struct stat and dirent layouts, whereas the host
+ * layout probes use the SDK's default 64-bit inode ABI. */
+static CfStr darwin_x64_libc_name(CfStr name) {
+#define V_INODE64(symbol) {CF_STR_INIT(#symbol), CF_STR_INIT(#symbol "$INODE64")}
+    static const struct { CfStr name, symbol; } aliases[] = {
+        V_INODE64(stat), V_INODE64(lstat), V_INODE64(fstat), V_INODE64(fstatat),
+        V_INODE64(statfs), V_INODE64(fstatfs), V_INODE64(opendir), V_INODE64(fdopendir),
+        V_INODE64(readdir), V_INODE64(readdir_r), V_INODE64(rewinddir),
+        V_INODE64(seekdir), V_INODE64(telldir), V_INODE64(scandir), V_INODE64(alphasort),
+        {CF_STR_INIT("realpath"), CF_STR_INIT("realpath$DARWIN_EXTSN")},
+    };
+#undef V_INODE64
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); i++)
+        if (cf_str_eq(name, aliases[i].name)) return aliases[i].symbol;
+    return name;
+}
+
 static uint16_t declare_external(VParser *p, CfStr name, VType result,
                                  const VType *params, uint8_t count, bool variadic) {
+    if (cf_target_darwin() && g_cf.target_arch == ARCH_X64) name = darwin_x64_libc_name(name);
     uint32_t id = 0;
     while (id < g_cf.extern_count && !cf_str_eq(name, cf_str_cstr(g_cf.externs[id].name))) id++;
     int at = line(p);
@@ -2162,10 +2785,10 @@ static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
 static VValue compare_integers(VParser *p, uint8_t cc, VValue a, VValue b) {
     /* A rune gives an integer literal its 32-bit unsigned representation. */
     if (rune_integer_pair(a.type, b.type)) {
-        VValue *integer = a.type == VT_RUNE ? &b : &a;
+        VValue *integer = unsigned_word(a.type) ? &b : &a;
         const Node *value = &g_cf.nodes[integer->wire];
-        if (integer->type == VT_INT && value->op == OP_CONST)
-            *integer = constant(p, VT_RUNE, (uint32_t)g_cf.consts[value->imm]);
+        if (integer->type == VT_INT && integer->untyped_integer && value->op == OP_CONST)
+            *integer = constant(p, VT_U32, (uint32_t)g_cf.consts[value->imm]);
     }
     if (a.type != VT_USIZE && b.type != VT_USIZE) return compare(p, cc, a, b);
 
@@ -2186,12 +2809,12 @@ static VValue compare_integers(VParser *p, uint8_t cc, VValue a, VValue b) {
 }
 
 static VValue int_op(VParser *p, uint8_t code, VValue a, VValue b) {
-    if (a.type == VT_USIZE || a.type == VT_RUNE) {
+    if (a.type == VT_USIZE || unsigned_word(a.type)) {
         if (code == OP_SDIV) code = OP_UDIV;
         if (code == OP_SMOD) code = OP_UMOD;
         if (code == OP_ASR) code = OP_LSR;
         VValue result = {.type = a.type, .wire = op(p, code, a.wire, b.wire)};
-        return a.type == VT_RUNE ? normalize_register(p, result) : result;
+        return a.type != VT_USIZE ? normalize_register(p, result) : result;
     }
     if (a.type == VT_I64) return (VValue){.type = VT_I64, .wire = op(p, code, a.wire, b.wire)};
     uint16_t input = code == OP_LSR ? op(p, OP_UXTW, a.wire, WIRE_NONE) : a.wire;
@@ -2221,10 +2844,18 @@ static bool flag_bit_operation(uint8_t operation) {
 }
 
 static VType scalar_pointer_target(VType type) {
+    if (underlying(type) == VT_C_STRING) return CHAR_MIN < 0 ? VT_I8 : VT_BYTE;
     if (!pointer_type(type)) return VT_VOID;
     VType pointee = pointer_types.data[underlying(type) - VT_POINTER_BASE].pointee;
     VType target = underlying(pointee);
     return target && (c_abi_scalar(target) || c_pointer(target)) ? pointee : VT_VOID;
+}
+
+static VType indexed_pointer_target(VType type) {
+    VType scalar = scalar_pointer_target(type);
+    if (scalar) return scalar;
+    VType target = single_pointer_target(type);
+    return callback_type(target) || (record_type(target) && !map_type(target)) ? target : VT_VOID;
 }
 
 static VValue offset_scalar_pointer(VParser *p, VValue pointer, VValue offset, uint8_t arithmetic, int at) {
@@ -2234,7 +2865,8 @@ static VValue offset_scalar_pointer(VParser *p, VValue pointer, VValue offset, u
         cf_die(at, "V: %s arithmetic requires addition or subtraction", name);
     if (!integer_width(underlying(offset.type)))
         cf_die(at, "V: %s offset must be an integer", name);
-    uint32_t stride = cf_type_size(abi_type(scalar_pointer_target(pointer.type)));
+    VType target = indexed_pointer_target(pointer.type);
+    uint32_t stride = record_type(target) ? record_of(target)->size : cf_type_size(abi_type(target));
     if (stride != 1) offset.wire = op(p, OP_MUL, offset.wire, constant(p, VT_USIZE, stride).wire);
     return (VValue){.type = pointer.type, .wire = op(p, arithmetic, pointer.wire, offset.wire)};
 }
@@ -2255,6 +2887,7 @@ static VType common_numeric_type(VNumericOperand a, VNumericOperand b) {
             !(a.type == VT_INT && a.constant && a.integer >= 0)) return a.type;
         return VT_USIZE;
     }
+    if (a.type == VT_U32 || b.type == VT_U32) return VT_U32;
     if (a.type == VT_RUNE || b.type == VT_RUNE) return VT_RUNE;
     if (a.type == b.type && narrow_integer(a.type)) return a.type;
     if (narrow_integer(b.type)) {
@@ -2271,6 +2904,8 @@ static VNumericOperand numeric_operand(VValue value) {
     if (value.wire == WIRE_NONE) return (VNumericOperand){.type = value.type};
     const Node *node = &g_cf.nodes[value.wire];
     bool immediate = node->op == OP_CONST;
+    if (value.type == VT_F64) immediate &= value.untyped_float;
+    if (value.type == VT_INT) immediate &= value.untyped_integer;
     return (VNumericOperand){value.type, immediate,
                             immediate && value.type == VT_INT ? g_cf.consts[node->imm] : 0};
 }
@@ -2279,9 +2914,43 @@ static VType numeric_width(VValue a, VValue b) {
     return common_numeric_type(numeric_operand(a), numeric_operand(b));
 }
 
+static VStaticValue untyped_float_operand(VValue value) {
+    if (value.wire == WIRE_NONE) return (VStaticValue){0};
+    const Node *node = &g_cf.nodes[value.wire];
+    if (node->op != OP_CONST) return (VStaticValue){0};
+    int64_t bits = g_cf.consts[node->imm];
+    if (value.type == VT_INT) return (VStaticValue){.type = VT_INT, .value.integer = bits};
+    if (!value.untyped_float) return (VStaticValue){0};
+    VStaticValue result = {.type = VT_F64, .untyped_float = true};
+    memcpy(&result.value.real, &bits, sizeof(bits));
+    return result;
+}
+
 static VValue float_op(VParser *p, uint8_t code, VValue a, uint16_t b) {
     return (VValue){.type = a.type, .wire = emit(p, code, FLAG_PURE | flags(a.type), 0,
                                                 a.wire, b, WIRE_NONE, 0)};
+}
+
+static VValue shift_integer(VParser *p, uint8_t code, VValue a, VValue b, int at) {
+    unsigned width = integer_width(a.type);
+    if (!width || !integer_width(b.type)) cf_die(at, "V: shift requires integer operands");
+    if (code == OP_LSR || (code == OP_ASR && unsigned_integer(a.type))) {
+        code = OP_LSR;
+        a.type = unsigned_integer_type(a.type);
+        a = normalize_register(p, a);
+    }
+    const Node *count = &g_cf.nodes[b.wire];
+    bool immediate = count->op == OP_CONST;
+    if (immediate && (uint64_t)g_cf.consts[count->imm] >= width) return constant(p, a.type, 0);
+    VValue result = normalize_register(p, (VValue){.type = a.type, .wire = op(p, code, a.wire, b.wire)});
+    if (immediate) return result;
+
+    /* A negative count is also out of range when compared as an unsigned word. */
+    b.type = VT_USIZE;
+    VValue fits = compare(p, CC_LT, b, constant(p, VT_USIZE, width));
+    VValue zero = constant(p, a.type, 0);
+    result.wire = emit(p, OP_MUX, FLAG_PURE, 0, result.wire, zero.wire, fits.wire, 0);
+    return result;
 }
 
 static VValue numeric_op(VParser *p, uint8_t code, VValue a, VValue b, int at) {
@@ -2290,6 +2959,7 @@ static VValue numeric_op(VParser *p, uint8_t code, VValue a, VValue b, int at) {
             cf_die(at, "V: array flags support only bitwise operations");
         return (VValue){.type = a.type, .wire = op(p, code, a.wire, b.wire)};
     }
+    if (code == OP_SHL || code == OP_ASR || code == OP_LSR) return shift_integer(p, code, a, b, at);
     if (!floating(a.type)) {
         VValue result = int_op(p, code, a, b);
         if (narrow_integer(a.type)) {
@@ -2337,6 +3007,7 @@ static VType tuple_tag(VParser *p, const VType *items, uint8_t count, int at);
 static VValue map_literal(VParser *p, VType expected);
 static VValue empty_array(VParser *p, VType type);
 static bool type_starts(int k);
+static bool fixed_array_type_followed_by(VLexer lex, int delimiter);
 static VValue array_literal(VParser *p, VType expected);
 
 static bool ends_expression(int next) {
@@ -2344,31 +3015,60 @@ static bool ends_expression(int next) {
            next != V_AS && next != V_OR_BLOCK && !precedence(next);
 }
 
+static VValue parse_function_literal(VParser *p, int at, VType expected);
+
+/* Count leading brackets only when the innermost literal is untyped []. */
+static unsigned empty_array_depth(VLexer lex) {
+    unsigned depth = 0;
+    while (lex.token.kind == '[') {
+        v_advance(&lex);
+        depth++;
+    }
+    if (!depth || lex.token.kind != ']') return 0;
+    v_advance(&lex);
+    return lex.token.kind == ']' || lex.token.kind == ',' ? depth : 0;
+}
+
 static VValue typed_expression(VParser *p, int min_prec, VType expected) {
+    if (kind(p) == '|' || kind(p) == V_OR || kind(p) == V_FN) {
+        VType type = option_type(expected) ? record_of(expected)->fields[0].type : expected;
+        if (callback_type(type)) return parse_function_literal(p, line(p), type);
+    }
     if (kind(p) == '{') {
         VType item = option_type(expected) ? record_of(expected)->fields[0].type : expected;
         if (map_type(item)) return map_literal(p, item);
     }
-    if (array_type(expected) && !array_of(expected).length && kind(p) == '[' && peek(p) == ']') {
+    VType empty_type = option_type(expected) ? record_of(expected)->fields[0].type : expected;
+    if (array_type(empty_type) && !array_of(empty_type).length && kind(p) == '[' && peek(p) == ']') {
         VLexer after = p->lex;
         v_advance(&after);
         int at = after.token.line;
         v_advance(&after);
         if (after.token.line != at || !type_starts(after.token.kind)) {
             p->lex = after;
-            return empty_array(p, expected);
+            return empty_array(p, empty_type);
         }
     }
-    if (underlying(expected) == VT_POINTER && kind(p) == V_NAME &&
-        cf_str_eq(token(p).text, CF_STR_LIT("nil"))) {
+    if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("nil")) &&
+        (underlying(expected) == VT_POINTER || callback_type(expected) ||
+         (c_pointer(expected) && v_is_c_file(p->program->files[p->file].path)))) {
         v_advance(&p->lex);
         return constant(p, VT_NIL, 0);
     }
-    if (kind(p) == '[' && alias_type(expected) && array_type(expected) && array_of(expected).length) {
+    if (array_type(expected) && kind(p) == '[' && peek(p) == '[' && empty_array_depth(p->lex)) {
+        enter(p);
+        VValue value = array_literal(p, expected);
+        p->depth--;
+        return value;
+    }
+    if (kind(p) == '[' && peek(p) != ']' && array_type(expected)) {
         VLexer after = p->lex;
-        if (v_skip_group(&after, '[') && after.token.kind == '!') {
-            v_advance(&after);
-            if (ends_expression(after.token.kind)) {
+        if (v_skip_group(&after, '[')) {
+            bool fixed = after.token.kind == '!';
+            if (fixed) v_advance(&after);
+            if ((!fixed || array_of(expected).length) && ends_expression(after.token.kind) &&
+                !fixed_array_type_followed_by(p->lex, '{') && !fixed_array_type_followed_by(p->lex, '[') &&
+                !fixed_array_type_followed_by(p->lex, '(')) {
                 enter(p);
                 VValue value = array_literal(p, expected);
                 p->depth--;
@@ -2383,7 +3083,10 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
     p->expected_enum = enum_type(payload) ? payload : VT_VOID;
     VType base = numeric_base(expected);
     p->expected_integer = wide_integer(base) ? base : VT_VOID;
-    p->expected_branch = tuple_type(expected) || option_type(expected) ? expected : VT_VOID;
+    p->expected_branch = floating(expected) || tuple_type(expected) || variant_destination(expected) || array_type(expected) ||
+        interface_type(single_pointer_target(expected)) ||
+        (kind(p) == V_UNSAFE && pointer_type(expected)) ||
+        (record_type(payload) && record_of(payload)->anonymous_source) ? expected : VT_VOID;
     p->expected_branch_depth = p->depth + 1;
     VValue value = expression(p, min_prec);
     p->expected_enum = before;
@@ -2411,7 +3114,11 @@ static int64_t enum_default_value(VType type) {
 }
 static bool block(VParser *p, VJoin *join);
 static VValue comptime_field_value(VParser *p, VToken name);
+static VValue comptime_variant_value(VParser *p, VToken name);
+static VStaticValue comptime_local_value(const VParser *p, CfStr name);
 static VValue raw_string_literal(VParser *p, int at);
+static VToken reflected_method_selector(const VParser *p, VToken token);
+static void specialize_reflected_methods(VParser *p, VType type);
 static VToken reflected_selector(const VParser *p, VLexer *lex, const VField **declared);
 static VToken field_selector(VParser *p, const char *what, const VField **declared);
 static bool if_control(VParser *p, VJoin *join);
@@ -2423,6 +3130,8 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
+static VType comptime_anonymous_struct(VParser *p, int at);
+static VValue anonymous_literal(VParser *p, VToken start, VType expected);
 static VType parse_pointer_target(VParser *p, unsigned depth);
 static void check_mutable_parameter(VType type, bool bound, int at);
 static VValue prefix(VParser *p);
@@ -2434,18 +3143,19 @@ static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec
 static VStaticValue parse_define_value(VParser *p, int at);
 static VStaticValue integer_bits(VType type, uint64_t bits);
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at);
+static VStaticValue fold_float(VStaticValue left, VStaticValue right, VToken op);
+static VStaticValue fold_integer(VStaticValue left, VStaticValue right, VToken op);
 static void resolve_alias_type(VParser *p, VType type);
-static uint16_t register_function_literal(VParser *p, int at);
-static VValue parse_function_literal(VParser *p, int at);
+static uint16_t register_function_literal(VParser *p, int at, VType expected);
 static VValue function_reference(VParser *p, int id, VToken name);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
-static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
 static void initialize_scalar_storage(VType type, uint32_t offset, VScalar value);
 static void lock_word(VParser *p, VValue address);
 static void unlock_word(VParser *p, VValue address);
 
 static const VField allocation_link = {.type = VT_POINTER};
+static const VField allocation_payload = {.type = VT_POINTER, .offset = 8};
 static const VField owned_string_buffer = {.type = VT_POINTER, .offset = 8};
 static const VField owned_string_external = {.type = VT_BOOL, .offset = 16};
 enum { V_OWNED_STRING_HEADER = 24 };
@@ -2471,9 +3181,11 @@ static VValue allocate_bytes(VParser *p, VValue size, const char *failure) {
 }
 
 static VValue allocate_linked(VParser *p, VValue head, VValue capacity, uint32_t alignment, const char *failure) {
-    uint32_t overhead = 8 + (alignment > 8 ? alignment - 1 : 0);
+    uint32_t overhead = 16 + (alignment > 8 ? alignment - 1 : 0);
     VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, overhead));
     VValue allocation = allocate_bytes(p, size, failure);
+    VValue payload = align_address(p, record_at(p, allocation, VT_POINTER, 16), alignment);
+    store_field(p, allocation, &allocation_payload, payload);
     if (head.shared_owner) {
         /* Application storage can be allocated by callbacks on different threads. */
         VValue expected = stack_value(p, VT_POINTER, reserve_stack(p, 8, 8));
@@ -2490,12 +3202,12 @@ static VValue allocate_linked(VParser *p, VValue head, VValue capacity, uint32_t
         store_field(p, allocation, &allocation_link, load_field(p, head, &allocation_link));
         store_field(p, head, &allocation_link, allocation);
     }
-    return align_address(p, record_at(p, allocation, VT_POINTER, 8), alignment);
+    return payload;
 }
 
 /* Buffers that can escape their creating function live until application exit. */
 static VValue allocate_application(VParser *p, VValue capacity, uint32_t alignment, const char *what, int at) {
-    if (g_cf.main_core_id < 0) cf_die(at, "V: runtime %s require a V application or test entry point", what);
+    if (!has_runtime()) cf_die(at, "V: runtime %s require a V application or test entry point", what);
     return allocate_linked(p, application_allocations(p, at), capacity, alignment, "cannot allocate V application storage");
 }
 
@@ -2511,7 +3223,7 @@ static VValue retain_record_storage(VParser *p, VValue value, int at) {
 }
 
 static VValue string_allocations(VParser *p, int at) {
-    if (g_cf.main_core_id < 0) cf_die(at, "V: runtime strings require a V application or test entry point");
+    if (!has_runtime()) cf_die(at, "V: runtime strings require a V application or test entry point");
     if (p->strings_offset == UINT32_MAX) p->strings_offset = reserve_global_storage(VT_POINTER, 16, at);
     return shared_allocation_list(p, &p->strings_offset, at);
 }
@@ -2532,8 +3244,49 @@ static VValue register_string_allocation(VParser *p, VValue capacity, VValue ado
     return buffer;
 }
 
+static int string_helper(VParser *p, bool allocate, int at) {
+    int *id = allocate ? &p->string_alloc_core : &p->literal_size_core;
+    if (*id >= 0) return *id;
+    if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many string helpers");
+    *id = (int)g_cf.core_count++;
+    functions[*id] = (VFunction){0};
+    IPCore *core = &g_cf.cores[*id];
+    cf_reset_core(core);
+    strcpy(core->name, allocate ? ".Lcf_v_alloc_string" : ".Lcf_v_literal_size");
+    core->is_static = core->no_inline = true;
+    core->ret_type = abi_type(allocate ? VT_STRING : VT_INT);
+    core->num_params = 1;
+    core->param_offset = cf_reserve_param_types(1);
+    g_cf.param_types[core->param_offset] = abi_type(allocate ? VT_USIZE : VT_POINTER);
+    return *id;
+}
+
+static void lower_string_helper(VParser *p, int id) {
+    p->core = &g_cf.cores[id];
+    p->core->start_node = g_cf.node_count;
+    VValue result;
+    if (id == p->string_alloc_core) {
+        VValue capacity = read_slot(p, VT_USIZE, typed_slot(p, VT_USIZE));
+        result = register_string_allocation(p, capacity, (VValue){0}, line(p));
+    } else {
+        VValue pointer = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+        for (size_t i = 0; i < binary_literals.count; i++) {
+            VBinaryLiteral entry = binary_literals.data[i];
+            uint32_t next = label(p);
+            branch(p, OP_BRZ, compare(p, CC_EQ, pointer, literal(p, entry.offset)).wire, next);
+            emit(p, OP_RET, 0, 0, constant(p, VT_INT, entry.length).wire, WIRE_NONE, WIRE_NONE, 0);
+            mark(p, next);
+        }
+        result = constant(p, VT_INT, -1);
+    }
+    emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
 static VValue allocate_string(VParser *p, VValue capacity, int at) {
-    return register_string_allocation(p, capacity, (VValue){0}, at);
+    if (!has_runtime()) cf_die(at, "V: runtime strings require a V application or test entry point");
+    return call(p, OP_CORE_CALL, string_helper(p, true, at), VT_STRING, &capacity, 1, 1);
 }
 
 static void adopt_raw_buffer(VParser *p, VValue buffer, VValue storage, int at) {
@@ -2731,12 +3484,14 @@ static void init_array_backing(VParser *p, VValue array) {
     store_field(p, marker, &array_has_slices, constant(p, VT_BOOL, 0));
     store_field(p, array, &array_slice_marker, marker);
     store_field(p, array, &array_external_data, constant(p, VT_BOOL, 0));
+    store_field(p, array, &array_data_owner, constant(p, VT_POINTER, 0));
 }
 
 static VValue share_array_backing(VParser *p, VValue to, VValue from) {
     VValue marker = load_field(p, from, &array_slice_marker);
     store_field(p, to, &array_slice_marker, marker);
     store_field(p, to, &array_external_data, load_field(p, from, &array_external_data));
+    store_field(p, to, &array_data_owner, load_field(p, from, &array_data_owner));
     return marker;
 }
 
@@ -2748,14 +3503,18 @@ static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
 
 static VValue snapshot_array(VParser *p, VValue array) {
     VValue copy = stack_value(p, array.type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    copy.snapshot_data = store_array_binding(p, copy, array, constant(p, VT_POINTER, 0)) + 1;
+    emit(p, OP_MEM_BLOCK, 0, 0, copy.wire, array.wire, WIRE_NONE, V_ARRAY_HEADER);
+    init_array_owner(p, copy, constant(p, VT_POINTER, 0));
+    if (array.snapshot_data)
+        emit(p, OP_MEM_ST, 0, MEM_I64, copy.wire, WIRE_NONE, array.snapshot_data - 1, 0);
+    copy.snapshot_data = array.snapshot_data ? array.snapshot_data : array_data(p, array) + 1;
     return copy;
 }
 
 static uint16_t store_array_binding(VParser *p, VValue binding, VValue array, VValue owner) {
     uint16_t data = array.snapshot_data ? array.snapshot_data - 1 : array_data(p, array);
-    init_array_capacity(p, binding, data, array_length(p, array), array_capacity(p, array),
-                        load_field(p, array, &array_offset_field), array_flags(p, array));
+    emit(p, OP_MEM_BLOCK, 0, 0, binding.wire, array.wire, WIRE_NONE, V_ARRAY_DESCRIPTOR_SIZE);
+    if (array.snapshot_data) emit(p, OP_MEM_ST, 0, MEM_I64, binding.wire, WIRE_NONE, data, 0);
     init_array_owner(p, binding, owner);
     share_array_backing(p, binding, array);
     return data;
@@ -2800,6 +3559,11 @@ static VValue global_address(VParser *p, const VGlobal *global) {
 static VValue global_value(VParser *p, const VGlobal *global) {
     if (global->c_initializer.kind) cf_die(line(p), "V: use a C-initialized global by address");
     VValue address = global_address(p, global);
+    if (map_type(global->type)) {
+        address.type = global->type;
+        address.writable = true;
+        return address;
+    }
     if (!array_type(global->type)) {
         VValue value = load_field(p, address, &(VField){.type = global->type});
         value.writable = record_type(single_pointer_target(value.type));
@@ -2808,10 +3572,14 @@ static VValue global_value(VParser *p, const VGlobal *global) {
     uint32_t length = array_of(global->type).length;
     if (!length) {
         address.type = global->type;
-        return snapshot_array(p, address);
+        VValue value = snapshot_array(p, address);
+        value.array_binding = address.wire + 1;
+        value.writable = true;
+        return value;
     }
     VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
     init_array(p, value, address.wire, constant(p, VT_INT, length));
+    value.writable = true;
     return value;
 }
 
@@ -2832,6 +3600,7 @@ static VValue allocate_array(VParser *p, VType type, VValue length, VValue capac
     init_array_capacity(p, array, data.wire, length, capacity, constant(p, VT_USIZE, 0), constant(p, array_flags_type, 0));
     init_array_owner(p, array, constant(p, VT_POINTER, 0));
     init_array_backing(p, array);
+    store_field(p, array, &array_data_owner, owner);
     return array;
 }
 
@@ -2847,6 +3616,7 @@ static VValue reserve_array_literal(VParser *p, VType type, uint32_t count) {
     VValue array = align_address(p, stack_value(p, type, reserve_stack(p, size, alignment)), alignment);
     uint16_t data = record_at(p, array, VT_POINTER, header).wire;
     init_array(p, array, data, constant(p, VT_INT, count));
+    if (!array_of(type).length) store_field(p, array, &array_data_owner, p->array_scope);
     return array;
 }
 
@@ -2891,15 +3661,14 @@ static void fill_array(VParser *p, VValue array, VValue element, const VArrayIni
     mark(p, head);
     VValue index = read_slot(p, VT_INT, counter);
     branch(p, OP_BRNZ, compare(p, CC_GE, index, limit).wire, done);
-    if (!element.type) {
-        element = array_initial_element(p, type, counter, init);
-        if (borrows_array(type)) {
-            element = transfer_array_value(p, element, p->array_scope);
-            p->array_scope_used = true;
-        }
+    VValue item = element.type ? element : array_initial_element(p, type, counter, init);
+    if (borrows_array(type)) {
+        /* Each entry owns its nested arrays, even when the initializer is shared. */
+        item = transfer_array_value(p, item, p->array_scope);
+        p->array_scope_used = true;
     }
     VValue address = {.type = VT_POINTER, .wire = offset_elements(p, data, index, type)};
-    store_field(p, address, &(VField){.type = type}, element);
+    store_field(p, address, &(VField){.type = type}, item);
     write_slot(p, counter, int_op(p, OP_ADD, index, one));
     jump(p, head);
     mark(p, done);
@@ -2941,6 +3710,9 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
         initialized_fields.count = initialized;
         return result;
     }
+    if (callback_type(value.type) && value.value.function)
+        return (VValue){.type = value.type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0,
+                        WIRE_NONE, WIRE_NONE, WIRE_NONE, value.value.function - 1)};
     if (!array_type(value.type)) return scalar_value(p, value.type, value.value);
     if (!value.count) return empty_array(p, value.type);
     VValue array = reserve_array_literal(p, value.type, value.count);
@@ -2979,20 +3751,36 @@ static VValue load_element(VParser *p, VValue list, VValue index) {
                                                     WIRE_NONE, WIRE_NONE, 0)};
     }
     VValue address = element_address(p, list, index);
-    return load_field(p, address, &(VField){.type = array_of(list.type).element, .mutable = true});
+    VValue value = load_field(p, address, &(VField){.type = array_of(list.type).element, .mutable = true});
+    if (underlying(value.type) == VT_STRING && binary_literals.count) {
+        int id = string_helper(p, false, line(p));
+        VValue size = call(p, OP_CORE_CALL, id, VT_INT, &value, 1, 1);
+        value.string_size = size.wire + 1;
+    }
+    return value;
 }
 
-static VValue copy_array_value(VParser *p, VValue value, VValue owner, bool retain_external);
+typedef enum { V_RECORD_CLONE, V_RECORD_TRANSFER, V_RECORD_RETURN, V_RECORD_EQUAL, V_RECORD_DISPLAY, V_RECORD_TYPE_NAME, V_MAP_SET, V_MAP_INDEX } VRecordOperation;
 
-static VValue transfer_array(VParser *p, VValue source, VValue owner, bool retain_external, bool binding) {
+static VValue copy_array_value(VParser *p, VValue value, VValue owner, VRecordOperation operation);
+
+static VValue transfer_array(VParser *p, VValue source, VValue owner, VRecordOperation operation, bool binding) {
     VType element = array_of(source.type).element;
     VValue length = array_length(p, source), capacity = array_capacity(p, source);
     VValue flags = owned_array_flags(p, source);
     uint16_t result = typed_slot(p, source.type);
     uint32_t done = label(p);
-    if (retain_external) {
+    if (operation != V_RECORD_CLONE) {
         uint32_t owned = label(p);
-        branch(p, OP_BRZ, load_field(p, source, &array_external_data).wire, owned);
+        VValue borrow = load_field(p, source, &array_external_data);
+        /* Returned views must observe writes to the caller's array. Only
+         * share flat dynamic arrays with the same backing lifetime. */
+        if (operation == V_RECORD_RETURN && !array_of(source.type).length && !borrows_array(element)) {
+            VValue backing = load_field(p, source, &array_data_owner);
+            VValue same = compare(p, CC_EQ, backing, owner);
+            borrow.wire = op(p, OP_OR, borrow.wire, same.wire);
+        }
+        branch(p, OP_BRZ, borrow.wire, owned);
         write_slot(p, result, new_array_binding(p, source, owner));
         jump(p, done);
         mark(p, owned);
@@ -3022,7 +3810,7 @@ static VValue transfer_array(VParser *p, VValue source, VValue owner, bool retai
         mark(p, head);
         VValue index = read_slot(p, VT_INT, counter);
         branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, finish);
-        VValue item = copy_array_value(p, load_element(p, source, index), owner, retain_external);
+        VValue item = copy_array_value(p, load_element(p, source, index), owner, operation);
         VValue dest = {.type = VT_POINTER, .wire = offset_elements(p, data.wire, index, element)};
         store_field(p, dest, &(VField){.type = element}, item);
         write_slot(p, counter, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
@@ -3034,48 +3822,146 @@ static VValue transfer_array(VParser *p, VValue source, VValue owner, bool retai
     return read_slot(p, source.type, result);
 }
 
-static VValue copy_array_value(VParser *p, VValue value, VValue owner, bool retain_external) {
+static VValue retain_local_array(VParser *p, VValue value, int at, bool retain_backing) {
+    if (retain_backing) return transfer_array(p, value, application_allocations(p, at), V_RECORD_TRANSFER, true);
+    /* A slice, including one selected by an expression, must keep its
+     * byte offset and alias the original data. Returned slice references
+     * are copied out of this scope by retain_returned_array_reference. */
+    uint16_t slot = typed_slot(p, value.type);
+    uint32_t slice = label(p), done = label(p);
+    uint16_t mask = constant(p, array_flags_type, V_ARRAY_IS_SLICE).wire;
+    branch(p, OP_BRNZ, op(p, OP_AND, array_flags(p, value).wire, mask), slice);
+    write_slot(p, slot, transfer_array(p, value, application_allocations(p, at), V_RECORD_TRANSFER, true));
+    jump(p, done);
+    mark(p, slice);
+    write_slot(p, slot, new_array_binding(p, value, p->array_scope));
+    p->array_scope_used = true;
+    mark(p, done);
+    return read_slot(p, value.type, slot);
+}
+
+typedef struct {
+    VType type;
+    uint16_t id;
+    VRecordOperation operation;
+} VRecordHelper;
+
+static CF_VEC(VRecordHelper) record_helpers;
+
+/* A record can contain an array of its own type, directly or through
+ * another record. Emit a call at that boundary so recursion follows the
+ * live elements at run time, instead of expanding the type indefinitely. */
+static uint16_t record_helper(VType type, VRecordOperation operation, int at) {
+    type = underlying(type);
+    for (size_t i = 0; i < record_helpers.count; i++) {
+        VRecordHelper helper = record_helpers.data[i];
+        if (helper.type == type && helper.operation == operation) return helper.id;
+    }
+    if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many record helpers");
+    uint16_t id = (uint16_t)g_cf.core_count++;
+    V_RESERVE(record_helpers, record_helpers.count + 1, at, "V: cannot collect record helpers");
+    record_helpers.data[record_helpers.count++] = (VRecordHelper){type, id, operation};
+    functions[id] = (VFunction){0};
+    IPCore *core = &g_cf.cores[id];
+    cf_reset_core(core);
+    snprintf(core->name, sizeof(core->name), ".Lcf_v_record_%u", id);
+    core->is_static = true;
+    core->no_inline = true;
+    core->ret_type = abi_type(operation == V_RECORD_EQUAL ? VT_BOOL : operation == V_MAP_INDEX ? VT_INT : VT_VOID);
+    core->num_params = operation == V_RECORD_EQUAL || operation == V_MAP_INDEX ? 2 : 3;
+    if (operation == V_RECORD_TYPE_NAME) {
+        core->ret_type = abi_type(VT_STRING);
+        core->num_params = 1;
+    }
+    core->param_offset = cf_reserve_param_types(core->num_params);
+    for (unsigned i = 0; i < core->num_params; i++) g_cf.param_types[core->param_offset + i] = abi_type(VT_POINTER);
+    if (operation == V_RECORD_DISPLAY) {
+        core->ret_type = abi_type(VT_STRING);
+        g_cf.param_types[core->param_offset + 2] = abi_type(VT_INT);
+    } else if (operation == V_MAP_SET || operation == V_MAP_INDEX) {
+        const VRecord *record = record_of(type);
+        for (unsigned i = 1; i < core->num_params; i++)
+            g_cf.param_types[core->param_offset + i] = abi_type(array_of(record->fields[i - 1].type).element);
+    }
+    return id;
+}
+
+static VValue copy_array_value(VParser *p, VValue value, VValue owner, VRecordOperation operation) {
     if (!borrows_array(value.type)) return value;
     if (underlying(value.type) == VT_ARRAY_VIEW)
         cf_die(line(p), "V: an untyped array view cannot be returned");
     enter(p);
     VValue result;
     if (array_type(value.type)) {
-        result = transfer_array(p, value, owner, retain_external, false);
+        result = transfer_array(p, value, owner, operation, false);
     } else {
-        const VRecord *record = record_of(value.type);
         result = new_record(p, value.type);
-        if (record->is_sum) copy_record(p, result, value);
-        uint32_t count = record->field_count;
-        if (record->is_map) {
-            store_field(p, result, &map_owner_field, owner);
-            count--;
-        }
-        for (uint32_t i = 0; i < count; i++) {
-            const VField *field = &record->fields[i];
-            uint32_t skip = 0;
-            if (record->is_sum) {
-                if (!borrows_array(field->type)) continue;
-                VValue tag = load_field(p, value, &sum_tag_field);
-                uint16_t active = compare(p, CC_EQ, tag, constant(p, VT_INT, record->is_option ? 1 : i)).wire;
-                skip = label(p);
-                branch(p, OP_BRZ, active, skip);
-            }
-            VValue item = copy_array_value(p, load_field(p, value, field), owner, retain_external);
-            if (field->array_binding) {
-                store_array_binding(p, record_at(p, result, field->type, field->offset), item, owner);
-            } else {
-                store_field(p, result, field, item);
-            }
-            if (record->is_sum) mark(p, skip);
-        }
+        uint16_t id = record_helper(value.type, operation, line(p));
+        VValue args[] = {result, value, owner};
+        call(p, OP_CORE_CALL, id, VT_VOID, args, 3, 3);
     }
     p->depth--;
     return result;
 }
 
+static void lower_record_copy(VParser *p, VValue result, VValue value, VRecordOperation operation) {
+    VValue owner = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+    owner.shared_owner = true;
+    const VRecord *record = record_of(value.type);
+    if (record->is_sum) copy_record(p, result, value);
+    uint32_t count = record->field_count;
+    if (record->is_map) {
+        store_field(p, result, &map_owner_field, owner);
+        count--;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const VField *field = &record->fields[i];
+        if (field->shared) {
+            VField pointer = {.type = VT_POINTER, .offset = field->offset};
+            store_field(p, result, &pointer, load_field(p, value, &pointer));
+            continue;
+        }
+        uint32_t skip = 0;
+        if (record->is_sum) {
+            if (!borrows_array(field->type)) continue;
+            VValue tag = load_field(p, value, &sum_tag_field);
+            uint16_t active = compare(p, CC_EQ, tag, constant(p, VT_INT, record->is_option ? 1 : i)).wire;
+            skip = label(p);
+            branch(p, OP_BRZ, active, skip);
+        }
+        VValue item = copy_array_value(p, load_field(p, value, field), owner, operation);
+        if (field->array_binding) {
+            store_array_binding(p, record_at(p, result, field->type, field->offset), item, owner);
+        } else {
+            store_field(p, result, field, item);
+        }
+        if (record->is_sum) mark(p, skip);
+    }
+    emit(p, OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+}
+
 static VValue transfer_array_value(VParser *p, VValue value, VValue owner) {
-    return copy_array_value(p, value, owner, true);
+    return copy_array_value(p, value, owner, V_RECORD_TRANSFER);
+}
+
+static VValue clone_bound_slice(VParser *p, VValue value, bool mutable) {
+    if (!value.slice_view || p->unsafe || (!mutable && !value.writable)) return value;
+    p->array_scope_used = true;
+    return copy_array_value(p, value, p->array_scope, V_RECORD_CLONE);
+}
+
+static VValue snapshot_fixed_array(VParser *p, VValue value) {
+    if (!array_type(value.type)) return value;
+    VArrayType array = array_of(value.type);
+    if (!array.length) return value;
+    if (array_type(array.element)) {
+        p->array_scope_used = true;
+        return copy_array_value(p, value, p->array_scope, V_RECORD_CLONE);
+    }
+    VValue copy = reserve_array_literal(p, value.type, array.length);
+    store_field(p, (VValue){.type = VT_POINTER, .wire = array_data(p, copy)},
+                &(VField){.type = value.type, .inline_array = true}, value);
+    return copy;
 }
 
 static VValue field_equality(VParser *p, VValue lhs, VValue rhs, int at);
@@ -3160,6 +4046,7 @@ static VValue sized_array_literal(VParser *p, VType type) {
             else cf_die(field.line, "V: expected len, cap, or init in array constructor");
             if (size->type) cf_die(field.line, "V: duplicate array size field '%.*s'", CF_STR_FMT(field.text));
             *size = expression(p, 1);
+            size->type = numeric_base(size->type);
             require_type(field.line, VT_INT, *size);
             guard_or_panic(p, compare(p, CC_GE, *size, constant(p, VT_INT, 0)).wire, "negative array length or capacity");
         }
@@ -3184,6 +4071,7 @@ static VValue sized_array_literal(VParser *p, VType type) {
     VValue array = allocate_array(p, type, length, capacity, p->array_scope);
     p->array_scope_used = true;
     if (initialize) fill_array(p, array, (VValue){0}, element);
+    array.fresh_array = true;
     return array;
 }
 
@@ -3204,7 +4092,6 @@ static VValue finish_array_items(VParser *p, VType type, size_t base) {
     return array;
 }
 
-static bool fixed_array_type_followed_by(VLexer lex, int delimiter);
 static void extend_array_range(VParser *p, VValue array, VValue source, VValue count,
                                VValue owner, uint16_t owns_data, VValue index);
 static void extend_array(VParser *p, VValue array, VValue item, VValue owner, uint16_t owns_data,
@@ -3223,6 +4110,47 @@ static VValue start_spread_literal(VParser *p, VType type, size_t base, VValue e
     return array;
 }
 
+static uint32_t fixed_array_length(VParser *p);
+
+/* Parse nested rows against their declared shape. A [..] dimension is
+ * inferred once, so subsequent rows must have the same length. */
+static VValue fixed_literal_rows(VParser *p, VType element, uint32_t *lengths, unsigned depth) {
+    int at = expect(p, '[', "'[' before fixed array items").line;
+    size_t base = array_items.count;
+    while (kind(p) != ']') {
+        int item_line = line(p);
+        VValue item;
+        if (depth > 1 && kind(p) == '[') {
+            enter(p);
+            item = fixed_literal_rows(p, element, lengths + 1, depth - 1);
+            p->depth--;
+        } else {
+            VType expected = element;
+            for (unsigned i = depth; i > 1; i--)
+                expected = array_tag(expected, lengths[i - 1], at);
+            item = typed_expression(p, 1, expected);
+        }
+        VType row = item.type;
+        for (unsigned i = 1; i < depth; i++) {
+            if (!array_type(row) || !array_of(row).length)
+                cf_die(item_line, "V: expected a fixed array row");
+            if (!lengths[i]) lengths[i] = array_of(row).length;
+            row = array_of(row).element;
+        }
+        VType expected = element;
+        for (unsigned i = depth; i > 1; i--) expected = array_tag(expected, lengths[i - 1], at);
+        collect_array_item(p, item, expected, item_line);
+        take(p, ',');
+    }
+    v_advance(&p->lex);
+    size_t count = array_items.count - base;
+    if (!count || count > INT32_MAX || (lengths[0] && lengths[0] != count))
+        cf_die(at, "V: wrong number of elements in fixed array literal");
+    lengths[0] = (uint32_t)count;
+    while (depth) element = array_tag(element, lengths[--depth], at);
+    return finish_array_items(p, element, base);
+}
+
 static VValue array_literal(VParser *p, VType expected) {
     if (peek(p) == ']' || fixed_array_type_followed_by(p->lex, '{') ||
         fixed_array_type_followed_by(p->lex, '(')) {
@@ -3231,6 +4159,17 @@ static VValue array_literal(VParser *p, VType expected) {
         if (take(p, '(')) return parse_cast(p, start, type);
         if (expected && type == underlying(expected)) type = expected;
         return sized_array_literal(p, type);
+    }
+    if (fixed_array_type_followed_by(p->lex, '[')) {
+        uint32_t lengths[V_MAX_DEPTH];
+        unsigned depth = 0;
+        while (take(p, '[')) {
+            if (depth == V_MAX_DEPTH) cf_die(line(p), "V: too many fixed array dimensions");
+            lengths[depth++] = take(p, V_RANGE) ? 0 : fixed_array_length(p);
+            expect(p, ']', "']' after fixed array dimension");
+        }
+        VType element = parse_type(p);
+        return fixed_literal_rows(p, element, lengths, depth);
     }
     int at = line(p);
     expect(p, '[', "'['");
@@ -3271,7 +4210,20 @@ static VValue array_literal(VParser *p, VType expected) {
     }
     size_t count = array_items.count - base;
     if (count > UINT32_MAX) cf_die(at, "V: array literal is too large");
-    VType type = array_tag(element, take(p, '!') ? (uint32_t)count : 0, at);
+    bool fixed = take(p, '!');
+    if (!fixed && kind(p) == '.') {
+        VLexer after = p->lex;
+        v_advance(&after);
+        if (cf_str_eq(after.token.text, CF_STR_LIT("to_fixed_size"))) {
+            p->lex = after;
+            v_advance(&p->lex);
+            expect(p, '(', "'(' after to_fixed_size");
+            expect(p, ')', "')' after to_fixed_size");
+            fixed = true;
+        }
+    }
+    fixed = fixed || (expected && array_of(expected).length);
+    VType type = array_tag(element, fixed ? (uint32_t)count : 0, at);
     if (expected && type == underlying(expected)) type = expected;
     return finish_array_items(p, type, base);
 }
@@ -3280,6 +4232,27 @@ static VValue join_value(VParser *p, VJoin join) {
     if (join.pending_enum)
         cf_die(pending_enums.data[join.pending_enum - 1].member.line, "V: shorthand enum member needs a known enum type");
     if (join.type == VT_VOID) cf_die(line(p), "V: expression has no value-producing branch");
+    if (join.none_label) {
+        /* All concrete arms share the ordinary payload slot. Wrap that value
+         * once, after its type is known, and skip the read on none paths. */
+        uint32_t missing = join.none_label - 1, done = label(p);
+        join.none_label = 0;
+        VType type = option_type(join.type) ? join.type : option_tag(p, join.type, line(p));
+        const VRecord *record = record_of(type);
+        uint32_t offset = reserve_stack(p, record->size, record->alignment);
+        VValue result = stack_record(p, type, offset);
+        VValue payload = join_value(p, join);
+        if (option_type(join.type)) copy_record(p, result, payload);
+        else {
+            store_field(p, result, &sum_tag_field, constant(p, VT_INT, 1));
+            store_field(p, result, &record_of(type)->fields[0], payload);
+        }
+        jump(p, done);
+        mark(p, missing);
+        store_field(p, stack_record(p, type, offset), &sum_tag_field, constant(p, VT_INT, 0));
+        mark(p, done);
+        return stack_record(p, type, offset);
+    }
     if (record_type(join.type)) return stack_record(p, join.type, join.offset);
     VValue value = read_slot(p, join.type, join.slot);
     if (join.buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, join.buffer_slot - 1).wire + 1;
@@ -3300,19 +4273,27 @@ static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
             node->flags = FLAG_PURE | (number >= 0 ? FLAG_NONNEG : 0);
             join->pending_enum = entry.previous;
         }
-        if (option_type(join->expected)) value = coerce(p, join->expected, value, at, false);
+        if (floating(join->expected) || variant_destination(join->expected) || interface_type(single_pointer_target(join->expected)) ||
+            (value.addressable_record && record_type(value.type) &&
+             underlying(single_pointer_target(join->expected)) == underlying(value.type)) ||
+            (value.iteration_address && pointer_type(join->expected)))
+            value = coerce(p, join->expected, value, at, false);
         join->type = value.type;
         if (record_type(value.type)) {
             const VRecord *record = record_of(value.type);
             join->offset = reserve_stack(p, record->size, record->alignment);
         } else {
             if (join->slot == WIRE_NONE) join->slot = typed_slot(p, value.type);
-            if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0)
+            if (byte_buffer_pointer(value.type) && has_runtime())
                 join->buffer_slot = typed_slot(p, VT_POINTER) + 1;
             if (underlying(value.type) == VT_STRING) join->string_size_slot = typed_slot(p, VT_INT) + 1;
         }
     }
     value = snapshot_array_value(p, coerce(p, join->type, value, at, false));
+    if (array_type(value.type) && array_of(value.type).length) {
+        value = transfer_array_value(p, value, p->array_scope);
+        p->array_scope_used = true;
+    }
     if (record_type(value.type)) copy_record(p, stack_record(p, value.type, join->offset), value);
     else write_slot(p, join->slot, value);
     if (join->buffer_slot) write_buffer_storage(p, join->buffer_slot, value);
@@ -3427,16 +4408,47 @@ static void send_channel(VParser *p, VValue channel, VValue item) {
     unlock_word(p, channel);
 }
 
-static VValue receive_channel(VParser *p, VValue channel, bool optional, int at) {
+static VValue monotonic_ns(VParser *p) {
+    if (cf_target_windows()) {
+        VValue ticks = native_call(p, "GetTickCount64", VT_I64, NULL, 0, 0);
+        return int_op(p, OP_MUL, ticks, constant(p, VT_I64, 1000000));
+    }
+    VValue ts = stack_value(p, VT_POINTER, reserve_stack(p, 16, 8));
+    VValue args[] = {constant(p, VT_INT, cf_target_darwin() ? 6 : 1), ts};
+    VValue status = native_call(p, "clock_gettime", VT_INT, args, 2, 2);
+    guard_or_panic(p, compare(p, CC_EQ, status, constant(p, VT_INT, 0)).wire, "cannot read monotonic clock");
+    VValue sec = load_field(p, ts, &(VField){.type = VT_I64});
+    VValue ns = load_field(p, ts, &(VField){.type = VT_I64, .offset = 8});
+    return int_op(p, OP_ADD, int_op(p, OP_MUL, sec, constant(p, VT_I64, 1000000000)), ns);
+}
+
+static VValue timeout_expired(VParser *p, VValue start, VValue duration) {
+    VValue elapsed = int_op(p, OP_SUB, monotonic_ns(p), start);
+    return compare(p, CC_GE, elapsed, duration);
+}
+
+static VValue receive_channel(VParser *p, VValue channel, bool optional, int at,
+                              VValue duration, uint32_t timeout) {
     if (!channel_type(channel.type)) cf_die(at, "V: receive requires a channel");
     VType element = channel_of(channel.type)->element;
     VType option = optional ? option_tag(p, element, at) : VT_VOID;
     uint32_t retry = label(p), ready = label(p), closed = label(p), done = label(p);
+    VValue start = duration.type ? monotonic_ns(p) : (VValue){0};
     lock_word(p, channel);
     channel_add(p, channel, &channel_waiters, 1);
     mark(p, retry);
     branch(p, OP_BRNZ, load_field(p, channel, &channel_len).wire, ready);
     branch(p, OP_BRNZ, load_field(p, channel, &channel_closed).wire, closed);
+    if (duration.type) {
+        /* Withdraw under the channel lock, so a racing sender cannot
+         * complete a rendezvous after the timeout wins. */
+        uint32_t waiting = label(p);
+        branch(p, OP_BRZ, timeout_expired(p, start, duration).wire, waiting);
+        channel_add(p, channel, &channel_waiters, -1);
+        unlock_word(p, channel);
+        jump(p, timeout);
+        mark(p, waiting);
+    }
     unlock_word(p, channel);
     channel_pause(p);
     lock_word(p, channel);
@@ -3459,7 +4471,7 @@ static VValue receive_channel(VParser *p, VValue channel, bool optional, int at)
     return join_value(p, join);
 }
 
-static VValue try_channel_operation(VParser *p, VValue channel, VValue item, VJoin *receive, bool skip_closed, int at) {
+static VValue try_channel_operation(VParser *p, VValue channel, VValue item, VJoin *receive, bool skip_closed, bool blocking_select, int at) {
     bool send = !receive;
     uint16_t status = typed_slot(p, channel_state_type);
     uint32_t ready = label(p), closed = label(p), unlock = label(p), done = label(p);
@@ -3470,13 +4482,25 @@ static VValue try_channel_operation(VParser *p, VValue channel, VValue item, VJo
     VValue available = send ? channel_has_space(p, channel) : load_field(p, channel, &channel_len);
     branch(p, OP_BRNZ, available.wire, ready);
     if (!send && !skip_closed) branch(p, OP_BRNZ, is_closed.wire, closed);
+    if (!send && blocking_select) {
+        /* Offer one unbuffered rendezvous at a time. Withdraw the offer
+         * under the lock before moving on, consuming any accepted send. */
+        branch(p, OP_BRNZ, load_field(p, channel, &channel_cap).wire, unlock);
+        channel_add(p, channel, &channel_waiters, 1);
+        unlock_word(p, channel);
+        channel_pause(p);
+        lock_word(p, channel);
+        channel_add(p, channel, &channel_waiters, -1);
+        branch(p, OP_BRNZ, load_field(p, channel, &channel_len).wire, ready);
+        branch(p, OP_BRNZ, load_field(p, channel, &channel_closed).wire, closed);
+    }
     jump(p, unlock);
     mark(p, closed);
     write_slot(p, status, constant(p, channel_state_type, V_CHANNEL_CLOSED));
     jump(p, unlock);
     mark(p, ready);
     if (send) {
-        if (borrows_array(item.type)) item = copy_array_value(p, item, application_allocations(p, at), false);
+        if (borrows_array(item.type)) item = copy_array_value(p, item, application_allocations(p, at), V_RECORD_CLONE);
         channel_enqueue(p, channel, item);
     } else {
         VType element = channel_of(channel.type)->element;
@@ -3499,13 +4523,14 @@ static int field_index(const VRecord *record, CfStr name) {
 }
 
 static const VRecord *select_field(const VRecord *record, VToken name, VField *field) {
-    if (record->is_interface || record->is_map) return NULL;
+    if (record->is_map) return NULL;
     int direct = field_index(record, name.text);
     if (direct >= 0) {
+        if (record->is_interface && !record->fields[direct].interface_field) return NULL;
         *field = record->fields[direct];
         return record;
     }
-    if (record->is_sum) return NULL;
+    if (record->is_sum || record->is_interface) return NULL;
     const VRecord *owner = NULL;
     for (uint32_t i = 0; i < record->field_count; i++) {
         const VField *embedded = &record->fields[i];
@@ -3521,12 +4546,45 @@ static const VRecord *select_field(const VRecord *record, VToken name, VField *f
     return owner;
 }
 
+static void resolve_interface_field(VParser *p, VValue *base, VField *field) {
+    if (!field->interface_field) return;
+    VField slot = interface_field_slot(field);
+    base->wire = load_field(p, *base, &slot).wire;
+    guard_or_panic(p, base->wire, "empty interface field access");
+    field->offset = 0;
+    field->interface_field = false;
+}
+
+static VValue read_selected_field(VParser *p, VValue base, VField field) {
+    if (!field.interface_field) return load_field(p, base, &field);
+    /* A typed nil receiver supplies default field values. Reading a slot
+     * must not dereference it until we know the receiver is present. */
+    VField slot = interface_field_slot(&field);
+    VValue address = load_field(p, base, &slot);
+    address.writable = base.writable;
+    field.offset = 0;
+    field.interface_field = false;
+    uint16_t result = typed_slot(p, field.type);
+    uint32_t empty = label(p), done = label(p);
+    branch(p, OP_BRZ, address.wire, empty);
+    write_slot(p, result, load_field(p, address, &field));
+    jump(p, done);
+    mark(p, empty);
+    write_slot(p, result, default_value(p, field.type));
+    mark(p, done);
+    VValue value = read_slot(p, field.type, result);
+    value.writable = base.writable && field.mutable;
+    if (option_type(field.type)) value.option_address = address.wire + 1;
+    if (field.array_binding && value.writable) value.array_binding = address.wire + 1;
+    return value;
+}
+
 static bool common_sum_field(const VRecord *sum, VToken name, VField *field, bool *uniform, unsigned depth) {
     if (!sum->field_count || depth == V_MAX_DEPTH) return false;
     for (uint32_t i = 0; i < sum->field_count; i++) {
         VType type = sum->fields[i].type;
         if (record_type(single_pointer_target(type))) type = single_pointer_target(type);
-        if (!record_type(type)) return false;
+        if (!record_type(type) || interface_type(type)) return false;
         const VRecord *variant = record_of(type);
         VField current;
         if (sum_type(type)) {
@@ -3628,7 +4686,7 @@ static VValue initialize_field_default(VParser *p, const VRecord *owner, const V
     if (callback_type(field->type) && take(p, V_FN)) {
         uint16_t id = field_defaults.data[index].function;
         if (id == WIRE_NONE) {
-            id = register_function_literal(p, at);
+            id = register_function_literal(p, at, VT_VOID);
             field_defaults.data[index].function = id;
         }
         value = coerce(p, field->type, function_reference(p, id, (VToken){functions[id].name, V_FN, at}),
@@ -3672,7 +4730,7 @@ static void check_required_fields(VParser *p, VType type, size_t initialized, bo
     for (uint32_t i = 0; i < count; i++) {
         if (initialized != SIZE_MAX && initialized_fields.data[initialized + i]) continue;
         const VField *field = &record->fields[i];
-        check_omitted_field(record, field, references, at);
+        check_omitted_field(record, field, references && !translated_file(p), at);
         if (!field->default_expression)
             check_required_fields(p, field->type, SIZE_MAX, references && !record->is_sum, at);
     }
@@ -3688,7 +4746,11 @@ static void initialize_field(VParser *p, const VRecord *record, VValue value, co
     VValue initial;
     if (field->default_expression) initial = initialize_field_default(p, record, field);
     else if (field->has_default) initial = scalar_value(p, field->type, field->initial);
-    else initial = default_value(p, field->type);
+    else if (field->inline_array && !field->shared) {
+        /* Initialize the inline data directly instead of building a second array on the stack. */
+        fill_array(p, load_field(p, value, field), (VValue){0}, NULL);
+        return;
+    } else initial = default_value(p, field->type);
     store_field(p, value, field, initial);
 }
 
@@ -3705,6 +4767,17 @@ static void zero_record(VParser *p, const VRecord *record, VValue value) {
     native_call(p, "memset", VT_POINTER, args, 3, 3);
 }
 
+static VValue record_initializer_storage(VParser *p, VType type) {
+    const VRecord *record = record_of(type);
+    if (!record->heap || !has_runtime()) return new_record(p, type);
+    /* A heap literal still needs temporary storage until its caller takes ownership. */
+    p->array_scope_used = true;
+    VValue value = allocate_linked(p, p->array_scope, constant(p, VT_USIZE, record->size),
+                                   record->alignment, "cannot allocate V struct literal");
+    value.type = type;
+    return value;
+}
+
 static VValue default_value(VParser *p, VType type) {
     if (option_type(type)) return pack_option(p, type, (VValue){.type = VT_NONE}, line(p));
     if (channel_type(type)) return new_channel(p, type, constant(p, VT_INT, 0), line(p));
@@ -3717,9 +4790,9 @@ static VValue default_value(VParser *p, VType type) {
         const VRecord *record = record_of(type);
         if (record->is_sum)
             return sum_value(p, type, default_value(p, record->fields[0].type), 0);
-        VValue value = new_record(p, type);
+        VValue value = record_initializer_storage(p, type);
         enter(p);
-        if (record->type == VT_ARRAY_VIEW || record->is_union || record->module == V_C_NAMESPACE) {
+        if (record->type == VT_ARRAY_VIEW || record->is_union || record->module == V_C_NAMESPACE || int128_type(type)) {
             zero_record(p, record, value);
             if (record->union_default)
                 initialize_field(p, record, value, &record->fields[record->union_default - 1]);
@@ -3735,7 +4808,8 @@ static VValue default_value(VParser *p, VType type) {
         if (!array.length) return empty_array(p, type);
         enter(p);
         VValue value = reserve_array_literal(p, type, array.length);
-        fill_array(p, value, default_value(p, array.element), NULL);
+        /* Channel handles and struct defaults must be created once per element. */
+        fill_array(p, value, (VValue){0}, NULL);
         p->depth--;
         return value;
     }
@@ -3750,6 +4824,8 @@ static VValue default_value(VParser *p, VType type) {
 }
 
 static uint32_t literal_field_size(const VField *field) {
+    if (field->shared) return 8;
+    if (field->sized_string) return 16;
     if (record_type(field->type)) return record_of(field->type)->size;
     if (field->array_binding) return V_ARRAY_HEADER;
     if (field->inline_array) {
@@ -3785,10 +4861,27 @@ static void complete_record_literal(VParser *p, const VRecord *record, VValue re
             }
         }
         if (initialized) continue;
-        check_omitted_field(record, field, references, at);
+        check_omitted_field(record, field, references && !translated_file(p), at);
         if (field->embedded) {
             VValue nested = record_at(p, result, field->type, field->offset);
-            complete_record_literal(p, record_of(field->type), nested, first, address, references, at);
+            if (!field->default_expression) {
+                complete_record_literal(p, record_of(field->type), nested, first, address, references, at);
+                continue;
+            }
+            /* Preserve promoted overrides, including those several embeds deep.
+             * The default expression can refer to an existing value, so patch a copy. */
+            VValue defaults = initialize_field_default(p, record, field);
+            VValue merged = snapshot_record(p, defaults);
+            uint32_t size = record_of(field->type)->size;
+            for (size_t j = first; j < literal_fields.count; j++) {
+                VLiteralField entry = literal_fields.data[j];
+                if (entry.offset < address || entry.offset >= address + size) continue;
+                uint32_t relative = entry.offset - address;
+                VValue from = record_at(p, nested, VT_POINTER, relative);
+                VValue to = record_at(p, merged, VT_POINTER, relative);
+                copy_bytes(p, to, from, entry.size);
+            }
+            copy_record(p, nested, merged);
         } else {
             if (!field->default_expression) check_required_fields(p, field->type, SIZE_MAX, references, at);
             initialize_field(p, record, result, field);
@@ -3799,14 +4892,17 @@ static void complete_record_literal(VParser *p, const VRecord *record, VValue re
 
 static VValue record_init(VParser *p, VRecord *record, int end, int opening_line) {
     layout_record(p, record);
-    if (record->is_tuple || record->is_map) cf_die(opening_line, "V: expected a struct type in literal");
+    if (record->is_tuple || record->is_map || int128_type(record->type))
+        cf_die(opening_line, "V: expected a struct type in literal");
     if (record->is_interface)
         cf_die(opening_line, "V: interface '%s' requires an implementing value", record->name);
+    if (sum_type(record->type) && end == '}' && take(p, end))
+        return default_value(p, record->type);
     if (record->is_sum)
         cf_die(opening_line, "V: sum type '%s' requires a variant value", record->name);
     if (end == '}' && record->noinit && record->module != current_module(p))
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
-    VValue value = new_record(p, record_tag(record));
+    VValue value = record_initializer_storage(p, record_tag(record));
     if (record->type == VT_ARRAY_VIEW || record->is_union || record->module == V_C_NAMESPACE)
         zero_record(p, record, value);
     if (kind(p) == end && record->union_default)
@@ -3848,8 +4944,20 @@ static VValue record_init(VParser *p, VRecord *record, int end, int opening_line
         else mark_field_initialized(record, initialized + (size_t)index, at);
         check_field_access(p, owner, &field, at);
         VValue initial = typed_expression(p, 1, field.type);
+        initial = clone_bound_slice(p, initial, field.mutable);
         bool convert = owner->module == V_C_NAMESPACE && c_integer_conversion(field.type, initial.type);
-        store_field(p, value, &field, coerce(p, field.type, initial, at, convert));
+        initial = coerce(p, field.type, initial, at, convert);
+        if (field.sized_string) initial.string_size = collection_length(p, initial, at).wire + 1;
+        store_field(p, value, &field, initial);
+        if (end == ')' && kind(p) == ',') {
+            VLexer next = p->lex;
+            v_advance(&next);
+            if (next.token.kind != ')') {
+                if (!word_token(next.token)) break;
+                v_advance(&next);
+                if (next.token.kind != ':') break;
+            }
+        }
         if (!take(p, ',') && kind(p) != end && (!named || line(p) == at))
             cf_die(line(p), "V: expected ',' or '%c' after field value", end);
         if (record->is_union && kind(p) != end)
@@ -3879,8 +4987,17 @@ static VRecord *accessible_record(VParser *p, uint16_t module, VToken name) {
 
 static VRecord *register_vlib_record(VParser *p, VToken name);
 
+static VRecord *local_record(const VParser *p, CfStr name) {
+    for (VType type = p->local_record; type; type = record_of(type)->previous_local) {
+        VRecord *record = record_of(type);
+        if (cf_str_eq(cf_str_cstr(record->name), name)) return record;
+    }
+    return NULL;
+}
+
 static VRecord *unqualified_record(VParser *p, VToken name) {
-    VRecord *record = find_record(current_module(p), name.text);
+    VRecord *record = local_record(p, name.text);
+    if (!record) record = find_record(current_module(p), name.text);
     if (record) return record;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
     if (module >= 0) return accessible_record(p, (uint16_t)module, name);
@@ -3924,7 +5041,13 @@ static bool type_application_followed_by(VLexer lex, int suffix) {
 }
 
 
+static bool comptime_implements(VParser *p, VType type, VType interface);
+
 static bool satisfies_type_constraint(VParser *p, VType constraint, VType actual, bool *visited) {
+    if (interface_type(constraint)) {
+        layout_record(p, record_of(constraint));
+        return comptime_implements(p, actual, constraint);
+    }
     if (!sum_type(constraint)) return constraint == actual;
     VRecord *sum = record_of(constraint);
     size_t index = sum->type - VT_RECORD_BASE;
@@ -3952,8 +5075,6 @@ static void check_type_constraints(VParser *p, const VTypeBindings *bindings, ui
         VType constraint = parse_type(p);
         p->depth--;
         g_cf.diagnostic_file = path;
-        if (interface_type(constraint))
-            cf_die(at, "V: interface type constraints are unsupported");
         VType actual = bindings->types[i];
         bool visited[V_MAX_RECORDS] = {0};
         if (!satisfies_type_constraint(p, constraint, actual, visited))
@@ -3965,43 +5086,73 @@ static void check_type_constraints(VParser *p, const VTypeBindings *bindings, ui
     p->bindings = caller_bindings;
 }
 
-static VRecord *specialize_record(VParser *p, int id, VToken name, bool layout) {
+static VNamedType *allocate_named_type(int at) {
+    if (named_types.count >= VT_CHANNEL_BASE - VT_ALIAS_BASE) cf_die(at, "V: type limit exceeded");
+    VNamedType *data = V_RESERVE(named_types, named_types.count + 1, at, "V: cannot allocate named types");
+    return &data[named_types.count++];
+}
+
+static void specialized_name(char *dest, CfStr name, const VTypeBindings *bindings, int at) {
+    cf_str_terminate(dest, name);
+    size_t length = name.len;
+    for (uint8_t i = 0; i < bindings->params.count; i++) {
+        int n = snprintf(dest + length, CF_IDENT_SIZE - length, "%c%s", i ? ',' : '[', type_name(bindings->types[i]));
+        if (n < 0 || (size_t)n >= CF_IDENT_SIZE - length - 1) cf_die(at, "V: generic type name is too long");
+        length += (size_t)n;
+    }
+    memcpy(dest + length, "]", 2);
+}
+
+static bool infer_literal_bindings(VParser *p, const VGenericRecord *generic, VTypeBindings *bindings, VLexer *argument);
+
+static VType specialize_type(VParser *p, int id, VToken name, bool layout) {
     const VGenericRecord *generic = &generic_records.data[id];
     if (!generic->public && generic->module != current_module(p))
-        cf_die(name.line, "V: struct '%.*s' is private", CF_STR_FMT(name.text));
-    if (kind(p) != '[') cf_die(name.line, "V: generic struct '%.*s' requires type arguments", CF_STR_FMT(name.text));
+        cf_die(name.line, "V: type '%.*s' is private", CF_STR_FMT(name.text));
     VTypeBindings bindings = {.params = generic->type_params};
-    parse_type_arguments(p, &bindings, 0);
-    for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
-        VRecord *record = record_of(type);
-        if (record->generic == id + 1 &&
-            !memcmp(type_bindings.data[record->bindings - 1].types, bindings.types,
-                    bindings.params.count * sizeof(*bindings.types))) {
-            if (layout) layout_record(p, record);
-            return record;
+    if (kind(p) == '[') {
+        parse_type_arguments(p, &bindings, 0);
+    } else if (kind(p) != '{' || !infer_literal_bindings(p, generic, &bindings, NULL)) {
+        cf_die(name.line, "V: generic type '%.*s' requires type arguments", CF_STR_FMT(name.text));
+    }
+    size_t count = generic->is_alias ? named_types.count : record_count;
+    for (size_t i = 0; i < count; i++) {
+        VType type = (VType)((generic->is_alias ? VT_ALIAS_BASE : VT_RECORD_BASE) + i);
+        uint16_t saved;
+        if (generic->is_alias) {
+            if (alias_of(type)->generic != id + 1) continue;
+            saved = alias_of(type)->bindings;
+        } else {
+            if (record_of(type)->generic != id + 1) continue;
+            saved = record_of(type)->bindings;
         }
+        if (memcmp(type_bindings.data[saved - 1].types, bindings.types,
+                   bindings.params.count * sizeof(*bindings.types))) continue;
+        if (generic->is_alias) resolve_alias_type(p, type);
+        else if (layout) layout_record(p, record_of(type));
+        return type;
     }
     uint16_t binding_id = save_type_bindings(&bindings, name.line);
     check_type_constraints(p, &bindings, generic->file, binding_id, name.line);
+    if (generic->is_alias) {
+        VType type = (VType)(VT_ALIAS_BASE + named_types.count);
+        VNamedType *alias = allocate_named_type(name.line);
+        *alias = (VNamedType){.module = generic->module, .file = generic->file, .public = generic->public,
+                              .generic = (uint16_t)(id + 1), .bindings = binding_id, .target = generic->body};
+        specialized_name(alias->name, generic->name, &bindings, name.line);
+        resolve_alias_type(p, type);
+        return type;
+    }
     VRecord *record = add_record(name.line);
     *record = (VRecord){.type = record->type, .module = generic->module, .file = generic->file,
                         .public = generic->public, .params = generic->params, .noinit = generic->noinit,
-                        .heap = generic->heap,
+                        .attributes = generic->attributes, .heap = generic->heap, .is_sum = generic->is_sum, .is_interface = generic->is_interface,
                         .pack = generic->pack,
                         .alignment = generic->alignment, .body = generic->body, .generic = (uint16_t)(id + 1),
                         .bindings = binding_id};
-    cf_str_terminate(record->name, generic->name);
-    size_t length = generic->name.len;
-    for (uint8_t i = 0; i < bindings.params.count; i++) {
-        int n = snprintf(record->name + length, sizeof(record->name) - length,
-                         "%c%s", i ? ',' : '[', type_name(bindings.types[i]));
-        if (n < 0 || (size_t)n >= sizeof(record->name) - length - 1)
-            cf_die(name.line, "V: generic struct name is too long");
-        length += (size_t)n;
-    }
-    memcpy(record->name + length, "]", 2);
+    specialized_name(record->name, generic->name, &bindings, name.line);
     if (layout) layout_record(p, record);
-    return record;
+    return record->type;
 }
 
 static VType accessible_alias(VParser *p, uint16_t module, VToken name) {
@@ -4020,7 +5171,7 @@ static VType unqualified_alias(VParser *p, VToken name) {
     int module = v_find_import(&p->program->files[p->file], name.text, true);
     if (module >= 0) type = accessible_alias(p, (uint16_t)module, name);
     if (!type) type = accessible_alias(p, V_BUILTIN_NAMESPACE, name);
-    if (!type && p->load_builtin_declarations && !p->declaring_records &&
+    if (!type && ((p->load_builtin_declarations && !p->declaring_records) || current_module(p) == V_BUILTIN_NAMESPACE) &&
         name.text.len && isupper((unsigned char)name.text.ptr[0]))
         type = register_vlib_enum(p, name);
     return type;
@@ -4054,6 +5205,13 @@ static VType c_alias_type(VParser *p, VToken name) {
         resolve_alias_type(p, alias);
         return underlying(alias);
     }
+    if (g_cf.target_os == CF_OS_DARWIN) {
+        /* Mach port handles are unsigned scalar names, even when vlib
+         * declares the C typedefs as empty structs. */
+        if (cf_str_eq(name.text, CF_STR_LIT("host_t")) || cf_str_eq(name.text, CF_STR_LIT("task_t")) ||
+            cf_str_eq(name.text, CF_STR_LIT("mach_port_t"))) return VT_U32;
+        if (cf_str_eq(name.text, CF_STR_LIT("vm_size_t"))) return VT_USIZE;
+    }
     return cf_str_eq(name.text, CF_STR_LIT("ptrdiff_t")) ? VT_I64 : VT_VOID;
 }
 
@@ -4064,8 +5222,8 @@ static VType host_c_record_type(VToken name) {
 #define V_C_FIELD(tag, member, v_type) V_C_FIELD_NAMED(#member, tag, member, v_type)
 #define V_C_INT_FIELD(tag, member) V_C_FIELD_NAMED(#member, tag, member, _Generic(((struct tag *)0)->member, \
     signed char: VT_I8, unsigned char: VT_BYTE, short: VT_I16, unsigned short: VT_U16, \
-    int: VT_INT, unsigned int: VT_RUNE, long: sizeof(long) == 8 ? VT_I64 : VT_INT, \
-    unsigned long: sizeof(unsigned long) == 8 ? VT_USIZE : VT_RUNE, \
+    int: VT_INT, unsigned int: VT_U32, long: sizeof(long) == 8 ? VT_I64 : VT_INT, \
+    unsigned long: sizeof(unsigned long) == 8 ? VT_USIZE : VT_U32, \
     long long: VT_I64, unsigned long long: VT_USIZE))
     static const VField pollfd[] = {
         V_C_FIELD(pollfd, fd, VT_INT), V_C_FIELD(pollfd, events, VT_I16), V_C_FIELD(pollfd, revents, VT_I16),
@@ -4104,11 +5262,14 @@ static VType host_c_record_type(VToken name) {
         V_C_INT_FIELD(stat, st_rdev), V_C_INT_FIELD(stat, st_size), V_C_INT_FIELD(stat, st_blksize),
         V_C_INT_FIELD(stat, st_blocks), V_C_INT_FIELD(stat, st_atime), V_C_INT_FIELD(stat, st_mtime),
         V_C_INT_FIELD(stat, st_ctime),
+#ifdef __APPLE__
+        V_C_INT_FIELD(stat, st_flags), V_C_INT_FIELD(stat, st_gen),
+#endif
     };
     static const VField dirent[] = { V_C_INT_FIELD(dirent, d_ino) };
 #ifdef __APPLE__
     static const VField mach_timebase_info[] = {
-        V_C_FIELD(mach_timebase_info, numer, VT_RUNE), V_C_FIELD(mach_timebase_info, denom, VT_RUNE),
+        V_C_FIELD(mach_timebase_info, numer, VT_U32), V_C_FIELD(mach_timebase_info, denom, VT_U32),
     };
 #endif
 #undef V_C_INT_FIELD
@@ -4271,7 +5432,8 @@ static VValue display_rune(VParser *p, VValue value);
 static bool displayable_aggregate(VType type);
 
 static VValue print_value(VParser *p, VValue value, bool newline) {
-    if (displayable_aggregate(value.type) || floating(value.type) || enum_type(value.type) || callback_type(value.type))
+    if (c_pointer(value.type) || channel_type(value.type) || displayable_aggregate(value.type) ||
+        floating(value.type) || enum_type(value.type) || callback_type(value.type))
         value = interpolated_value(p, value, line(p));
     value.type = underlying(value.type);
     if (value.type == VT_ERROR) value = error_string(p, value, line(p));
@@ -4284,6 +5446,7 @@ static VValue print_value(VParser *p, VValue value, bool newline) {
         const char *format;
         switch (value.type) {
         case VT_STRING: format = "%s"; break;
+        case VT_U32: format = newline ? "%u\n" : "%u"; break;
         case VT_INT: format = newline ? "%d\n" : "%d"; break;
         case VT_I64: format = newline ? "%" PRId64 "\n" : "%" PRId64; break;
         case VT_USIZE: format = newline ? "%" PRIu64 "\n" : "%" PRIu64; break;
@@ -4395,6 +5558,39 @@ static VValue terminating_call(VParser *p, VValue value) {
     return value;
 }
 
+/* Keep the ordinary entry point for callbacks and callers using the C ABI.
+ * A direct call with explicit byte lengths can use a private copy of the
+ * body with a length slot for each immutable string argument. */
+static bool sized_parameter(const VFunction *function, uint8_t i) {
+    return underlying(function->params[i]) == VT_STRING && !parameter_bit(function->mutable_params, i);
+}
+
+static int sized_function(int id, unsigned extra, int at) {
+    VFunction *function = &functions[id];
+    if (function->sized_variant) return function->sized_variant;
+    if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions for sized string parameters");
+    const IPCore *source = &g_cf.cores[id];
+    uint16_t variant = (uint16_t)g_cf.core_count++;
+    function->sized_variant = variant;
+    functions[variant] = *function;
+    functions[variant].sized_params = true;
+    IPCore *core = &g_cf.cores[variant];
+    cf_reset_core(core);
+    snprintf(core->name, sizeof(core->name), ".Lcf_v_sized_%u", id);
+    core->is_static = true;
+    core->ret_type = source->ret_type;
+    core->num_params = source->num_params + extra;
+    core->param_offset = cf_reserve_param_types(core->num_params);
+    core->body_param_offset = source->body_param_offset;
+    unsigned n = source->num_params - owns_array_result(function->result);
+    CType *dst = g_cf.param_types + core->param_offset;
+    memcpy(dst, g_cf.param_types + source->param_offset, n * sizeof(*dst));
+    for (unsigned i = 0; i < extra; i++) dst[n++] = abi_type(VT_INT);
+    if (underlying(function->result) == VT_STRING) dst[n - 1] = abi_type(VT_POINTER);
+    if (n < core->num_params) dst[n] = abi_type(VT_POINTER);
+    return variant;
+}
+
 static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     const VFunction *function = &functions[id];
     report_deprecation(p, function, at);
@@ -4421,6 +5617,30 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
             string_args[count++] = size_out;
         }
         args = string_args;
+    } else {
+        unsigned extra = 0;
+        bool sized = false;
+        for (uint8_t i = 0; i < count; i++) {
+            if (!sized_parameter(function, i)) continue;
+            extra++;
+            sized |= args[i].string_size != 0;
+        }
+        bool sized_result = underlying(function->result) == VT_STRING;
+        extra += sized_result;
+        if ((sized || sized_result) && !function->capture_count && g_cf.cores[id].num_params + extra <= MAX_CALL_ARGS) {
+            memcpy(string_args, args, count * sizeof(*args));
+            for (uint8_t i = 0; i < function->param_count; i++) {
+                if (!sized_parameter(function, i)) continue;
+                string_args[count++] = args[i].string_size
+                    ? (VValue){.type = VT_INT, .wire = args[i].string_size - 1} : constant(p, VT_INT, -1);
+            }
+            if (sized_result) {
+                size_out = stack_value(p, VT_POINTER, reserve_stack(p, 4, 4));
+                string_args[count++] = size_out;
+            }
+            args = string_args;
+            id = sized_function(id, extra, at);
+        }
     }
     VValue value = invoke(p, OP_CORE_CALL, id, function->result, args, count);
     value.reference_result = record_type(single_pointer_target(value.type));
@@ -4460,13 +5680,14 @@ static int register_vlib_function(VParser *p, VType receiver, VToken name);
 
 static int find_method(VParser *p, VValue receiver, VToken name, bool required) {
     int module = method_module(receiver.type);
+    if (pointer_type(receiver.type) && !single_pointer_target(receiver.type)) module = current_module(p);
     int id = module < 0 ? -1 : find_function(p, (uint16_t)module, name.text, receiver.type);
     if (id < 0 && module >= 0) id = specialize_function(p, (uint16_t)module, name, receiver.type, false);
     if (id < 0 && module == V_BUILTIN_NAMESPACE &&
         (record_type(receiver.type) || (required && array_type(receiver.type))))
         id = register_vlib_function(p, receiver.type, name);
     if (id < 0 && alias_type(receiver.type) && (record_type(receiver.type) || array_type(receiver.type))) {
-        receiver.type = underlying(receiver.type);
+        receiver.type = alias_of(receiver.type)->aliased;
         return find_method(p, receiver, name, required);
     }
     if (id < 0) {
@@ -4484,22 +5705,19 @@ static VType method_receiver_type(VType type) {
     return record_type(target) ? target : type;
 }
 
-typedef struct {
-    int function;
-    uint32_t offset;
-    unsigned depth;
-    bool ambiguous;
-} VEmbeddedMethod;
+static int find_generic_function(uint16_t module, CfStr name, VType receiver, CfStr owner);
 
-static VEmbeddedMethod find_embedded_method(VParser *p, VType type, VToken name) {
+static VEmbeddedMethod embedded_method(VParser *p, VType type, VToken name, bool generic) {
     VEmbeddedMethod best = {.function = -1};
     const VRecord *record = record_of(type);
+    if (record->is_interface) return best;
     for (uint32_t i = 0; i < record->field_count; i++) {
         const VField *field = &record->fields[i];
         if (!field->embedded) continue;
-        int direct = find_method(p, (VValue){.type = field->type}, name, false);
-        VEmbeddedMethod method = direct >= 0 ? (VEmbeddedMethod){.function = direct} :
-                                find_embedded_method(p, field->type, name);
+        int direct = generic ? find_generic_function(method_module(field->type), name.text, field->type, (CfStr){0})
+                             : find_method(p, (VValue){.type = field->type}, name, false);
+        VEmbeddedMethod method = direct >= 0 ? (VEmbeddedMethod){.function = direct, .receiver = field->type} :
+                                embedded_method(p, field->type, name, generic);
         if (method.function < 0) continue;
         method.offset += field->offset;
         method.depth++;
@@ -4507,6 +5725,10 @@ static VEmbeddedMethod find_embedded_method(VParser *p, VType type, VToken name)
         else if (method.depth == best.depth) best.ambiguous = true;
     }
     return best;
+}
+
+static VEmbeddedMethod find_embedded_method(VParser *p, VType type, VToken name) {
+    return embedded_method(p, type, name, false);
 }
 
 static bool arithmetic_method_name(int kind) {
@@ -4524,7 +5746,7 @@ static int find_comparison_method(VParser *p, VValue receiver, VToken operator) 
     return find_method(p, receiver, operator, false);
 }
 
-static VValue comparison_argument(VParser *p, VType type, VValue operand, int at) {
+static VValue operator_argument(VParser *p, VType type, VValue operand, int at) {
     if (record_type(operand.type) && underlying(single_pointer_target(type)) == underlying(operand.type)) {
         operand.type = type;
         operand.writable = false;
@@ -4533,28 +5755,70 @@ static VValue comparison_argument(VParser *p, VType type, VValue operand, int at
     return coerce(p, type, operand, at, false);
 }
 
-static VValue invoke_comparison_method(VParser *p, int id, VToken operator, VValue lhs, VValue rhs) {
-    const VFunction *function = &functions[id];
+static VValue arithmetic_method(VParser *p, VValue lhs, VValue rhs, uint8_t operation, int at) {
+    VValue receiver = lhs;
+    VType array = array_pointer_target(lhs.type);
+    receiver.type = array ? array : method_receiver_type(lhs.type);
+    if (!alias_type(receiver.type) && !record_type(receiver.type)) return (VValue){0};
+    VToken name = {.line = at};
+    switch (operation) {
+    case OP_ADD: name.text = CF_STR_LIT("+"); break;
+    case OP_SUB: name.text = CF_STR_LIT("-"); break;
+    case OP_MUL: name.text = CF_STR_LIT("*"); break;
+    case OP_SDIV: name.text = CF_STR_LIT("/"); break;
+    case OP_SMOD: name.text = CF_STR_LIT("%"); break;
+    default: return (VValue){0};
+    }
+    int id = find_method(p, receiver, name, record_type(lhs.type));
+    if (id < 0) return (VValue){0};
+    if (array) {
+        guard_or_panic(p, lhs.wire, "nil array reference");
+        lhs.type = array;
+    }
+    VValue args[] = {
+        operator_argument(p, functions[id].params[0], lhs, at),
+        operator_argument(p, functions[id].params[1], rhs, at),
+    };
+    return invoke_function(p, id, args, at);
+}
+
+static VValue record_equality(VParser *p, VValue lhs, VValue rhs, int at);
+
+static VValue lower_record_comparison(VParser *p, int id, VToken operator, VValue lhs, VValue rhs) {
     bool reference_equality = (operator.kind == V_EQ || operator.kind == V_NE) &&
-        record_type(single_pointer_target(lhs.type)) && record_type(single_pointer_target(rhs.type));
+        (record_type(single_pointer_target(lhs.type)) || record_type(single_pointer_target(rhs.type)));
     uint32_t done = 0;
     uint16_t result = WIRE_NONE;
     if (reference_equality) {
         done = label(p);
         result = typed_slot(p, VT_BOOL);
-        VValue identical = compare(p, CC_EQ, lhs, rhs);
-        write_slot(p, result, identical);
-        branch(p, OP_BRNZ, identical.wire, done);
-        branch(p, OP_BRZ, lhs.wire, done);
-        branch(p, OP_BRZ, rhs.wire, done);
+        if (pointer_type(lhs.type) && pointer_type(rhs.type)) {
+            VValue identical = compare(p, CC_EQ, lhs, rhs);
+            write_slot(p, result, identical);
+            branch(p, OP_BRNZ, identical.wire, done);
+            branch(p, OP_BRZ, lhs.wire, done);
+            branch(p, OP_BRZ, rhs.wire, done);
+        } else {
+            write_slot(p, result, constant(p, VT_BOOL, 0));
+            branch(p, OP_BRZ, pointer_type(lhs.type) ? lhs.wire : rhs.wire, done);
+        }
     }
 
-    bool reverse = operator.kind == '>' || operator.kind == V_LE;
-    VValue args[] = {
-        comparison_argument(p, function->params[0], reverse ? rhs : lhs, operator.line),
-        comparison_argument(p, function->params[1], reverse ? lhs : rhs, operator.line),
-    };
-    VValue value = invoke_function(p, id, args, operator.line);
+    VValue value;
+    if (id < 0) {
+        /* Read the pointees in place, after the identity and nil checks. */
+        lhs.type = method_receiver_type(lhs.type);
+        rhs.type = method_receiver_type(rhs.type);
+        value = record_equality(p, lhs, rhs, operator.line);
+    } else {
+        const VFunction *function = &functions[id];
+        bool reverse = operator.kind == '>' || operator.kind == V_LE;
+        VValue args[] = {
+            operator_argument(p, function->params[0], reverse ? rhs : lhs, operator.line),
+            operator_argument(p, function->params[1], reverse ? lhs : rhs, operator.line),
+        };
+        value = invoke_function(p, id, args, operator.line);
+    }
     if (reference_equality) {
         write_slot(p, result, value);
         mark(p, done);
@@ -4563,6 +5827,28 @@ static VValue invoke_comparison_method(VParser *p, int id, VToken operator, VVal
     if (operator.kind == V_NE || operator.kind == V_LE || operator.kind == V_GE)
         value.wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0, value.wire, WIRE_NONE, WIRE_NONE, 0);
     return value;
+}
+
+static VRecord *argument_record(VType type) {
+    if (pointer_type(type)) type = single_pointer_target(type);
+    return record_type(type) ? record_of(type) : NULL;
+}
+
+static VValue named_record_argument(VParser *p, VType type, VRecord *record, int at) {
+    if (record->noinit && !record->params && record->module != current_module(p))
+        cf_die(at, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
+    VValue value = record_init(p, record, ')', at);
+    if (pointer_type(type)) {
+        value = retain_record_storage(p, value, at);
+        value.type = type;
+    }
+    return value;
+}
+
+static bool array_reference_argument(VType target, VType source) {
+    return target && array_type(source) &&
+        (target == source || (!array_of(target).length && array_of(source).length &&
+                              array_of(target).element == array_of(source).element));
 }
 
 static VValue parse_variadic_args(VParser *p, VType type) {
@@ -4582,7 +5868,15 @@ static VValue parse_variadic_args(VParser *p, VType type) {
     while (kind(p) != ')') {
         int element_line = line(p);
         if (kind(p) == V_INCLUSIVE) cf_die(element_line, "V: a spread must supply all variadic arguments");
-        collect_array_item(p, typed_expression(p, 1, element), element, element_line);
+        VRecord *record = argument_record(element);
+        VValue item = record && word_token(token(p)) && peek(p) == ':'
+            ? named_record_argument(p, element, record, element_line)
+            : typed_expression(p, 1, element);
+        if (array_reference_argument(array_pointer_target(element), item.type)) {
+            item = transfer_array(p, item, application_allocations(p, element_line), V_RECORD_TRANSFER, true);
+            item.type = element;
+        }
+        collect_array_item(p, item, element, element_line);
         if (!take(p, ',')) break;
     }
     return finish_array_items(p, type, base);
@@ -4606,16 +5900,33 @@ static VValue mutable_argument(VParser *p, VValue value) {
     return load_field(p, address, &field);
 }
 
+static VValue mutable_field_address(VParser *p, VType type, int at);
+
 static VValue mutable_cell_argument(VParser *p, VType type, int at) {
     VValue address;
     if (take(p, '*')) {
-        if (!p->unsafe) cf_die(at, "V: passing a dereferenced mutable argument requires unsafe");
+        if (!p->unsafe) {
+            int id = kind(p) == V_NAME ? find_local(p, token(p).text) : -1;
+            if (id < 0 || !p->locals[id].iteration_ref || !record_type(type) ||
+                (peek(p) != ',' && peek(p) != ')'))
+                cf_die(at, "V: passing a dereferenced mutable argument requires unsafe");
+        }
         address = prefix(p);
         VType actual = single_pointer_target(address.type);
         if (type != actual)
             cf_die(at, "V: expected a mutable %s reference, got %s", type_name(type), type_name(address.type));
         guard_or_panic(p, address.wire, "cannot pass a nil mutable reference");
-    } else if (enum_type(type) && kind(p) == V_NAME && (peek(p) == '.' || peek(p) == '[')) {
+    } else if (kind(p) == '&' || kind(p) == V_UNSAFE) {
+        /* A temporary pointer still needs its own writable slot. Rebinding
+         * that slot leaves the caller's object in place. */
+        VValue value = typed_expression(p, 1, type);
+        value = coerce(p, type, value, at, c_pointer(type) && c_pointer(value.type));
+        VValue size = constant(p, VT_USIZE, cf_type_size(abi_type(type)));
+        address = allocate_application(p, size, 8, "temporary mutable arguments", at);
+        store_field(p, address, &(VField){.type = type}, value);
+    } else if (kind(p) == V_NAME && peek(p) == '.') {
+        address = mutable_field_address(p, type, at);
+    } else if (enum_type(type) && kind(p) == V_NAME && peek(p) == '[') {
         VValue value = expression(p, 1);
         if (!value.enum_address || type != value.type)
             cf_die(at, "V: mut argument must be a mutable variable of type %s", type_name(type));
@@ -4649,6 +5960,7 @@ static VValue call_argument(VParser *p, VType type, bool short_record) {
     return value;
 }
 
+static bool slice_path(VLexer path);
 #include "borrowing.inc"
 
 static void parse_call_arguments(VParser *p, const VType *params, uint8_t first, uint8_t count,
@@ -4657,14 +5969,24 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
     uint8_t fixed = count - variadic;
     for (uint8_t i = first; i < fixed; i++) {
         VType type = params[i];
-        bool mutable = parameter_is_mutable(mutable_params, i);
-        VRecord *options = !mutable && i + 1 == count && record_type(type) &&
-            record_of(type)->params ? record_of(type) : NULL;
-        if (i > first && !(options && kind(p) == ')')) expect(p, ',', "',' between arguments");
+        bool mutable = parameter_bit(mutable_params, i);
+        VRecord *options = !mutable ? argument_record(type) : NULL;
+        if (i > first && !(options && options->params && kind(p) == ')')) expect(p, ',', "',' between arguments");
         int at = line(p);
-        if (options && (kind(p) == ')' || (word_token(token(p)) && peek(p) == ':'))) {
-            args[i] = record_init(p, options, ')', at);
-            break;
+        if (options && ((i + 1 == count && options->params && kind(p) == ')') || (word_token(token(p)) && peek(p) == ':'))) {
+            args[i] = named_record_argument(p, type, options, at);
+            continue;
+        }
+        if (function && parameter_bit(function->shared_params, i)) {
+            if (!shared_modifier(p)) cf_die(at, "V: shared parameter requires a shared argument");
+            v_advance(&p->lex);
+            VToken name = expect(p, V_NAME, "a shared argument");
+            int id = find_local(p, name.text);
+            if (id < 0 || !p->locals[id].shared || p->locals[id].type != type)
+                cf_die(at, "V: expected a shared %s", type_name(type));
+            args[i] = read_slot(p, uses_mutable_cell(type) ? VT_POINTER : type, id);
+            args[i].stable_record = true;
+            continue;
         }
         bool marked_mutable = take(p, V_MUT);
         if (marked_mutable != mutable)
@@ -4677,10 +5999,29 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
         }
         bool reference = string_reference(type);
         VToken argument = token(p);
-        int next = reference ? peek(p) : 0;
+        int next = peek(p);
         bool short_record = argument.kind == '&' && !mutable && short_record_borrow(p, function, i, 0);
         VValue value = call_argument(p, type, short_record);
-        if (reference && underlying(value.type) == VT_STRING) {
+        if (!tuple_type(type) && tuple_type(value.type) && fixed - i > 1) {
+            const VRecord *tuple = record_of(value.type);
+            if (tuple->field_count > (unsigned)(fixed - i)) cf_die(at, "V: too many arguments from tuple");
+            for (uint32_t j = 0; j < tuple->field_count; j++) {
+                if (j) i++;
+                if (parameter_bit(mutable_params, i) || (function && parameter_bit(function->shared_params, i)))
+                    cf_die(at, "V: a tuple cannot supply mutable or shared arguments");
+                VValue item = load_field(p, value, &tuple->fields[j]);
+                args[i] = snapshot_array_value(p, coerce(p, params[i], item, at, false));
+            }
+            continue;
+        }
+        VType target = array_pointer_target(type), source = array_pointer_target(value.type);
+        if (!mutable && argument.kind == V_RAWSTRING && underlying(value.type) == VT_STRING &&
+            byte_pointer(type) && g_cf.nodes[value.wire].op == OP_STR_ADDR) {
+            value.type = type;
+        } else if (!mutable && target && source && !array_of(target).length && array_of(source).length &&
+            underlying(array_of(target).element) == underlying(array_of(source).element)) {
+            value.type = type;
+        } else if (reference && underlying(value.type) == VT_STRING) {
             bool single = next == ',' || next == ')';
             if (argument.kind == V_STRING && single)
                 cf_die(at, "V: a string literal cannot be passed by reference");
@@ -4700,13 +6041,40 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
         } else if (underlying(type) == VT_STRING && string_reference(value.type) && argument.kind != '&') {
             guard_or_panic(p, value.wire, "cannot pass a nil string reference as a string");
             value = read_string_reference(p, value, type);
+        } else if (!mutable && function && parameter_bit(function->reference_params, i) &&
+                   scalar_pointer_target(type) == value.type && value.type && !c_pointer(value.type)) {
+            int id = argument.kind == V_NAME && (kind(p) == ',' || kind(p) == ')')
+                ? find_local(p, argument.text) : -1;
+            const VLocal *local = id >= 0 ? &p->locals[id] : NULL;
+            if (local && local->type == value.type && local->scalar_address_slot)
+                value = address_scalar_local(p, local, at);
+            else if (local && local->type == value.type && local->element_ref)
+                value = read_slot(p, VT_POINTER, id);
+            else {
+                VValue size = constant(p, VT_USIZE, cf_type_size(abi_type(value.type)));
+                VValue cell = allocate_application(p, size, 8, "scalar reference arguments", at);
+                store_field(p, cell, &(VField){.type = value.type}, value);
+                value = cell;
+            }
+            value.type = type;
+        } else if (!mutable && array_reference_argument(target, value.type)) {
+            if (!short_record_borrow(p, function, i, 0))
+                value = transfer_array(p, value, application_allocations(p, at), V_RECORD_TRANSFER, true);
+            value.type = type;
         } else if (!mutable && record_type(value.type) && !option_type(value.type) &&
                    underlying(single_pointer_target(type)) == underlying(value.type)) {
             if (!value.stable_record && !short_record_borrow(p, function, i, 0))
                 value = retain_record_storage(p, value, at);
             value.type = type;
         }
-        if (mutable && interface_type(type) && record_type(value.type) && !interface_type(value.type) && value.writable) {
+        if (mutable && array_type(type) && !array_of(type).length && array_type(value.type) &&
+            array_of(value.type).length && underlying(array_of(type).element) == underlying(array_of(value.type).element)) {
+            /* The temporary header shares the fixed backing for element writes. */
+            p->array_scope_used = true;
+            args[i] = new_array_binding(p, value, p->array_scope);
+            args[i].type = type;
+            args[i].writable = value.writable;
+        } else if (mutable && interface_type(type) && record_type(value.type) && !interface_type(value.type) && value.writable) {
             if (!value.stable_record && !short_record_borrow(p, function, i, 0))
                 cf_die(at, "V: mutable interface conversion requires a stable record or a short borrowing parameter");
             args[i] = pack_interface(p, type, value, at, true);
@@ -4714,8 +6082,13 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
             args[i] = coerce(p, type, value, at, false);
         }
         if (mutable) {
-            if (!args[i].writable && !(record_type(type) && value.reference_result))
+            bool temporary = record_type(type) && ((argument.kind == V_NAME && next == '{') ||
+                argument.kind == V_UNSAFE || (option_type(type) && !option_type(value.type)));
+            if (!args[i].writable && !temporary && !(record_type(type) && value.reference_result))
                 cf_die(at, "V: mut argument must be a mutable variable or a struct reference returned by a call");
+            args[i].boxed_argument = interface_type(type) && !interface_type(value.type) &&
+                !interface_type(single_pointer_target(value.type)) &&
+                (record_type(value.type) || record_type(single_pointer_target(value.type)));
             args[i] = mutable_argument(p, args[i]);
         } else if (function && array_type(type) &&
                    underlying(type) == underlying(returned_array_target(function->result))) {
@@ -4744,8 +6117,10 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
     int at = line(p);
     VValue args[MAX_CALL_ARGS];
     if (receiver) {
+        if (parameter_bit(function->shared_params, 0) && !receiver->shared)
+            cf_die(at, "V: method requires a shared receiver");
         args[0] = *receiver;
-        if (parameter_is_mutable(function->mutable_params, 0)) {
+        if (parameter_bit(function->mutable_params, 0)) {
             if (!receiver->writable) cf_die(at, "V: method requires a mutable receiver");
             args[0] = mutable_argument(p, args[0]);
         }
@@ -4756,8 +6131,7 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
         (cf_str_eq(function->name, CF_STR_LIT("eprint")) || cf_str_eq(function->name, CF_STR_LIT("eprintln")));
     if (stderr_print) {
         VValue value = expression(p, 1);
-        if (underlying(value.type) == VT_ERROR) value = error_string(p, value, at);
-        args[0] = coerce(p, VT_STRING, value, at, false);
+        args[0] = interpolated_value(p, value, at);
         expect(p, ')', "')' after print argument");
     } else {
         parse_call_arguments(p, function->params, receiver ? 1 : 0, function->param_count,
@@ -4773,12 +6147,26 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
 }
 
 static VValue parse_callback_args(VParser *p, VValue callable, int at) {
+    if (!callback_type(callable.type))
+        callable = narrow_variant_value(p, narrow_option_member(p, callable), at);
     if (!callback_type(callable.type)) cf_die(at, "V: value is not a function");
     /* Parsing a nested function literal in an argument may grow the type table. */
     VCallback signature = *callback_of(callable.type);
     VValue args[MAX_CALL_ARGS];
     parse_args(p, signature.params, 0, signature.count, signature.mutable_params, signature.variadic, args);
     return invoke_v_callback(p, callable, signature.result, args, signature.count);
+}
+
+static VValue interface_method_code(VParser *p, VValue receiver, const VField *method) {
+    VValue tag = load_field(p, receiver, &sum_tag_field);
+    guard_or_panic(p, tag.wire, "cannot call a method on an empty interface");
+    if (!p->unsafe) {
+        VField safety = interface_method_safety(method);
+        VValue unsafe_call = load_field(p, receiver, &safety);
+        uint16_t valid = compare(p, CC_EQ, unsafe_call, constant(p, VT_BOOL, 0)).wire;
+        guard_or_panic(p, valid, "calling this interface implementation requires unsafe");
+    }
+    return load_field(p, receiver, method);
 }
 
 static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
@@ -4791,30 +6179,51 @@ static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
         cf_die(name.line, "V: calling this interface method requires unsafe");
     VCallback signature = *callback_of(method->type);
     VValue args[MAX_CALL_ARGS];
-    args[0] = load_field(p, receiver, &interface_data_field);
+    args[0] = interface_receiver(p, receiver, method);
     parse_args(p, signature.params, 1, signature.count, signature.mutable_params, signature.variadic, args);
-    VValue tag = load_field(p, receiver, &sum_tag_field);
-    guard_or_panic(p, tag.wire, "cannot call a method on an empty interface");
-    if (!p->unsafe) {
-        VField safety = interface_method_safety(method);
-        VValue unsafe_call = load_field(p, receiver, &safety);
-        uint16_t valid = compare(p, CC_EQ, unsafe_call, constant(p, VT_BOOL, 0)).wire;
-        guard_or_panic(p, valid, "calling this interface implementation requires unsafe");
-    }
-    VValue callable = load_field(p, receiver, method);
+    VValue callable = interface_method_code(p, receiver, method);
     return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
 }
 
-static VValue function_reference(VParser *p, int id, VToken name) {
+static VType function_reference_type(VParser *p, int id, VToken name) {
     const VFunction *function = &functions[id];
     if (id == g_cf.main_core_id || function->unsafe_call)
         cf_die(name.line, "V: cannot take this function as a callback");
     if (p->program->files[function->file].module != current_module(p) && !function->public)
         cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
     report_deprecation(p, function, name.line);
-    VType type = callback_tag(function->result, function->params, function->param_count,
-                              function->mutable_params, function->variadic, name.line);
+    return callback_tag(function->result, function->params, function->param_count,
+                        function->mutable_params, function->variadic, name.line);
+}
+
+static VValue function_reference(VParser *p, int id, VToken name) {
+    VType type = function_reference_type(p, id, name);
     return (VValue){.type = type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
+}
+
+static VValue method_value(VParser *p, VValue receiver, VToken name, int id, bool reference) {
+    if (id < 0) id = find_method(p, receiver, name, false);
+    if (id < 0) {
+        VEmbeddedMethod promoted = find_embedded_method(p, receiver.type, name);
+        if (promoted.ambiguous)
+            cf_die(name.line, "V: ambiguous embedded method '%.*s'", CF_STR_FMT(name.text));
+        id = promoted.function;
+        if (id < 0) return (VValue){0};
+        VField field = {.type = functions[id].receiver, .offset = promoted.offset, .mutable = true};
+        receiver = load_field(p, receiver, &field);
+    }
+    const VFunction *method = &functions[id];
+    if (method->inactive || parameter_bit(method->shared_params, 0))
+        cf_die(name.line, "V: unsupported bound method receiver");
+    if (parameter_bit(method->mutable_params, 0)) {
+        if (!receiver.writable) cf_die(name.line, "V: method requires a mutable receiver");
+    } else if (!method->borrow_receiver) {
+        receiver = retain_record_storage(p, receiver, name.line);
+    }
+    VValue code = function_reference(p, id, name);
+    VValue callback = bind_method(p, receiver, code, name.line);
+    callback.local_method = !reference && parameter_bit(method->mutable_params, 0) && !record_of(receiver.type)->heap;
+    return callback;
 }
 
 static int find_static_method(VParser *p, uint16_t module, VToken owner, VToken name, bool generic) {
@@ -4904,6 +6313,10 @@ static VValue parse_type_member(VParser *p, uint16_t module, VToken owner) {
         }
     }
     int id = find_static_method(p, module, owner, name, generic);
+    if (id < 0 && !call) {
+        VType receiver = named_type(p, module, owner);
+        if (record_type(receiver)) id = find_method(p, (VValue){.type = receiver}, name, false);
+    }
     if (id < 0) {
         if (kind(p) == '(' && flag_enum_type(type) && cf_str_eq(name.text, CF_STR_LIT("zero"))) {
             accessible_alias(p, module, owner);
@@ -4926,7 +6339,14 @@ static VValue parse_type_member(VParser *p, uint16_t module, VToken owner) {
 static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value);
 
 static VValue cast_operand(VParser *p, VType type) {
-    if (array_type(type) && kind(p) == '[' && peek(p) != ']') {
+    if (c_pointer(type) && kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("nil")) &&
+        v_is_c_file(p->program->files[p->file].path)) {
+        v_advance(&p->lex);
+        return constant(p, VT_NIL, 0);
+    }
+    if (array_type(type) && kind(p) == '[' && peek(p) == ']')
+        return typed_expression(p, 1, type);
+    if (array_type(type) && kind(p) == '[') {
         VLexer after = p->lex;
         if (v_skip_group(&after, '[')) {
             if (after.token.kind == '!') v_advance(&after);
@@ -4944,19 +6364,54 @@ static VValue parse_cast(VParser *p, VToken name, VType type) {
     int64_t literal;
     if (take_wide_integer_literal(p, underlying(type), &literal)) {
         expect(p, ')', "')' after cast operand");
-        return constant(p, type, literal);
+        VValue integer = constant(p, type, literal);
+        integer.numeric_spelling = name.text;
+        return integer;
     }
     VValue value = cast_operand(p, type);
     expect(p, ')', "')' after cast operand");
+    VType fixed = array_pointer_target(value.type);
+    if (type == VT_POINTER && fixed && array_of(fixed).length) {
+        /* A V fixed array starts at its first element. The descriptor is
+         * private to the frontend, so expose only the backing storage. */
+        uint16_t slot = typed_slot(p, VT_POINTER);
+        uint32_t done = label(p);
+        write_slot(p, slot, constant(p, VT_POINTER, 0));
+        branch(p, OP_BRZ, value.wire, done);
+        write_slot(p, slot, (VValue){.type = VT_POINTER, .wire = array_data(p, value)});
+        mark(p, done);
+        return read_slot(p, VT_POINTER, slot);
+    }
+    if (underlying(value.type) == VT_ARRAY_VIEW && array_type(type) && !array_of(type).length) {
+        if (!p->unsafe) cf_die(name.line, "V: casting an array descriptor requires unsafe");
+        VValue size = load_field(p, value, &(VField){.type = VT_INT, .offset = V_ARRAY_ELEMENT_SIZE});
+        VValue stride = constant(p, VT_INT, element_stride(array_of(type).element));
+        guard_or_panic(p, compare(p, CC_EQ, size, stride).wire, "array element size mismatch");
+        value.type = type;
+        return value;
+    }
+    if (int128_type(type) && integer_width(underlying(value.type))) {
+        VValue result = new_record(p, type);
+        VValue high = constant(p, VT_USIZE, 0);
+        if (!unsigned_integer(underlying(value.type)))
+            high.wire = op(p, OP_ASR, value.wire, constant(p, VT_INT, 63).wire);
+        store_field(p, result, &(VField){.type = VT_USIZE}, value);
+        store_field(p, result, &(VField){.type = VT_USIZE, .offset = 8}, high);
+        return result;
+    }
     value.enum_slot = value.enum_address = 0;
-    return coerce(p, type, value, name.line, true);
+    value.untyped_float = false;
+    value.untyped_integer = false;
+    value = coerce(p, type, value, name.line, true);
+    if (integer_width(type)) value.numeric_spelling = name.text;
+    return value;
 }
 
 static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
     bool local = module == current_module(p);
     VType cast = local ? bound_type(p, name.text) : VT_VOID;
     if (!cast && local) cast = builtin_type(name);
-    bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || cast == VT_RUNE || cast == VT_USIZE ||
+    bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || unsigned_word(cast) || cast == VT_USIZE ||
                         cast == VT_POINTER || cast == VT_C_STRING || byte_pointer(cast) ||
                         cast == VT_STRING || cast == VT_BOOL || cast == VT_ERROR || floating(cast);
     if (!builtin_cast && !cast)
@@ -4981,7 +6436,7 @@ static VValue allocate_raw_bytes(VParser *p, VValue size) {
     VValue memory = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
     VValue present = compare(p, CC_NE, memory, constant(p, VT_POINTER, 0));
     guard_or_panic(p, present.wire, "cannot allocate V byte buffer");
-    if (g_cf.main_core_id >= 0) {
+    if (has_runtime()) {
         VValue storage = stack_value(p, VT_POINTER, reserve_stack(p, 24, 8));
         store_field(p, storage, &raw_buffer_address, memory);
         store_field(p, storage, &raw_buffer_capacity, size);
@@ -5007,6 +6462,23 @@ static VValue parse_malloc_noscan(VParser *p, bool string_buffer, int at) {
     return buffer;
 }
 
+/* Application allocations are append-only until exit, including across workers. */
+static void branch_on_application_address(VParser *p, VValue address, uint32_t found, uint32_t missing, int at) {
+    uint32_t loop = label(p);
+    VValue head = application_allocations(p, at);
+    uint16_t cursor = typed_slot(p, VT_POINTER);
+    VValue first = {.type = VT_POINTER, .wire = emit(p, OP_ATOMIC_LD, 0, MEM_I64,
+                    head.wire, WIRE_NONE, WIRE_NONE, ATOMIC_ACQUIRE)};
+    write_slot(p, cursor, first);
+    mark(p, loop);
+    VValue allocation = read_slot(p, VT_POINTER, cursor);
+    branch(p, OP_BRZ, allocation.wire, missing);
+    VValue payload = load_field(p, allocation, &allocation_payload);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, payload, address).wire, found);
+    write_slot(p, cursor, load_field(p, allocation, &allocation_link));
+    jump(p, loop);
+}
+
 static VValue free_raw_bytes(VParser *p, int at) {
     if (!p->unsafe) cf_die(at, "V: free requires unsafe");
     const VType params[] = {VT_POINTER};
@@ -5026,11 +6498,23 @@ static VValue free_raw_bytes(VParser *p, int at) {
         store_field(p, storage, &raw_buffer_address, nil);
         mark(p, unchecked);
     }
-    return native_call(p, "free", VT_VOID, args, 1, 1);
+    if (!has_runtime()) return native_call(p, "free", VT_VOID, args, 1, 1);
+    /* Application allocations have an intrusive header and may have alignment
+     * padding. Only the owner can release the original malloc address at exit.
+     * The shared list is append-only until all exit callbacks have run. */
+    uint32_t raw = label(p), done = label(p);
+    if (args[0].buffer_storage) branch(p, OP_BRNZ, args[0].buffer_storage - 1, raw);
+    branch(p, OP_BRZ, args[0].wire, done);
+    branch_on_application_address(p, args[0], done, raw, at);
+    mark(p, raw);
+    native_call(p, "free", VT_VOID, args, 1, 1);
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static VValue parse_memdup_noscan(VParser *p, int at) {
-    if (!p->unsafe) cf_die(at, "V: memdup_noscan requires unsafe");
+static VValue parse_memdup(VParser *p, VToken name) {
+    int at = name.line;
+    if (!p->unsafe) cf_die(at, "V: %.*s requires unsafe", CF_STR_FMT(name.text));
     const VType params[] = {VT_POINTER, VT_INT};
     VValue args[MAX_CALL_ARGS];
     parse_args(p, params, 0, 2, (VParameterMask){0}, false, args);
@@ -5143,7 +6627,61 @@ static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
 static VValue tos_string(VParser *p, int at);
 static VValue copy_array_elements(VParser *p, int at);
 static VValue parse_typeof_name(VParser *p, int at);
+static VValue comptime_default(VParser *p, bool allocate, int at);
 static VValue type_name_value(VParser *p, VType type, int at);
+static VValue display_type_name(VParser *p, VType type, int at);
+static uint32_t v_type_size(VParser *p, VType type, int at);
+
+static unsigned pointer_depth(VType type);
+
+static VType reflected_type_argument(VParser *p) {
+    expect(p, '[', "'[' before reflected type");
+    VType type = parse_type(p);
+    expect(p, ']', "']' after reflected type");
+    expect(p, '(', "'(' after reflected type");
+    expect(p, ')', "')' after reflected type");
+    return type;
+}
+
+static VType comptime_type_property(VType type, VToken member);
+
+static VValue reflected_property(VParser *p, VType type, VToken property) {
+    CfStr name = property.text;
+    if (sum_type(type) && cf_str_eq(name, CF_STR_LIT("variant_types"))) {
+        const VRecord *sum = record_of(type);
+        VValue items = reserve_array_literal(p, array_tag(VT_INT, 0, property.line), sum->field_count);
+        for (uint32_t i = 0; i < sum->field_count; i++)
+            store_array_literal_element(p, items, i, constant(p, VT_INT, sum->fields[i].type));
+        return items;
+    }
+    if (cf_str_eq(name, CF_STR_LIT("str")) && take(p, '(')) {
+        expect(p, ')', "')' after str");
+        return type_name_value(p, type, property.line);
+    }
+    if (cf_str_eq(name, CF_STR_LIT("name"))) return type_name_value(p, type, property.line);
+    if (cf_str_eq(name, CF_STR_LIT("idx")) || cf_str_eq(name, CF_STR_LIT("typ"))) return constant(p, VT_INT, type);
+    if (cf_str_eq(name, CF_STR_LIT("indirections"))) return constant(p, VT_INT, pointer_depth(type));
+    if (cf_str_eq(name, CF_STR_LIT("unaliased_typ"))) return constant(p, VT_INT, underlying(type));
+    if (cf_str_eq(name, CF_STR_LIT("size"))) return constant(p, VT_INT, v_type_size(p, type, property.line));
+    if (array_type(type) && cf_str_eq(name, CF_STR_LIT("element_type")))
+        return constant(p, VT_INT, array_of(type).element);
+    if (map_type(type) && (cf_str_eq(name, CF_STR_LIT("key_type")) || cf_str_eq(name, CF_STR_LIT("value_type"))))
+        return constant(p, VT_INT, array_of(record_of(type)->fields[name.ptr[0] == 'v'].type).element);
+    if (cf_str_eq(name, CF_STR_LIT("payload_type")) || cf_str_eq(name, CF_STR_LIT("pointee_type"))) {
+        type = comptime_type_property(type, property);
+        while (kind(p) == '.') {
+            VLexer next = p->lex;
+            v_advance(&next);
+            if (!cf_str_eq(next.token.text, CF_STR_LIT("pointee_type")) &&
+                !cf_str_eq(next.token.text, CF_STR_LIT("payload_type"))) break;
+            type = comptime_type_property(type, next.token);
+            p->lex = next;
+            v_advance(&p->lex);
+        }
+        return constant(p, VT_INT, type);
+    }
+    cf_die(property.line, "V: unsupported typeof property '%.*s'", CF_STR_FMT(name));
+}
 static VValue parse_dump(VParser *p, int at);
 #include "process_lowering.inc"
 
@@ -5153,6 +6691,12 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (local && cf_str_eq(name.text, CF_STR_LIT("sizeof"))) {
         VStaticValue size = parse_sizeof(p, name.line);
         return scalar_value(p, size.type, size.value);
+    }
+    if (local && cf_str_eq(name.text, CF_STR_LIT("isreftype"))) {
+        VType type = inference_expression(p, &p->lex, 1, 0).type;
+        if (!type) cf_die(name.line, "V: cannot infer isreftype operand");
+        expect(p, ')', "')' after isreftype");
+        return constant(p, VT_BOOL, pointer_type(type));
     }
     if (local && cf_str_eq(name.text, CF_STR_LIT("typeof"))) return parse_typeof_name(p, name.line);
     if (local && cf_str_eq(name.text, CF_STR_LIT("__offsetof"))) {
@@ -5195,8 +6739,9 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (id < 0 && local && module == V_BUILTIN_NAMESPACE &&
         cf_str_eq(name.text, CF_STR_LIT("_memory_panic")))
         return allocation_failure(p);
-    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("memdup_noscan")))
-        return parse_memdup_noscan(p, name.line);
+    if (id < 0 && local && (cf_str_eq(name.text, CF_STR_LIT("memdup")) ||
+                            cf_str_eq(name.text, CF_STR_LIT("memdup_noscan"))))
+        return parse_memdup(p, name);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemmove")))
         return copy_raw_bytes(p, name, "memmove");
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcpy")))
@@ -5285,18 +6830,18 @@ static VValue foreign_intrinsic(VParser *p, const VForeign *function, const VVal
     }
     if (function->count != 1 || function->result != VT_INT) return (VValue){0};
     static const struct { CfStr name; uint8_t operation; VType input; } builtins[] = {
-        {CF_STR_INIT("__builtin_clz"), OP_CLZ, VT_RUNE},
+        {CF_STR_INIT("__builtin_clz"), OP_CLZ, VT_U32},
         {CF_STR_INIT("__builtin_clzll"), OP_CLZ, VT_USIZE},
-        {CF_STR_INIT("__builtin_ctz"), OP_CTZ, VT_RUNE},
+        {CF_STR_INIT("__builtin_ctz"), OP_CTZ, VT_U32},
         {CF_STR_INIT("__builtin_ctzll"), OP_CTZ, VT_USIZE},
-        {CF_STR_INIT("__builtin_popcount"), OP_POPCNT, VT_RUNE},
+        {CF_STR_INIT("__builtin_popcount"), OP_POPCNT, VT_U32},
         {CF_STR_INIT("__builtin_popcountll"), OP_POPCNT, VT_USIZE},
     };
     for (size_t i = 0; i < sizeof(builtins) / sizeof(*builtins); i++) {
         if (underlying(args[0].type) != builtins[i].input || !cf_str_eq(function->name, builtins[i].name))
             continue;
         uint16_t count = op(p, builtins[i].operation, args[0].wire, WIRE_NONE);
-        if (builtins[i].operation == OP_CLZ && builtins[i].input == VT_RUNE)
+        if (builtins[i].operation == OP_CLZ && builtins[i].input == VT_U32)
             count = op(p, OP_SUB, count, constant(p, VT_INT, 32).wire);
         return (VValue){.type = VT_INT, .wire = count};
     }
@@ -5351,7 +6896,7 @@ static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
         if (s[1] == 'b' || s[1] == 'B') base = 2;
         if (base != 10) s += 2;
     }
-    uint64_t value = 0, limit = type == VT_USIZE ? UINT64_MAX : type == VT_RUNE ? UINT32_MAX
+    uint64_t value = 0, limit = type == VT_USIZE ? UINT64_MAX : unsigned_word(type) ? UINT32_MAX
         : (uint64_t)(type == VT_I64 ? INT64_MAX : INT32_MAX) + negative;
     bool digit = false;
     for (; s < end; s++) {
@@ -5366,7 +6911,7 @@ static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
     }
     if (!digit) cf_die(tok.line, "V: invalid integer literal");
     uint64_t bits = negative ? 0 - value : value;
-    if (type == VT_RUNE) return (uint32_t)bits;
+    if (unsigned_word(type)) return (uint32_t)bits;
     int64_t result;
     memcpy(&result, &bits, sizeof(result));
     return result;
@@ -5378,7 +6923,9 @@ static VValue runtime_integer_literal(VParser *p, VToken tok, bool negative) {
     int64_t value = signed_integer_literal(tok, negative, type);
     if (value >= INT32_MIN && value <= INT32_MAX && (!unsigned_integer(type) || value >= 0))
         type = VT_INT;
-    return constant(p, type, value);
+    VValue result = constant(p, type, value);
+    result.untyped_integer = type == VT_INT;
+    return result;
 }
 
 static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value) {
@@ -5417,7 +6964,7 @@ static double float_literal(VToken tok) {
 }
 
 static VValue interpolate_string(VParser *p, VToken text);
-static bool parenthesized_map_update(VParser *p, bool lower);
+static bool parenthesized_index_update(VParser *p, bool lower);
 static bool comptime_struct_type(VType type);
 
 static VValue named_initializer(VParser *p, VType type, int at) {
@@ -5435,8 +6982,52 @@ static VValue named_initializer(VParser *p, VType type, int at) {
     return default_value(p, type);
 }
 
+static VValue generic_initializer(VParser *p, int generic, VToken name) {
+    VType type = specialize_type(p, generic, name, true);
+    if (take(p, '(')) return parse_cast(p, name, type);
+    return named_initializer(p, type, name.line);
+}
+
+static VValue spawn_call(VParser *p, int at, bool detached);
+static VValue wait_threads(VParser *p, VValue value);
+
+static void emit_defers(VParser *p, unsigned first);
+#include "shared_lowering.inc"
+#include "template_lowering.inc"
+
 static VValue operand(VParser *p) {
+    if (lock_start(p)) {
+        VJoin join = {.slot = WIRE_NONE};
+        if (lock_block(p, &join)) return (VValue){.wire = WIRE_NONE, .terminates = true};
+        return join_value(p, join);
+    }
     VToken tok = token(p);
+    if (tok.kind == V_CT_TYPEOF || (tok.kind == V_NAME && peek(p) == '[' &&
+        (cf_str_eq(tok.text, CF_STR_LIT("typeof")) || cf_str_eq(tok.text, CF_STR_LIT("sizeof")) ||
+         cf_str_eq(tok.text, CF_STR_LIT("isreftype"))))) {
+        v_advance(&p->lex);
+        if (take(p, '(')) return parse_typeof_name(p, tok.line);
+        VType type = reflected_type_argument(p);
+        if (cf_str_eq(tok.text, CF_STR_LIT("sizeof"))) return constant(p, VT_U32, v_type_size(p, type, tok.line));
+        if (cf_str_eq(tok.text, CF_STR_LIT("isreftype"))) return constant(p, VT_BOOL, pointer_type(type));
+        if (!take(p, '.')) return type_name_value(p, type, tok.line);
+        return reflected_property(p, type, expect(p, V_NAME, "a typeof property"));
+    }
+    if (kind(p) == V_STRUCT || kind(p) == V_UNION) {
+        VLexer after = p->lex;
+        v_advance(&after);
+        if (after.token.kind == '{' && v_skip_group(&after, '{') && after.token.kind == '{') {
+            VType type = comptime_anonymous_struct(p, tok.line);
+            for (unsigned i = 0; i < record_of(type)->field_count; i++) record_of(type)->fields[i].mutable = true;
+            expect(p, '{', "'{' after anonymous type");
+            return record_init(p, record_of(type), '}', tok.line);
+        }
+        v_advance(&p->lex);
+        VType expected = p->expected_branch_depth == p->depth ? p->expected_branch : VT_VOID;
+        return anonymous_literal(p, tok, expected);
+    }
+    if (take(p, V_CT_TEMPLATE) || take(p, V_CT_HTML) || take(p, V_CT_EMBED)) return file_directive(p, tok);
+    if (take(p, V_SPAWN)) return spawn_call(p, tok.line, false);
     if (tok.kind == '?') {
         VType type = parse_type(p);
         VType item = record_of(type)->fields[0].type;
@@ -5484,7 +7075,7 @@ static VValue operand(VParser *p) {
         }
         return new_channel(p, type, capacity, tok.line);
     }
-    if (take(p, V_FN)) return parse_function_literal(p, tok.line);
+    if (take(p, V_FN)) return parse_function_literal(p, tok.line, VT_VOID);
     if (take(p, '.')) {
         if (!p->expected_enum) cf_die(tok.line, "V: shorthand enum member needs a known enum type");
         VToken member = expect_member_name(p, "an enum member");
@@ -5492,7 +7083,7 @@ static VValue operand(VParser *p) {
     }
     if (kind(p) == '(') {
         VType expected = p->expected_branch_depth == p->depth ? p->expected_branch : VT_VOID;
-        if (option_type(expected)) {
+        if (variant_destination(expected)) {
             VLexer after = p->lex;
             if (v_skip_group(&after, '(') && !ends_expression(after.token.kind)) expected = VT_VOID;
         }
@@ -5505,18 +7096,40 @@ static VValue operand(VParser *p) {
     if (kind(p) == '{') return map_literal(p, VT_VOID);
     if (take(p, V_INTEGER)) return runtime_integer_literal(p, tok, false);
     if (take(p, V_RUNE)) return constant(p, VT_RUNE, v_rune_value(tok));
-    if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
-    if (take(p, V_STRING))
-        return sized_string_literal(p, cf_str(tok.text.ptr + 1, tok.text.len - 2), tok.line);
+    if (take(p, V_FLOAT)) return untyped_float_constant(p, float_literal(tok));
+    if (take(p, V_STRING)) return v_string_literal(p, store_v_literal(tok));
     if (take(p, V_RAWSTRING)) return literal(p, v_store_string(tok));
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
+    if (take(p, V_CT_FILE) || take(p, V_CT_DIR) || take(p, V_CT_LINE))
+        return literal(p, v_location_literal(&p->program->files[p->file], tok));
+    if (take(p, V_CT_CC)) return string_constant(p, V_HOST_CC);
+    if (take(p, V_CT_BACKEND)) return string_constant(p, "native");
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
     if (take(p, V_CT_VMODROOT)) return literal(p, vmodroot_literal(p));
     if (take(p, V_CT_VEXEROOT)) return literal(p, vexeroot_literal(p, tok.line));
     if (take(p, V_CT_VEXE)) return literal(p, vexe_literal(p, tok.line));
-    if (take(p, V_CT_FN) || take(p, V_CT_METHOD)) {
+    if (take(p, V_CT_FN) || take(p, V_CT_METHOD) || take(p, V_CT_OWNER) ||
+        take(p, V_CT_LOCATION) || take(p, V_CT_FILE_LINE)) {
         const VFunction *function = p->core && !p->in_constant ? &functions[p->core - g_cf.cores] : NULL;
         CfStr name = function && function->name.len ? function->name : CF_STR_LIT("");
+        if (tok.kind == V_CT_OWNER) {
+            if (function && function->owner.len) return literal(p, v_store_string_text(function->owner, tok.line));
+            return string_constant(p, function && function->receiver ? type_name(function->receiver) : "");
+        }
+        if (tok.kind == V_CT_LOCATION || tok.kind == V_CT_FILE_LINE) {
+            VToken file = tok;
+            file.kind = V_CT_FILE;
+            uint32_t offset = v_location_literal(&p->program->files[p->file], file);
+            const char *path = g_cf.str_pool + offset;
+            const char *slash = strrchr(path, '/');
+            CfStr module = p->program->modules[current_module(p)].name;
+            if (!module.len) module = CF_STR_LIT("main");
+            char text[PATH_MAX + 2 * CF_IDENT_SIZE + 32];
+            if (tok.kind == V_CT_FILE_LINE)
+                snprintf(text, sizeof(text), "%s:%d", slash ? slash + 1 : path, tok.line);
+            else snprintf(text, sizeof(text), "%s:%d, %.*s.%.*s", path, tok.line, CF_STR_FMT(module), CF_STR_FMT(name));
+            return string_constant(p, text);
+        }
         if (tok.kind == V_CT_METHOD && function && (function->owner.len || function->receiver)) {
             CfStr owner = function->owner.len ? function->owner : cf_str_cstr(type_name(function->receiver));
             uint32_t offset = cf_reserve_literal(owner.len + name.len + 2);
@@ -5528,12 +7141,8 @@ static VValue operand(VParser *p) {
         }
         return literal(p, v_store_string_text(name, tok.line));
     }
-    if (take(p, V_CT_ZERO)) {
-        expect(p, '(', "'(' after $zero");
-        VType type = parse_type(p);
-        expect(p, ')', "')' after $zero type");
-        return default_value(p, type);
-    }
+    if (take(p, V_CT_ZERO) || take(p, V_CT_NEW))
+        return comptime_default(p, tok.kind == V_CT_NEW, tok.line);
     if (take(p, V_CT_DEFINE)) {
         bool saving = p->saving_static;
         p->saving_static = true;
@@ -5544,13 +7153,20 @@ static VValue operand(VParser *p) {
     if (take(p, V_CSTRING)) {
         tok.text = cf_str(tok.text.ptr + 1, tok.text.len - 1);
         VValue value = literal(p, v_store_string(tok));
+        if (!p->lex.newline_before && kind(p) == '(' && peek(p) == ')') {
+            v_advance(&p->lex);
+            v_advance(&p->lex);
+            return value;
+        }
         value.type = VT_C_STRING;
         return value;
     }
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
     if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_CT_MATCH) || take(p, V_UNSAFE)) {
         VType expected = p->expected_branch_depth == p->depth ? p->expected_branch : VT_VOID;
-        VJoin join = {.slot = WIRE_NONE, .expected = expected};
+        VJoin join = {.slot = WIRE_NONE, .expected = expected,
+                      .returns_result = p->result_return_depth == p->depth && result_type(p->result_type) &&
+                                        underlying(result_payload_type(p->result_type)) != VT_ERROR};
         bool terminates;
         if (tok.kind == V_IF) terminates = if_control(p, &join);
         else if (tok.kind == V_MATCH) terminates = match_control(p, &join);
@@ -5602,23 +7218,32 @@ static VValue operand(VParser *p) {
                 uint16_t address = emit(p, OP_CORE_ADDR, FLAG_PURE, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, declaration->id);
                 return (VValue){.type = callback, .wire = address};
             }
-            VStaticValue value = c_integer_constant(p, symbol);
+            if (cf_str_eq(symbol.text, CF_STR_LIT("NULL"))) return constant(p, VT_NIL, 0);
+            VStaticValue value = c_numeric_constant(p, symbol);
             return scalar_value(p, value.type, value.value);
         }
         int index = find_local(p, tok.text);
+        if (index < 0 && kind(p) != '.' && kind(p) != '(' && kind(p) != '{') {
+            VValue variant = comptime_variant_value(p, tok);
+            if (variant.type) return variant;
+        }
         if (index < 0 && kind(p) == '.') {
             VValue field = comptime_field_value(p, tok);
             if (field.type) return field;
             VType bound = bound_type(p, tok.text);
             if (bound) {
                 v_advance(&p->lex);
+                VToken method = reflected_method_selector(p, token(p));
+                if (method.kind) {
+                    v_advance(&p->lex);
+                    int id = find_method(p, (VValue){.type = bound}, method, true);
+                    return function_reference(p, id, method);
+                }
                 VToken property = expect(p, V_NAME, "a compile-time type property");
-                if (!cf_str_eq(property.text, CF_STR_LIT("name")))
-                    cf_die(property.line, "V: unsupported compile-time type property '%.*s'", CF_STR_FMT(property.text));
-                return type_name_value(p, bound, property.line);
+                return reflected_property(p, bound, property);
             }
         }
-        if (kind(p) == '(' && (line(p) == tok.line || !parenthesized_map_update(p, false))) {
+        if (kind(p) == '(' && (line(p) == tok.line || !parenthesized_index_update(p, false))) {
             v_advance(&p->lex);
             if (index >= 0) return parse_callback_args(p, local_value(p, index), tok.line);
             return parse_call(p, tok, current_module(p));
@@ -5633,23 +7258,19 @@ static VValue operand(VParser *p) {
             }
             if (!type) type = named_type(p, current_module(p), tok);
             if (type) return named_initializer(p, type, tok.line);
+            int generic = unqualified_generic_record(p, tok.text);
+            if (generic >= 0) return generic_initializer(p, generic, tok);
         }
         if (index < 0 && kind(p) == '[') {
             int generic = unqualified_generic_record(p, tok.text);
-            if (generic >= 0) {
-                VRecord *record = specialize_record(p, generic, tok, true);
-                expect(p, '{', "'{' after generic struct type");
-                return record_init(p, record, '}', tok.line);
-            }
-            if (type_application_followed_by(p->lex, '(')) {
-                int id = specialize_function(p, current_module(p), tok, VT_VOID, true);
-                int imported = v_find_import(&p->program->files[p->file], tok.text, true);
-                if (id < 0 && imported >= 0)
-                    id = specialize_function(p, (uint16_t)imported, tok, VT_VOID, true);
-                if (id >= 0) {
-                    expect(p, '(', "'(' after generic function type arguments");
-                    return parse_function_args(p, id, NULL);
-                }
+            if (generic >= 0) return generic_initializer(p, generic, tok);
+            int id = specialize_function(p, current_module(p), tok, VT_VOID, true);
+            int imported = v_find_import(&p->program->files[p->file], tok.text, true);
+            if (id < 0 && imported >= 0)
+                id = specialize_function(p, (uint16_t)imported, tok, VT_VOID, true);
+            if (id >= 0) {
+                if (!take(p, '(')) return function_reference(p, id, tok);
+                return parse_function_args(p, id, NULL);
             }
         }
         if (index < 0 && kind(p) == '.') {
@@ -5670,19 +7291,13 @@ static VValue operand(VParser *p) {
                 }
                 VType type = kind(p) == '{' ? named_type(p, (uint16_t)module, member) : VT_VOID;
                 if (type) return named_initializer(p, type, member.line);
-                if (kind(p) == '[') {
+                if (kind(p) == '[' || kind(p) == '{') {
                     int generic = find_generic_record((uint16_t)module, member.text);
-                    if (generic >= 0) {
-                        VRecord *record = specialize_record(p, generic, member, true);
-                        expect(p, '{', "'{' after generic struct type");
-                        return record_init(p, record, '}', member.line);
-                    }
-                    if (type_application_followed_by(p->lex, '(')) {
-                        int id = specialize_function(p, (uint16_t)module, member, VT_VOID, true);
-                        if (id >= 0) {
-                            expect(p, '(', "'(' after generic function type arguments");
-                            return parse_function_args(p, id, NULL);
-                        }
+                    if (generic >= 0) return generic_initializer(p, generic, member);
+                    int id = kind(p) == '[' ? specialize_function(p, (uint16_t)module, member, VT_VOID, true) : -1;
+                    if (id >= 0) {
+                        if (!take(p, '(')) return function_reference(p, id, member);
+                        return parse_function_args(p, id, NULL);
                     }
                 }
                 if (take(p, '(')) return parse_call(p, member, (uint16_t)module);
@@ -5705,6 +7320,8 @@ static VValue operand(VParser *p) {
             if (id >= 0) return function_reference(p, id, tok);
             cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
         }
+        if (p->locals[index].aggregate_slot && (kind(p) == V_IS || kind(p) == V_NOT_IS || kind(p) == V_AS))
+            index = p->locals[index].aggregate_slot - 1;
         return local_value(p, index);
     }
     cf_die(tok.line, "V: expected expression");
@@ -5740,6 +7357,20 @@ static VValue collection_length(VParser *p, VValue value, int at) {
 }
 
 static void guard_or_panic(VParser *p, uint16_t valid, const char *message) {
+    if (p->share_panics) {
+        for (unsigned i = 0; i < p->panic_count; i++) {
+            if (strcmp(message, g_cf.str_pool + p->panic_blocks[i].message)) continue;
+            branch(p, OP_BRZ, valid, p->panic_blocks[i].target);
+            return;
+        }
+        if (p->panic_count < sizeof(p->panic_blocks) / sizeof(*p->panic_blocks)) {
+            unsigned i = p->panic_count++;
+            p->panic_blocks[i].message = cf_store_literal(message, strlen(message) + 1);
+            p->panic_blocks[i].target = label(p);
+            branch(p, OP_BRZ, valid, p->panic_blocks[i].target);
+            return;
+        }
+    }
     uint32_t ok = label(p);
     branch(p, OP_BRNZ, valid, ok);
     failure_exit(p, "V panic: ", string_constant(p, message));
@@ -5747,21 +7378,32 @@ static void guard_or_panic(VParser *p, uint16_t valid, const char *message) {
     mark(p, ok);
 }
 
-static uint32_t sum_type_index(VType type, VType target, int at) {
+static uint32_t sum_type_index(VType type, VType target, CfStr spelling, int at) {
     const VRecord *sum = record_of(type);
-    int index = sum_variant_index(sum, target, at);
+    int index = sum_variant_index(sum, target, spelling);
     if (index < 0) cf_die(at, "V: '%s' is not a variant of '%s'", type_name(target), sum->name);
     return (uint32_t)index;
 }
 
-static VValue variant_test(VParser *p, VValue value, VType target, VToken op) {
+static VValue variant_receiver(VParser *p, VValue value) {
+    value = narrow_option_member(p, value);
+    VType target = single_pointer_target(value.type);
+    if (interface_type(target) || sum_type(target)) {
+        guard_or_panic(p, value.wire, "cannot inspect a nil variant reference");
+        value.type = target;
+    }
+    return value;
+}
+
+static VValue variant_test(VParser *p, VValue value, VType target, CfStr spelling, VToken op) {
     VValue tag;
     VType expected = interface_tag(target);
     if (underlying(value.type) == VT_ERROR) {
         if (!record_type(expected)) cf_die(op.line, "V: IError type tests require an error struct");
+        if (expected == VT_MESSAGE_ERROR) expected = VT_ERROR;
         tag = error_tag(p, value);
     } else {
-        if (sum_type(value.type)) expected = sum_type_index(value.type, target, op.line);
+        if (sum_type(value.type)) expected = sum_type_index(value.type, target, spelling, op.line);
         else if (!interface_type(value.type))
             cf_die(op.line, "V: '%.*s' requires an interface or sum type", CF_STR_FMT(op.text));
         tag = load_field(p, value, &sum_tag_field);
@@ -5770,6 +7412,12 @@ static VValue variant_test(VParser *p, VValue value, VType target, VToken op) {
 }
 
 static VValue interface_payload(VParser *p, VValue value, VType target, int at) {
+    if (underlying(value.type) == VT_ERROR && target == VT_MESSAGE_ERROR) {
+        VValue result = new_record(p, target);
+        store_field(p, result, &record_of(target)->fields[0], error_value(p, value, true));
+        store_field(p, result, &record_of(target)->fields[1], error_value(p, value, false));
+        return result;
+    }
     VField field = {.type = record_type(target) ? typed_pointer_tag(target, 1, at) : target, .offset = 8};
     VValue cast = load_field(p, value, &field);
     if (underlying(value.type) == VT_ERROR) cast = error_inline_data(p, value, cast);
@@ -5777,12 +7425,33 @@ static VValue interface_payload(VParser *p, VValue value, VType target, int at) 
     return cast;
 }
 
+static VValue narrowed_record_storage(VParser *p, VValue value, int at) {
+    if (!sum_type(value.type) && !sum_type(single_pointer_target(value.type))) return value;
+    VValue payload = narrow_variant_value(p, value, at);
+    if (!record_type(payload.type) || payload.type == value.type) return value;
+    payload.addressable_record = value.addressable_record;
+    payload.stable_record = value.stable_record;
+    payload.writable = value.writable;
+    return payload;
+}
+
 static VValue variant_cast(VParser *p, VValue value, VToken op) {
+    CfStr spelling = token(p).text;
     VType target = parse_type(p);
-    VValue matches = variant_test(p, value, target, op);
+    if (value.type == target) return value;
+    if (option_type(value.type) && sum_type(record_of(value.type)->fields[0].type)) {
+        guard_or_panic(p, load_field(p, value, &sum_tag_field).wire, "option not set");
+        value = load_option_payload(p, value);
+    }
+    value = variant_receiver(p, value);
+    if (value.type == target) return value;
+    VValue matches = variant_test(p, value, target, spelling, op);
     if (sum_type(value.type)) {
         guard_or_panic(p, matches.wire, "sum type cast failed");
-        return load_field(p, value, &record_of(value.type)->fields[sum_type_index(value.type, target, op.line)]);
+        VValue payload = load_field(p, value, &record_of(value.type)->fields[sum_type_index(value.type, target, spelling, op.line)]);
+        payload.type = target;
+        if (record_type(target)) payload.stable_record = value.stable_record || value.reference_result;
+        return payload;
     }
     guard_or_panic(p, matches.wire, "interface cast failed");
     return interface_payload(p, value, target, op.line);
@@ -5823,6 +7492,24 @@ static VValue vbytes(VParser *p, VValue pointer, int at) {
     return view;
 }
 
+/* Collection lengths are signed 32-bit values. Saturating before relative
+ * indexing keeps oversized bounds out of range instead of wrapping them. */
+static VValue collection_bound(VParser *p, VValue bound, int at) {
+    bound.type = underlying(bound.type);
+    if (!integer_width(bound.type)) cf_die(at, "V: a slice bound must be an integer");
+    if (bound.type == VT_INT) return bound;
+    VValue high = constant(p, VT_INT, INT32_MAX);
+    VValue above = compare_integers(p, CC_GT, bound, high);
+    bound.wire = emit(p, OP_MUX, FLAG_PURE, 0, high.wire, bound.wire, above.wire, 0);
+    if (!unsigned_integer(bound.type)) {
+        VValue low = constant(p, VT_INT, INT32_MIN);
+        VValue below = compare_integers(p, CC_LT, bound, low);
+        bound.wire = emit(p, OP_MUX, FLAG_PURE, 0, low.wire, bound.wire, below.wire, 0);
+    }
+    bound.type = VT_INT;
+    return bound;
+}
+
 static VValue relative_index(VParser *p, VValue index, VValue length) {
     VValue negative = compare(p, CC_LT, index, constant(p, VT_INT, 0));
     VValue from_end = int_op(p, OP_ADD, index, length);
@@ -5840,11 +7527,61 @@ static VValue clamp_slice_bound(VParser *p, VValue bound, VValue length) {
     return bound;
 }
 
+static VValue copy_array_storage(VParser *p, VValue source, VValue length, VValue capacity, VValue owner);
+
+static VValue slice_value(VParser *p, VValue array, VValue start, VValue end, VValue length,
+                          bool to_end, bool copy_fixed, int at) {
+    if (underlying(array.type) == VT_STRING) return slice_string(p, array, start, end, length, to_end, at);
+    VType element = array_of(array.type).element;
+    VValue relative = {.type = VT_USIZE, .wire = op(p, OP_MUL, start.wire,
+                                                    constant(p, VT_USIZE, element_stride(element)).wire)};
+    uint16_t data = op(p, OP_ADD, array_data(p, array), relative.wire);
+    VValue offset = int_op(p, OP_ADD, load_field(p, array, &array_offset_field), relative);
+    VType type = array_of(array.type).length ? array_tag(element, 0, at) : array.type;
+    VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
+    VValue size = int_op(p, OP_SUB, end, start);
+    if (array.fixed_slice || (copy_fixed && array_of(array.type).length)) {
+        /* Propagated fixed slices and resliced views own their elements. */
+        init_array_capacity(p, result, data, size, size, offset, constant(p, array_flags_type, 0));
+        result = copy_array_storage(p, result, size, size, p->array_scope);
+        result.writable = array.writable || !borrows_array(element);
+        if (result.writable) {
+            init_array_owner(p, result, p->array_scope);
+            result.array_binding = result.wire + 1;
+        }
+        p->array_scope_used = true;
+        return result;
+    }
+    VValue flags = array_flags(p, array);
+    flags.wire = op(p, OP_OR, flags.wire, constant(p, array_flags_type, V_ARRAY_IS_SLICE).wire);
+    init_array_capacity(p, result, data, size, size, offset, flags);
+    VValue marker = share_array_backing(p, result, array);
+    uint32_t marked = label(p);
+    branch(p, OP_BRZ, marker.wire, marked);
+    store_field(p, marker, &array_has_slices, constant(p, VT_BOOL, 1));
+    mark(p, marked);
+    result.writable = array.writable;
+    result.slice_view = true;
+    result.fixed_slice = array_of(array.type).length != 0;
+    init_array_owner(p, result, result.writable ? p->array_scope : constant(p, VT_POINTER, 0));
+    if (result.writable) {
+        result.array_binding = result.wire + 1;
+        p->array_scope_used = true;
+    }
+    return result;
+}
+
+static VValue bounds_fallback(VParser *p, VValue value, uint32_t missing, int at, const char *failure);
+static void propagate_bounds(VParser *p, VValue present, int at, const char *message);
+
 static VValue slice_collection(VParser *p, VValue array, VValue start, bool gated, int at) {
     VValue length = collection_length(p, array, at);
     bool to_end = kind(p) == ']';
-    VValue end = to_end ? length : coerce(p, VT_INT, expression(p, 1), at, false);
+    VValue end = to_end ? length : collection_bound(p, expression(p, 1), at);
     expect(p, ']', "']' after slice bounds");
+    bool propagate = !gated && !p->lex.newline_before && take(p, '!');
+    bool fallback = !gated && !propagate && take(p, V_OR_BLOCK);
+    uint32_t missing = fallback ? label(p) : 0;
     if (gated) {
         start = clamp_slice_bound(p, start, length);
         if (!to_end) {
@@ -5856,33 +7593,13 @@ static VValue slice_collection(VParser *p, VValue array, VValue start, bool gate
         uint16_t nonnegative = compare(p, CC_GE, start, constant(p, VT_INT, 0)).wire;
         uint16_t ordered = compare(p, CC_LE, start, end).wire;
         uint16_t in_range = compare(p, CC_LE, end, length).wire;
-        guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
+        VValue valid = {.type = VT_BOOL, .wire = op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range))};
+        if (fallback) branch(p, OP_BRZ, valid.wire, missing);
+        else if (propagate) propagate_bounds(p, valid, at, "slice out of range");
+        else guard_or_panic(p, valid.wire, "slice out of range");
     }
-    if (underlying(array.type) == VT_STRING) return slice_string(p, array, start, end, length, to_end, at);
-    VType element = array_of(array.type).element;
-    VValue relative = {.type = VT_USIZE, .wire = op(p, OP_MUL, start.wire,
-                                                    constant(p, VT_USIZE, element_stride(element)).wire)};
-    uint16_t data = op(p, OP_ADD, array_data(p, array), relative.wire);
-    VValue offset = int_op(p, OP_ADD, load_field(p, array, &array_offset_field), relative);
-    VType type = array_tag(element, 0, at);
-    VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    VValue flags = array_flags(p, array);
-    flags.wire = op(p, OP_OR, flags.wire, constant(p, array_flags_type, V_ARRAY_IS_SLICE).wire);
-    VValue size = int_op(p, OP_SUB, end, start);
-    init_array_capacity(p, result, data, size, size, offset, flags);
-    VValue marker = share_array_backing(p, result, array);
-    uint32_t marked = label(p);
-    branch(p, OP_BRZ, marker.wire, marked);
-    store_field(p, marker, &array_has_slices, constant(p, VT_BOOL, 1));
-    mark(p, marked);
-    result.writable = array.writable;
-    result.slice_view = true;
-    init_array_owner(p, result, result.writable ? p->array_scope : constant(p, VT_POINTER, 0));
-    if (result.writable) {
-        result.array_binding = result.wire + 1;
-        p->array_scope_used = true;
-    }
-    return result;
+    VValue value = slice_value(p, array, start, end, length, to_end, propagate || fallback, at);
+    return fallback ? bounds_fallback(p, value, missing, at, "slice out of range") : value;
 }
 
 static VValue subscript_expression(VParser *p, int at) {
@@ -5924,8 +7641,13 @@ static VValue optional_index(VParser *p, VValue collection, VValue index, int at
 
 static VValue map_entry_value(VParser *p, VValue map, VValue key, bool optional, int at) {
     const VRecord *type = record_of(map.type);
-    VValue keys = load_field(p, map, &type->fields[0]);
-    VValue index = map_key_index(p, key, keys);
+    VValue index;
+    if (p->comptime_field && underlying(key.type) == VT_STRING && !key.string_size) {
+        uint16_t id = record_helper(map.type, V_MAP_INDEX, at);
+        index = call(p, OP_CORE_CALL, id, VT_INT, (VValue[]){map, key}, 2, 2);
+    } else {
+        index = map_key_index(p, key, load_field(p, map, &type->fields[0]));
+    }
     VValue values = load_field(p, map, &type->fields[1]);
     VType payload = array_of(values.type).element;
     VType option = optional ? option_tag(p, payload, at) : VT_VOID;
@@ -5943,11 +7665,18 @@ static VValue map_entry_value(VParser *p, VValue map, VValue key, bool optional,
     return join_value(p, join);
 }
 
+static VValue propagate_index(VParser *p, VValue option, int at, const char *message);
+
 static VValue map_index(VParser *p, VValue map, int at) {
     VType type = array_of(record_of(map.type)->fields[0].type).element;
     VValue key = coerce(p, type, typed_expression(p, 1, type), at, false);
     expect(p, ']', "']' after map key");
-    bool optional = kind(p) == V_OR_BLOCK || (kind(p) == '{' && p->depth == p->guard_depth);
+    if (!p->lex.newline_before && take(p, '!'))
+        return propagate_index(p, map_entry_value(p, map, key, true, at), at, "map key does not exist");
+    bool guard = kind(p) == '{' && p->depth == p->guard_depth;
+    VType payload = array_of(record_of(map.type)->fields[1].type).element;
+    /* A missing optional entry and a stored none both fail the guard. */
+    bool optional = kind(p) == V_OR_BLOCK || kind(p) == '?' || (guard && !option_type(payload));
     return map_entry_value(p, map, key, optional, at);
 }
 
@@ -5968,7 +7697,7 @@ static VValue scalar_pointer_index(VParser *p, VValue pointer, int at) {
                            byte_pointer(pointer.type) ? "byte" : "scalar");
     bool negative_literal = kind(p) == '-' && peek(p) == V_INTEGER;
     VValue index = expression(p, 1);
-    if (negative_literal) {
+    if (negative_literal && !translated_file(p)) {
         const Node *value = &g_cf.nodes[index.wire];
         if (value->op == OP_CONST && g_cf.consts[value->imm] < 0)
             cf_die(at, "V: negative pointer index");
@@ -5977,14 +7706,78 @@ static VValue scalar_pointer_index(VParser *p, VValue pointer, int at) {
     return offset_scalar_pointer(p, pointer, index, OP_ADD, at);
 }
 
+static int index_method(VParser *p, VValue receiver, bool setter, int at) {
+    receiver.type = method_receiver_type(receiver.type);
+    if (!record_type(receiver.type) || map_type(receiver.type)) return -1;
+    VToken name = {.text = setter ? CF_STR_LIT("[]=") : CF_STR_LIT("[]"), .line = at};
+    int id = find_method(p, receiver, name, false);
+    if (id >= 0 && parameter_bit(functions[id].mutable_params, 0) && !receiver.writable)
+        cf_die(at, "V: index operator requires a mutable receiver");
+    return id;
+}
+
+static void set_slice_part(VParser *p, VValue part, CfStr name, VValue value, int at) {
+    const VRecord *record = record_of(part.type);
+    int index = field_index(record, name);
+    if (index < 0 || record->fields[index].type != value.type)
+        cf_die(at, "V: incompatible builtin SliceIndex layout");
+    store_field(p, part, &record->fields[index], value);
+}
+
+static VValue index_argument(VParser *p, VType type, int at) {
+    bool multiple = array_type(type) && !array_of(type).length;
+    VType element = multiple ? array_of(type).element : type;
+    if (!record_type(element) || record_of(element)->module != V_BUILTIN_NAMESPACE ||
+        strcmp(record_of(element)->name, "SliceIndex"))
+        return coerce(p, type, typed_expression(p, 1, type), at, false);
+    size_t base = array_items.count;
+    do {
+        VValue part = default_value(p, element);
+        VValue low = {0};
+        if (kind(p) != V_RANGE) low = coerce(p, VT_INT, expression(p, 1), at, false);
+        if (take(p, V_RANGE)) {
+            VValue yes = constant(p, VT_BOOL, 1);
+            set_slice_part(p, part, CF_STR_LIT("is_range"), yes, at);
+            if (low.type) {
+                set_slice_part(p, part, CF_STR_LIT("has_low"), yes, at);
+                set_slice_part(p, part, CF_STR_LIT("low"), low, at);
+            }
+            if (kind(p) != ',' && kind(p) != ']') {
+                VValue high = coerce(p, VT_INT, expression(p, 1), at, false);
+                set_slice_part(p, part, CF_STR_LIT("has_high"), yes, at);
+                set_slice_part(p, part, CF_STR_LIT("high"), high, at);
+            }
+        } else {
+            set_slice_part(p, part, CF_STR_LIT("value"), low, at);
+        }
+        if (!multiple) return part;
+        collect_array_item(p, part, element, at);
+    } while (take(p, ',') && kind(p) != ']');
+    return finish_array_items(p, type, base);
+}
+
+static VValue invoke_index_getter(VParser *p, int id, VValue receiver, VValue index, int at) {
+    VValue args[] = {
+        operator_argument(p, functions[id].params[0], receiver, at),
+        coerce(p, functions[id].params[1], index, at, false),
+    };
+    return invoke_function(p, id, args, at);
+}
+
 static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
-    VType scalar = scalar_pointer_target(collection.type);
+    int getter = gated ? -1 : index_method(p, collection, false, at);
+    if (getter >= 0) {
+        VValue index = index_argument(p, functions[getter].params[1], at);
+        expect(p, ']', "']' after index");
+        return invoke_index_getter(p, getter, collection, index, at);
+    }
+    VType scalar = indexed_pointer_target(collection.type);
     if (!gated && scalar)
         return load_field(p, scalar_pointer_index(p, collection, at),
                           &(VField){.type = scalar});
     VType target = array_pointer_target(collection.type);
     if (target) {
-        if (!p->unsafe) cf_die(at, "V: indexing an array pointer requires unsafe");
+        guard_or_panic(p, collection.wire, "nil array reference");
         collection.type = target;
     }
     VType map = map_pointer_target(collection.type);
@@ -5997,10 +7790,12 @@ static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
         cf_die(at, "V: indexing requires an array or a string");
     if (take(p, V_RANGE)) return slice_collection(p, collection, constant(p, VT_INT, 0), gated, at);
     VValue index = subscript_expression(p, at);
-    if (take(p, V_RANGE)) return slice_collection(p, collection, coerce(p, VT_INT, index, at, false), gated, at);
+    if (take(p, V_RANGE)) return slice_collection(p, collection, collection_bound(p, index, at), gated, at);
     expect(p, ']', "']' after index");
-    if (gated) index = relative_index(p, coerce(p, VT_INT, index, at, false), collection_length(p, collection, at));
-    if (kind(p) == V_OR_BLOCK || (kind(p) == '{' && p->depth == p->guard_depth))
+    if (gated) index = relative_index(p, collection_bound(p, index, at), collection_length(p, collection, at));
+    if (!p->lex.newline_before && take(p, '!'))
+        return propagate_index(p, optional_index(p, collection, index, at), at, NULL);
+    if (kind(p) == V_OR_BLOCK || kind(p) == '?' || (kind(p) == '{' && p->depth == p->guard_depth))
         return optional_index(p, collection, index, at);
     check_index_bounds(p, collection, index, at);
     VValue value = load_element(p, collection, index);
@@ -6014,7 +7809,10 @@ static VValue array_element_reference(VParser *p, VValue array, int at) {
         VType element = array_of(array.type).element;
         VValue index = subscript_expression(p, at);
         expect(p, ']', "']' after array index");
-        check_index_bounds(p, array, index, at);
+        bool fallback = take(p, V_OR_BLOCK);
+        uint32_t missing = fallback ? label(p) : 0;
+        if (fallback) branch(p, OP_BRZ, index_in_bounds(p, array, index, at), missing);
+        else check_index_bounds(p, array, index, at);
         VValue address = array_type(element) ? load_element(p, array, index) : element_address(p, array, index);
         if (take(p, '[')) {
             array = address;
@@ -6024,7 +7822,7 @@ static VValue array_element_reference(VParser *p, VValue array, int at) {
         address.type = typed_pointer_tag(element, 1, at);
         if (underlying(element) == VT_BYTE)
             address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, array), index).wire + 1;
-        return address;
+        return fallback ? bounds_fallback(p, address, missing, at, "index out of range") : address;
     }
 }
 
@@ -6118,7 +7916,7 @@ static VAddressPath address_path(VParser *p, bool indexed_fields, int at) {
     while (kind(p) == '.' || (indexed_fields && kind(p) == '[')) {
         if (path.field.type) path.base = load_field(p, path.base, &path.field);
         path.field = (VField){0};
-        path.base = narrow_option_member(p, path.base);
+        path.base = narrowed_record_storage(p, narrow_option_member(p, path.base), at);
         VType target = accessible_pointer_target(p, path.base.type, at);
         if (target) {
             guard_or_panic(p, path.base.wire, "cannot dereference a nil reference");
@@ -6163,11 +7961,14 @@ static VAddressPath address_path(VParser *p, bool indexed_fields, int at) {
             path.field.type = VT_BYTE;
             break;
         }
+        if (p->unsafe && array_type(path.base.type) && !array_of(path.base.type).length)
+            path.base.type = VT_ARRAY_VIEW;
         if (!record_type(path.base.type))
             cf_die(member.line, "V: address-taking requires an inline struct field");
         const VRecord *owner = select_field(record_of(path.base.type), member, &path.field);
         if (!owner) cf_die(member.line, "V: unknown field '%.*s'", CF_STR_FMT(member.text));
         check_reflected_field_access(p, owner, &path.field, reflected, member.line);
+        resolve_interface_field(p, &path.base, &path.field);
     }
     if (option_type(path.field.type)) {
         VValue option = record_at(p, path.base, path.field.type, path.field.offset);
@@ -6182,14 +7983,41 @@ static VAddressPath address_path(VParser *p, bool indexed_fields, int at) {
     return path;
 }
 
+static VValue mutable_field_address(VParser *p, VType type, int at) {
+    VAddressPath path = address_path(p, true, at);
+    if (!path.base.writable || !path.field.mutable || path.field.type != type)
+        cf_die(at, "V: mut argument must be a mutable field of type %s", type_name(type));
+    if (!p->unsafe && path.storage_error) cf_die(at, "V: %s", path.storage_error);
+    return record_at(p, path.base, VT_POINTER, path.field.offset);
+}
+
+static VValue addressable_array_field(VParser *p, VValue base, const VField *field, int at) {
+    VValue value = load_field(p, base, field);
+    if (!array_of(field->type).length && has_runtime()) {
+        /* Dynamic arrays in immutable fields and sum payloads can use a
+         * shared, read-only empty header. A reference needs a private
+         * binding so that writes through it reach the original field. */
+        value.array_slot = record_at(p, base, VT_POINTER, field->offset).wire + 1;
+        value.element_owner = application_allocations(p, at).wire + 1;
+        value = mutable_argument(p, value);
+    }
+    return value;
+}
+
 static VValue field_address(VParser *p, bool indexed_fields, int at) {
     VAddressPath path = address_path(p, indexed_fields, at);
     VField field = path.field;
     if (!p->unsafe && path.storage_error) cf_die(at, "V: %s", path.storage_error);
-    VValue value = array_type(field.type) && !field.array_binding ? load_field(p, path.base, &field)
-                                                                : record_at(p, path.base, field.type, field.offset);
+    if (field.sized_string && (path.base.writable || p->unsafe)) {
+        /* A write through &string can replace the pointer independently. */
+        VField size = {.type = VT_INT, .offset = field.offset + 8};
+        store_field(p, path.base, &size, constant(p, VT_INT, -1));
+    }
+    VValue value = array_type(field.type) && !field.array_binding
+        ? addressable_array_field(p, path.base, &field, at)
+        : record_at(p, path.base, field.type, field.offset);
     if (!indexed_fields && take(p, '[')) return array_element_reference(p, value, at);
-    if (field.inline_array && g_cf.main_core_id >= 0) {
+    if (field.inline_array && has_runtime()) {
         VValue size = constant(p, VT_USIZE, V_ARRAY_HEADER);
         VValue storage = allocate_application(p, size, 8, "array field references", at);
         copy_bytes(p, storage, value, V_ARRAY_HEADER);
@@ -6200,12 +8028,72 @@ static VValue field_address(VParser *p, bool indexed_fields, int at) {
     return value;
 }
 
+static VValue constant_array_address(VParser *p, const VConstant *value, int at) {
+    VType reference = typed_pointer_tag(value->type, 1, at);
+    if (value->process_arguments || runtime_constant(value)) {
+        /* Use the original application-owned array, before constant_value copies it. */
+        VValue array = value->process_arguments ? program_arguments(p)
+            : call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
+        array.type = reference;
+        return array;
+    }
+    if (!value->array_header_plus_one) {
+        uint32_t offset = reserve_global_storage(value->type, V_ARRAY_HEADER, at);
+        constants.data[value - constants.data].array_header_plus_one = offset + 1;
+    }
+    VValue header = {.type = value->type, .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
+        WIRE_NONE, WIRE_NONE, WIRE_NONE, value->array_header_plus_one - 1)};
+    uint32_t ready = label(p);
+    branch(p, OP_BRNZ, load_field(p, header, &array_field_owner).wire, ready);
+    VValue owner = application_allocations(p, at);
+    if (c_abi_scalar(underlying(array_of(value->type).element))) {
+        /* Share the storage used for &constant[index]. */
+        VValue data = constant_array_data(p, value, at);
+        init_array(p, header, data.wire, constant(p, VT_INT, value->array_count));
+        init_array_owner(p, header, owner);
+    } else {
+        VValue array = transfer_array_value(p, constant_value(p, value), owner);
+        store_array_binding(p, header, array, owner);
+    }
+    mark(p, ready);
+    header.type = reference;
+    return header;
+}
+
 static VValue variable_address(VParser *p, int at) {
+    if (take(p, '*')) {
+        VValue pointer = prefix(p);
+        if (!pointer_type(pointer.type)) cf_die(at, "V: expected a pointer after &*");
+        return pointer;
+    }
+    if (kind(p) == V_CSTRING) {
+        VValue text = operand(p);
+        expect(p, '[', "'[' after C string address");
+        return scalar_pointer_index(p, text, at);
+    }
     VLexer after = p->lex;
     VToken root;
     bool field = false;
-    if (scan_address_path(&after, &root, &field, 0) && field)
-        return field_address(p, true, at);
+    bool path = scan_address_path(&after, &root, &field, 0);
+    if (path && field) return field_address(p, true, at);
+    if (take(p, '(')) {
+        VValue pointer = expression(p, 1);
+        expect(p, ')', "')' after pointer expression");
+        if (!path && (record_type(pointer.type) || array_type(pointer.type))) {
+            VType type = pointer.type;
+            if (array_type(type))
+                pointer = retain_local_array(p, pointer, at, false);
+            else if (!pointer.stable_record)
+                pointer = retain_record_storage(p, pointer, at);
+            if (take(p, '[')) return array_element_reference(p, pointer, at);
+            pointer.type = typed_pointer_tag(type, 1, at);
+            pointer.writable = false;
+            return pointer;
+        }
+        if (!indexed_pointer_target(pointer.type)) cf_die(at, "V: expected an indexable pointer");
+        expect(p, '[', "'[' after pointer expression");
+        return scalar_pointer_index(p, pointer, at);
+    }
     VLexer begin = p->lex;
     VToken name = expect(p, V_NAME, "a variable name");
     int local = find_local(p, name.text);
@@ -6239,35 +8127,60 @@ static VValue variable_address(VParser *p, int at) {
             return field_address(p, false, at);
         }
         VValue value = local_value(p, local);
-        if (scalar_pointer_target(value.type) && take(p, '[')) return scalar_pointer_index(p, value, at);
+        if (sum_type(value.type) && p->narrowing) {
+            const VNarrowing *fact = find_narrowing(p->narrowing, value.wire, true);
+            if (fact && array_type(fact->target) && !array_of(fact->target).length) {
+                VType target = fact->target;
+                uint32_t index = sum_type_index(value.type, target, fact->spelling, at);
+                guard_or_panic(p, compare(p, CC_EQ, load_field(p, value, &sum_tag_field),
+                                          constant(p, VT_INT, index)).wire, "sum value changed after a type check");
+                value = addressable_array_field(p, value, &record_of(value.type)->fields[index], at);
+                if (take(p, '[')) return array_element_reference(p, value, at);
+                value.type = typed_pointer_tag(target, 1, at);
+                return value;
+            }
+        }
+        value = narrowed_record_storage(p, value, at);
+        if (indexed_pointer_target(value.type) && take(p, '[')) return scalar_pointer_index(p, value, at);
         bool indexed = kind(p) == '[';
+        VType array = array_pointer_target(value.type);
+        if (indexed && array) {
+            if (!p->unsafe) cf_die(at, "V: indexing an array pointer requires unsafe");
+            guard_or_panic(p, value.wire, "nil array reference");
+            value.type = array;
+        }
         bool fixed_argument = indexed && p->pointer_argument_depth == p->depth && array_type(value.type) &&
                               array_of(value.type).length;
         bool short_argument = p->short_record_argument && p->pointer_argument_depth == p->depth &&
                               p->expected_record_reference == underlying(value.type) &&
                               (kind(p) == ',' || kind(p) == ')');
-        bool existing_reference = indexed ? p->locals[local].array_parameter || fixed_argument
-                                          : value.borrowed_array || value.addressable_record || short_argument;
+        bool existing_reference = value.stable_record || p->locals[local].borrowed_array ||
+                                  (p->locals[local].array_parameter && !indexed && has_runtime()) ||
+                                  (indexed ? p->locals[local].array_parameter || fixed_argument
+                                          : value.addressable_record || short_argument);
         if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
         if (take(p, '[')) return array_element_reference(p, value, at);
         value = mutable_argument(p, value);
         value.type = typed_pointer_tag(value.type, 1, at);
-        value.writable = false;
+        if (!record_type(single_pointer_target(value.type))) value.writable = false;
         return value;
     }
     const VGlobal *global = find_global(current_module(p), name.text);
     if (global && global->c_initializer.kind) return global_address(p, global);
-    if (global && underlying(global->type) == VT_STRING) {
+    if (global && (underlying(global->type) == VT_STRING || c_abi_scalar(underlying(global->type)))) {
         VValue address = global_address(p, global);
         address.type = typed_pointer_tag(global->type, 1, at);
         return address;
     }
-    if (!p->unsafe) cf_die(at, "V: taking a global or constant address requires unsafe");
     if (!global) {
+        int function = find_function(p, current_module(p), name.text, VT_VOID);
+        if (function >= 0) return function_reference(p, function, name);
         int imported = v_find_import(&p->program->files[p->file], name.text, true);
         const VConstant *value = unqualified_constant(p, name, imported);
         if (value && value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
+        if (value && kind(p) != '[' && kind(p) != '.' && array_type(value->type) && !array_of(value->type).length)
+            return constant_array_address(p, value, at);
         if (value && kind(p) == '[' && array_type(value->type) && !runtime_constant(value)) {
             VType element = array_of(value->type).element;
             VValue length = constant(p, VT_INT, value->array_count);
@@ -6280,13 +8193,20 @@ static VValue variable_address(VParser *p, int at) {
                             .wire = offset_elements(p, data.wire, index, element)};
         }
         if (value && kind(p) != '[' && kind(p) != '.' &&
-            runtime_constant(value) && record_type(value->type) && !borrows_array(value->type)) {
-            VValue address = constant_value(p, value);
+            runtime_constant(value) && record_type(value->type)) {
+            VValue address = call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
             address.type = typed_pointer_tag(value->type, 1, at);
             return address;
         }
     }
     if (!global || !array_type(global->type)) cf_die(at, "V: address-taking currently requires a global array");
+    if (kind(p) != '[') {
+        VValue address = array_of(global->type).length
+            ? new_array_binding(p, global_value(p, global), application_allocations(p, at))
+            : global_address(p, global);
+        address.type = typed_pointer_tag(global->type, 1, at);
+        return address;
+    }
     expect(p, '[', "'[' after global array");
     VValue index = subscript_expression(p, at);
     expect(p, ']', "']' after global array index");
@@ -6294,9 +8214,7 @@ static VValue variable_address(VParser *p, int at) {
     VValue length = array_length(p, array);
     guard_or_panic(p, subscript_in_bounds(p, index, length), "global array index out of range");
     VArrayType type = array_of(global->type);
-    const char *target = type.element == VT_USIZE ? "u64" : type_name(type.element);
-    VType pointer = type.element == VT_BYTE ? typed_pointer_tag(VT_BYTE, 1, at)
-        : pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false, VT_VOID);
+    VType pointer = typed_pointer_tag(type.element, 1, at);
     return (VValue){.type = pointer, .wire = offset_elements(p, array_data(p, array), index, type.element)};
 }
 
@@ -6317,6 +8235,7 @@ static bool terminal_fallback(VLexer lex) {
 
 static VJoin fallback_join(VParser *p, VType payload, bool discard) {
     VJoin join = {.slot = WIRE_NONE, .discard = discard};
+    join.returns_result = p->result_return_depth == p->depth && terminal_fallback(p->lex);
     if (discard) join.type = payload;
     else if (p->expected_branch_depth == p->depth && option_type(p->expected_branch) &&
              terminal_fallback(p->lex)) join.expected = p->expected_branch;
@@ -6338,35 +8257,71 @@ static bool panic_on_propagation(const VParser *p) {
            !strcmp(name, "testsuite_end");
 }
 
-static VValue checked_option(VParser *p, VValue value, int at, bool fallback, bool discard) {
+static void return_option_status(VParser *p, bool present, int at) {
+    VValue payload = {.type = present ? VT_VOID : VT_NONE, .wire = WIRE_NONE};
+    VValue option = pack_option(p, p->result_type, payload, at);
+    copy_record(p, read_slot(p, p->result_type, 0), option);
+    emit_return(p, (VValue){.type = VT_VOID, .wire = WIRE_NONE});
+}
+
+static VValue check_option_value(VParser *p, VValue value, int at, bool fallback, bool discard, const char *failure) {
     const VField *payload = &record_of(value.type)->fields[0];
     VValue tag = load_field(p, value, &sum_tag_field);
     if (!fallback) {
         if (p->in_defer) cf_die(at, "V: error propagation is illegal inside defer");
-        if (panic_on_propagation(p)) {
+        if (panic_on_propagation(p) || (p->tests && result_type(p->result_type) &&
+            function_from_test_file(p, (uint32_t)(p->core - g_cf.cores)))) {
             guard_or_panic(p, tag.wire, "option not set");
-            return load_field(p, value, payload);
+            return load_option_payload(p, value);
         }
         if (p->noreturn || !option_type(p->result_type))
             cf_die(at, "V: ? propagation requires a return from an option function");
         uint32_t done = label(p);
         branch(p, OP_BRNZ, tag.wire, done);
-        VValue none = pack_option(p, p->result_type, (VValue){.type = VT_NONE}, at);
-        copy_record(p, read_slot(p, p->result_type, 0), none);
-        emit_return(p, (VValue){.type = VT_VOID, .wire = WIRE_NONE});
+        return_option_status(p, false, at);
         mark(p, done);
-        return load_field(p, value, payload);
+        return load_option_payload(p, value);
     }
 
     uint32_t done = label(p), missing = label(p);
     branch(p, OP_BRZ, tag.wire, missing);
+    bool empty = payload->type == VT_VOID;
     VJoin join = fallback_join(p, payload->type, discard);
-    if (!discard) store_join_value(p, &join, load_field(p, value, payload), at);
+    if (!discard && !empty) store_join_value(p, &join, load_field(p, value, payload), at);
     jump(p, done);
     mark(p, missing);
-    block(p, &join);
+    int locals = p->local;
+    if (failure) {
+        VValue message = string_constant(p, failure);
+        bind_error(p, message_error(p, message, constant(p, VT_INT, 0), at));
+    }
+    block(p, empty ? NULL : &join);
+    p->local = locals;
     mark(p, done);
-    return discard ? (VValue){.type = VT_VOID, .wire = WIRE_NONE} : join_value(p, join);
+    return discard || empty ? (VValue){.type = VT_VOID, .wire = WIRE_NONE} : join_value(p, join);
+}
+
+static VValue checked_option(VParser *p, VValue value, int at, bool fallback, bool discard) {
+    return check_option_value(p, value, at, fallback, discard, NULL);
+}
+
+static void propagate_bounds(VParser *p, VValue present, int at, const char *message) {
+    if (p->in_defer) cf_die(at, "V: error propagation is illegal inside defer");
+    if (result_type(p->result_type)) {
+        uint32_t done = label(p);
+        branch(p, OP_BRNZ, present.wire, done);
+        return_result(p, message_error(p, string_constant(p, message ? message : ""), constant(p, VT_INT, 0), at), at);
+        mark(p, done);
+    } else if (panic_on_propagation(p)) {
+        guard_or_panic(p, present.wire, message ? message : "index out of range");
+    } else {
+        cf_die(at, "V: ! propagation requires a result-returning function");
+    }
+}
+
+static VValue propagate_index(VParser *p, VValue option, int at, const char *message) {
+    propagate_bounds(p, load_field(p, option, &sum_tag_field), at, message);
+    return load_option_payload(p, option);
 }
 
 static VValue checked_result(VParser *p, VValue result, int at, bool fallback, bool discard) {
@@ -6414,7 +8369,7 @@ static VValue channel_try_pop(VParser *p, VValue channel, VType element, int at)
         cf_die(at, "V: try_pop requires a mutable variable of type '%s'", type_name(element));
     expect(p, ')', "')' after try_pop destination");
     VJoin received = {.slot = WIRE_NONE};
-    VValue status = try_channel_operation(p, channel, (VValue){0}, &received, false, at);
+    VValue status = try_channel_operation(p, channel, (VValue){0}, &received, false, false, at);
     uint32_t done = label(p);
     branch(p, OP_BRNZ, status.wire, done);
     VValue value = join_value(p, received);
@@ -6437,6 +8392,11 @@ static VValue channel_try_pop(VParser *p, VValue channel, VType element, int at)
 }
 
 static VValue channel_member(VParser *p, VValue channel, VToken member) {
+    if (cf_str_eq(member.text, CF_STR_LIT("str"))) {
+        expect(p, '(', "'(' after channel str");
+        expect(p, ')', "')' after channel str");
+        return interpolated_value(p, channel, member.line);
+    }
     if (cf_str_eq(member.text, CF_STR_LIT("cap"))) return load_field(p, channel, &channel_cap);
     bool push = cf_str_eq(member.text, CF_STR_LIT("try_push"));
     if (push || cf_str_eq(member.text, CF_STR_LIT("try_pop"))) {
@@ -6445,7 +8405,7 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
         if (!push) return channel_try_pop(p, channel, element, member.line);
         VValue item = coerce(p, element, typed_expression(p, 1, element), member.line, false);
         expect(p, ')', "')' after try_push argument");
-        return try_channel_operation(p, channel, item, NULL, false, member.line);
+        return try_channel_operation(p, channel, item, NULL, false, false, member.line);
     }
     if (cf_str_eq(member.text, CF_STR_LIT("close"))) {
         expect(p, '(', "'(' after channel close");
@@ -6488,12 +8448,14 @@ static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue array_end(VParser *p, VValue array, VToken method);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
-static VValue reverse_array(VParser *p, VValue array);
+static VValue copy_array_ordered(VParser *p, VValue array, VToken method, bool repeat);
+static VValue reverse_in_place(VParser *p, VValue array, int at);
 static VValue insert_array_elements(VParser *p, VValue array, int at);
 static VValue delete_array_elements(VParser *p, VValue array, VToken method);
 static VValue remove_map_entries(VParser *p, VValue map, VToken method, bool clear);
+static VValue move_map(VParser *p, VValue map, int at);
 static VValue reserve_map_entries(VParser *p, VValue map, int at);
-static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, int at);
+static VValue ensure_array_capacity(VParser *p, VValue array, VToken method);
 
 static bool writable_array(VValue array) {
     return array.writable && (array.array_binding || array.array_slot);
@@ -6529,6 +8491,7 @@ static void detach_empty_array(VParser *p, VValue array, VValue flags) {
     store_field(p, array, &array_field_writer, nil);
     store_field(p, array, &array_slice_marker, nil);
     store_field(p, array, &array_external_data, constant(p, VT_BOOL, 0));
+    store_field(p, array, &array_data_owner, nil);
 }
 
 static VValue clear_array(VParser *p, VValue array, int at) {
@@ -6654,8 +8617,79 @@ static VValue flag_method_call(VParser *p, VValue receiver, VType type, VFlagMet
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
+static int32_t reflected_type_id(const VField *field) {
+    if (field->type == VT_INT && cf_str_eq(field->name, CF_STR_LIT("i32"))) return -1;
+    if (field->type == VT_U32 && cf_str_eq(field->name, CF_STR_LIT("u32"))) return -2;
+    return (int32_t)field->type;
+}
+
+static VValue dynamic_type_name(VParser *p, VValue value, int at) {
+    uint16_t id = record_helper(value.type, V_RECORD_TYPE_NAME, at);
+    return call(p, OP_CORE_CALL, id, VT_STRING, &value, 1, 1);
+}
+
+static VValue sum_type_id(VParser *p, VValue value) {
+    const VRecord *sum = record_of(value.type);
+    VValue tag = load_field(p, value, &sum_tag_field);
+    uint16_t result = typed_slot(p, VT_INT);
+    uint32_t done = label(p);
+    for (uint32_t i = 0; i < sum->field_count; i++) {
+        write_slot(p, result, constant(p, VT_INT, reflected_type_id(&sum->fields[i])));
+        if (i + 1 < sum->field_count)
+            branch(p, OP_BRNZ, compare(p, CC_EQ, tag, constant(p, VT_INT, i)).wire, done);
+    }
+    mark(p, done);
+    return read_slot(p, VT_INT, result);
+}
+
 static bool discard_fallback_value(const VParser *p) {
     return p->depth == p->discard_expression_depth && kind(p) == '{' && terminal_fallback(p->lex);
+}
+
+static VValue bounds_fallback(VParser *p, VValue value, uint32_t missing, int at, const char *failure) {
+    bool discard = discard_fallback_value(p);
+    VJoin join = fallback_join(p, value.type, discard);
+    if (!discard) store_join_value(p, &join, value, at);
+    uint32_t done = label(p);
+    jump(p, done);
+    mark(p, missing);
+    int locals = p->local;
+    bind_error(p, message_error(p, string_constant(p, failure), constant(p, VT_INT, 0), at));
+    block(p, &join);
+    p->local = locals;
+    mark(p, done);
+    return discard ? (VValue){.type = VT_VOID, .wire = WIRE_NONE} : join_value(p, join);
+}
+
+static VField mutable_field(VParser *p, VValue *base, VToken member);
+
+/* Only inline fields belong to an aggregate. Array and map storage is
+ * managed by its allocation scope, and pointer fields can be borrowed. */
+static void release_record_fields(VParser *p, VValue value, VToken name) {
+    const VRecord *record = record_of(value.type);
+    if (record->is_union || record->is_interface || record->is_map) return;
+    enter(p);
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &record->fields[i];
+        if (field->shared || (underlying(field->type) != VT_STRING && !record_type(field->type))) continue;
+        uint32_t skip = 0;
+        if (record->is_option || record->is_sum) {
+            skip = label(p);
+            VValue tag = load_field(p, value, &sum_tag_field);
+            VValue active = constant(p, VT_INT, record->is_option ? 1 : i);
+            branch(p, OP_BRZ, compare(p, CC_EQ, tag, active).wire, skip);
+        }
+        VValue item = load_field(p, value, field);
+        if (underlying(item.type) == VT_STRING) {
+            release_string(p, item, name.line);
+        } else {
+            int method = find_method(p, item, name, false);
+            if (method < 0) release_record_fields(p, item, name);
+            else if (functions[method].param_count == 1) invoke_function(p, method, &item, name.line);
+        }
+        if (record->is_option || record->is_sum) mark(p, skip);
+    }
+    p->depth--;
 }
 
 static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool receiving) {
@@ -6664,10 +8698,21 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
            (!receiving && kind(p) == V_OR_BLOCK) || (kind(p) == '?' && option_type(value.type)) ||
            (kind(p) == '!' && result_type(value.type))) {
         if (word_token(token(p)) && peek(p) == ':') break;
-        /* An empty pair of brackets starts a typed array expression. */
-        if (kind(p) == '[' && peek(p) == ']') break;
+        /* A shorthand enum key or element can follow a value without a comma. */
+        if (kind(p) == '.' && (p->lex.newline_before ||
+            (enum_type(value.type) && isspace((unsigned char)token(p).text.ptr[-1])))) {
+            VLexer next = p->lex;
+            v_advance(&next);
+            VToken member = next.token;
+            v_advance(&next);
+            if (next.token.kind == ':' || (enum_type(value.type) && next.token.kind != '(' &&
+                lookup_enum_member(value.type, member.text))) break;
+        }
+        /* A new line starts an array expression, as does an empty pair of brackets. */
+        if (kind(p) == '[' && (p->lex.newline_before || peek(p) == ']')) break;
         if (kind(p) == '(' && enum_type(value.type)) break;
-        if (kind(p) == '(' && !callback_type(value.type) && parenthesized_map_update(p, false)) break;
+        if (kind(p) == '(' && !callback_type(value.type) &&
+            (p->lex.newline_before || parenthesized_index_update(p, false))) break;
         int at = line(p);
         bool fallback = take(p, V_OR_BLOCK);
         if (fallback || take(p, '!') || take(p, '?')) {
@@ -6676,13 +8721,24 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                                             : checked_result(p, value, at, fallback, discard);
             continue;
         }
+        if (kind(p) == '[' && callback_type(value.type) && type_application_followed_by(p->lex, '(')) {
+            /* Generic aliases retain their own bindings. Inline callback
+             * parameters and closures are specialized with the enclosing body. */
+            uint16_t binding = alias_type(value.type) ? alias_of(value.type)->bindings : p->bindings;
+            if (!binding) cf_die(at, "V: callback has no type parameters");
+            VTypeBindings given = {.params = type_bindings.data[binding - 1].params};
+            parse_type_arguments(p, &given, 0);
+            if (memcmp(given.types, type_bindings.data[binding - 1].types,
+                       given.params.count * sizeof(*given.types)))
+                cf_die(at, "V: type arguments do not match callback '%s'", type_name(value.type));
+        }
         if (take(p, '(')) {
             value = parse_callback_args(p, value, at);
             continue;
         }
         bool gated = take(p, '#');
         if (take(p, '[')) {
-            value = narrow_variant_value(p, value, at);
+            value = narrow_variant_value(p, narrow_option_member(p, value), at);
             value = indexed_value(p, value, gated, at);
             continue;
         }
@@ -6693,13 +8749,51 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         }
         v_advance(&p->lex);
         const VField *reflected = NULL;
-        VToken member = field_selector(p, "a member name", &reflected);
+        VToken member = reflected_method_selector(p, token(p));
+        bool reflected_call = member.kind != 0;
+        if (reflected_call) v_advance(&p->lex);
+        else member = field_selector(p, "a member name", &reflected);
         value = narrow_option_member(p, value);
         value = narrow_variant_value(p, value, member.line);
+        if (kind(p) == '(') {
+            while (pointer_type(value.type) && !alias_type(value.type)) {
+                VType inner = pointer_types.data[underlying(value.type) - VT_POINTER_BASE].pointee;
+                if (!pointer_type(inner)) break;
+                guard_or_panic(p, value.wire, "nil receiver reference");
+                value = load_field(p, value, &(VField){.type = inner});
+            }
+            if (alias_type(value.type) && pointer_type(value.type)) {
+                int direct = find_method(p, value, member, false);
+                if (direct >= 0) {
+                    v_advance(&p->lex);
+                    value = parse_function_args(p, direct, &value);
+                    continue;
+                }
+            }
+        }
+        if (value.reference_result && kind(p) == '=' && p->depth == p->discard_expression_depth) {
+            VField field = mutable_field(p, &value, member);
+            v_advance(&p->lex);
+            VValue item = coerce(p, field.type, typed_expression(p, 1, field.type), member.line, false);
+            if (field.array_binding) {
+                VValue binding = record_at(p, value, field.type, field.offset);
+                replace_array_binding(p, binding, item);
+            } else {
+                if (borrows_array(field.type))
+                    item = transfer_array_value(p, item, application_allocations(p, member.line));
+                store_field(p, value, &field, item);
+            }
+            return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+        }
+        VType receiver_type = value.type;
         VType target = accessible_pointer_target(p, value.type, member.line);
         if (underlying(target) == VT_STRING) {
             value = read_string_reference(p, value, target);
-        } else if (array_type(target) && kind(p) != '(' && !type_application_followed_by(p->lex, '(')) {
+        } else if (array_type(target) && !type_application_followed_by(p->lex, '(') &&
+                   (kind(p) != '(' || cf_str_eq(member.text, CF_STR_LIT("join")) ||
+                    cf_str_eq(member.text, CF_STR_LIT("wait")) || cf_str_eq(member.text, CF_STR_LIT("map")) ||
+                    cf_str_eq(member.text, CF_STR_LIT("any")) || cf_str_eq(member.text, CF_STR_LIT("all")) ||
+                    cf_str_eq(member.text, CF_STR_LIT("count")))) {
             guard_or_panic(p, value.wire, "nil array reference");
             value.type = target;
         } else if (map_type(target)) {
@@ -6711,8 +8805,15 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                                                          : "cannot dereference a nil interface reference");
             }
             value.type = target;
+            layout_record(p, record_of(target));
         }
         if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str"))) {
+            if (take(p, '(')) {
+                expect(p, ')', "')' after str");
+                if (alias_type(value.type)) value = interpolated_value(p, value, member.line);
+                value.type = VT_STRING;
+                continue;
+            }
             value.type = typed_pointer_tag(VT_BYTE, 1, member.line);
             value.string_binding = 0;
             value.string_size = 0;
@@ -6725,11 +8826,49 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             continue;
         }
         int method = -1;
-        if (type_application_followed_by(p->lex, '(')) {
+        if (kind(p) == '[' && (type_application_followed_by(p->lex, '(') ||
+            (record_type(value.type) && !select_field(record_of(value.type), member, &(VField){0})))) {
             int module = method_module(value.type);
             if (module >= 0) method = specialize_function(p, (uint16_t)module, member, value.type, true);
+            if (method < 0 && record_type(value.type)) {
+                VEmbeddedMethod promoted = embedded_method(p, value.type, member, true);
+                if (promoted.ambiguous)
+                    cf_die(member.line, "V: ambiguous embedded method '%.*s'", CF_STR_FMT(member.text));
+                if (promoted.function >= 0) {
+                    VField field = {.type = promoted.receiver, .offset = promoted.offset, .mutable = true};
+                    value = load_field(p, value, &field);
+                    method = specialize_function(p, method_module(value.type), member, value.type, true);
+                }
+            }
         }
         if (take(p, '(')) {
+            VType dynamic = single_pointer_target(value.type);
+            if (!dynamic) dynamic = value.type;
+            if ((sum_type(dynamic) || interface_type(dynamic)) &&
+                (cf_str_eq(member.text, CF_STR_LIT("type_name")) || cf_str_eq(member.text, CF_STR_LIT("type_idx")))) {
+                value.type = dynamic;
+                if (cf_str_eq(member.text, CF_STR_LIT("type_name"))) {
+                    expect(p, ')', "')' after type_name");
+                    value = dynamic_type_name(p, value, at);
+                    continue;
+                }
+                expect(p, ')', "')' after type_idx");
+                value = interface_type(dynamic) ? load_field(p, value, &sum_tag_field) : sum_type_id(p, value);
+                continue;
+            }
+            if (thread_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("str"))) {
+                expect(p, ')', "')' after str");
+                VType result = thread_result(value.type);
+                value = result ? format_string(p, "thread(%s)", (VValue[4]){[3] = type_name_value(p, result, at)}, 4, at)
+                               : string_constant(p, "thread");
+                continue;
+            }
+            if (cf_str_eq(member.text, CF_STR_LIT("wait")) && (thread_type(value.type) ||
+                (array_type(value.type) && thread_type(array_of(value.type).element)))) {
+                expect(p, ')', "')' after wait");
+                value = wait_threads(p, value);
+                continue;
+            }
             VType flag_type = flag_enum_type(value.type) ? value.type : target;
             VFlagMethod flag_method = flag_enum_type(flag_type) ? flag_method_kind(member.text) : V_FLAG_NONE;
             if (method < 0 && flag_method) {
@@ -6739,12 +8878,14 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (interface_type(value.type) && field_index(record_of(value.type), member.text) >= 0) {
+            int entry = interface_type(value.type) ? field_index(record_of(value.type), member.text) : -1;
+            if (entry >= 0 && !record_of(value.type)->fields[entry].interface_field) {
                 value = parse_interface_method(p, value, member);
                 continue;
             }
             if (method < 0 && (byte_pointer(value.type) || underlying(value.type) == VT_C_STRING) &&
-                (cf_str_eq(member.text, CF_STR_LIT("vstring")) || cf_str_eq(member.text, CF_STR_LIT("vstring_with_len")))) {
+                (cf_str_eq(member.text, CF_STR_LIT("vstring")) || cf_str_eq(member.text, CF_STR_LIT("vstring_with_len")) ||
+                 cf_str_eq(member.text, CF_STR_LIT("vstring_literal")) || cf_str_eq(member.text, CF_STR_LIT("vstring_literal_with_len")))) {
                 value = vstring_from_pointer(p, value, member);
                 continue;
             }
@@ -6764,7 +8905,9 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 if (cf_str_eq(member.text, CF_STR_LIT("free"))) {
                     method = find_method(p, value, member, false);
                     if (method < 0) {
-                        value = free_string(p, value, member.line);
+                        if (!p->unsafe) cf_die(member.line, "V: string.free requires unsafe");
+                        expect(p, ')', "')' after free");
+                        value = release_string(p, value, member.line);
                         continue;
                     }
                 }
@@ -6800,11 +8943,15 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (method < 0 && (displayable_aggregate(value.type) || callback_type(value.type) || enum_type(value.type)) &&
+            if (method < 0 && (displayable_aggregate(value.type) || callback_type(value.type) ||
+                               enum_type(value.type) || c_pointer(value.type)) &&
                 cf_str_eq(member.text, CF_STR_LIT("str"))) {
                 method = find_method(p, value, member, false);
-                if (method < 0) {
+                if (method < 0 || (record_type(target) && !functions[method].borrow_receiver &&
+                                   !parameter_bit(functions[method].mutable_params, 0) && kind(p) == ')')) {
                     expect(p, ')', "')' after str");
+                    if (record_type(target) && !interface_type(target) && !sum_type(target) &&
+                        !map_type(target) && !option_type(target)) value.type = receiver_type;
                     value = interpolated_value(p, value, member.line);
                     continue;
                 }
@@ -6839,6 +8986,15 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
+            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("get"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    VValue index = subscript_expression(p, member.line);
+                    expect(p, ')', "')' after array index");
+                    value = optional_index(p, value, index, member.line);
+                    continue;
+                }
+            }
             VArrayOperation operation = array_type(value.type) ? array_operation_kind(member.text) : V_ARRAY_OP_NONE;
             if (method < 0 && operation) {
                 method = find_method(p, value, member, false);
@@ -6864,7 +9020,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
             }
             if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
-                (cf_str_eq(member.text, CF_STR_LIT("delete_last")) ||
+                (cf_str_eq(member.text, CF_STR_LIT("drop")) || cf_str_eq(member.text, CF_STR_LIT("pop_left")) ||
+                 cf_str_eq(member.text, CF_STR_LIT("delete_last")) ||
                  cf_str_eq(member.text, CF_STR_LIT("pop")) || cf_str_eq(member.text, CF_STR_LIT("first")) ||
                  cf_str_eq(member.text, CF_STR_LIT("last")))) {
                 method = find_method(p, value, member, false);
@@ -6873,7 +9030,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            bool grow = cf_str_eq(member.text, CF_STR_LIT("grow_cap"));
+            bool grow = cf_str_eq(member.text, CF_STR_LIT("grow_cap")) ||
+                        cf_str_eq(member.text, CF_STR_LIT("grow_len"));
             bool reserve = grow || cf_str_eq(member.text, CF_STR_LIT("ensure_cap"));
             bool array_free = cf_str_eq(member.text, CF_STR_LIT("free"));
             if (method < 0 && array_free && underlying(target) == VT_ARRAY_VIEW) {
@@ -6883,12 +9041,20 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (method < 0 && (reserve || array_free) && (array_type(value.type) || array_pointer_target(value.type))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = reserve ? ensure_array_capacity(p, value, grow, member.line) : free_array(p, value, member.line);
+                    value = reserve ? ensure_array_capacity(p, value, member) : free_array(p, value, member.line);
                     continue;
                 }
             }
             bool clear = cf_str_eq(member.text, CF_STR_LIT("clear"));
             bool reserve_map = cf_str_eq(member.text, CF_STR_LIT("reserve"));
+            if (method < 0 && map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("move"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    expect(p, ')', "')' after move");
+                    value = move_map(p, value, member.line);
+                    continue;
+                }
+            }
             if (method < 0 && map_type(value.type) &&
                 (reserve_map || clear || cf_str_eq(member.text, CF_STR_LIT("delete")))) {
                 method = find_method(p, value, member, false);
@@ -6914,7 +9080,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (method < 0 && array_type(value.type) && array_of(value.type).element == VT_STRING &&
+            if (method < 0 && array_type(value.type) && underlying(array_of(value.type).element) == VT_STRING &&
                 cf_str_eq(member.text, CF_STR_LIT("join"))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
@@ -6935,16 +9101,26 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     expect(p, ')', "')' after clone");
-                    value = copy_array_value(p, value, p->array_scope, false);
+                    value = copy_array_value(p, value, p->array_scope, V_RECORD_CLONE);
                     p->array_scope_used = true;
                     value.writable = true;
                     continue;
                 }
             }
-            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("reverse"))) {
+            if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
+                cf_str_eq(member.text, CF_STR_LIT("reverse_in_place"))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = reverse_array(p, value);
+                    value = reverse_in_place(p, value, member.line);
+                    continue;
+                }
+            }
+            bool repeat = cf_str_eq(member.text, CF_STR_LIT("repeat"));
+            if (method < 0 && array_type(value.type) &&
+                (cf_str_eq(member.text, CF_STR_LIT("reverse")) || (repeat && !array_of(value.type).length))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = copy_array_ordered(p, value, member, repeat);
                     continue;
                 }
             }
@@ -6955,7 +9131,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 if (method < 0) {
                     expect(p, ')', "')' after map method arguments");
                     VValue entries = load_field(p, value, &record_of(value.type)->fields[map_values]);
-                    value = copy_array_value(p, entries, p->array_scope, false);
+                    value = copy_array_value(p, entries, p->array_scope, V_RECORD_CLONE);
                     p->array_scope_used = true;
                     value.writable = true;
                     continue;
@@ -6990,9 +9166,16 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 if (method < 0) {
                     VField field;
                     const VRecord *owner = select_field(record_of(value.type), member, &field);
-                    if (owner && callback_type(field.type)) {
+                    if (owner && (callback_type(field.type) || callback_type(single_pointer_target(field.type)) ||
+                                  (option_type(field.type) && callback_type(record_of(field.type)->fields[0].type)))) {
                         check_reflected_field_access(p, owner, &field, reflected, member.line);
-                        value = parse_callback_args(p, load_field(p, value, &field), member.line);
+                        VValue callable = narrow_option_member(p, read_selected_field(p, value, field));
+                        if (option_type(callable.type)) cf_die(member.line, "V: unwrap an optional callback before calling it");
+                        if (!callback_type(callable.type)) {
+                            guard_or_panic(p, callable.wire, "cannot call a nil function reference");
+                            callable = load_field(p, callable, &(VField){.type = single_pointer_target(field.type)});
+                        }
+                        value = parse_callback_args(p, callable, member.line);
                         continue;
                     }
                     bool uniform = true;
@@ -7017,13 +9200,29 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = register_vlib_function(p, underlying(value.type), member);
                 if (method >= 0) value.type = functions[method].receiver;
             }
+            if (method < 0 && array_free && (record_type(value.type) || underlying(value.type) == VT_ERROR)) {
+                if (!p->unsafe) cf_die(member.line, "V: free requires unsafe");
+                expect(p, ')', "')' after free");
+                if (underlying(value.type) == VT_ERROR) {
+                    uint32_t done = label(p);
+                    branch(p, OP_BRZ, value.wire, done);
+                    release_string(p, load_field(p, value, &error_message_field), member.line);
+                    mark(p, done);
+                } else {
+                    release_record_fields(p, value, member);
+                }
+                value = (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+                continue;
+            }
             if (method < 0) method = find_method(p, value, member, true);
-            /* A reference can call a mutable method without rebinding the reference. */
-            if (record_type(target)) value.writable = true;
+            /* V also permits a reflected call to a mutable method on a value receiver. */
+            if (record_type(target) || reflected_call) value.writable = true;
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
             value = array_flags_member(p, value);
+        } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("element_size"))) {
+            value = constant(p, VT_INT, element_stride(array_of(value.type).element));
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("cap"))) {
             value = array_capacity(p, value);
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("data"))) {
@@ -7051,13 +9250,31 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             const VRecord *record = record_of(value.type);
             VField field;
             const VRecord *owner = select_field(record, member, &field);
-            if (!owner) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+            int slot = !owner && record->is_interface ? field_index(record, member.text) : -1;
+            if (slot >= 0) {
+                field = record->fields[slot];
+                if (field.mutable && !value.writable && !record_type(target))
+                    cf_die(member.line, "V: method requires a mutable receiver");
+                if (field.unsafe_call) cf_die(member.line, "V: cannot bind an unsafe interface method");
+                VValue code = interface_method_code(p, value, &field);
+                VValue data = interface_receiver(p, value, &field);
+                value = bind_method(p, data, code, member.line);
+                continue;
+            }
+            if (!owner) {
+                if (record_type(target)) value.writable = true;
+                VValue bound = method_value(p, value, member, method, record_type(target));
+                if (!bound.type)
+                    cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+                value = bound;
+                continue;
+            }
             check_reflected_field_access(p, owner, &field, reflected, member.line);
             if (owner->is_union && !p->unsafe) {
                 warning_prefix(p, member.line);
                 fputs("reading a union field requires unsafe\n", stderr);
             }
-            value = load_field(p, value, &field);
+            value = read_selected_field(p, value, field);
             if (underlying(value.type) == VT_STRING) value.string_binding = V_STRING_MEMBER;
         } else {
             if (!cf_str_eq(member.text, CF_STR_LIT("len"))) cf_die(member.line, "V: unsupported member");
@@ -7082,17 +9299,19 @@ static bool reference_type_followed_by(const VParser *p, int end) {
 }
 
 static VValue new_array_reference(VParser *p, VType type, int at) {
-    if (g_cf.main_core_id < 0) cf_die(at, "V: array references require a V application or test entry point");
-    VValue value = sized_array_literal(p, type);
-    VValue storage = transfer_array(p, value, application_allocations(p, at), false, true);
+    if (!has_runtime()) cf_die(at, "V: array references require a V application or test entry point");
+    VValue value = type ? sized_array_literal(p, type) : array_literal(p, VT_VOID);
+    type = value.type;
+    VValue storage = transfer_array(p, value, application_allocations(p, at), V_RECORD_CLONE, true);
     storage.type = typed_pointer_tag(type, 1, at);
     return storage;
 }
 
 static VValue new_literal_reference(VParser *p, VType type, int at) {
     if (array_type(type)) return new_array_reference(p, type, at);
-    if (!record_type(type)) cf_die(at, "V: a reference literal requires a struct, array, or map");
-    VValue value = named_initializer(p, type, at);
+    if (type && !record_type(type)) cf_die(at, "V: a reference literal requires a struct, array, or map");
+    VValue value = type ? named_initializer(p, type, at) : map_literal(p, VT_VOID);
+    type = value.type;
     VValue storage = retain_record_storage(p, value, at);
     storage.type = typed_pointer_tag(type, 1, at);
     return storage;
@@ -7125,6 +9344,28 @@ static VValue cast_reference(VParser *p, unsigned depth, int at) {
     expect(p, '(', "'(' after reference type");
     VValue value = cast_operand(p, reference);
     expect(p, ')', "')' after reference operand");
+    if (alias_type(target) && underlying(target) == VT_STRING && underlying(value.type) == VT_STRING)
+        return allocate_string_reference(p, value, reference, at);
+    VType source_sum = single_pointer_target(value.type);
+    if (p->unsafe && sum_type(source_sum) && record_type(target)) {
+        const VRecord *sum = record_of(source_sum);
+        int index = sum_variant_index(sum, target, (CfStr){0});
+        if (index >= 0) {
+            guard_or_panic(p, value.wire, "cannot cast a nil sum reference");
+            return record_at(p, value, reference, sum->fields[index].offset);
+        }
+    }
+    VType source_array = array_pointer_target(value.type);
+    bool plain_record = comptime_struct_type(target) && !borrows_array(target);
+    if (source_array && (scalar_pointer_target(reference) || underlying(reference) == VT_C_STRING || plain_record)) {
+        if (!p->unsafe) cf_die(at, "V: casting an array reference to an element pointer requires unsafe");
+        guard_or_panic(p, value.wire, "cannot cast a nil array reference to an element pointer");
+        value.type = source_array;
+        VValue result = {.type = reference, .wire = array_data(p, value)};
+        if (array_of(source_array).element == VT_BYTE && byte_buffer_pointer(reference))
+            result.buffer_capacity = array_capacity(p, value).wire + 1;
+        return result;
+    }
     if (pointer_type(reference) && record_type(value.type)) {
         const char *name = pointer_types.data[underlying(reference) - VT_POINTER_BASE].name;
         if (!strncmp(name, "&C.", 3)) {
@@ -7135,6 +9376,17 @@ static VValue cast_reference(VParser *p, unsigned depth, int at) {
             value.type = reference;
             return value;
         }
+    }
+    if (sum_type(target) && value.type != reference && value.type != VT_NIL) {
+        layout_record(p, record_of(target));
+        if (sum_variant_index(record_of(target), value.type, value.numeric_spelling) >= 0)
+            value = pack_sum(p, target, value, at);
+    }
+    if ((alias_type(target) || sum_type(target)) && record_type(target) &&
+        underlying(target) == underlying(value.type)) {
+        VValue storage = retain_record_storage(p, value, at);
+        storage.type = reference;
+        return storage;
     }
     if (!interface_type(target) || value.type == reference || value.type == VT_NIL)
         return coerce(p, reference, value, at, true);
@@ -7152,12 +9404,18 @@ static VValue prefix(VParser *p) {
     VToken tok = token(p);
     uint32_t start = g_cf.node_count;
     if (tok.kind == '&' && peek(p) == '[') {
-        VType pointer = parse_type(p);
+        v_advance(&p->lex);
+        if (peek(p) != ']' && !fixed_array_type_followed_by(p->lex, '{') &&
+            !fixed_array_type_followed_by(p->lex, '('))
+            return postfix(p, new_array_reference(p, VT_VOID, tok.line), start, false);
+        VType pointer = typed_pointer_tag(parse_type(p), 1, tok.line);
         VType target = array_pointer_target(pointer);
         if (kind(p) == '{') return postfix(p, new_array_reference(p, target, tok.line), start, false);
         expect(p, '(', "'(' after array pointer type");
         VValue value = expression(p, 1);
         expect(p, ')', "')' after array pointer operand");
+        if (p->unsafe && underlying(value.type) == VT_POINTER)
+            return postfix(p, (VValue){.type = pointer, .wire = value.wire}, start, false);
         VType array = array_type(value.type) ? value.type : array_pointer_target(value.type);
         if (!array || underlying(array) != underlying(target))
             cf_die(tok.line, "V: array pointer conversion requires an array with the same type");
@@ -7167,6 +9425,7 @@ static VValue prefix(VParser *p) {
         return postfix(p, value, start, false);
     }
     if (take(p, '&')) {
+        if (kind(p) == '{') return postfix(p, new_literal_reference(p, VT_VOID, tok.line), start, false);
         if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("map")) &&
             peek(p) == '[' && find_local(p, token(p).text) < 0) {
             VLexer type_start = p->lex;
@@ -7181,25 +9440,32 @@ static VValue prefix(VParser *p) {
         }
         if (reference_type_followed_by(p, '(') && find_function(p, current_module(p), token(p).text, VT_VOID) < 0)
             return postfix(p, cast_reference(p, 1, tok.line), start, false);
-        return variable_address(p, tok.line);
+        VValue address = variable_address(p, tok.line);
+        address.pointer_identity = true;
+        return address;
     }
     if (take(p, V_AND)) return postfix(p, cast_reference(p, 2, tok.line), start, false);
     if (take(p, '*')) {
         int local = kind(p) == V_NAME ? find_local(p, token(p).text) : -1;
+        if (local >= 0 && p->locals[local].iteration_ref && !pointer_type(p->locals[local].type) &&
+            peek(p) != '.' && peek(p) != '[' && peek(p) != '(' && peek(p) != '?') {
+            v_advance(&p->lex);
+            return local_value(p, local);
+        }
         if (local >= 0 && p->locals[local].element_borrow) {
             if (p->in_defer) cf_die(tok.line, "V: a local array element reference cannot be used in defer");
             VType type = p->locals[local].type;
             v_advance(&p->lex);
             return load_field(p, read_slot(p, type, local), &(VField){.type = single_pointer_target(type)});
         }
-        VValue address = prefix(p);
+        VValue address = narrow_option_member(p, prefix(p));
         VType target = single_pointer_target(address.type);
         if (option_type(target)) {
             if (!p->unsafe) guard_or_panic(p, address.wire, "cannot dereference a nil option reference");
             return record_at(p, address, target, 0);
         }
         if (underlying(target) == VT_STRING) return read_string_reference(p, address, target);
-        VType pointee = scalar_pointer_target(address.type);
+        VType pointee = callback_type(target) ? target : scalar_pointer_target(address.type);
         if (pointee) {
             if (!p->unsafe && !address.sort_reference)
                 guard_or_panic(p, address.wire, "cannot dereference a nil pointer");
@@ -7218,14 +9484,14 @@ static VValue prefix(VParser *p) {
             return record_at(p, address, underlying(address.type), 0);
         cf_die(tok.line, "V: dereferencing requires a typed reference");
     }
-    if (take(p, '!') || take(p, '-') || take(p, '~')) {
+    if (take(p, '!') || take(p, '+') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
             VToken number = expect(p, V_INTEGER, "an integer");
-            return runtime_integer_literal(p, number, true);
+            return postfix(p, runtime_integer_literal(p, number, true), start, false);
         }
         if (tok.kind == '-' && kind(p) == V_FLOAT) {
             VToken number = expect(p, V_FLOAT, "a float");
-            return float_constant(p, VT_F64, -float_literal(number));
+            return postfix(p, untyped_float_constant(p, -float_literal(number)), start, false);
         }
         VValue arg = expression(p, 6);
         if (tok.kind == '!') {
@@ -7235,6 +9501,17 @@ static VValue prefix(VParser *p) {
                             .narrow_if_true = arg.narrow_if_false, .narrow_if_false = arg.narrow_if_true};
         }
         arg.type = numeric_base(arg.type);
+        if (tok.kind == '+') {
+            if (!integer_width(arg.type) && !floating(arg.type))
+                cf_die(tok.line, "V: unary + requires a numeric operand");
+            return arg;
+        }
+        if (tok.kind == '-' && arg.untyped_float) {
+            int64_t bits = g_cf.consts[g_cf.nodes[arg.wire].imm];
+            double number;
+            memcpy(&number, &bits, sizeof(number));
+            return untyped_float_constant(p, -number);
+        }
         if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
         if (!integer_width(arg.type) && !(tok.kind == '~' && (arg.type == array_flags_type || flag_enum_type(arg.type))))
             require_type(tok.line, VT_INT, arg);
@@ -7243,8 +9520,11 @@ static VValue prefix(VParser *p) {
     }
     if (take(p, V_ARROW)) {
         VValue channel = postfix(p, operand(p), start, true);
-        bool optional = kind(p) == V_OR_BLOCK || kind(p) == '?';
-        return postfix(p, receive_channel(p, channel, optional, tok.line), start, false);
+        bool optional = kind(p) == V_OR_BLOCK || kind(p) == '?' || (kind(p) == '{' && p->depth == p->guard_depth);
+        VValue item = receive_channel(p, channel, optional, tok.line, (VValue){0}, 0);
+        if (take(p, V_OR_BLOCK))
+            item = check_option_value(p, item, tok.line, true, discard_fallback_value(p), "channel closed");
+        return postfix(p, item, start, false);
     }
     return postfix(p, operand(p), start, false);
 }
@@ -7278,11 +9558,143 @@ static VValue map_equality(VParser *p, VValue lhs, VValue rhs, int at) {
     return read_slot(p, VT_BOOL, result);
 }
 
+static VValue interface_equality(VParser *p, VValue lhs, VValue rhs, int at) {
+    if (p->interface_equal_core < 0) {
+        if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions for interface equality");
+        int id = p->interface_equal_core = (int)g_cf.core_count++;
+        functions[id] = (VFunction){0};
+        IPCore *core = &g_cf.cores[id];
+        cf_reset_core(core);
+        strcpy(core->name, ".Lcf_v_interface_equal");
+        core->is_static = true;
+        core->no_inline = true;
+        core->ret_type = abi_type(VT_BOOL);
+        core->num_params = 2;
+        core->param_offset = cf_reserve_param_types(2);
+        g_cf.param_types[core->param_offset] = abi_type(VT_POINTER);
+        g_cf.param_types[core->param_offset + 1] = abi_type(VT_POINTER);
+    }
+    return call(p, OP_CORE_CALL, p->interface_equal_core, VT_BOOL, (VValue[]){lhs, rhs}, 2, 2);
+}
+
+/* A comparison can precede the code that boxes its operands. Emit the
+ * dispatch after walking the reachable functions, when their tags are known. */
+static void lower_interface_equality(VParser *p) {
+    p->core = &g_cf.cores[p->interface_equal_core];
+    p->core->start_node = g_cf.node_count;
+    p->bindings = 0;
+    p->local = -1;
+    VValue lhs = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+    VValue rhs = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+    VValue tag = load_field(p, lhs, &sum_tag_field);
+    VValue other = load_field(p, rhs, &sum_tag_field);
+    uint32_t different = label(p), equal = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_NE, tag, other).wire, different);
+    for (size_t i = 0; i < interface_tags.count; i++) {
+        VType type = interface_tags.data[i];
+        uint32_t next = label(p);
+        branch(p, OP_BRNZ, compare(p, CC_NE, tag, constant(p, VT_INT, type)).wire, next);
+        VField field = {.type = record_type(type) ? VT_POINTER : type, .offset = 8};
+        VValue a = load_field(p, lhs, &field), b = load_field(p, rhs, &field);
+        if (record_type(type)) {
+            branch(p, OP_BRNZ, compare(p, CC_EQ, a, b).wire, equal);
+            branch(p, OP_BRZ, a.wire, different);
+            branch(p, OP_BRZ, b.wire, different);
+            a.type = b.type = type;
+            p->file = record_of(type)->file;
+        }
+        VValue result = field_equality(p, a, b, line(p));
+        emit(p, OP_RET, FLAG_BOOL, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
+        mark(p, next);
+    }
+    /* Two empty interfaces have no concrete type. */
+    branch(p, OP_BRNZ, tag.wire, different);
+    mark(p, equal);
+    emit(p, OP_RET, FLAG_BOOL, 0, constant(p, VT_BOOL, true).wire, WIRE_NONE, WIRE_NONE, 0);
+    mark(p, different);
+    emit(p, OP_RET, FLAG_BOOL, 0, constant(p, VT_BOOL, false).wire, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
+static VValue compare_record_fields(VParser *p, VValue lhs, VValue rhs, int at);
+static void set_map_entry(VParser *p, VValue map, VValue key, VValue value);
+
+static void lower_record_helper(VParser *p, VRecordHelper helper) {
+    p->core = &g_cf.cores[helper.id];
+    p->core->start_node = g_cf.node_count;
+    p->local = -1;
+    p->bindings = 0;
+    p->file = record_of(helper.type)->file;
+    VValue a = read_slot(p, helper.type, typed_slot(p, VT_POINTER));
+    if (helper.operation == V_RECORD_TYPE_NAME) {
+        const VRecord *record = record_of(helper.type);
+        VValue tag = load_field(p, a, &sum_tag_field);
+        size_t count = record->is_interface ? interface_tags.count : record->field_count;
+        for (size_t i = 0; i < count; i++) {
+            VType type = record->is_interface ? interface_tags.data[i] : record->fields[i].type;
+            uint32_t next = label(p);
+            VValue key = constant(p, VT_INT, record->is_interface ? type : i);
+            branch(p, OP_BRNZ, compare(p, CC_NE, tag, key).wire, next);
+            VValue name = record->is_interface ? string_constant(p, type_name(type))
+                : literal(p, v_store_string_text(record->fields[i].name, line(p)));
+            emit(p, OP_RET, 0, 0, name.wire, WIRE_NONE, WIRE_NONE, 0);
+            mark(p, next);
+        }
+        emit(p, OP_RET, 0, 0, string_constant(p, "nil").wire, WIRE_NONE, WIRE_NONE, 0);
+    } else if (helper.operation == V_RECORD_DISPLAY) {
+        VValue parent = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+        VValue indent = read_slot(p, VT_INT, typed_slot(p, VT_INT));
+        begin_array_scope(p);
+        VValue text = render_record(p, a, parent, indent, line(p));
+        end_array_scope(p);
+        emit(p, OP_RET, 0, 0, text.wire, WIRE_NONE, WIRE_NONE, 0);
+    } else if (helper.operation == V_MAP_SET || helper.operation == V_MAP_INDEX) {
+        const VRecord *map = record_of(helper.type);
+        VType key_type = array_of(map->fields[0].type).element;
+        VValue key = read_slot(p, key_type, typed_slot(p, key_type));
+        if (helper.operation == V_MAP_INDEX) {
+            VValue index = map_key_index(p, key, load_field(p, a, &map->fields[0]));
+            emit(p, OP_RET, 0, 0, index.wire, WIRE_NONE, WIRE_NONE, 0);
+        } else {
+            VType item = array_of(map->fields[1].type).element;
+            set_map_entry(p, a, key, read_slot(p, item, typed_slot(p, item)));
+            emit(p, OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+        }
+    } else {
+        VValue b = read_slot(p, helper.type, typed_slot(p, VT_POINTER));
+        if (helper.operation == V_RECORD_EQUAL) {
+            VValue result = compare_record_fields(p, a, b, line(p));
+            emit(p, OP_RET, FLAG_BOOL, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
+        } else {
+            lower_record_copy(p, a, b, helper.operation);
+        }
+    }
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
 static VValue record_equality(VParser *p, VValue lhs, VValue rhs, int at) {
     rhs = coerce(p, lhs.type, rhs, at, false);
     const VRecord *record = record_of(lhs.type);
-    if (record->is_union || record->is_interface || record->type == VT_ARRAY_VIEW)
+    if (int128_type(lhs.type)) {
+        lhs.type = rhs.type = VT_POINTER;
+        VValue args[] = {lhs, rhs, constant(p, VT_USIZE, record->size)};
+        VValue order = native_call(p, "memcmp", VT_INT, args, 3, 3);
+        return compare(p, CC_EQ, order, constant(p, VT_INT, 0));
+    }
+    if (record->is_interface) return interface_equality(p, lhs, rhs, at);
+    if (record->is_union || record->type == VT_ARRAY_VIEW)
         cf_die(at, "V: unsupported comparison of %s", type_name(lhs.type));
+    if (record->has_array || (record->is_option && record_type(single_pointer_target(record->fields[0].type)))) {
+        uint16_t id = record_helper(lhs.type, V_RECORD_EQUAL, at);
+        return call(p, OP_CORE_CALL, id, VT_BOOL, (VValue[]){lhs, rhs}, 2, 2);
+    }
+    return compare_record_fields(p, lhs, rhs, at);
+}
+
+static VValue compare_record_fields(VParser *p, VValue lhs, VValue rhs, int at) {
+    const VRecord *record = record_of(lhs.type);
     enter(p);
     if (record->is_map) {
         VValue result = map_equality(p, lhs, rhs, at);
@@ -7307,7 +9719,14 @@ static VValue record_equality(VParser *p, VValue lhs, VValue rhs, int at) {
             branch(p, OP_BRNZ, compare(p, CC_NE, tag, constant(p, VT_INT, variant)).wire, next);
             const VField *field = &record->fields[i];
             VValue a = load_field(p, lhs, field), b = load_field(p, rhs, field);
-            write_slot(p, result, field_equality(p, a, b, at));
+            VType target = single_pointer_target(field->type);
+            if (record->is_option && comptime_struct_type(target)) {
+                VToken eq = {CF_STR_LIT("=="), V_EQ, at};
+                int method = find_comparison_method(p, a, eq);
+                write_slot(p, result, lower_record_comparison(p, method, eq, a, b));
+            } else {
+                write_slot(p, result, field_equality(p, a, b, at));
+            }
             jump(p, done);
             mark(p, next);
         }
@@ -7338,8 +9757,9 @@ static VValue compare_arrays(VParser *p, VValue lhs, VValue rhs, int at, bool ma
     write_slot(p, result, yes);
     branch(p, OP_BRZ, length.wire, done);
     if (integer_width(underlying(element)) || underlying(element) == VT_BOOL ||
+        (array_of(lhs.type).length && floating(underlying(element))) ||
         (map_keys && !array_type(element) && underlying(element) != VT_STRING)) {
-        /* Integer elements have one stored representation for each value. */
+        /* V compares fixed float arrays by representation, including signed zero. */
         VValue stride = constant(p, VT_USIZE, element_stride(element));
         VValue args[] = {
             {.type = VT_POINTER, .wire = array_data(p, lhs)},
@@ -7390,7 +9810,7 @@ static VValue map_key_equality(VParser *p, VValue lhs, VValue rhs, int at) {
 static VValue field_equality(VParser *p, VValue lhs, VValue rhs, int at) {
     VToken token = {CF_STR_LIT("=="), V_EQ, at};
     int method = find_comparison_method(p, lhs, token);
-    if (method >= 0) return invoke_comparison_method(p, method, token, lhs, rhs);
+    if (method >= 0) return lower_record_comparison(p, method, token, lhs, rhs);
     if (array_type(lhs.type)) return array_equality(p, lhs, rhs, at);
     if (record_type(lhs.type)) return record_equality(p, lhs, rhs, at);
     return compare(p, CC_EQ, lhs, rhs);
@@ -7461,16 +9881,26 @@ static VType enum_operand_hint(VParser *p, int min_prec) {
     return enum_type(type) ? type : VT_VOID;
 }
 
+static CfStr variant_spelling(const VParser *p, VToken name);
+
 static VValue expression(VParser *p, int min_prec) {
     int start_line = line(p);
+    unsigned indent = p->lex.indent;
     enter(p);
     VType expected = p->expected_enum;
     VType hint = enum_operand_hint(p, min_prec);
     if (hint) p->expected_enum = hint;
-    VValue lhs = prefix(p);
+    /* A null comparison does not construct a reference. Keep bare nil
+     * confined to the comparison itself, in either operand order. */
+    bool nil_left = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("nil")) &&
+                    min_prec <= precedence(V_EQ) && (peek(p) == V_EQ || peek(p) == V_NE);
+    if (nil_left) v_advance(&p->lex);
+    VValue lhs = nil_left ? constant(p, VT_NIL, 0) : prefix(p);
     p->expected_enum = expected;
     for (int prec; (prec = precedence(kind(p))) >= min_prec;) {
         if (word_token(token(p)) && peek(p) == ':') break;
+        /* At the same indentation a signed value starts a new statement. */
+        if (p->lex.newline_before && (kind(p) == '-' || kind(p) == '+') && p->lex.indent <= indent) break;
         if (kind(p) == '*' && line(p) > start_line && assignment_start(p)) break;
         VToken tok = token(p);
         v_advance(&p->lex);
@@ -7479,17 +9909,25 @@ static VValue expression(VParser *p, int min_prec) {
             VType element = channel_of(lhs.type)->element;
             VValue item = coerce(p, element, typed_expression(p, 1, element), tok.line, false);
             if (borrows_array(element))
-                item = copy_array_value(p, item, application_allocations(p, tok.line), false);
+                item = copy_array_value(p, item, application_allocations(p, tok.line), V_RECORD_CLONE);
             send_channel(p, lhs, item);
             lhs = (VValue){.type = VT_VOID, .wire = WIRE_NONE};
             continue;
         }
+        if ((tok.kind == V_IS || tok.kind == V_NOT_IS) && underlying(lhs.type) == VT_ERROR &&
+            kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("none"))) {
+            v_advance(&p->lex);
+            lhs = compare(p, tok.kind == V_IS ? CC_EQ : CC_NE, error_tag(p, lhs), constant(p, VT_INT, 0));
+            continue;
+        }
         if (tok.kind == V_IS || tok.kind == V_NOT_IS) {
+            CfStr spelling = variant_spelling(p, token(p));
             VType target = parse_type(p);
-            if (sum_type(lhs.type) && sum_variant_index(record_of(lhs.type), target, tok.line) < 0)
+            lhs = variant_receiver(p, lhs);
+            if (sum_type(lhs.type) && sum_variant_index(record_of(lhs.type), target, spelling) < 0)
                 lhs = narrow_variant_value(p, lhs, tok.line);
-            uint32_t fact = save_narrowing((VNarrowing){.address = lhs.wire, .target = target}, tok.line);
-            lhs = variant_test(p, lhs, target, tok);
+            uint32_t fact = save_narrowing((VNarrowing){.address = lhs.wire, .target = target, .spelling = spelling}, tok.line);
+            lhs = variant_test(p, lhs, target, spelling, tok);
             if (tok.kind == V_IS) lhs.narrow_if_true = fact;
             else lhs.narrow_if_false = fact;
             continue;
@@ -7518,20 +9956,87 @@ static VValue expression(VParser *p, int min_prec) {
         }
         bool reference_comparison = prec == 3 && record_type(single_pointer_target(lhs.type));
         int comparison_method = prec == 3 && !reference_comparison ? find_comparison_method(p, lhs, tok) : -1;
-        if (comparison_method >= 0 && !functions[comparison_method].borrow_receiver &&
-            record_type(lhs.type) && lhs.writable)
+        if (record_type(lhs.type) && lhs.writable &&
+            (tok.kind == V_IN || tok.kind == V_NOT_IN ||
+             (comparison_method >= 0 && !functions[comparison_method].borrow_receiver)))
             lhs = snapshot_record(p, lhs);
         bool equality = tok.kind == V_EQ || tok.kind == V_NE;
         VType lhs_enum_target = equality ? scalar_pointer_target(lhs.type) : VT_VOID;
         VType expected_rhs = enum_type(lhs_enum_target) ? lhs_enum_target : lhs.type;
         bool typed_rhs = enum_type(expected_rhs) ||
-            (equality && array_type(lhs.type) && enum_type(array_of(lhs.type).element)) ||
+            (equality && record_type(lhs.type) && record_of(lhs.type)->anonymous_source && kind(p) == V_STRUCT) ||
+            (equality && array_type(lhs.type) && (interface_type(array_of(lhs.type).element) ||
+                enum_type(array_of(lhs.type).element) ||
+                (kind(p) == '[' && peek(p) == ']'))) ||
             (wide_integer(numeric_base(lhs.type)) && tok.kind != V_SHL && tok.kind != V_SHR && tok.kind != V_USHR);
-        VValue rhs = typed_rhs ? typed_expression(p, prec + 1, expected_rhs) : expression(p, prec + 1);
+        VValue rhs;
+        if (equality && (c_pointer(lhs.type) || callback_type(lhs.type)) &&
+            kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("nil"))) {
+            v_advance(&p->lex);
+            rhs = constant(p, VT_NIL, 0);
+        } else {
+            rhs = typed_rhs ? typed_expression(p, prec + 1, expected_rhs) : expression(p, prec + 1);
+        }
+        if (!equality) {
+            lhs = narrow_option_member(p, lhs);
+            rhs = narrow_option_member(p, rhs);
+        }
+        if (equality && translated_file(p)) {
+            if (array_type(lhs.type) && array_of(lhs.type).length && single_pointer_target(rhs.type))
+                lhs = coerce(p, rhs.type, lhs, tok.line, false);
+            else if (array_type(rhs.type) && array_of(rhs.type).length && single_pointer_target(lhs.type))
+                rhs = coerce(p, lhs.type, rhs, tok.line, false);
+        }
+        if (equality && callback_type(lhs.type) && callback_type(rhs.type) &&
+            compatible_callback(lhs.type, rhs.type, 0))
+            rhs.type = lhs.type;
+        if (equality && (((lhs.type == VT_NIL || lhs.type == VT_POINTER) && callback_type(rhs.type)) ||
+                         ((rhs.type == VT_NIL || rhs.type == VT_POINTER) && callback_type(lhs.type))))
+            lhs.type = rhs.type = VT_POINTER;
+        /* Comparing an optional pointer with nil tests presence, even if a
+         * present payload itself points to address zero. */
+        if (equality && lhs.type == VT_NIL && option_type(rhs.type) && c_pointer(record_of(rhs.type)->fields[0].type)) {
+            lhs.type = VT_NONE;
+            nil_left = false;
+        }
+        if (equality && rhs.type == VT_NIL && option_type(lhs.type) && c_pointer(record_of(lhs.type)->fields[0].type))
+            rhs.type = VT_NONE;
+        if (nil_left && !c_pointer(rhs.type)) cf_die(tok.line, "V: nil comparison requires a pointer");
+        nil_left = false;
         uint8_t arithmetic = arith_op(tok.kind);
+        VValue overloaded = arithmetic_method(p, lhs, rhs, arithmetic, tok.line);
+        if (overloaded.type) {
+            lhs = overloaded;
+            continue;
+        }
         if (flag_enum_type(lhs.type) && flag_bit_operation(arithmetic)) {
             rhs = coerce(p, lhs.type, rhs, tok.line, false);
             lhs = (VValue){.type = lhs.type, .wire = op(p, arithmetic, lhs.wire, rhs.wire)};
+            continue;
+        }
+        if (equality && lhs.type != VT_NONE && rhs.type != VT_NONE && option_type(lhs.type) != option_type(rhs.type)) {
+            if (option_type(lhs.type)) rhs = pack_option(p, lhs.type, rhs, tok.line);
+            else lhs = pack_option(p, rhs.type, lhs, tok.line);
+        }
+        if (equality && lhs.type != VT_NONE && rhs.type != VT_NONE && lhs.type != VT_NIL && rhs.type != VT_NIL &&
+            interface_type(lhs.type) != interface_type(rhs.type) &&
+            !interface_type(single_pointer_target(lhs.type)) && !interface_type(single_pointer_target(rhs.type))) {
+            if (interface_type(lhs.type)) rhs = pack_interface(p, lhs.type, rhs, tok.line, true);
+            else lhs = pack_interface(p, rhs.type, lhs, tok.line, true);
+        }
+        VType left_record = underlying(method_receiver_type(lhs.type));
+        if (equality && (interface_type(left_record) || sum_type(left_record)) &&
+            left_record == underlying(method_receiver_type(rhs.type)) &&
+            (pointer_type(lhs.type) || pointer_type(rhs.type)) &&
+            !lhs.pointer_identity && !rhs.pointer_identity) {
+            if (pointer_type(lhs.type) && pointer_type(rhs.type)) {
+                lhs = lower_record_comparison(p, -1, tok, lhs, rhs);
+            } else {
+                lhs = variant_receiver(p, lhs);
+                rhs = variant_receiver(p, rhs);
+                lhs = record_equality(p, lhs, rhs, tok.line);
+                if (tok.kind == V_NE) lhs.wire = op(p, OP_LNOT, lhs.wire, WIRE_NONE);
+            }
             continue;
         }
         if (reference_comparison &&
@@ -7541,8 +10046,12 @@ static VValue expression(VParser *p, int min_prec) {
             lhs.type = numeric_base(lhs.type);
             rhs.type = numeric_base(rhs.type);
         }
-        if (comparison_method >= 0) {
-            lhs = invoke_comparison_method(p, comparison_method, tok, lhs, rhs);
+        bool mixed_reference = pointer_type(lhs.type) != pointer_type(rhs.type);
+        bool compare_pointees = equality && left_record == underlying(method_receiver_type(rhs.type)) &&
+            (mixed_reference || (reference_comparison && !lhs.pointer_identity && !rhs.pointer_identity)) &&
+            comptime_struct_type(left_record) && record_of(left_record)->module != V_C_NAMESPACE;
+        if (comparison_method >= 0 || compare_pointees) {
+            lhs = lower_record_comparison(p, comparison_method, tok, lhs, rhs);
         } else if ((array_type(lhs.type) || (record_type(lhs.type) && record_type(rhs.type))) &&
                    (tok.kind == V_EQ || tok.kind == V_NE)) {
             lhs = array_type(lhs.type) ? array_equality(p, lhs, rhs, tok.line) : record_equality(p, lhs, rhs, tok.line);
@@ -7558,6 +10067,10 @@ static VValue expression(VParser *p, int min_prec) {
             if (map) rhs = load_field(p, rhs, &record_of(rhs.type)->fields[0]);
             if (!array_type(rhs.type)) cf_die(tok.line, "V: membership requires an array or map");
             VType element = array_of(rhs.type).element;
+            if (underlying(element) == VT_STRING && string_reference(lhs.type)) {
+                guard_or_panic(p, lhs.wire, "nil string reference");
+                lhs = read_string_reference(p, lhs, element);
+            }
             if (!rune_integer_pair(lhs.type, element)) lhs = coerce(p, element, lhs, tok.line, false);
             VValue index = map ? map_key_index(p, lhs, rhs) : array_index_of(p, lhs, rhs);
             lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
@@ -7566,6 +10079,9 @@ static VValue expression(VParser *p, int min_prec) {
         } else if ((tok.kind == '+' || tok.kind == '-') && scalar_pointer_target(lhs.type)) {
             lhs = offset_scalar_pointer(p, lhs, rhs, arith_op(tok.kind), tok.line);
         } else if (prec == 3) {
+            if (underlying(lhs.type) == underlying(rhs.type) &&
+                (underlying(lhs.type) == VT_STRING || underlying(lhs.type) == VT_BOOL))
+                lhs.type = rhs.type = underlying(lhs.type);
             if (equality && enum_type(rhs.type) && enum_type(lhs_enum_target))
                 lhs = enum_reference_value(p, lhs, lhs_enum_target);
             if (equality && enum_type(lhs.type)) {
@@ -7580,13 +10096,16 @@ static VValue expression(VParser *p, int min_prec) {
                 if (option_type(option.type)) {
                     VValue tag = load_field(p, option, &sum_tag_field);
                     lhs = compare(p, comparison(tok.kind), tag, constant(p, VT_INT, 0));
-                    uint32_t present = save_narrowing((VNarrowing){.address = option.wire}, tok.line);
+                    uint32_t present = save_narrowing((VNarrowing){.address = option_address(option)}, tok.line);
                     if (tok.kind == V_NE) lhs.narrow_if_true = present;
                     else lhs.narrow_if_false = present;
+                } else if (result_type(option.type)) {
+                    VValue error = load_field(p, option, &result_error_field);
+                    lhs = compare(p, tok.kind == V_EQ ? CC_NE : CC_EQ, error, constant(p, VT_ERROR, 0));
                 } else if (underlying(option.type) == VT_ERROR) {
-                    lhs = compare(p, comparison(tok.kind), option, constant(p, VT_ERROR, 0));
+                    lhs = compare(p, comparison(tok.kind), error_tag(p, option), constant(p, VT_INT, 0));
                 } else {
-                    cf_die(tok.line, "V: none requires an option or IError for comparison");
+                    cf_die(tok.line, "V: none requires an option, result or IError for comparison");
                 }
                 continue;
             }
@@ -7600,14 +10119,9 @@ static VValue expression(VParser *p, int min_prec) {
                 lhs = read_string_reference(p, lhs, VT_STRING);
                 rhs = read_string_reference(p, rhs, VT_STRING);
             }
-            if (rune_integer_pair(lhs.type, rhs.type) ||
-                ((lhs.type == VT_USIZE || rhs.type == VT_USIZE) && integer_width(lhs.type) && integer_width(rhs.type))) {
+            if (integer_width(lhs.type) && integer_width(rhs.type)) {
                 lhs = compare_integers(p, comparison(tok.kind), lhs, rhs);
                 continue;
-            }
-            if ((lhs.type == VT_I64 || rhs.type == VT_I64) && integer_width(lhs.type) && integer_width(rhs.type)) {
-                lhs = coerce(p, VT_I64, lhs, tok.line, false);
-                rhs = coerce(p, VT_I64, rhs, tok.line, false);
             } else if (c_pointer(lhs.type) && c_pointer(rhs.type) && lhs.type != rhs.type) {
                 lhs = coerce(p, VT_POINTER, lhs, tok.line, false);
                 rhs = coerce(p, VT_POINTER, rhs, tok.line, false);
@@ -7617,28 +10131,42 @@ static VValue expression(VParser *p, int min_prec) {
                 lhs = coerce(p, type, lhs, tok.line, false);
                 rhs = coerce(p, type, rhs, tok.line, false);
             }
-            if (narrow_integer(lhs.type) && rhs.type == VT_INT)
-                lhs = coerce(p, VT_INT, lhs, tok.line, false);
-            if (lhs.type == VT_INT && narrow_integer(rhs.type))
-                rhs = coerce(p, VT_INT, rhs, tok.line, false);
             require_type(tok.line, lhs.type, rhs);
             if (lhs.type == VT_VOID || array_type(lhs.type) || record_type(lhs.type) ||
                 ((lhs.type == VT_BOOL || c_pointer(lhs.type)) && tok.kind != V_EQ && tok.kind != V_NE))
                 cf_die(tok.line, "V: unsupported comparison of %s", type_name(lhs.type));
             lhs = compare(p, comparison(tok.kind), lhs, rhs);
-        } else if (record_type(lhs.type) && arithmetic_method_name(tok.kind)) {
-            int method = find_method(p, lhs, tok, true);
-            VValue args[] = {lhs, coerce(p, functions[method].params[1], rhs, tok.line, false)};
-            lhs = invoke_function(p, method, args, tok.line);
         } else {
+            if ((lhs.untyped_float || rhs.untyped_float) &&
+                (tok.kind == '+' || tok.kind == '-' || tok.kind == '*' || tok.kind == '/')) {
+                VStaticValue left = untyped_float_operand(lhs), right = untyped_float_operand(rhs);
+                bool zero_divisor = tok.kind == '/' &&
+                    (right.type == VT_F64 ? right.value.real == 0 : right.value.integer == 0);
+                if (left.type && right.type && !zero_divisor) {
+                    VStaticValue folded = fold_float(left, right, tok);
+                    lhs = untyped_float_constant(p, folded.value.real);
+                    continue;
+                }
+            }
             bool shift = tok.kind == V_SHL || tok.kind == V_SHR || tok.kind == V_USHR;
+            if (lhs.untyped_integer && rhs.untyped_integer && lhs.type == VT_INT && rhs.type == VT_INT &&
+                !shift && g_cf.nodes[lhs.wire].op == OP_CONST && g_cf.nodes[rhs.wire].op == OP_CONST) {
+                VStaticValue a = {.type = VT_INT, .value.integer = g_cf.consts[g_cf.nodes[lhs.wire].imm]};
+                VStaticValue b = {.type = VT_INT, .value.integer = g_cf.consts[g_cf.nodes[rhs.wire].imm]};
+                if (b.value.integer || (tok.kind != '/' && tok.kind != '%')) {
+                    lhs = constant(p, VT_INT, fold_integer(a, b, tok).value.integer);
+                    lhs.untyped_integer = true;
+                    continue;
+                }
+            }
             VType type = lhs.type == array_flags_type || (shift && integer_width(lhs.type))
                 ? lhs.type : numeric_width(lhs, rhs);
+            if (translated_file(p) && narrow_integer(type)) type = VT_INT;
             bool mixed_word = integer_width(lhs.type) && integer_width(rhs.type) &&
                               (lhs.type == VT_USIZE || rhs.type == VT_USIZE);
-            lhs = coerce(p, type, lhs, tok.line, mixed_word || (type == VT_RUNE && integer_width(lhs.type)));
+            lhs = coerce(p, type, lhs, tok.line, mixed_word || (unsigned_word(type) && integer_width(lhs.type)));
             if (!shift || !integer_width(rhs.type))
-                rhs = coerce(p, type, rhs, tok.line, mixed_word || (type == VT_RUNE && integer_width(rhs.type)));
+                rhs = coerce(p, type, rhs, tok.line, mixed_word || (unsigned_word(type) && integer_width(rhs.type)));
             lhs = numeric_op(p, arith_op(tok.kind), lhs, rhs, tok.line);
         }
     }
@@ -7695,7 +10223,7 @@ static VValue sort_before(VParser *p, VValue a, VValue b, int at) {
     }
     VToken less = {CF_STR_LIT("<"), '<', at};
     int method = find_comparison_method(p, a, less);
-    if (method >= 0) return invoke_comparison_method(p, method, less, a, b);
+    if (method >= 0) return lower_record_comparison(p, method, less, a, b);
     VType type = underlying(a.type);
     if (type != VT_STRING && !integer_width(type) && !floating(type))
         cf_die(at, "V: sorting '%s' requires a comparison", type_name(a.type));
@@ -7767,7 +10295,7 @@ static VValue sort_array(VParser *p, VValue array, bool with_compare, bool copy,
         }
     }
     if (copy) {
-        array = copy_array_value(p, array, p->array_scope, false);
+        array = copy_array_value(p, array, p->array_scope, V_RECORD_CLONE);
         if (array_of(array.type).length) array.type = array_tag(element, 0, at);
         p->array_scope_used = true;
         array.writable = true;
@@ -7848,8 +10376,15 @@ static VValue sort_array(VParser *p, VValue array, bool with_compare, bool copy,
 }
 
 static bool assignment_path(VLexer *lex) {
-    while (lex->token.kind == '.' || lex->token.kind == '[') {
-        if (lex->token.kind == '.') {
+    while (lex->token.kind == '.' || lex->token.kind == '[' || lex->token.kind == '?' || lex->token.kind == '#') {
+        if (lex->token.kind == '#') {
+            v_advance(lex);
+            if (lex->token.kind != '[') return false;
+        }
+        if (lex->token.kind == '?') {
+            v_advance(lex);
+            if (lex->token.kind != '.' && lex->token.kind != '[') return false;
+        } else if (lex->token.kind == '.') {
             v_advance(lex);
             if (lex->token.kind == '$') {
                 v_advance(lex);
@@ -7885,8 +10420,15 @@ static bool slice_path(VLexer path) {
 
 static VType path_value_type(const VParser *p, VType type, VLexer *path, bool read) {
     /* Resolve the type without evaluating any index expressions. */
-    while (path->token.kind == '.' || path->token.kind == '[') {
-        if (path->token.kind == '[') {
+    while (path->token.kind == '.' || path->token.kind == '[' || (!read && (path->token.kind == '?' || path->token.kind == '#'))) {
+        if (path->token.kind == '#') v_advance(path);
+        if (path->token.kind == '?') {
+            if (!option_type(type)) return VT_VOID;
+            type = record_of(type)->fields[0].type;
+            v_advance(path);
+        } else if (path->token.kind == '[') {
+            VType array = array_pointer_target(type);
+            if (read && array) type = array;
             VType map = map_pointer_target(type);
             if (map) type = map;
             if (map_type(type)) {
@@ -7895,8 +10437,8 @@ static VType path_value_type(const VParser *p, VType type, VLexer *path, bool re
                 if (!v_skip_group(path, '[')) return VT_VOID;
                 continue;
             }
-            VType element = array_type(type) ? array_of(type).element : scalar_pointer_target(type);
-            if (read && array_type(type) && slice_path(*path)) {
+            VType element = array_type(type) ? array_of(type).element : indexed_pointer_target(type);
+            if (array_type(type) && slice_path(*path)) {
                 element = array_of(type).length ? array_tag(element, 0, path->token.line) : underlying(type);
             } else if (read && underlying(type) == VT_STRING) {
                 element = slice_path(*path) ? VT_STRING : VT_BYTE;
@@ -7919,6 +10461,9 @@ static VType path_value_type(const VParser *p, VType type, VLexer *path, bool re
                 (array_type(type) || array_type(target) || map_type(type) ||
                  underlying(type) == VT_STRING || underlying(target) == VT_STRING)) {
                 type = VT_INT;
+            } else if (read && (array_type(type) || array_type(target)) &&
+                       select_field(record_of(VT_ARRAY_VIEW), member, &field)) {
+                type = field.type;
             } else if (array_type(type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
                 type = array_flags_type;
             } else {
@@ -7944,21 +10489,33 @@ static bool array_append_start(const VParser *p) {
     if (kind(p) != V_NAME) return false;
     VLexer after = p->lex;
     v_advance(&after);
-    if (after.token.kind != V_SHL && after.token.kind != '.' && after.token.kind != '[') return false;
-    if (after.token.kind != V_SHL && find_local(p, token(p).text) < 0) return false;
+    if (after.token.kind != V_SHL && after.token.kind != '.' && after.token.kind != '[' && after.token.kind != '?') return false;
+    if (after.token.kind != V_SHL && find_local(p, token(p).text) < 0) {
+        const VGlobal *global = find_global(current_module(p), token(p).text);
+        if (!global || !record_type(global->type) || after.token.kind != '.') return false;
+    }
     VType type = path_value_type(p, local_or_global_type(p, token(p)), &after, true);
-    return after.token.kind == V_SHL && array_type(type);
+    if (after.token.kind == '?' && option_type(type)) {
+        type = record_of(type)->fields[0].type;
+        v_advance(&after);
+    }
+    return after.token.kind == V_SHL && (array_type(type) || array_pointer_target(type));
 }
 
 static bool assignment_start(const VParser *p) {
-    if (kind(p) == V_MUT || array_append_start(p)) return true;
+    if (kind(p) == V_MUT || shared_modifier(p) || array_append_start(p)) return true;
     VLexer after = p->lex;
     if (kind(p) == '*') {
         v_advance(&after);
         if (after.token.kind == V_NAME) v_advance(&after);
         else if (after.token.kind != '(') return false;
+        if (after.token.kind == '?') {
+            v_advance(&after);
+            if (after.token.kind == '=') return true;
+        }
         while (assignment_path(&after)) {
-            if (after.token.kind != '(') return after.token.kind == '=';
+            if (after.token.kind != '(')
+                return after.token.kind == '=' || (after.token.kind >= V_ADD_ASSIGN && after.token.kind <= V_USHR_ASSIGN);
             if (!v_skip_group(&after, '(')) break;
         }
         return false;
@@ -7988,20 +10545,6 @@ static VValue map_allocation_owner(VParser *p, VValue map) {
     /* Maps can borrow storage owned by a caller or the whole application. */
     owner.shared_owner = true;
     return owner;
-}
-
-static VValue snapshot_map_key(VParser *p, VValue key) {
-    if (!array_type(key.type)) return key;
-    VArrayType array = array_of(key.type);
-    if (!array.length) return key;
-    if (array_type(array.element)) {
-        p->array_scope_used = true;
-        return copy_array_value(p, key, p->array_scope, false);
-    }
-    VValue copy = reserve_array_literal(p, key.type, array.length);
-    store_field(p, (VValue){.type = VT_POINTER, .wire = array_data(p, copy)},
-                &(VField){.type = key.type, .inline_array = true}, key);
-    return copy;
 }
 
 static VValue reserve_map_entries(VParser *p, VValue map, int at) {
@@ -8040,7 +10583,11 @@ static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values,
     mark(p, insert);
     keys = read_slot(p, keys.type, key_array);
     values = read_slot(p, values.type, value_array);
-    if (array_type(key.type)) key = copy_array_value(p, key, owner, false);
+    if (array_type(key.type)) key = copy_array_value(p, key, owner, V_RECORD_CLONE);
+    /* A sized view such as substr_unsafe can end before the backing
+     * string's terminator. Map keys must own the selected bytes. */
+    if (underlying(key.type) == VT_STRING && key.string_size && g_cf.nodes[key.wire].op != OP_STR_ADDR)
+        key = clone_string(p, key, line(p));
     store_field(p, element_address(p, keys, length), &(VField){.type = key.type}, key);
     store_field(p, element_address(p, values, length), &(VField){.type = value.type}, value);
     VValue next = int_op(p, OP_ADD, length, constant(p, VT_INT, 1));
@@ -8053,6 +10600,13 @@ static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values,
 }
 
 static void set_map_entry(VParser *p, VValue map, VValue key, VValue value) {
+    /* A compile-time field loop may repeat the full lookup, growth and
+     * insertion sequence dozens of times in a single function. */
+    if (p->comptime_field && underlying(key.type) == VT_STRING && !key.string_size) {
+        uint16_t id = record_helper(map.type, V_MAP_SET, line(p));
+        call(p, OP_CORE_CALL, id, VT_VOID, (VValue[]){map, key, value}, 3, 3);
+        return;
+    }
     const VRecord *record = record_of(map.type);
     VType value_type = array_of(record->fields[1].type).element;
     VValue owner = map_allocation_owner(p, map);
@@ -8065,8 +10619,14 @@ static void set_map_entry(VParser *p, VValue map, VValue key, VValue value) {
     insert_map_entry(p, map, keys, values, owner, key, value);
     jump(p, done);
     mark(p, replace);
-    VValue address = element_address(p, values, index);
-    store_field(p, address, &(VField){.type = value_type}, value);
+    if (array_type(value_type) && array_of(value_type).length) {
+        VValue row = load_element(p, values, index);
+        VValue data = {.type = VT_POINTER, .wire = array_data(p, row)};
+        store_field(p, data, &(VField){.type = value_type, .inline_array = true}, value);
+    } else {
+        VValue address = element_address(p, values, index);
+        store_field(p, address, &(VField){.type = value_type}, value);
+    }
     mark(p, done);
 }
 
@@ -8107,6 +10667,21 @@ static VValue map_entry_address(VParser *p, VValue map, VValue key, bool insert)
     return result;
 }
 
+static VValue move_map(VParser *p, VValue map, int at) {
+    if (!map.writable) cf_die(at, "V: move requires a mutable map");
+    const VRecord *record = record_of(map.type);
+    VValue result = new_record(p, map.type);
+    copy_record(p, result, map);
+    /* A field or a mutable parameter may outlive this frame. Keep the
+     * replacement headers in the same allocation scope as the source. */
+    VValue owner = map_allocation_owner(p, map);
+    for (unsigned i = 0; i < 2; i++) {
+        const VField *field = &record->fields[i];
+        store_field(p, map, field, new_array_binding(p, empty_array(p, field->type), owner));
+    }
+    return result;
+}
+
 static VValue remove_map_entries(VParser *p, VValue map, VToken method, bool clear) {
     if (!map.writable) cf_die(method.line, "V: %.*s requires a mutable map", CF_STR_FMT(method.text));
     const VRecord *record = record_of(map.type);
@@ -8134,7 +10709,7 @@ static bool equal_literal_map_keys(VValue a, VValue b) {
     int op = underlying(a.type) == VT_STRING ? OP_STR_ADDR : OP_CONST;
     const Node *left = &g_cf.nodes[a.wire], *right = &g_cf.nodes[b.wire];
     if (left->op != op || right->op != op) return false;
-    if (op == OP_STR_ADDR) return !strcmp(g_cf.str_pool + left->imm, g_cf.str_pool + right->imm);
+    if (op == OP_STR_ADDR) return !literal_order(left->imm, right->imm);
     return g_cf.consts[left->imm] == g_cf.consts[right->imm];
 }
 
@@ -8156,7 +10731,7 @@ static VValue map_literal(VParser *p, VType expected) {
         if (!item.type || item.wire == WIRE_NONE) cf_die(entry, "V: expected a map key value");
         if (!key) key = item.type;
         collect_array_item(p, item, key, entry);
-        item = snapshot_map_key(p, array_items.data[array_items.count - 1]);
+        item = snapshot_fixed_array(p, array_items.data[array_items.count - 1]);
         array_items.data[array_items.count - 1] = item;
         int key_op = g_cf.nodes[item.wire].op;
         static_keys &= key_op == OP_CONST || key_op == OP_STR_ADDR;
@@ -8197,6 +10772,8 @@ static VValue map_literal(VParser *p, VType expected) {
 }
 
 static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t arithmetic, int at) {
+    VValue overloaded = arithmetic_method(p, before, value, arithmetic, at);
+    if (overloaded.type) return coerce(p, before.type, overloaded, at, false);
     if (scalar_pointer_target(before.type)) return offset_scalar_pointer(p, before, value, arithmetic, at);
     if (flag_enum_type(before.type) && flag_bit_operation(arithmetic)) {
         value = coerce(p, before.type, value, at, false);
@@ -8212,16 +10789,16 @@ static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t ari
     value.type = numeric_base(value.type);
     bool shift = arithmetic == OP_SHL || arithmetic == OP_ASR || arithmetic == OP_LSR;
     if (!shift || !integer_width(before.type) || !integer_width(value.type)) {
-        value = coerce(p, before.type, value, at, before.type == VT_RUNE && integer_width(value.type));
+        value = coerce(p, before.type, value, at, unsigned_word(before.type) && integer_width(value.type));
         if (!floating(value.type) && !integer_width(value.type) && value.type != array_flags_type)
             require_type(at, VT_INT, value);
     }
     VValue result = numeric_op(p, arithmetic, before, value, at);
     result.type = type;
+    if (arithmetic == OP_LSR && !unsigned_integer(before.type)) result = normalize_register(p, result);
     return result;
 }
 
-static VField mutable_field(VParser *p, VValue *base, VToken member);
 static VValue array_append_item(VParser *p, VType type, int at);
 static void extend_array_binding(VParser *p, VValue binding, VValue item, VValue owner, bool prepend, int at);
 
@@ -8235,7 +10812,7 @@ typedef struct {
 static void update_map_path(VParser *p, VValue base, VValue key, VLexer rhs, VToken oper, uint8_t arithmetic) {
     const VRecord *record = record_of(base.type);
     VType type = array_of(record->fields[1].type).element;
-    VMapPathPart parts[V_MAX_DEPTH] = {{.index = snapshot_map_key(p, key), .type = type}};
+    VMapPathPart parts[V_MAX_DEPTH] = {{.index = snapshot_fixed_array(p, key), .type = type}};
     unsigned count = 1, index_start = 0;
     while (token(p).text.ptr != oper.text.ptr) {
         if (take(p, ')')) continue;
@@ -8263,7 +10840,7 @@ static void update_map_path(VParser *p, VValue base, VValue key, VLexer rhs, VTo
                 const VRecord *map = record_of(type);
                 VType index_type = array_of(map->fields[0].type).element;
                 VValue key = coerce(p, index_type, typed_expression(p, 1, index_type), at, false);
-                part->index = snapshot_map_key(p, key);
+                part->index = snapshot_fixed_array(p, key);
                 type = array_of(map->fields[1].type).element;
             } else if (array_type(type)) {
                 part->index = subscript_expression(p, at);
@@ -8355,7 +10932,7 @@ static void assign_indexed_map(VParser *p, VValue map, VLexer rhs, VToken oper, 
         update_map_path(p, map, key, rhs, oper, arithmetic);
         return;
     }
-    key = snapshot_map_key(p, key);
+    key = snapshot_fixed_array(p, key);
     p->lex = rhs;
     VValue before = arithmetic ? map_entry_value(p, map, key, false, oper.line) : (VValue){0};
     VValue value = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1)
@@ -8365,21 +10942,68 @@ static void assign_indexed_map(VParser *p, VValue map, VLexer rhs, VToken oper, 
     set_map_entry(p, map, key, value);
 }
 
-static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, uint8_t arithmetic) {
-    if ((path.token.kind != '[' && path.token.kind != '.') || oper.kind == V_DECLARE) return false;
+static VValue unwrap_assignment_target(VParser *p, VValue base, int at) {
+    if (!option_type(base.type)) cf_die(at, "V: ? assignment requires an option");
+    VValue payload = checked_option(p, base, at, false, false);
+    payload.writable = base.writable;
+    return payload;
+}
+
+static VValue mutable_global_record(VParser *p, const VGlobal *global) {
+    VValue base = global_address(p, global);
+    base.type = global->type;
+    base.writable = true;
+    return base;
+}
+
+static bool assign_index_method(VParser *p, VToken name, VLexer path, VToken oper, uint8_t arithmetic) {
+    if (path.token.kind != '[' || oper.kind == V_DECLARE) return false;
     int local = find_local(p, name.text);
-    if (local < 0) return false;
+    if (local < 0 || !record_type(method_receiver_type(p->locals[local].type)) ||
+        map_type(method_receiver_type(p->locals[local].type))) return false;
+    VValue receiver = local_value(p, local);
+    int setter = index_method(p, receiver, true, oper.line);
+    if (setter < 0) return false;
+    VType key = functions[setter].params[1], type = functions[setter].params[2];
+    p->lex = path;
+    v_advance(&p->lex);
+    VValue index = index_argument(p, key, oper.line);
+    expect(p, ']', "']' after index");
+    expect(p, oper.kind, "assignment after overloaded index");
+    VValue before = {0};
+    if (arithmetic) {
+        int getter = index_method(p, receiver, false, oper.line);
+        if (getter < 0) cf_die(oper.line, "V: updating an index requires a getter");
+        before = invoke_index_getter(p, getter, receiver, index, oper.line);
+    }
+    VValue value = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1)
+        : typed_expression(p, 1, type);
+    if (arithmetic) value = updated_value(p, before, value, arithmetic, oper.line);
+    VValue args[] = {operator_argument(p, functions[setter].params[0], receiver, oper.line),
+                      index, coerce(p, type, value, oper.line, false)};
+    invoke_function(p, setter, args, oper.line);
+    return true;
+}
+
+static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, uint8_t arithmetic, VValue supplied) {
+    if ((path.token.kind != '[' && path.token.kind != '.' && path.token.kind != '?') || oper.kind == V_DECLARE) return false;
+    int local = find_local(p, name.text);
+    const VGlobal *global = local < 0 ? find_global(current_module(p), name.text) : NULL;
+    if (local < 0 && (!global || !record_type(global->type))) return false;
     VLexer index_path = path;
     VType map_type_tag = assignment_target_type(p, name, &index_path);
     if (index_path.token.kind != '[' || !map_type(map_type_tag)) return false;
-    if (!p->locals[local].mutable && !map_pointer_target(p->locals[local].type))
+    if (!global && !p->locals[local].mutable && !map_pointer_target(p->locals[local].type) &&
+        !shared_field_path(p->locals[local].type, path, NULL))
         cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
-    VValue map = local_value(p, local);
+    VValue map = global ? mutable_global_record(p, global) : local_value(p, local);
     VLexer rhs = p->lex;
     p->lex = path;
     while (token(p).text.ptr != index_path.token.text.ptr) {
         int at = line(p);
-        if (take(p, '.')) {
+        if (take(p, '?')) {
+            map = unwrap_assignment_target(p, map, at);
+        } else if (take(p, '.')) {
             VField field = mutable_field(p, &map, field_selector(p, "a field name", NULL));
             map = load_field(p, map, &field);
         } else {
@@ -8395,7 +11019,17 @@ static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, 
         if (!p->unsafe) cf_die(oper.line, "V: indexing a map pointer requires unsafe");
         map = mutable_map_reference(p, map, target);
     }
-    assign_indexed_map(p, map, rhs, oper, arithmetic);
+    if (supplied.type) {
+        const VRecord *record = record_of(map.type);
+        VType key_type = array_of(record->fields[0].type).element;
+        VType value_type = array_of(record->fields[1].type).element;
+        expect(p, '[', "'[' before map key");
+        VValue key = coerce(p, key_type, typed_expression(p, 1, key_type), oper.line, false);
+        expect(p, ']', "']' after map key");
+        if (kind(p) != ',' && kind(p) != '=') cf_die(oper.line, "V: expected a direct map assignment");
+        set_map_entry(p, map, key, coerce(p, value_type, supplied, oper.line, false));
+        p->lex = rhs;
+    } else assign_indexed_map(p, map, rhs, oper, arithmetic);
     return true;
 }
 
@@ -8404,9 +11038,77 @@ static bool map_update_operator(int kind) {
            (kind >= V_ADD_ASSIGN && kind <= V_USHR_ASSIGN);
 }
 
-static bool parenthesized_map_update(VParser *p, bool lower) {
+static void assign_indexed_array_reference(VParser *p, VValue array, VLexer rhs, VToken oper) {
+    if (oper.kind == V_SHL) cf_die(oper.line, "V: use a mutable array for indexed append");
+    guard_or_panic(p, array.wire, "cannot dereference a nil array reference");
+    array.type = array_pointer_target(array.type);
+    expect(p, '[', "'[' before array index");
+    VValue index = subscript_expression(p, oper.line);
+    expect(p, ']', "']' after array index");
+    if (token(p).text.ptr != oper.text.ptr)
+        cf_die(oper.line, "V: expected a direct element assignment through an array pointer");
+    VField field = {.type = array_of(array.type).element};
+    p->lex = rhs;
+    VValue value = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1)
+        : typed_expression(p, 1, field.type);
+    /* The right-hand side can resize the array. Resolve the element in
+     * the current storage after evaluating the base, index and value. */
+    check_index_bounds(p, array, index, oper.line);
+    VValue address = element_address(p, array, index);
+    if (oper.kind == '=') {
+        value = coerce(p, field.type, value, oper.line, false);
+        if (borrows_array(field.type)) {
+            VValue owner = load_field(p, array, &array_field_owner);
+            if (has_runtime()) {
+                VValue fallback = application_allocations(p, oper.line);
+                owner.wire = emit(p, OP_MUX, FLAG_PURE, 0, owner.wire, fallback.wire, owner.wire, 0);
+            } else {
+                guard_or_panic(p, owner.wire, "array mutation requires an allocation owner");
+            }
+            owner.shared_owner = true;
+            value = transfer_array_value(p, value, owner);
+        }
+    } else {
+        value = updated_value(p, load_field(p, address, &field), value, arith_op(oper.kind), oper.line);
+    }
+    store_field(p, address, &field, value);
+}
+
+static void append_array_reference(VParser *p, VValue array, int at) {
+    guard_or_panic(p, array.wire, "nil array reference");
+    array.type = array_pointer_target(array.type);
+    VValue item = array_append_item(p, array.type, at);
+    extend_array_binding(p, array, item, array_binding_owner(p, array), false, at);
+}
+
+static bool parenthesized_index_update(VParser *p, bool lower) {
     if (kind(p) != '(') return false;
     if (peek(p) != '*') {
+        VLexer end = p->lex;
+        if (v_skip_group(&end, '(') && end.token.kind == '[' && v_skip_group(&end, '[') && end.token.kind == '=') {
+            if (!lower) return true;
+            v_advance(&p->lex);
+            VValue pointer = expression(p, 1);
+            expect(p, ')', "')' after pointer expression");
+            VType target = scalar_pointer_target(pointer.type);
+            expect(p, '[', "'[' after indexed expression");
+            VValue address;
+            if (array_type(pointer.type) && pointer.slice_view) {
+                if (!pointer.writable) cf_die(line(p), "V: indexed assignment requires a mutable array");
+                target = array_of(pointer.type).element;
+                VValue index = subscript_expression(p, end.token.line);
+                expect(p, ']', "']' after slice index");
+                check_index_bounds(p, pointer, index, end.token.line);
+                address = element_address(p, pointer, index);
+            } else {
+                if (!target) cf_die(line(p), "V: indexed pointer assignment requires a scalar pointer");
+                address = scalar_pointer_index(p, pointer, end.token.line);
+            }
+            expect(p, '=', "'=' after pointer index");
+            VValue item = typed_expression(p, 1, target);
+            store_field(p, address, &(VField){.type = target}, coerce(p, target, item, end.token.line, false));
+            return true;
+        }
         VLexer path = p->lex;
         unsigned groups = 0;
         do {
@@ -8433,25 +11135,57 @@ static bool parenthesized_map_update(VParser *p, bool lower) {
         return true;
     }
     VLexer after = p->lex;
-    if (!v_skip_group(&after, '(') || after.token.kind != '[' || !assignment_path(&after)) return false;
+    if (!v_skip_group(&after, '(')) return false;
+    if (after.token.kind == V_INC || after.token.kind == V_DEC) {
+        if (!lower) return true;
+        VToken update = after.token;
+        v_advance(&p->lex);
+        v_advance(&p->lex);
+        VToken name = expect(p, V_NAME, "a mutable pointer or iteration variable");
+        expect(p, ')', "')' after dereferenced variable");
+        v_advance(&p->lex);
+        int index = find_local(p, name.text);
+        if (index < 0 || !p->locals[index].mutable)
+            cf_die(name.line, "V: pointer update requires a mutable local");
+        const VLocal *local = &p->locals[index];
+        VType type = local->iteration_ref ? local->type : scalar_pointer_target(local->type);
+        if (!type || (!integer_width(underlying(type)) && !floating(underlying(type))))
+            cf_die(name.line, "V: expected a pointer to a number");
+        VValue address = local->iteration_ref ? read_slot(p, VT_POINTER, index) : local_value(p, index);
+        guard_or_panic(p, address.wire, "cannot update through a nil pointer");
+        VField field = {.type = type};
+        VValue old = load_field(p, address, &field);
+        VValue next = updated_value(p, old, constant(p, VT_INT, 1), arith_op(update.kind), update.line);
+        store_field(p, address, &field, next);
+        return true;
+    }
+    bool append = after.token.kind == V_SHL;
+    if (!append && (after.token.kind != '[' || !assignment_path(&after))) return false;
     VToken oper = after.token;
     if (!map_update_operator(oper.kind)) return false;
     if (!lower) return true;
     v_advance(&p->lex);
     v_advance(&p->lex);
     VValue reference = expression(p, 1);
-    expect(p, ')', "')' after map reference");
-    VType type = map_pointer_target(reference.type);
-    if (!type) cf_die(oper.line, "V: indexed assignment through a pointer requires a map reference");
-    VValue map = mutable_map_reference(p, reference, type);
+    expect(p, ')', "')' after collection reference");
     v_advance(&after);
-    assign_indexed_map(p, map, after, oper, arith_op(oper.kind));
+    if (append) {
+        if (!array_pointer_target(reference.type)) cf_die(oper.line, "V: append requires an array reference");
+        p->lex = after;
+        append_array_reference(p, reference, oper.line);
+        return true;
+    }
+    VType type = map_pointer_target(reference.type);
+    if (type) assign_indexed_map(p, mutable_map_reference(p, reference, type), after, oper, arith_op(oper.kind));
+    else if (array_pointer_target(reference.type)) assign_indexed_array_reference(p, reference, after, oper);
+    else cf_die(oper.line, "V: indexed assignment through a pointer requires a map or array reference");
     return true;
 }
 
 static VField mutable_field(VParser *p, VValue *base, VToken member) {
-    VType target = method_receiver_type(base->type);
-    if (target != base->type) {
+    *base = narrowed_record_storage(p, *base, member.line);
+    VType target = accessible_pointer_target(p, base->type, member.line);
+    if (record_type(target)) {
         guard_or_panic(p, base->wire, "cannot dereference a nil struct reference");
         base->type = target;
     }
@@ -8468,6 +11202,12 @@ static VField mutable_field(VParser *p, VValue *base, VToken member) {
         const VRecord *owner = select_field(record, member, &field);
         if (!owner) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
         check_field_access(p, owner, &field, member.line);
+        resolve_interface_field(p, base, &field);
+    }
+    if (field.shared) {
+        *base = load_field(p, *base, &(VField){.type = VT_POINTER, .offset = field.offset});
+        base->writable = true;
+        field = (VField){.type = field.type, .mutable = true, .array_binding = array_type(field.type)};
     }
     if (!field.mutable && !p->unsafe)
         cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
@@ -8482,12 +11222,23 @@ static void extend_array_binding(VParser *p, VValue binding, VValue item, VValue
     extend_array(p, binding, item, owner, owned.wire, prepend, at);
 }
 
+static bool maps_element_address(VLexer args) {
+    if (args.token.kind != '&') return false;
+    v_advance(&args);
+    if (!cf_str_eq(args.token.text, CF_STR_LIT("it"))) return false;
+    v_advance(&args);
+    return args.token.kind == ')';
+}
+
 static VValue array_operation(VParser *p, VValue array, VToken member, VArrayOperation mode) {
     int at = member.line;
     VType element = array_of(array.type).element;
     bool filter = mode == V_ARRAY_OP_FILTER, count = mode == V_ARRAY_OP_COUNT;
     bool all = mode == V_ARRAY_OP_ALL;
     bool map = mode == V_ARRAY_OP_MAP;
+    bool addresses = map && maps_element_address(p->lex);
+    if (addresses && !array.stable_record)
+        array = retain_local_array(p, array, at, true);
     VType scalar = count ? VT_INT : VT_BOOL;
     VValue result = {0};
     uint16_t matches = WIRE_NONE;
@@ -8516,8 +11267,14 @@ static VValue array_operation(VParser *p, VValue array, VToken member, VArrayOpe
     if (record_type(element)) item = snapshot_record(p, item);
 
     int saved = p->local;
+    CfStr parameter = CF_STR_LIT("it");
+    bool lambda = take(p, '|');
+    if (lambda) {
+        parameter = expect(p, V_NAME, "an array lambda parameter").text;
+        expect(p, '|', "'|' after the array lambda parameter");
+    }
     uint16_t it = typed_slot(p, element);
-    p->locals[it] = (VLocal){.name = CF_STR_INIT("it"), .type = element, .previous = saved};
+    p->locals[it] = (VLocal){.name = parameter, .type = element, .previous = saved};
     p->local = it;
     if (underlying(element) == VT_STRING) init_string_local(p, it, item);
     else write_slot(p, it, item);
@@ -8527,10 +11284,28 @@ static VValue array_operation(VParser *p, VValue array, VToken member, VArrayOpe
      * runs after each element has been bound. */
     mark(p, evaluate);
     uint32_t first = g_cf.node_count;
-    VValue operation = expression(p, 1);
+    VValue operation;
+    if (addresses) {
+        v_advance(&p->lex);
+        v_advance(&p->lex);
+        VValue current = read_slot(p, VT_INT, counter);
+        operation = array_type(element) ? mutable_argument(p, load_element(p, array, current))
+                                        : element_address(p, array, current);
+        operation.type = typed_pointer_tag(element, 1, at);
+    } else operation = expression(p, 1);
     expect(p, ')', "')' after array operation");
     p->local = saved;
-    bool callback = callback_type(operation.type);
+    bool callback = !lambda && callback_type(operation.type);
+    if (callback) {
+        for (uint32_t i = first; i < g_cf.node_count; i++) {
+            const Node *node = &g_cf.nodes[i];
+            if (node->op != OP_FFLOP_RD || node->imm != it) continue;
+            if (!map) cf_die(at, "V: a %.*s callback expression cannot refer to 'it'", CF_STR_FMT(member.text));
+            /* Mapping a function field produces an array of callbacks. */
+            callback = false;
+            break;
+        }
+    }
     VType output = callback ? callback_of(operation.type)->result : operation.type;
     uint32_t fixed = array_of(array.type).length;
     VType mapped_type = map ? array_tag(output, fixed, at) : VT_VOID;
@@ -8543,15 +11318,13 @@ static VValue array_operation(VParser *p, VValue array, VToken member, VArrayOpe
             (!map && output != VT_BOOL) || underlying(signature->params[0]) != underlying(element))
             cf_die(at, "V: %.*s requires a function of one array element%s", CF_STR_FMT(member.text),
                    map ? "" : " returning bool");
-        for (uint32_t i = first; i < g_cf.node_count; i++) {
-            const Node *node = &g_cf.nodes[i];
-            if (node->op == OP_FFLOP_RD && node->imm == it)
-                cf_die(at, "V: a %.*s callback expression cannot refer to 'it'", CF_STR_FMT(member.text));
-        }
         callable = typed_slot(p, operation.type);
         write_slot(p, callable, operation);
         jump(p, initialize);
     } else {
+        VType numeric = numeric_base(operation.type);
+        if (count && (integer_width(numeric) || floating(numeric)))
+            operation = compare(p, CC_NE, operation, constant(p, numeric, 0));
         if (!map) require_type(at, VT_BOOL, operation);
         write_slot(p, pass, operation);
         jump(p, accept);
@@ -8612,7 +11385,7 @@ static VValue array_operation(VParser *p, VValue array, VToken member, VArrayOpe
 
 static VValue prepend_array(VParser *p, VValue array, int at) {
     array = array_method_binding(p, array, "prepend", at);
-    VValue item = typed_expression(p, 1, array_of(array.type).element);
+    VValue item = array_method_item(p, array_of(array.type).element, at);
     expect(p, ')', "')' after prepend argument");
     extend_array_binding(p, array, item, array_binding_owner(p, array), true, at);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
@@ -8620,7 +11393,7 @@ static VValue prepend_array(VParser *p, VValue array, int at) {
 
 static VValue array_append_item(VParser *p, VType type, int at) {
     if (!array_type(type) || array_of(type).length) cf_die(at, "V: append requires a dynamic array");
-    return typed_expression(p, 1, array_of(type).element);
+    return array_growth_argument(p, array_of(type).element, at);
 }
 
 static void append_array_element(VParser *p, VValue array, int at) {
@@ -8644,7 +11417,42 @@ static void append_map_array(VParser *p, VValue map, int at) {
     update_map_path(p, map, key, rhs, oper, 0);
 }
 
+static void append_optional_array(VParser *p, VValue option, int at) {
+    VValue source = checked_option(p, option, at, false, false);
+    expect(p, V_SHL, "'<<' after optional array");
+    VValue item = array_append_item(p, source.type, at);
+    VValue owner = application_allocations(p, at);
+    VValue binding = new_array_binding(p, source, owner);
+    extend_array_binding(p, binding, item, owner, false, at);
+    store_field(p, option, &record_of(option.type)->fields[0], binding);
+}
+
 static void append_array_path(VParser *p, VValue base, int at) {
+    /* The RHS can rebind a pointer along a selector chain. Resolve those
+     * fields after evaluating the item, leaving indexed paths in source order. */
+    VLexer path = p->lex, end = {0};
+    VValue prepared = {0};
+    if (kind(p) == '.') {
+        VLexer rhs = path;
+        while (rhs.token.kind == '.') {
+            v_advance(&rhs);
+            if (!word_token(rhs.token)) break;
+            v_advance(&rhs);
+        }
+        if (rhs.token.kind == V_SHL) {
+            VLexer check = path;
+            VType type = path_value_type(p, base.type, &check, true);
+            VType target = array_pointer_target(type);
+            if (target) type = target;
+            if (array_type(type) && check.token.kind == V_SHL) {
+                p->lex = rhs;
+                v_advance(&p->lex);
+                prepared = array_append_item(p, type, at);
+                end = p->lex;
+                p->lex = path;
+            }
+        }
+    }
     for (;;) {
         if (take(p, '[')) {
             if (map_type(base.type)) {
@@ -8663,11 +11471,23 @@ static void append_array_path(VParser *p, VValue base, int at) {
         }
         if (!take(p, '.')) cf_die(at, "V: cannot append to borrowed array storage");
         VField field = mutable_field(p, &base, expect_member_name(p, "an array field name"));
+        if (option_type(field.type) && take(p, '?')) {
+            append_optional_array(p, load_field(p, base, &field), at);
+            return;
+        }
         if (take(p, V_SHL)) {
-            if (array_of(field.type).length) cf_die(at, "V: cannot append to a fixed array");
-            if (!field.array_binding) cf_die(at, "V: cannot append to borrowed array storage");
-            VValue binding = record_at(p, base, field.type, field.offset);
-            VValue item = typed_expression(p, 1, array_of(binding.type).element);
+            VType target = array_pointer_target(field.type);
+            VType type = target ? target : field.type;
+            if (!array_type(type)) cf_die(at, "V: append requires an array field");
+            if (array_of(type).length) cf_die(at, "V: cannot append to a fixed array");
+            if (!target && !field.array_binding) cf_die(at, "V: cannot append to borrowed array storage");
+            VValue binding = target ? load_field(p, base, &field) : record_at(p, base, type, field.offset);
+            if (target) {
+                guard_or_panic(p, binding.wire, "nil array reference");
+                binding.type = type;
+            }
+            VValue item = prepared.type ? prepared : array_growth_argument(p, array_of(binding.type).element, at);
+            if (prepared.type) p->lex = end;
             extend_array_binding(p, binding, item, array_binding_owner(p, binding), false, at);
             return;
         }
@@ -8680,10 +11500,15 @@ static void append_array_statement(VParser *p) {
     int index = find_local(p, name.text);
     VLocal *local = index < 0 ? NULL : &p->locals[index];
     VType map = local ? map_pointer_target(local->type) : VT_VOID;
-    if (local && !map && !local->mutable)
+    if (local && !map && !local->mutable && !shared_field_path(local->type, p->lex, NULL))
         cf_die(name.line, "V: cannot append to immutable '%.*s'", CF_STR_FMT(name.text));
-    if (local && (kind(p) == '.' || kind(p) == '[')) {
-        VValue base = local_value(p, index);
+    if (local && option_type(local->type) && take(p, '?')) {
+        append_optional_array(p, local_value(p, index), name.line);
+        return;
+    }
+    const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
+    if (kind(p) == '.' || kind(p) == '[') {
+        VValue base = global ? mutable_global_record(p, global) : local_value(p, index);
         if (map) {
             if (!p->unsafe) cf_die(name.line, "V: indexing a map pointer requires unsafe");
             base = mutable_map_reference(p, base, map);
@@ -8692,21 +11517,26 @@ static void append_array_statement(VParser *p) {
         return;
     }
     expect(p, V_SHL, "'<<' after array name");
-    const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
     VType type = local ? local->type : global->type;
+    VType target = array_pointer_target(type);
+    if (target) {
+        VValue array = local ? local_value(p, index) : global_value(p, global);
+        append_array_reference(p, array, name.line);
+        return;
+    }
     if (array_of(type).length) cf_die(name.line, "V: cannot append to a fixed array");
     if (local && local->element_ref) {
         append_array_element(p, local_value(p, index), name.line);
         return;
     }
     VType element = array_of(type).element;
-    VValue item = typed_expression(p, 1, element);
+    VValue item = array_growth_argument(p, element, name.line);
     if (local) {
         VValue array = read_slot(p, type, index);
         VValue owner = local->borrowed_array ? array_binding_owner(p, array) : p->array_scope;
         extend_array_binding(p, array, item, owner, false, name.line);
     } else {
-        if (g_cf.main_core_id < 0)
+        if (!has_runtime())
             cf_die(name.line, "V: appending to a global array requires an application or test entry point");
         VValue array = global_address(p, global);
         array.type = type;
@@ -8720,16 +11550,22 @@ static void assign_pointer(VParser *p, int at) {
     VType type = single_pointer_target(address.type);
     if (!type) cf_die(at, "V: assignment through a pointer requires a typed reference");
     bool option = option_type(type);
-    expect(p, '=', "'=' after dereferenced value");
+    uint8_t arithmetic = 0;
+    if (kind(p) >= V_ADD_ASSIGN && kind(p) <= V_USHR_ASSIGN) {
+        arithmetic = arith_op(kind(p));
+        v_advance(&p->lex);
+    } else expect(p, '=', "'=' after dereferenced value");
     VType expected = option ? record_of(type)->fields[0].type : type;
     VValue value = typed_expression(p, 1, expected);
     guard_or_panic(p, address.wire, "cannot assign through a nil reference");
+    if (arithmetic)
+        value = updated_value(p, load_field(p, address, &(VField){.type = type}), value, arithmetic, at);
     if (option && value.type == VT_NONE) {
         store_field(p, address, &sum_tag_field, constant(p, VT_INT, 0));
     } else {
         value = coerce(p, type, value, at, false);
         if (borrows_array(type)) {
-            if (!option || g_cf.main_core_id < 0)
+            if (!option || !has_runtime())
                 cf_die(at, "V: cannot replace borrowed array storage");
             /* The option can outlive this function even when it was empty. */
             value = transfer_array_value(p, value, application_allocations(p, at));
@@ -8787,7 +11623,7 @@ static bool assign_string_length(VParser *p, int index, VLexer path, VToken oper
     return true;
 }
 
-static void assignment(VParser *p, VAssignment context) {
+static void assignment_body(VParser *p, VAssignment context, VValue supplied) {
     int at = line(p);
     if (cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') {
         v_advance(&p->lex);
@@ -8798,7 +11634,7 @@ static void assignment(VParser *p, VAssignment context) {
         if (!variable || !variable->address) cf_die(at, "V: C variable '%.*s' is not writable", CF_STR_FMT(name.text));
         expect(p, '=', "'=' in C variable assignment");
         VType type = variable->result;
-        VValue value = coerce(p, type, typed_expression(p, 1, type), at, false);
+        VValue value = coerce(p, type, supplied.type ? supplied : typed_expression(p, 1, type), at, false);
         store_field(p, foreign_variable_address(p, variable), &(VField){.type = type}, value);
         return;
     }
@@ -8812,11 +11648,13 @@ static void assignment(VParser *p, VAssignment context) {
     }
     VToken names[V_MAX_TUPLE_ITEMS];
     VLexer paths[V_MAX_TUPLE_ITEMS] = {0};
-    bool mutable[V_MAX_TUPLE_ITEMS];
+    bool shared[V_MAX_TUPLE_ITEMS], mutable[V_MAX_TUPLE_ITEMS];
     unsigned count = 0;
     do {
         if (count == V_MAX_TUPLE_ITEMS) cf_die(line(p), "V: too many assignment targets");
-        mutable[count] = take(p, V_MUT);
+        shared[count] = shared_modifier(p);
+        if (shared[count]) v_advance(&p->lex);
+        mutable[count] = shared[count] || take(p, V_MUT) || (count && mutable[0] && !shared[0]);
         names[count] = expect(p, V_NAME, "a variable name");
         paths[count] = p->lex;
         if (!assignment_path(&p->lex)) cf_die(names[count].line, "V: invalid assignment target");
@@ -8831,7 +11669,8 @@ static void assignment(VParser *p, VAssignment context) {
                         (oper.kind >= V_ADD_ASSIGN && oper.kind <= V_USHR_ASSIGN))))
         cf_die(oper.line, "V: expected an assignment or update");
     v_advance(&p->lex);
-    if (count == 1 && !mutable[0] && assign_map_index(p, names[0], paths[0], oper, arithmetic)) return;
+    if (!supplied.type && count == 1 && !mutable[0] && assign_index_method(p, names[0], paths[0], oper, arithmetic)) return;
+    if (!supplied.type && count == 1 && !mutable[0] && assign_map_index(p, names[0], paths[0], oper, arithmetic, supplied)) return;
     VType expected[V_MAX_TUPLE_ITEMS] = {0};
     if (oper.kind == '=' || arithmetic) {
         for (unsigned i = 0; i < count; i++) {
@@ -8844,7 +11683,8 @@ static void assignment(VParser *p, VAssignment context) {
     if (oper.kind == V_DECLARE && context == V_ASSIGN_STATEMENT && count == 1 && !mutable[0] && !p->unsafe)
         first = borrow_local_array_element(p);
     bool element_borrow = first.type != VT_VOID;
-    if (!element_borrow)
+    if (supplied.type) first = supplied;
+    else if (!element_borrow)
         first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) :
                 typed_expression(p, 1, expected[0]);
     if (oper.kind == V_DECLARE) first = narrow_option_member(p, first);
@@ -8859,26 +11699,33 @@ static void assignment(VParser *p, VAssignment context) {
             if (oper.kind == V_DECLARE) values[i] = narrow_option_member(p, values[i]);
         }
         if (count > 1 && record_type(values[i].type)) values[i] = snapshot_record(p, values[i]);
+        if (count > 1 && oper.kind == '=') values[i] = snapshot_fixed_array(p, values[i]);
     }
     for (unsigned i = 0; i < count; i++) {
         VToken name = names[i];
         VValue value = values[i];
-        bool has_path = paths[i].token.kind == '.' || paths[i].token.kind == '[';
+        bool has_path = paths[i].token.kind == '#' || paths[i].token.kind == '.' || paths[i].token.kind == '[' || paths[i].token.kind == '?';
         if (oper.kind == V_DECLARE) {
             if (has_path) cf_die(name.line, "V: a declaration cannot target a field or array element");
-            store_local(p, name, mutable[i] || context == V_FOR_INIT, value);
+            if (shared[i]) store_shared(p, name, value);
+            else store_local(p, name, mutable[i] || context == V_FOR_INIT, value);
             if (element_borrow && !cf_str_eq(name.text, CF_STR_LIT("_")))
                 p->locals[p->local].element_borrow = true;
             continue;
         }
         if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
         if (oper.kind == '=' && !has_path && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
+        if ((count > 1 || supplied.type) && has_path &&
+            assign_map_index(p, name, paths[i], oper, arithmetic, value)) continue;
         int index = find_local(p, name.text);
         const VLocal *local = index < 0 ? NULL : &p->locals[index];
         const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
         if (!local && !global) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
-        bool pointer_write = local && paths[i].token.kind == '[' && scalar_pointer_target(local->type);
-        if (local && !local->mutable && !pointer_write)
+        bool pointer_write = local &&
+            ((paths[i].token.kind == '[' && scalar_pointer_target(local->type)) ||
+             (p->unsafe && paths[i].token.kind == '.' && record_type(single_pointer_target(local->type))));
+        if (local && !local->mutable && !pointer_write && !translated_file(p) &&
+            !shared_field_path(local->type, paths[i], NULL))
             cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
         if (local && assign_string_length(p, index, paths[i], oper, arithmetic, value)) continue;
         VField storage = {0};
@@ -8888,35 +11735,59 @@ static void assignment(VParser *p, VAssignment context) {
         bool retained_target = !local || local->addressable_record || local->element_ref || local->borrowed_array;
         if (global && global->c_initializer.kind) cf_die(name.line, "V: use a C-initialized global by address");
         if (global && !has_path) {
-            if (array_type(global->type)) cf_die(name.line, "V: global array reassignment is unsupported");
+            if (array_type(global->type)) {
+                storage.inline_array = array_of(global->type).length != 0;
+                storage.array_binding = !storage.inline_array;
+            }
             storage.type = global->type;
             field = &storage;
             base = global_address(p, global);
         } else if (has_path) {
-            if (global) {
-                if (!record_type(global->type)) cf_die(name.line, "V: global field assignment requires a struct");
-                base = global_address(p, global);
-                base.type = global->type;
+            if (global && array_type(global->type) && (paths[i].token.kind == '[' || paths[i].token.kind == '#')) {
+                base = global_value(p, global);
                 base.writable = true;
+            } else if (global) {
+                if (!record_type(global->type)) cf_die(name.line, "V: global field assignment requires a struct");
+                base = mutable_global_record(p, global);
             } else {
                 base = local_value(p, index);
             }
             VLexer after = p->lex;
             p->lex = paths[i];
-            while (kind(p) == '.' || kind(p) == '[') {
+            while (kind(p) == '.' || kind(p) == '[' || kind(p) == '?' || kind(p) == '#') {
                 if (field) base = load_field(p, base, field);
+                if (take(p, '?')) {
+                    base = unwrap_assignment_target(p, base, name.line);
+                    field = NULL;
+                    continue;
+                }
                 field = &storage;
+                bool gated = take(p, '#');
+                bool slice = kind(p) == '[' && slice_path(p->lex);
                 if (take(p, '[')) {
-                    VType scalar = scalar_pointer_target(base.type);
+                    VType scalar = gated ? VT_VOID : scalar_pointer_target(base.type);
                     if (scalar) {
                         storage = (VField){.type = scalar, .mutable = true};
                         base = scalar_pointer_index(p, base, name.line);
                         continue;
                     }
+                    VType array_target = array_pointer_target(base.type);
+                    if (array_target) {
+                        if (!p->unsafe) cf_die(name.line, "V: indexing an array pointer requires unsafe");
+                        guard_or_panic(p, base.wire, "cannot dereference a nil array reference");
+                        base.type = array_target;
+                    }
                     if (!array_type(base.type) || !base.writable)
                         cf_die(name.line, "V: indexed assignment requires a mutable array");
+                    if (slice) {
+                        base = indexed_value(p, base, gated, name.line);
+                        if (kind(p) != '[') cf_die(name.line, "V: expected an element after an assigned slice");
+                        field = NULL;
+                        continue;
+                    }
                     VValue subscript = subscript_expression(p, name.line);
                     expect(p, ']', "']' after array index");
+                    if (gated) subscript = relative_index(p, collection_bound(p, subscript, name.line), array_length(p, base));
                     check_index_bounds(p, base, subscript, name.line);
                     VType element = array_of(base.type).element;
                     base = element_address(p, base, subscript);
@@ -8954,9 +11825,19 @@ static void assignment(VParser *p, VAssignment context) {
             base.element_owner = local->element_owner;
         }
         VType target = field ? field->type : local->type;
+        if (local && local->iteration_ref && !has_path && array_type(target) && array_of(target).length)
+            field = NULL; /* Write into the existing row, preserving outstanding references. */
         if (field && (field->array_binding || (base.element_owner && array_type(target))) && oper.kind == '=') {
             VValue binding = field->array_binding ? record_at(p, base, field->type, field->offset)
                                                   : mutable_argument(p, load_field(p, base, field));
+            if (field->array_binding && has_runtime()) {
+                /* A record created by vcalloc_heap has no field initializers.
+                 * Its first array assignment can outlive the assigning frame. */
+                uint32_t ready = label(p);
+                branch(p, OP_BRNZ, load_field(p, binding, &array_field_owner).wire, ready);
+                init_array_owner(p, binding, application_allocations(p, oper.line));
+                mark(p, ready);
+            }
             replace_array_binding(p, binding, coerce(p, target, value, oper.line, false));
             continue;
         }
@@ -8967,6 +11848,13 @@ static void assignment(VParser *p, VAssignment context) {
             if (local->borrowed_array) replace_array_binding(p, binding, value);
             else store_array_binding(p, binding, value, p->array_scope);
             continue;
+        }
+        /* Fixed arrays own their elements. Rebinding the descriptor would alias
+         * a source field or a loop temporary and detach existing views. */
+        if (!field && oper.kind == '=' && array_type(target) && array_of(target).length) {
+            storage = (VField){.type = target, .inline_array = true};
+            field = &storage;
+            base = (VValue){.type = VT_POINTER, .wire = array_data(p, local_value(p, index))};
         }
         VType stored = field && field->inline_array ? array_of(target).element : target;
         bool map = map_type(target);
@@ -8981,7 +11869,7 @@ static void assignment(VParser *p, VAssignment context) {
                 VValue current = field ? load_field(p, base, field) : local_value(p, index);
                 value = transfer_array_value(p, value, map_allocation_owner(p, current));
             } else if (!local_array && borrows_array(stored)) {
-                if (retained_target && g_cf.main_core_id < 0)
+                if (retained_target && !has_runtime())
                     cf_die(oper.line, "V: replacing borrowed array storage requires an application entry point");
                 VValue owner = retained_target ? application_allocations(p, oper.line) : p->array_scope;
                 if (!retained_target) p->array_scope_used = true;
@@ -9008,7 +11896,46 @@ static void assignment(VParser *p, VAssignment context) {
     }
 }
 
+static void assignment_with_value(VParser *p, VAssignment context, VValue supplied) {
+    int id = kind(p) == V_NAME ? find_local(p, token(p).text) : -1;
+    unsigned base = p->defer_count;
+    VLexer path = p->lex;
+    VField field;
+    if (id >= 0) v_advance(&path);
+    bool selector = id >= 0 && shared_field_path(p->locals[id].type, path, &field);
+    uint32_t offset = selector ? field.offset + 1 : 0;
+    if (id >= 0 && (p->locals[id].shared || selector) && !shared_modifier(p)) {
+        bool held = false;
+        for (unsigned i = 0; i < base; i++)
+            held |= p->defers[i].locked_local == id + 1 && p->defers[i].locked_field == offset;
+        if (!held) {
+            if (base == V_MAX_DEPTH) cf_die(line(p), "V: too many locks");
+            VValue lock;
+            if (selector) {
+                lock = load_field(p, local_value(p, id), &(VField){.type = VT_POINTER, .offset = field.offset});
+                lock.wire = op(p, OP_SUB, lock.wire, constant(p, VT_USIZE, V_LOCK_BYTES).wire);
+            } else lock = shared_lock_address(p, id);
+            shared_lock_call(p, "pthread_rwlock_wrlock", lock, false);
+            p->defers[p->defer_count++] = (VDefer){.unlock = lock.wire + 1, .locked_local = id + 1, .locked_field = offset};
+        }
+    }
+    assignment_body(p, context, supplied);
+    emit_defers(p, base);
+    p->defer_count = base;
+}
+
+static void assignment(VParser *p, VAssignment context) {
+    assignment_with_value(p, context, (VValue){0});
+}
+
 static void replay_defer(VParser *p, VDefer defer) {
+    if (defer.unlock) {
+        uint32_t done = label(p);
+        if (defer.skip_unlock) branch(p, OP_BRNZ, defer.skip_unlock - 1, done);
+        shared_lock_call(p, "pthread_rwlock_unlock", (VValue){.type = VT_POINTER, .wire = defer.unlock - 1}, false);
+        mark(p, done);
+        return;
+    }
     VLexer after = p->lex;
     VLoop *loop = p->loop;
     int locals = p->local;
@@ -9038,7 +11965,7 @@ static void record_defer(VParser *p) {
         expect(p, ')', "')' in defer(fn)");
     }
     if (kind(p) != '{') cf_die(line(p), "V: expected a defer block");
-    VDefer defer = {p->lex, p->local, p->unsafe};
+    VDefer defer = {.body = p->lex, .locals = p->local, .unsafe = p->unsafe};
     skip_block(&p->lex);
     if (!function_scope) {
         if (p->block_depth == 1 && !p->in_defer) {
@@ -9087,7 +12014,7 @@ static void emit_return(VParser *p, VValue value) {
 
 static void retain_returned_array_reference(VParser *p, const VFunction *function) {
     VType target = returned_array_target(function->result);
-    if (!target || g_cf.main_core_id < 0) return;
+    if (!target || !has_runtime()) return;
     bool result = result_type(function->result);
     VType type = result ? result_payload_type(function->result) : function->result;
     uint32_t done = label(p);
@@ -9113,7 +12040,7 @@ static void retain_returned_array_reference(VParser *p, const VFunction *functio
     branch(p, OP_BRNZ, compare(p, CC_NE, owner, p->array_scope).wire, done);
     mark(p, retain);
     array.type = target;
-    VValue retained = transfer_array(p, array, application_allocations(p, line(p)), true, true);
+    VValue retained = transfer_array(p, array, application_allocations(p, line(p)), V_RECORD_TRANSFER, true);
     retained.type = type;
     if (result) store_result_payload(p, destination, retained);
     else write_slot(p, p->exit_slot, retained);
@@ -9122,7 +12049,18 @@ static void retain_returned_array_reference(VParser *p, const VFunction *functio
 
 static VValue transfer_returned_array(VParser *p, VValue value) {
     if (!borrows_array(value.type)) return value;
-    return transfer_array_value(p, value, read_slot(p, VT_POINTER, p->array_owner_slot));
+    return copy_array_value(p, value, read_slot(p, VT_POINTER, p->array_owner_slot), V_RECORD_RETURN);
+}
+
+static VValue result_expression_value(VParser *p, VValue value, int at) {
+    VType type = p->result_type;
+    VType payload_type = result_payload_type(type);
+    if (value.type != type && underlying(value.type) != VT_ERROR &&
+        underlying(value.type) != underlying(payload_type)) {
+        VValue error = pack_record_error(p, value, at);
+        if (error.type) value = error;
+    }
+    return value;
 }
 
 static void return_result(VParser *p, VValue value, int at) {
@@ -9131,21 +12069,19 @@ static void return_result(VParser *p, VValue value, int at) {
     VType type = p->result_type;
     VType payload_type = result_payload_type(type);
     VValue destination = read_slot(p, type, 0);
-    if (value.type != type && underlying(value.type) != VT_ERROR &&
-        underlying(value.type) != underlying(payload_type)) {
-        VValue error = pack_record_error(p, value, at);
-        if (error.type) value = error;
-    }
-    if (underlying(value.type) == VT_ERROR) {
+    value = result_expression_value(p, value, at);
+    if (underlying(value.type) == VT_ERROR && underlying(payload_type) != VT_ERROR) {
         store_field(p, destination, &result_error_field, value);
-    } else if (value.type == type) {
+    } else if (result_type(value.type)) {
+        if ((payload_type == VT_VOID) != (result_payload_type(value.type) == VT_VOID))
+            cf_die(at, "V: incompatible void result conversion");
         VValue error = load_field(p, value, &result_error_field);
         store_field(p, destination, &result_error_field, error);
-        if (result_payload_type(type) != VT_VOID) {
+        if (payload_type != VT_VOID) {
             uint32_t done = label(p);
             branch(p, OP_BRNZ, error.wire, done);
-            VValue payload = transfer_returned_array(p, load_result_payload(p, value));
-            store_result_payload(p, destination, payload);
+            VValue payload = coerce(p, payload_type, load_result_payload(p, value), at, false);
+            store_result_payload(p, destination, transfer_returned_array(p, payload));
             mark(p, done);
         }
     } else {
@@ -9163,7 +12099,18 @@ static VValue tuple_expression(VParser *p, VType type, int at) {
     int start = kind(p);
     bool control = start == V_IF || start == V_MATCH || start == V_CT_IF || start == V_CT_MATCH || start == V_UNSAFE;
     VValue first = typed_expression(p, 1, control ? payload : tuple->fields[0].type);
-    if (kind(p) != ',') return first;
+    if (kind(p) != ',') {
+        if (!tuple_type(first.type) || first.type == payload) return first;
+        const VRecord *source = record_of(first.type);
+        if (source->field_count != tuple->field_count) return first;
+        VValue converted = new_record(p, payload);
+        for (uint32_t i = 0; i < tuple->field_count; i++) {
+            const VField *dst = &tuple->fields[i];
+            VValue item = load_field(p, first, &source->fields[i]);
+            store_field(p, converted, dst, coerce(p, dst->type, item, at, false));
+        }
+        return converted;
+    }
     VValue value = new_record(p, payload);
     store_field(p, value, &tuple->fields[0], coerce(p, tuple->fields[0].type, first, at, false));
     for (uint8_t i = 1; i < tuple->field_count; i++) {
@@ -9179,8 +12126,12 @@ static VValue tuple_expression(VParser *p, VType type, int at) {
 static VValue branch_expression(VParser *p, const VJoin *join, int at) {
     if (join->fallback_payload) return tuple_expression(p, join->fallback_payload, at);
     VType expected = tuple_type(join->type) ? join->type : join->expected;
+    if (record_type(expected) && record_of(expected)->anonymous_source &&
+        (kind(p) == V_STRUCT || kind(p) == V_UNION)) return typed_expression(p, 1, expected);
+    if (kind(p) == '[' && peek(p) == ']' && (array_type(join->type) || array_type(expected)))
+        return typed_expression(p, 1, array_type(join->type) ? join->type : expected);
     if (tuple_type(expected)) return tuple_expression(p, expected, at);
-    if (option_type(expected)) return typed_expression(p, 1, expected);
+    if (variant_destination(expected)) return typed_expression(p, 1, expected);
     if (enum_type(join->type)) return typed_expression(p, 1, join->type);
     VValue items[V_MAX_TUPLE_ITEMS];
     VType types[V_MAX_TUPLE_ITEMS];
@@ -9210,15 +12161,26 @@ static void return_statement(VParser *p, int at) {
         value = constant(p, VT_INT, 0);
     } else if (result_type(p->result_type)) {
         VType payload = result_payload_type(p->result_type);
+        unsigned previous = p->result_return_depth;
+        p->result_return_depth = p->depth + 1;
         if (payload != VT_VOID || (kind(p) != '}' && kind(p) != ';' && line(p) == at))
             value = tuple_expression(p, payload, at);
+        p->result_return_depth = previous;
+        if (value.terminates) return;
         return_result(p, value, at);
         return;
     } else if (p->result_type != VT_VOID) {
+        if (void_option(p->result_type) && (kind(p) == '}' || kind(p) == ';' || line(p) != at)) {
+            return_option_status(p, true, at);
+            return;
+        }
         value = coerce(p, p->result_type, tuple_expression(p, p->result_type, at), at, false);
+        if (callback_type(value.type) && value.local_method)
+            cf_die(at, "V: a method value with a mutable local receiver cannot escape its call site");
         if (callback_type(value.type) && !p->core->is_static) value = foreign_callback_value(p, value);
         const VFunction *function = &functions[p->core - g_cf.cores];
-        if (underlying(value.type) == VT_STRING && vlib_string_receiver(function->receiver, current_module(p))) {
+        if (underlying(value.type) == VT_STRING &&
+            (function->sized_params || vlib_string_receiver(function->receiver, current_module(p)))) {
             VValue size_out = read_slot(p, VT_POINTER, p->core->num_params - 1);
             store_field(p, size_out, &(VField){.type = VT_INT}, collection_length(p, value, at));
         }
@@ -9253,6 +12215,8 @@ static bool control_is_tail(VLexer lex) {
         skip_block(&lex);
         break;
     } while (lex.token.kind == control);
+    if (lex.token.kind == '.' || (!lex.newline_before && (lex.token.kind == '[' || precedence(lex.token.kind))))
+        return true;
     if (lex.token.kind == ';') v_advance(&lex);
     return lex.token.kind == '}';
 }
@@ -9279,9 +12243,10 @@ static bool select_start(VParser *p) {
 
 static bool takes_value(VParser *p) {
     switch (kind(p)) {
+    case V_STRUCT: return peek(p) != V_NAME;
     case V_IF: case V_MATCH: case V_CT_IF: case V_CT_MATCH: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_CT_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
-    case V_GOTO: case V_ASSERT: case V_SPAWN: case V_MUT: case '{': case ';': return false;
+    case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
     case '*': return !assignment_start(p);
     case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p) &&
                         !static_local_start(p) && !select_start(p);
@@ -9302,7 +12267,8 @@ static bool lower_untyped_enum_branch(VParser *p, VJoin *join) {
 
     /* Each enum uses an integer slot. A typed arm supplies the member's value. */
     if (join->slot == WIRE_NONE) join->slot = slot(p);
-    VValue value = constant(p, VT_I64, 0);
+    VValue value = {.type = VT_I64, .wire = emit(p, OP_CONST, FLAG_PURE, 0,
+                        WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(0))};
     write_slot(p, join->slot, value);
     VPendingEnum *data = V_RESERVE(pending_enums, pending_enums.count + 1, member.line, "V: cannot record an inferred enum member");
     data[pending_enums.count++] = (VPendingEnum){member, join->pending_enum, value.wire};
@@ -9313,11 +12279,14 @@ static bool lower_untyped_enum_branch(VParser *p, VJoin *join) {
 static bool block(VParser *p, VJoin *join) {
     enter(p);
     p->block_depth++;
+    uint64_t retained[PNR_WORDS];
+    memcpy(retained, p->retained_slots, sizeof(retained));
     expect(p, '{', "'{'");
+    VType outer_record = p->local_record;
     int locals = p->local;
     uint32_t narrowing = p->narrowing;
     unsigned defer_base = p->defer_count;
-    bool terminates = false, yielded = false;
+    bool terminates = false, yielded = false, missing = false;
     while (kind(p) && kind(p) != '}') {
         if (kind(p) == V_NAME && peek(p) == ':') {
             terminates = false;
@@ -9333,7 +12302,10 @@ static bool block(VParser *p, VJoin *join) {
                 v_advance(&path);
                 call_statement = assignment_path(&path) && path.token.kind == '(';
             }
+            unsigned previous = p->result_return_depth;
+            if (join->returns_result) p->result_return_depth = p->depth + 1;
             VValue value = branch_expression(p, join, at);
+            p->result_return_depth = previous;
             take(p, ';');
             if (value.terminates) {
                 terminates = true;
@@ -9342,26 +12314,50 @@ static bool block(VParser *p, VJoin *join) {
             if (kind(p) != '}' && value.type != VT_VOID && !call_statement)
                 cf_die(at, "V: branch value must be the final expression");
             if (kind(p) == '}' && value.type != VT_VOID) {
+                if (join->returns_result && result_type(p->result_type))
+                    value = result_expression_value(p, value, at);
+                if (join->returns_result && underlying(value.type) == VT_ERROR) {
+                    return_result(p, value, at);
+                    terminates = true;
+                    continue;
+                }
                 /* An option context permits none but ordinary defaults still match the payload. */
                 if (join->fallback_payload && value.type != VT_NONE && value.type != join->expected)
                     value = coerce(p, join->fallback_payload, value, at, false);
                 if (join->discard) (void)coerce(p, join->type, value, at, false);
+                else if (value.type == VT_NONE && !join->expected && !option_type(join->type))
+                    missing = true;
                 else store_join_value(p, join, value, at);
                 yielded = true;
             }
         } else {
+            uint16_t first_slot = p->reuse_slot < p->reuse_end ? p->reuse_slot : p->core->num_locals;
             terminates |= statement(p);
             take(p, ';');
+            /* Only expression temporaries expire here. Retain active bindings
+             * and keep the enclosing loop and branch slots below first_slot. */
+            if (p->function_defer_base == WIRE_NONE && !p->comptime_field && !p->in_defer &&
+                !p->in_constant && p->core->num_locals >= MAX_LOCALS / 2) {
+                retain_local_slots(p);
+                p->reuse_slot = first_slot;
+                p->reuse_end = p->core->num_locals;
+            }
         }
     }
     expect(p, '}', "'}'");
     if (!terminates) {
         if (join && !join->discard && !yielded) cf_die(line(p), "V: branch needs a value");
         emit_defers(p, defer_base);
+        if (missing) {
+            if (!join->none_label) join->none_label = label(p) + 1;
+            jump(p, join->none_label - 1);
+        }
     }
     p->defer_count = defer_base;
+    p->local_record = outer_record;
     p->local = locals;
     p->narrowing = narrowing;
+    memcpy(p->retained_slots, retained, sizeof(retained));
     p->block_depth--;
     p->depth--;
     return terminates;
@@ -9394,10 +12390,45 @@ static unsigned read_guard_bindings(VParser *p, VToken names[V_MAX_TUPLE_ITEMS],
     return count;
 }
 
+static void bind_mutable_variant(VParser *p, VToken name, VValue value, const VField *field, int at) {
+    VType type = field->type;
+    uint16_t slot = typed_slot(p, VT_POINTER);
+    p->locals[slot] = (VLocal){.name = name.text, .previous = p->local, .type = type, .mutable = true,
+        .element_ref = uses_mutable_cell(type), .borrowed_record = record_type(type),
+        .addressable_record = record_type(type), .borrowed_array = array_type(type)};
+    p->local = slot;
+    VValue address = array_type(type) ? addressable_array_field(p, value, field, at)
+                                       : record_at(p, value, VT_POINTER, field->offset);
+    write_slot(p, slot, address);
+}
+
 static VValue branch_if_false(VParser *p, uint32_t otherwise, VValue *test) {
     VToken names[V_MAX_TUPLE_ITEMS];
     bool mutable[V_MAX_TUPLE_ITEMS];
     unsigned count = read_guard_bindings(p, names, mutable);
+    if (!count && take(p, V_MUT)) {
+        VToken name = token(p);
+        int index = find_local(p, name.text);
+        if (index >= 0 && (peek(p) != V_IS || !sum_type(p->locals[index].type))) {
+            if (!p->locals[index].mutable && !pointer_type(p->locals[index].type))
+                cf_die(name.line, "V: expected a mutable variant");
+            *test = condition(p);
+            branch(p, OP_BRZ, test->wire, otherwise);
+            return (VValue){0};
+        }
+        expect(p, V_NAME, "a mutable sum type variable");
+        if (index < 0 || !p->locals[index].mutable || !sum_type(p->locals[index].type))
+            cf_die(name.line, "V: expected a mutable sum type variable");
+        VValue value = local_value(p, index);
+        VToken op = expect(p, V_IS, "'is' after mutable sum type variable");
+        CfStr spelling = variant_spelling(p, token(p));
+        VType type = parse_type(p);
+        *test = variant_test(p, value, type, spelling, op);
+        branch(p, OP_BRZ, test->wire, otherwise);
+        const VField *field = &record_of(value.type)->fields[sum_type_index(value.type, type, spelling, op.line)];
+        bind_mutable_variant(p, name, value, field, op.line);
+        return (VValue){0};
+    }
     if (!count) {
         *test = condition(p);
         branch(p, OP_BRZ, test->wire, otherwise);
@@ -9412,7 +12443,7 @@ static VValue branch_if_false(VParser *p, uint32_t otherwise, VValue *test) {
     if (option_type(value.type)) {
         VValue tag = load_field(p, value, &sum_tag_field);
         branch(p, OP_BRZ, tag.wire, otherwise);
-        payload = load_field(p, value, &record_of(value.type)->fields[0]);
+        payload = load_option_payload(p, value);
     } else {
         if (!result_type(value.type)) cf_die(names[0].line, "V: an if guard requires an option or result");
         error = load_field(p, value, &result_error_field);
@@ -9465,7 +12496,7 @@ static bool if_control(VParser *p, VJoin *join) {
     return terminates;
 }
 
-static bool match_variants(VParser *p, VJoin *join, VValue subject, VToken local) {
+static bool match_variants(VParser *p, VJoin *join, VValue subject, VToken local, bool mutable) {
     const VRecord *sum = sum_type(subject.type) ? record_of(subject.type) : NULL;
     VValue tag = load_field(p, subject, &sum_tag_field);
     uint32_t end = label(p);
@@ -9473,15 +12504,20 @@ static bool match_variants(VParser *p, VJoin *join, VValue subject, VToken local
     bool terminates = true;
     expect(p, '{', "'{' in match");
     while (kind(p) && kind(p) != '}' && kind(p) != V_ELSE) {
-        uint32_t body = label(p), next = label(p);
+        uint32_t next = label(p), bodies[V_MAX_SUM_VARIANTS];
+        int variants[V_MAX_SUM_VARIANTS];
+        bool specialize = sum && local.kind;
+        int source = specialize ? find_local(p, local.text) : -1;
+        bodies[0] = label(p);
         unsigned count = 0;
         int variant = 0;
         VType type;
         do {
             int at = line(p);
+            CfStr spelling = variant_spelling(p, token(p));
             type = parse_type(p);
             if (sum) {
-                variant = sum_type_index(subject.type, type, at);
+                variant = sum_type_index(subject.type, type, spelling, at);
                 uint64_t bit = UINT64_C(1) << variant;
                 if (covered & bit) cf_die(at, "V: duplicate match case for '%s'", type_name(type));
                 covered |= bit;
@@ -9491,29 +12527,42 @@ static bool match_variants(VParser *p, VJoin *join, VValue subject, VToken local
                 variant = interface_tag(type);
             }
             VValue matches = compare(p, CC_EQ, tag, constant(p, VT_INT, variant));
-            branch(p, OP_BRNZ, matches.wire, body);
+            if (specialize) {
+                variants[count] = variant;
+                if (count) bodies[count] = label(p);
+            }
+            branch(p, OP_BRNZ, matches.wire, bodies[specialize ? count : 0]);
             count++;
         } while (take(p, ',') && kind(p) != '{');
         jump(p, next);
-        mark(p, body);
-        int locals = p->local;
-        uint32_t previous = p->narrowing;
-        if (sum && local.kind && count == 1) {
-            VValue value = load_field(p, subject, &sum->fields[variant]);
-            uint16_t slot = typed_slot(p, value.type);
-            p->locals[slot] = (VLocal){.name = local.text, .previous = locals, .type = value.type};
-            p->local = slot;
-            if (underlying(value.type) == VT_STRING) init_string_local(p, slot, value);
-            else write_slot(p, slot, value);
-        } else if (!sum && count == 1) {
-            uint32_t fact = save_narrowing((VNarrowing){.address = subject.wire, .target = type}, line(p));
-            p->narrowing = join_narrowing(fact, previous, line(p));
+        /* Each sum variant can place a shared field at a different offset. */
+        VLexer arm = p->lex;
+        for (unsigned i = 0; i < (specialize ? count : 1); i++) {
+            p->lex = arm;
+            mark(p, bodies[i]);
+            if (specialize) variant = variants[i];
+            int locals = p->local;
+            uint32_t previous = p->narrowing;
+            if (specialize && mutable) {
+                bind_mutable_variant(p, local, subject, &sum->fields[variant], local.line);
+            } else if (specialize) {
+                VValue value = load_field(p, subject, &sum->fields[variant]);
+                uint16_t slot = typed_slot(p, value.type);
+                p->locals[slot] = (VLocal){.name = local.text, .previous = locals, .type = value.type};
+                p->local = slot;
+                if (underlying(value.type) == VT_STRING) init_string_local(p, slot, value);
+                else write_slot(p, slot, value);
+            } else if (!sum && count == 1) {
+                uint32_t fact = save_narrowing((VNarrowing){.address = subject.wire, .target = type}, line(p));
+                p->narrowing = join_narrowing(fact, previous, line(p));
+            }
+            if (specialize && count > 1) p->locals[p->local].aggregate_slot = source + 1;
+            bool arm_terminates = block(p, join);
+            p->local = locals;
+            p->narrowing = previous;
+            terminates &= arm_terminates;
+            if (!arm_terminates) jump(p, end);
         }
-        bool arm_terminates = block(p, join);
-        p->local = locals;
-        p->narrowing = previous;
-        terminates &= arm_terminates;
-        if (!arm_terminates) jump(p, end);
         mark(p, next);
     }
     if (take(p, V_ELSE)) {
@@ -9532,7 +12581,7 @@ static bool match_variants(VParser *p, VJoin *join, VValue subject, VToken local
 static VValue compare_match_pattern(VParser *p, uint8_t cc, VValue subject, VValue pattern, int at) {
     if (cc == CC_EQ) {
         if (pattern.type == VT_NONE && underlying(subject.type) == VT_ERROR)
-            return compare(p, CC_EQ, subject, constant(p, VT_ERROR, 0));
+            return compare(p, CC_EQ, error_tag(p, subject), constant(p, VT_INT, 0));
         if (record_type(single_pointer_target(subject.type)) && record_type(pattern.type)) {
             guard_or_panic(p, subject.wire, "cannot match a nil struct reference");
             subject.type = single_pointer_target(subject.type);
@@ -9584,6 +12633,7 @@ static bool match_starts_with_type(const VParser *p) {
 static bool match_control(VParser *p, VJoin *join) {
     int at = line(p);
     VToken local = {0};
+    bool mutable = take(p, V_MUT);
     if (kind(p) == V_NAME && peek(p) == '{' && find_local(p, token(p).text) >= 0)
         local = token(p);
     unsigned previous = p->match_subject_depth;
@@ -9592,8 +12642,10 @@ static bool match_control(VParser *p, VJoin *join) {
     p->match_subject_depth = previous;
     if (find_narrowing(p->narrowing, subject.wire, true) && !match_starts_with_type(p))
         subject = narrow_variant_value(p, subject, at);
+    if (mutable && local.kind && !p->locals[find_local(p, local.text)].mutable && !pointer_type(subject.type))
+        cf_die(at, "V: expected a mutable variant");
     if (sum_type(subject.type) || interface_type(subject.type))
-        return match_variants(p, join, subject, local);
+        return match_variants(p, join, subject, local, mutable);
     if (subject.type == VT_VOID || result_type(subject.type))
         cf_die(at, "V: match requires a value");
     expect(p, '{', "'{' in match");
@@ -9652,7 +12704,7 @@ static bool match_control(VParser *p, VJoin *join) {
     }
     if (take(p, V_ELSE)) {
         terminates &= block(p, join);
-    } else if (enumeration && covered == enumeration->enum_count) {
+    } else if (enumeration && covered == enumeration->enum_values) {
         failure_exit(p, "V panic: ", string_constant(p, "invalid enum value in match"));
         emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
     } else if (bool_cases != 3) {
@@ -9668,6 +12720,16 @@ static bool comptime_flag(VParser *p, VToken name) {
     const char *platform = v_target_platform();
     CfStr flag = name.text;
     if (cf_str_eq(flag, CF_STR_LIT("test"))) return p->tests;
+    if (cf_str_eq(flag, CF_STR_LIT("threads"))) {
+        for (uint16_t i = 0; i < p->program->file_count; i++) {
+            VLexer lex = p->program->files[i].declarations;
+            while (lex.token.kind) {
+                if (lex.token.kind == V_SPAWN) return true;
+                v_advance(&lex);
+            }
+        }
+        return false;
+    }
     if (cf_str_eq(flag, CF_STR_LIT("prod")) || cf_str_eq(flag, CF_STR_LIT("fast_math")) ||
         cf_str_eq(flag, CF_STR_LIT("debug")))
         return v_has_define(flag);
@@ -9676,8 +12738,12 @@ static bool comptime_flag(VParser *p, VToken name) {
         cf_str_eq(flag, CF_STR_LIT("js_browser")) || cf_str_eq(flag, CF_STR_LIT("js_freestanding"))) return false;
     if (cf_str_eq(flag, CF_STR_LIT("cross")))
         return g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH;
-    if (cf_str_eq(flag, CF_STR_LIT("prealloc")) || cf_str_eq(flag, CF_STR_LIT("no_bounds_checking")) ||
+    if (cf_str_eq(flag, CF_STR_LIT("checked_unsafe")) || cf_str_eq(flag, CF_STR_LIT("gcboehm")) ||
+        cf_str_eq(flag, CF_STR_LIT("vgc")) || cf_str_eq(flag, CF_STR_LIT("prealloc")) ||
+        cf_str_eq(flag, CF_STR_LIT("autofree")) || cf_str_eq(flag, CF_STR_LIT("no_bounds_checking")) ||
         cf_str_eq(flag, CF_STR_LIT("freestanding")) || cf_str_eq(flag, CF_STR_LIT("syscalls")) ||
+        cf_str_eq(flag, CF_STR_LIT("mingw")) || cf_str_eq(flag, CF_STR_LIT("rv64")) ||
+        cf_str_eq(flag, CF_STR_LIT("ppc64le")) || cf_str_eq(flag, CF_STR_LIT("s390x")) ||
         cf_str_eq(flag, CF_STR_LIT("tinyc")) || cf_str_eq(flag, CF_STR_LIT("msvc")) ||
         cf_str_eq(flag, CF_STR_LIT("clang")) || cf_str_eq(flag, CF_STR_LIT("gcc")) ||
         cf_str_eq(flag, CF_STR_LIT("i386")) || cf_str_eq(flag, CF_STR_LIT("wasm32"))) return false;
@@ -9704,22 +12770,85 @@ static CfPkgConfig *source_packages(VParser *p) {
 
 #include "comptime_lowering.inc"
 
-static VValue type_name_value(VParser *p, VType type, int at) {
+static void reflected_name(VParser *p, VType type, char *out, size_t capacity, int at, uint16_t scope) {
+    if (!alias_type(type) && array_type(type)) {
+        VArrayType array = array_of(type);
+        int n = array.length ? snprintf(out, capacity, "[%u]", array.length) : snprintf(out, capacity, "[]");
+        if (n < 0 || (size_t)n >= capacity) cf_die(at, "V: type name is too long");
+        reflected_name(p, array.element, out + n, capacity - n, at, scope);
+        return;
+    }
+    if (!alias_type(type) && pointer_type(type)) {
+        const VPointerType *ptr = &pointer_types.data[type - VT_POINTER_BASE];
+        if (ptr->depth >= capacity) cf_die(at, "V: type name is too long");
+        memset(out, '&', ptr->depth);
+        reflected_name(p, ptr->target, out + ptr->depth, capacity - ptr->depth, at, scope);
+        return;
+    }
+    const VRecord *record = !alias_type(type) && record_type(type) ? record_of(type) : NULL;
     const char *name = type == VT_USIZE ? "u64" : type_name(type);
-    uint16_t module = alias_type(type) ? alias_of(type)->module
-        : record_type(type) ? record_of(type)->module : 0;
-    if (!module || module >= p->program->module_count) return string_constant(p, name);
-    CfStr prefix = p->program->modules[module].name;
-    char name_buffer[2 * CF_IDENT_SIZE + 2];
-    int length = snprintf(name_buffer, sizeof(name_buffer), "%.*s.%s", CF_STR_FMT(prefix), name);
-    if (length < 0 || (size_t)length >= sizeof(name_buffer)) cf_die(at, "V: type name is too long");
-    return string_constant(p, name_buffer);
+    uint16_t module = alias_type(type) ? alias_of(type)->module : record ? record->module : 0;
+    bool qualify = module && module != scope && module < p->program->module_count;
+    CfStr prefix = qualify ? p->program->modules[module].name : CF_STR_LIT("");
+    bool generic = record && record->generic && record->bindings;
+    int n = snprintf(out, capacity, "%.*s%s%.*s", CF_STR_FMT(prefix), qualify ? "." : "",
+                     (int)(generic ? strcspn(name, "[") : strlen(name)), name);
+    if (n < 0 || (size_t)n >= capacity) cf_die(at, "V: type name is too long");
+    if (!generic) return;
+    const VTypeBindings *bindings = &type_bindings.data[record->bindings - 1];
+    size_t used = n;
+    for (unsigned i = 0; i < bindings->params.count; i++) {
+        if (used + (i ? 2 : 1) >= capacity) cf_die(at, "V: type name is too long");
+        out[used++] = i ? ',' : '[';
+        if (i) out[used++] = ' ';
+        reflected_name(p, bindings->types[i], out + used, capacity - used, at, scope);
+        used += strlen(out + used);
+    }
+    if (used + 2 > capacity) cf_die(at, "V: type name is too long");
+    memcpy(out + used, "]", 2);
+}
+
+static VValue display_type_name(VParser *p, VType type, int at) {
+    char name[4 * CF_IDENT_SIZE];
+    reflected_name(p, type, name, sizeof(name), at, 0);
+    return string_constant(p, name);
+}
+
+static VValue type_name_value(VParser *p, VType type, int at) {
+    VType leaf = type;
+    while (!alias_type(leaf) && (array_type(leaf) || map_type(leaf) || option_type(leaf))) {
+        if (option_type(leaf)) {
+            leaf = record_of(leaf)->fields[0].type;
+            continue;
+        }
+        if (map_type(leaf)) leaf = record_of(leaf)->fields[1].type;
+        leaf = array_of(leaf).element;
+    }
+    if (callback_type(leaf) && !alias_type(leaf)) return callback_string(p, type, at);
+    char name[4 * CF_IDENT_SIZE];
+    reflected_name(p, type, name, sizeof(name), at, current_module(p));
+    return string_constant(p, name);
 }
 
 static VValue parse_typeof_name(VParser *p, int at) {
     VType type = VT_VOID;
-    if (kind(p) == V_NAME && peek(p) == '.' &&
-        (find_comptime_field(p, token(p).text) || bound_type(p, token(p).text))) {
+    VToken first = token(p);
+    bool simple = first.kind == V_NAME && peek(p) == ')';
+    bool function_address = first.kind == '&' && peek(p) == V_NAME;
+    bool cast = first.kind == V_NAME && peek(p) == '(' && builtin_type(first);
+    if (kind(p) == V_NAME && peek(p) == '[' && cf_str_eq(token(p).text, CF_STR_LIT("typeof"))) {
+        v_advance(&p->lex);
+        VType source = reflected_type_argument(p);
+        expect(p, '.', "'.' before typeof property");
+        VToken property = expect(p, V_NAME, "a typeof property");
+        if (array_type(source) && cf_str_eq(property.text, CF_STR_LIT("element_type")))
+            type = array_of(source).element;
+        else if (map_type(source) && (cf_str_eq(property.text, CF_STR_LIT("key_type")) ||
+                                     cf_str_eq(property.text, CF_STR_LIT("value_type"))))
+            type = array_of(record_of(source)->fields[property.text.ptr[0] == 'v'].type).element;
+        else type = reflected_property(p, source, property).type;
+    } else if (kind(p) == V_NAME && (find_comptime_field(p, token(p).text) ||
+        (peek(p) == '.' && bound_type(p, token(p).text)))) {
         type = comptime_match_subject(p);
     } else {
         VLexer operand = p->lex;
@@ -9728,11 +12857,50 @@ static VValue parse_typeof_name(VParser *p, int at) {
     }
     if (!type) cf_die(at, "V: cannot infer the typeof operand");
     expect(p, ')', "')' after typeof operand");
-    expect(p, '.', "'.' before typeof property");
+    int id = simple && p->core ? find_local(p, first.text) : -1;
+    if (id >= 0) {
+        const VFunction *fn = &functions[p->core - g_cf.cores];
+        int param = id - indirect_result(fn->result);
+        bool parameter = param >= 0 && param < fn->param_count;
+        bool mutable = parameter && parameter_bit(fn->mutable_params, param);
+        if (option_type(type) && p->narrowing &&
+            find_narrowing(p->narrowing, read_slot(p, type, id).wire, false))
+            type = record_of(type)->fields[0].type;
+        if (interface_type(type)) {
+            VType narrowed = narrowed_local_type(p->narrowing, id);
+            if (narrowed) type = record_type(narrowed) ? typed_pointer_tag(narrowed, 1, at) : narrowed;
+        }
+        /* A mutable option borrows its payload, so the reference marker
+         * follows the option marker until a guard unwraps it. */
+        const char *format = NULL;
+        VType payload = type;
+        if (parameter && fn->variadic && param + 1 == fn->param_count && array_type(type)) {
+            format = "...%s";
+            payload = array_of(type).element;
+        } else if (mutable && (record_type(type) || array_type(type) || option_type(fn->params[param]))) {
+            format = option_type(type) ? "?&%s" : "&%s";
+            if (option_type(type)) payload = record_of(type)->fields[0].type;
+        }
+        if (format) {
+            VLexer prop = p->lex;
+            if (prop.token.kind == '.') v_advance(&prop);
+            if (kind(p) != '.' || cf_str_eq(prop.token.text, CF_STR_LIT("name"))) {
+                if (take(p, '.')) v_advance(&p->lex);
+                return format_string(p, format, (VValue[4]){[3] = type_name_value(p, payload, at)}, 4, at);
+            }
+        }
+    }
+    if (!take(p, '.')) {
+        if (id >= 0 && (sum_type(type) || interface_type(type))) return dynamic_type_name(p, local_value(p, id), at);
+        return type_name_value(p, type, at);
+    }
     VToken property = expect(p, V_NAME, "a typeof property");
-    if (!cf_str_eq(property.text, CF_STR_LIT("name")))
-        cf_die(property.line, "V: unsupported typeof property '%.*s'", CF_STR_FMT(property.text));
-    return type_name_value(p, type, at);
+    if (function_address && callback_type(single_pointer_target(type))) type = single_pointer_target(type);
+    if (function_address && callback_type(type) && cf_str_eq(property.text, CF_STR_LIT("name")))
+        return format_string(p, "&%s", (VValue[4]){[3] = callback_string(p, type, at)}, 4, at);
+    if (cast && builtin_type(first) == type && cf_str_eq(property.text, CF_STR_LIT("name")))
+        return literal(p, v_store_string_text(first.text, at));
+    return reflected_property(p, type, property);
 }
 
 static bool comptime_condition(VParser *p, int min_prec) {
@@ -9749,6 +12917,12 @@ static bool comptime_condition(VParser *p, int min_prec) {
     } else if (kind(p) == V_NAME && peek(p) == '(' && cf_str_eq(token(p).text, CF_STR_LIT("sizeof"))) {
         VStaticValue size = parse_static_expression(p, CF_STR_LIT("sizeof condition"), precedence(V_AND) + 1);
         value = comptime_integer_comparison(p, size);
+    } else if (take(p, V_CT_BACKEND)) {
+        bool equal = take(p, V_EQ);
+        if (!equal) expect(p, V_NE, "'==' or '!=' after @BACKEND");
+        VToken text = expect(p, V_STRING, "a backend name");
+        uint32_t offset = store_v_literal(text);
+        value = equal == !strcmp(g_cf.str_pool + offset, "native");
     } else if (take(p, V_CT_PKGCONFIG)) {
         expect(p, '(', "'(' after $pkgconfig");
         VToken query = expect(p, V_STRING, "a pkg-config query string");
@@ -9759,7 +12933,8 @@ static bool comptime_condition(VParser *p, int min_prec) {
         free(package);
     } else {
         VToken flag = expect(p, V_NAME, "a compile-time flag");
-        if (kind(p) == V_IS || kind(p) == V_NOT_IS || kind(p) == '.')
+        if (kind(p) == V_IS || kind(p) == V_NOT_IS || kind(p) == '.' || kind(p) == V_IN ||
+            kind(p) == V_NOT_IN || (kind(p) == '[' && cf_str_eq(flag.text, CF_STR_LIT("typeof"))))
             value = comptime_type_condition(p, flag);
         else
             value = take(p, '?') ? v_has_define(flag.text) : comptime_flag(p, flag);
@@ -9838,7 +13013,7 @@ static void for_clause(VParser *p, VAssignment context) {
     else cf_die(line(p), "V: expected an assignment, update or call in the for clause");
 }
 
-static void emit_iterator_loop(VParser *p, VLoop *loop, VValue source, VToken index, VToken item, int at) {
+static void emit_iterator_loop(VParser *p, VLoop *loop, VValue source, VToken index, VToken item, bool mutable, int at) {
     VToken next = {.text = CF_STR_LIT("next"), .kind = V_NAME, .line = at};
     int method = find_method(p, source, next, true);
     const VFunction *function = &functions[method];
@@ -9851,7 +13026,7 @@ static void emit_iterator_loop(VParser *p, VLoop *loop, VValue source, VToken in
     receiver.type = function->params[0];
     uint16_t counter = WIRE_NONE;
     if (index.kind && !cf_str_eq(index.text, CF_STR_LIT("_"))) {
-        counter = add_local(p, index, VT_INT, false);
+        counter = bind_local(p, index, VT_INT, false, true);
         write_slot(p, counter, constant(p, VT_INT, 0));
     }
     uint32_t head = label(p);
@@ -9859,7 +13034,7 @@ static void emit_iterator_loop(VParser *p, VLoop *loop, VValue source, VToken in
     VValue option = invoke_function(p, method, &receiver, at);
     branch(p, OP_BRZ, load_field(p, option, &sum_tag_field).wire, loop->end);
     if (!cf_str_eq(item.text, CF_STR_LIT("_")))
-        store_local(p, item, false, load_field(p, option, &record_of(result)->fields[0]));
+        bind_value(p, item, mutable, load_field(p, option, &record_of(result)->fields[0]), true);
     block(p, NULL);
     mark(p, loop->step);
     if (counter != WIRE_NONE) {
@@ -9884,11 +13059,36 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     VLexer iterable = p->lex;
     while (iterable.token.kind == '(') v_advance(&iterable);
     int binding = iterable.token.kind == V_NAME ? find_local(p, iterable.token.text) : -1;
+    /* In 'for x in &items' the reference is scoped to the loop. Use the
+     * existing array descriptor instead of taking an escaping address. */
+    bool by_reference = false;
+    if (kind(p) == '&' && peek(p) == V_NAME) {
+        VLexer name = p->lex;
+        v_advance(&name);
+        int local = find_local(p, name.token.text);
+        v_advance(&name);
+        by_reference = local >= 0 && array_type(p->locals[local].type) && name.token.kind == '{';
+        if (by_reference) v_advance(&p->lex);
+    }
     VValue source = expression(p, 1);
+    VValue optional = {0};
+    if (option_type(source.type) && array_type(record_of(source.type)->fields[0].type)) {
+        optional = source;
+        branch(p, OP_BRZ, load_field(p, optional, &sum_tag_field).wire, loop->end);
+        source = load_option_payload(p, optional);
+        source.writable = optional.writable;
+    }
+    VType array = array_pointer_target(source.type);
+    if (array) {
+        guard_or_panic(p, source.wire, "nil array reference");
+        source.type = array;
+    }
     VType map = map_pointer_target(source.type);
     if (map) source = read_map_reference(p, source, map);
     VValue keys = {0}, owner = {0};
-    bool reference_values = false, copy_options = false;
+    bool reference_values = array || by_reference, copy_values = false;
+    if (array && binding >= 0 && p->locals[binding].element_ref && p->locals[binding].mutable)
+        reference_values = false;
     if (map_type(source.type)) {
         if (!index.kind) cf_die(at, "V: map iteration requires a key and a value");
         const VRecord *record = record_of(source.type);
@@ -9897,28 +13097,34 @@ static void emit_iteration(VParser *p, VLoop *loop) {
         VType value_type = array_of(values.type).element;
         bool mutable_parameter = binding >= 0 && p->locals[binding].element_ref &&
                                  map_pointer_target(p->locals[binding].type) == map;
-        if (map && !mutable_parameter) {
-            copy_options = option_type(value_type);
-            reference_values = !copy_options;
-        }
+        reference_values = map && !mutable_parameter;
         if (mutable && array_type(value_type)) owner = map_allocation_owner(p, source);
         values.writable = source.writable;
         source = values;
+    }
+    /* Referenced containers expose element addresses, except for pointers
+     * and options, which are already complete iteration values. */
+    if (reference_values && array_type(source.type)) {
+        VType element = array_of(source.type).element;
+        if (pointer_type(element) || option_type(element)) {
+            reference_values = false;
+            copy_values = true;
+        }
     }
     VValue first, last;
     VType counter_type = VT_INT;
     bool range = take(p, V_RANGE);
     bool references = array_type(source.type) && record_type(single_pointer_target(array_of(source.type).element));
-    if (mutable && !reference_values && !copy_options &&
+    if (!range && record_type(source.type)) {
+        emit_iterator_loop(p, loop, source, index, item, mutable, at);
+        return;
+    }
+    if (mutable && !reference_values && !copy_values &&
         (range || !array_type(source.type) || (!source.writable && !(references && source.slice_view))))
         cf_die(at, "V: mutable iteration requires a mutable array or map");
-    if (mutable && source.array_binding && array_type(array_of(source.type).element)) {
+    if (mutable && !reference_values && source.array_binding && array_type(array_of(source.type).element)) {
         VValue binding = {.type = source.type, .wire = source.array_binding - 1};
         owner = array_binding_owner(p, binding);
-    }
-    if (!range && record_type(source.type)) {
-        emit_iterator_loop(p, loop, source, index, item, at);
-        return;
     }
     if (range) {
         if (index.kind) cf_die(index.line, "V: range loop cannot declare an index variable");
@@ -9942,10 +13148,15 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     }
     VToken counter_name = range ? item : keys.type ? (VToken){0} : index;
     uint16_t counter = counter_name.kind && !cf_str_eq(counter_name.text, CF_STR_LIT("_")) ?
-                       add_local(p, counter_name, counter_type, false) : typed_slot(p, counter_type);
+                       bind_local(p, counter_name, counter_type, false, true) : typed_slot(p, counter_type);
     write_slot(p, counter, first);
     uint32_t head = label(p);
     mark(p, head);
+    if (optional.type) {
+        branch(p, OP_BRZ, load_field(p, optional, &sum_tag_field).wire, loop->end);
+        source = load_option_payload(p, optional);
+        last = collection_length(p, source, at);
+    }
     VValue current = read_slot(p, counter_type, counter);
     VValue test;
     if (range) {
@@ -9956,21 +13167,23 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     }
     branch(p, OP_BRZ, test.wire, loop->end);
     if (keys.type && !cf_str_eq(index.text, CF_STR_LIT("_")))
-        store_local(p, index, false, snapshot_map_key(p, load_element(p, keys, current)));
+        bind_value(p, index, false, load_element(p, keys, current), true);
     if (!range && !cf_str_eq(item.text, CF_STR_LIT("_"))) {
         if (reference_values) {
             VType element = array_of(source.type).element;
             VValue address = array_type(element) ? load_element(p, source, current) : element_address(p, source, current);
             address.type = typed_pointer_tag(element, 1, at);
-            store_local(p, item, mutable, address);
-        } else if (mutable && !references && !copy_options) {
-            uint16_t element = add_local(p, item, VT_POINTER, true);
+            bind_value(p, item, mutable, address, true);
+        } else if (mutable && (!references || source.writable) && !copy_values) {
+            uint16_t element = bind_local(p, item, VT_POINTER, true, true);
             p->locals[element].type = array_of(source.type).element;
             p->locals[element].element_ref = true;
+            p->locals[element].iteration_ref = true;
             if (owner.type) p->locals[element].element_owner = owner.wire + 1;
             write_slot(p, element, element_address(p, source, current));
         } else {
-            store_local(p, item, mutable, load_element(p, source, current));
+            bind_value(p, item, mutable, load_element(p, source, current), true);
+            if (mutable && references) p->locals[p->local].iteration_ref = true;
         }
     }
     block(p, NULL);
@@ -9979,6 +13192,65 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     write_slot(p, counter, numeric_op(p, OP_ADD, current, constant(p, VT_INT, 1), at));
     jump(p, head);
 }
+
+static bool for_counter_operand(VLexer operand, const char *end, CfStr name) {
+    unsigned parens = 0;
+    while (operand.token.kind == '(') {
+        parens++;
+        v_advance(&operand);
+    }
+    if (operand.token.kind != V_NAME || !cf_str_eq(operand.token.text, name)) return false;
+    v_advance(&operand);
+    while (parens) {
+        if (operand.token.kind != ')') return false;
+        v_advance(&operand);
+        parens--;
+    }
+    return operand.token.text.ptr == end;
+}
+
+static void guard_unsigned_for_step(VParser *p, VLexer condition, const char *end, uint32_t finish) {
+    if (kind(p) != V_NAME || (peek(p) != V_INC && peek(p) != V_DEC)) return;
+    VToken counter = token(p);
+    int local = find_local(p, counter.text);
+    if (local < 0 || enum_type(p->locals[local].type)) return;
+    VType type = underlying(p->locals[local].type);
+    if (!unsigned_integer(type)) return;
+    VLexer step = p->lex;
+    v_advance(&step);
+    bool increment = step.token.kind == V_INC;
+    v_advance(&step);
+    if (step.token.kind != '{') return;
+
+    /* Guard only a single top-level inclusive comparison. */
+    VToken comparison = {0};
+    VLexer right = {0};
+    for (VLexer part = condition; part.token.kind && part.token.text.ptr < end;) {
+        int k = part.token.kind;
+        if (k == '(' || k == '[' || k == '{') {
+            if (!v_skip_group(&part, k)) return;
+        } else {
+            VToken op = part.token;
+            v_advance(&part);
+            int prec = precedence(k);
+            if (!prec || prec > 3) continue;
+            if (comparison.kind || (k != V_LE && k != V_GE)) return;
+            comparison = op;
+            right = part;
+        }
+    }
+    if (!comparison.kind) return;
+    bool counter_on_left = (comparison.kind == V_LE) == increment;
+    if (!(counter_on_left ? for_counter_operand(condition, comparison.text.ptr, counter.text)
+                         : for_counter_operand(right, end, counter.text))) return;
+
+    /* Check the post clause so a continue at the boundary also exits. */
+    int64_t limit = increment ? (int64_t)(UINT64_MAX >> (64 - integer_width(type))) : 0;
+    VValue value = local_value(p, local);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, value, constant(p, type, limit)).wire, finish);
+}
+
+static bool select_statement(VParser *p, bool looping);
 
 static bool emit_for(VParser *p, CfStr name) {
     int locals = p->local;
@@ -9993,14 +13265,16 @@ static bool emit_for(VParser *p, CfStr name) {
         expect(p, ';', "';' after for initializer");
         uint32_t head = label(p), body = label(p);
         mark(p, head);
+        VLexer condition_start = p->lex;
         infinite = kind(p) == ';';
         if (!infinite) {
             VValue test = condition(p);
             branch(p, OP_BRZ, test.wire, loop.end);
         }
-        expect(p, ';', "';' after for condition");
+        VToken condition_end = expect(p, ';', "';' after for condition");
         jump(p, body);
         mark(p, loop.step);
+        if (!infinite) guard_unsigned_for_step(p, condition_start, condition_end.text.ptr, loop.end);
         if (kind(p) != '{') do {
             for_clause(p, V_FOR_POST);
         } while (take(p, ','));
@@ -10012,7 +13286,8 @@ static bool emit_for(VParser *p, CfStr name) {
     } else {
         mark(p, loop.step);
         infinite = kind(p) == '{';
-        if (!infinite) {
+        if (select_start(p)) select_statement(p, true);
+        else if (!infinite) {
             VValue test = condition(p);
             branch(p, OP_BRZ, test.wire, loop.end);
         }
@@ -10099,6 +13374,11 @@ static void initialize_static_record(VType type, uint32_t offset, VStaticValue i
 
 static uint32_t static_local_storage(VParser *p, VToken name, VStaticValue initial) {
     uint32_t core = (uint32_t)(p->core - g_cf.cores);
+    if (functions[core].sized_params) {
+        for (uint32_t i = 0; i < core; i++) {
+            if (functions[i].sized_variant == core) { core = i; break; }
+        }
+    }
     const VField *field = p->comptime_field ? p->comptime_field->field : NULL;
     for (size_t i = 0; i < static_locals.count; i++) {
         const VStaticLocal *entry = &static_locals.data[i];
@@ -10146,9 +13426,17 @@ static void declare_static_local(VParser *p) {
 #include "spawn_lowering.inc"
 #include "select_lowering.inc"
 
+static void local_struct_declaration(VParser *p);
+
 static bool statement(VParser *p) {
+    if (lock_start(p)) return lock_block(p, NULL);
     VToken tok = token(p);
+    if (CF_DEBUG) cf_debug_location(p->program->files[p->file].path, tok.line);
     if (take(p, ';')) return false;
+    if (tok.kind == V_STRUCT && peek(p) == V_NAME) {
+        local_struct_declaration(p);
+        return false;
+    }
     if (tok.kind == '{') return block(p, NULL);
     if (take(p, V_IF)) return if_control(p, NULL);
     if (take(p, V_MATCH)) return match_control(p, NULL);
@@ -10186,10 +13474,10 @@ static bool statement(VParser *p) {
         return false;
     }
     if (take(p, V_SPAWN)) {
-        spawn_statement(p, tok.line);
+        spawn_call(p, tok.line, true);
         return false;
     }
-    if (select_start(p)) return select_statement(p);
+    if (select_start(p)) return select_statement(p, false);
     if (static_local_start(p)) {
         declare_static_local(p);
         return false;
@@ -10211,11 +13499,16 @@ static bool statement(VParser *p) {
     }
     VLexer after_name = p->lex;
     if (tok.kind == V_NAME) v_advance(&after_name);
-    if (parenthesized_map_update(p, true)) return false;
+    if (parenthesized_index_update(p, true)) return false;
     if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
-    else if (tok.kind == V_ARROW || (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' || peek(p) == V_ARROW ||
+    else if (tok.kind == V_FN || tok.kind == '[' ||
+             (tok.kind == V_NAME && (peek(p) == '{' || peek(p) == '?' || peek(p) == '!')) ||
+             tok.kind == V_ARROW || (tok.kind == '(' && v_skip_group(&after_name, '(') &&
+             (after_name.token.kind == '.' || after_name.token.kind == '(')) ||
+             (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' || peek(p) == V_ARROW ||
              type_application_followed_by(after_name, '(') ||
-             (peek(p) == '[' && assignment_path(&after_name) && after_name.token.kind == '(')))) {
+             (peek(p) == '[' && assignment_path(&after_name) &&
+              (after_name.token.kind == '(' || after_name.token.kind == V_OR_BLOCK))))) {
         unsigned outer = p->discard_expression_depth;
         p->discard_expression_depth = p->depth + 1;
         VValue discarded = expression(p, 1);
@@ -10230,12 +13523,13 @@ static VType builtin_type(VToken name) {
     static const struct { CfStr name; VType type; } types[] = {
         {CF_STR_INIT("int"), VT_INT}, {CF_STR_INIT("i32"), VT_INT},
         {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING}, {CF_STR_INIT("IError"), VT_ERROR},
-        {CF_STR_INIT("array"), VT_ARRAY_VIEW},
+        {CF_STR_INIT("array"), VT_ARRAY_VIEW}, {CF_STR_INIT("thread"), VT_THREAD},
         {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i8"), VT_I8},
         {CF_STR_INIT("char"), CHAR_MIN < 0 ? VT_I8 : VT_BYTE}, {CF_STR_INIT("charptr"), VT_C_STRING},
         {CF_STR_INIT("i16"), VT_I16}, {CF_STR_INIT("u16"), VT_U16},
         {CF_STR_INIT("i64"), VT_I64}, {CF_STR_INIT("isize"), VT_I64},
-        {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
+        {CF_STR_INIT("i128"), VT_I128}, {CF_STR_INIT("u128"), VT_U128},
+        {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_U32},
         {CF_STR_INIT("f32"), VT_F32},
         {CF_STR_INIT("f64"), VT_F64}, {CF_STR_INIT("uint"), VT_USIZE},
         {CF_STR_INIT("usize"), VT_USIZE}, {CF_STR_INIT("u64"), VT_USIZE}, {CF_STR_INIT("voidptr"), VT_POINTER},
@@ -10247,11 +13541,16 @@ static VType builtin_type(VToken name) {
 }
 
 static bool type_starts(int k) {
-    return k == V_NAME || k == '[' || k == '(' || k == '&' || k == V_AND || k == V_FN || k == V_CHAN || k == '?';
+    return k == V_NAME || k == '[' || k == '(' || k == '&' || k == V_AND || k == V_FN ||
+           k == V_CHAN || k == '?' || k == V_CT_EVAL || k == V_STRUCT || k == V_UNION;
 }
 
 static VType parse_return_type(VParser *p) {
     int at = line(p);
+    if (take(p, '?')) {
+        VType payload = line(p) == at && type_starts(kind(p)) ? parse_type(p) : VT_VOID;
+        return option_tag(p, payload, at);
+    }
     if (take(p, '!')) {
         VType payload = line(p) == at && type_starts(kind(p)) ? parse_type(p) : VT_VOID;
         return result_tag(payload, at);
@@ -10263,7 +13562,12 @@ static VType parse_parameter_type(VParser *p, bool mutable, bool *variadic) {
     int at = line(p);
     *variadic = take(p, V_INCLUSIVE);
     bool bound = kind(p) == V_NAME && bound_type(p, token(p).text);
+    bool anonymous = kind(p) == V_STRUCT;
     VType type = parse_type(p);
+    if (anonymous && record_type(type)) {
+        VRecord *record = record_of(type);
+        for (unsigned i = 0; i < record->field_count; i++) record->fields[i].public = true;
+    }
     if (*variadic) {
         if (mutable) cf_die(at, "V: variadic parameters cannot be mutable");
         if (kind(p) != ')' && (kind(p) != ',' || peek(p) != ')'))
@@ -10274,7 +13578,8 @@ static VType parse_parameter_type(VParser *p, bool mutable, bool *variadic) {
     return type;
 }
 
-static VCallback parse_callback_signature(VParser *p, CfStr *names, bool interface_method) {
+static VCallback parse_callback_signature(VParser *p, CfStr *names, bool interface_method,
+                                          VParameterMask *references) {
     VCallback signature = {0};
     if (interface_method) signature.params[signature.count++] = VT_POINTER;
     expect(p, '(', "'(' in callback signature");
@@ -10287,20 +13592,37 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names, bool interfa
             } else if (kind(p) == V_NAME && (type_starts(peek(p)) || peek(p) == V_INCLUSIVE)) {
                 v_advance(&p->lex);
             }
-            VType type = parse_parameter_type(p, mutable, &signature.variadic);
-            if (mutable) set_parameter_mutable(&signature.mutable_params, signature.count);
+            if (references && kind(p) == '&') set_parameter_bit(references, signature.count);
+            /* A callback stores the parameter type ID without laying it out.
+             * This breaks cycles such as a map of callbacks taking that map. */
+            VType type = kind(p) == V_NAME && !mutable && !bound_type(p, token(p).text)
+                ? find_alias(current_module(p), token(p).text) : VT_VOID;
+            if (type && alias_of(type)->resolving && (peek(p) == ',' || peek(p) == ')'))
+                v_advance(&p->lex);
+            else
+                type = parse_parameter_type(p, mutable, &signature.variadic);
+            if (mutable) set_parameter_bit(&signature.mutable_params, signature.count);
             signature.params[signature.count++] = type;
         } while (take(p, ',') && kind(p) != ')');
     }
     VToken close = expect(p, ')', "')' after callback parameters");
-    if (line(p) == close.line && (type_starts(kind(p)) || kind(p) == '!'))
+    if (line(p) == close.line && (type_starts(kind(p)) || kind(p) == '!')) {
+        const VInferenceNames *outer = p->inference_names;
+        VInferenceNames params = {names, signature.params, signature.count};
+        if (names) p->inference_names = &params;
         signature.result = parse_return_type(p);
+        p->inference_names = outer;
+    }
     native_parameter_count(signature.result, signature.count, close.line);
     return signature;
 }
 
 static VType parse_pointer_target(VParser *p, unsigned depth) {
-    if (kind(p) == '[' || kind(p) == '?' ||
+    while (kind(p) == '&' || kind(p) == V_AND) {
+        depth += kind(p) == V_AND ? 2 : 1;
+        v_advance(&p->lex);
+    }
+    if (kind(p) == V_FN || kind(p) == '[' || kind(p) == '?' || kind(p) == V_CT_EVAL ||
         (kind(p) == V_NAME && peek(p) == '[' && cf_str_eq(token(p).text, CF_STR_LIT("map")))) {
         int at = line(p);
         return typed_pointer_tag(parse_type(p), depth, at);
@@ -10326,7 +13648,20 @@ static VType parse_pointer_target(VParser *p, unsigned depth) {
     int generic = module < 0 ? unqualified_generic_record(p, target.text)
                              : find_generic_record((uint16_t)module, target.text);
     if (generic >= 0)
-        return typed_pointer_tag(record_tag(specialize_record(p, generic, target, false)), depth, target.line);
+        return typed_pointer_tag(specialize_type(p, generic, target, false), depth, target.line);
+    /* A C layout may mention a pointer to the very alias being resolved.
+     * Its pointer representation does not depend on the completed layout. */
+    VType alias = find_alias(module < 0 ? current_module(p) : (uint16_t)module, target.text);
+    if (alias && alias_of(alias)->resolving && (module < 0 || alias_of(alias)->public)) {
+        VLexer path = alias_of(alias)->target;
+        if (path.token.kind == V_NAME && cf_str_eq(path.token.text, CF_STR_LIT("C"))) {
+            v_advance(&path);
+            if (path.token.kind == '.') {
+                v_advance(&path);
+                if (path.token.kind == V_NAME) return pointer_tag(path.token, depth, true, VT_VOID);
+            }
+        }
+    }
     VType type = named_type(p, module < 0 ? current_module(p) : (uint16_t)module, target);
     if (type) return typed_pointer_tag(type, depth, target.line);
     cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
@@ -10395,8 +13730,48 @@ static VType parse_tuple_type(VParser *p, int at) {
     return tuple_tag(p, items, count, at);
 }
 
+static VType parse_computed_type(VParser *p, VToken request);
+
 static VType parse_type(VParser *p) {
+    VToken start = token(p);
     int at = line(p);
+    if (kind(p) == V_NAME && cf_str_eq(start.text, CF_STR_LIT("typeof")) &&
+        (peek(p) == '(' || peek(p) == '[')) {
+        v_advance(&p->lex);
+        enter(p);
+        VType type;
+        if (kind(p) == '[') type = reflected_type_argument(p);
+        else {
+            v_advance(&p->lex);
+            VLexer operand = p->lex;
+            type = inference_expression(p, &operand, 1, 0).type;
+            p->lex = operand;
+            expect(p, ')', "')' after typeof operand");
+        }
+        p->depth--;
+        if (!type) cf_die(at, "V: cannot infer the typeof operand");
+        while (take(p, '.'))
+            type = comptime_type_property(type, expect(p, V_NAME, "a compile-time type property"));
+        if (!type) cf_die(at, "V: invalid typeof type property");
+        return type;
+    }
+    if (p->comptime_field && kind(p) == V_NAME) {
+        const VComptimeField *binding = find_comptime_binding(p, start.text);
+        if (binding && binding->variant) {
+            v_advance(&p->lex);
+            if (kind(p) == '.') {
+                VLexer member = p->lex;
+                v_advance(&member);
+                if (cf_str_eq(member.token.text, CF_STR_LIT("typ"))) {
+                    v_advance(&member);
+                    p->lex = member;
+                }
+            }
+            return binding->field->type;
+        }
+    }
+    if (kind(p) == V_STRUCT || kind(p) == V_UNION) return comptime_anonymous_struct(p, at);
+    if (take(p, V_CT_EVAL)) return parse_computed_type(p, start);
     if (take(p, V_CHAN)) {
         enter(p);
         VType element = parse_type(p);
@@ -10411,7 +13786,7 @@ static VType parse_type(VParser *p) {
     }
     if (take(p, V_FN)) {
         enter(p);
-        VCallback signature = parse_callback_signature(p, NULL, false);
+        VCallback signature = parse_callback_signature(p, NULL, false, NULL);
         p->depth--;
         return callback_tag(signature.result, signature.params, signature.count, signature.mutable_params,
                             signature.variadic, line(p));
@@ -10439,6 +13814,12 @@ static VType parse_type(VParser *p) {
     VType bound = bound_type(p, name.text);
     if (bound) return bound;
     VType builtin = builtin_type(name);
+    if (builtin == VT_THREAD && line(p) == name.line && (type_starts(kind(p)) || kind(p) == '!')) {
+        enter(p);
+        VType result = parse_return_type(p);
+        p->depth--;
+        return thread_tag(result, at);
+    }
     if (builtin != VT_VOID) return builtin;
     VRecord *record;
     bool dotted = kind(p) == '.';
@@ -10458,13 +13839,13 @@ static VType parse_type(VParser *p) {
         VType alias = accessible_alias(p, (uint16_t)imported, name);
         if (alias) return alias;
         int generic = find_generic_record((uint16_t)imported, name.text);
-        if (generic >= 0) return record_tag(specialize_record(p, generic, name, true));
+        if (generic >= 0) return specialize_type(p, generic, name, true);
         record = accessible_record(p, (uint16_t)imported, name);
     } else {
         VType alias = unqualified_alias(p, name);
         if (alias) return alias;
         int generic = unqualified_generic_record(p, name.text);
-        if (generic >= 0) return record_tag(specialize_record(p, generic, name, true));
+        if (generic >= 0) return specialize_type(p, generic, name, true);
         record = unqualified_record(p, name);
     }
     if (!record && dotted && imported < 0) cf_die(name.line, "V: unknown module '%.*s'", CF_STR_FMT(name.text));
@@ -10475,7 +13856,7 @@ static VType parse_type(VParser *p) {
 
 static bool c_abi_scalar(VType type) {
     return type == VT_VOID || type == VT_INT || type == VT_I64 || type == VT_BOOL ||
-           type == VT_USIZE || narrow_integer(type) || type == VT_RUNE || floating(type);
+           type == VT_USIZE || narrow_integer(type) || unsigned_word(type) || floating(type);
 }
 
 static bool c_callback_component(VType type) {
@@ -10665,26 +14046,40 @@ static void mark_referenced_foreign_calls(void) {
     }
 }
 
+static void collect_header_call(const VProgram *program, const VForeign *function, uint16_t external,
+                                const uint16_t *callbacks) {
+    uint16_t file = function->header_file - 1;
+    check_header_bridge(program, file, function->line);
+    VBridgeArgument arguments[MAX_CALL_ARGS] = {0};
+    for (uint8_t i = 0; i < function->count; i++) {
+        if (callbacks && callbacks[i]) {
+            arguments[i].name = foreign_by_id(callbacks[i] - 1)->name;
+            continue;
+        }
+        /* Macros such as FD_SET dereference their arguments directly.
+         * Restore the declared C typedef at the call site after ABI lowering. */
+        VType param = underlying(foreign_params.data[function->param_offset + i]);
+        if (!pointer_type(param)) continue;
+        const VPointerType *pointer = &pointer_types.data[param - VT_POINTER_BASE];
+        if (pointer->depth == 1 && pointer->c_typedef)
+            arguments[i] = (VBridgeArgument){cf_str_cstr(pointer->name + 3), true}; /* &C. */
+    }
+    v_use_header_bridge(file, external, function->name, function->constant, function->address,
+                        arguments, function->line);
+}
+
 static void collect_c_header_bridges(const VProgram *program) {
     mark_referenced_foreign_calls();
     for (unsigned i = 0; i < foreign_count; i++) {
         const VForeign *function = &foreign_functions[i];
         if (!function->header_file || !referenced_foreign_calls[function->id]) continue;
-        uint16_t file = function->header_file - 1;
-        check_header_bridge(program, file, function->line);
-        v_use_header_bridge(file, function->id, function->name, function->constant, function->address, function->line);
+        collect_header_call(program, function, function->id, NULL);
     }
     for (size_t i = 0; i < bound_header_calls.count; i++) {
         const VBoundHeaderCall *binding = &bound_header_calls.data[i];
         if (!referenced_foreign_calls[binding->external]) continue;
         const VForeign *function = foreign_by_id(binding->original);
-        uint16_t file = function->header_file - 1;
-        CfStr arguments[MAX_CALL_ARGS] = {0};
-        for (uint8_t j = 0; j < function->count; j++) {
-            if (binding->callbacks[j]) arguments[j] = foreign_by_id(binding->callbacks[j] - 1)->name;
-        }
-        check_header_bridge(program, file, function->line);
-        v_use_bound_header_bridge(file, binding->external, function->name, arguments, function->line);
+        collect_header_call(program, function, binding->external, binding->callbacks);
     }
     for (size_t i = 0; i < globals.count; i++) {
         const VGlobal *global = &globals.data[i];
@@ -10697,16 +14092,16 @@ static void collect_c_header_bridges(const VProgram *program) {
     }
 }
 
+static VStaticValue comptime_interpolated_string(VParser *p, VToken text);
+
 #include "constants.inc"
 
 static VNamedType *register_named_type(VParser *p, VToken name, bool public, uint16_t module) {
-    if (name.text.len >= CF_IDENT_SIZE || named_types.count >= VT_CHANNEL_BASE - VT_ALIAS_BASE)
-        cf_die(name.line, "V: type or name limit exceeded");
+    if (name.text.len >= CF_IDENT_SIZE) cf_die(name.line, "V: type name is too long");
     if (find_alias(module, name.text) || (module != V_C_NAMESPACE &&
         (builtin_type(name) || find_record(module, name.text) || find_generic_record(module, name.text) >= 0)))
         cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
-    VNamedType *data = V_RESERVE(named_types, named_types.count + 1, name.line, "V: cannot allocate named types");
-    VNamedType *type = &data[named_types.count++];
+    VNamedType *type = allocate_named_type(name.line);
     *type = (VNamedType){.module = module, .file = p->file, .public = public};
     cf_str_terminate(type->name, name.text);
     return type;
@@ -10721,8 +14116,24 @@ static VRecord *register_concrete_record(VParser *p, VToken name, VLexer body, b
     return record;
 }
 
-static void register_interface(VParser *p, bool public) {
+static VTypeParams type_parameter_names(VParser *p);
+
+static VGenericRecord *register_generic_record(VParser *p, VToken name, VTypeParams params,
+                                               VLexer body, bool public) {
+    if (name.text.len >= CF_IDENT_SIZE) cf_die(name.line, "V: generic type name is too long");
+    if (generic_records.count == UINT16_MAX) cf_die(name.line, "V: too many generic types");
+    VGenericRecord *data = V_RESERVE(generic_records, generic_records.count + 1, name.line,
+                                     "V: cannot allocate generic types");
+    VGenericRecord *generic = &data[generic_records.count++];
+    *generic = (VGenericRecord){.name = name.text, .type_params = params, .body = body,
+        .module = current_module(p), .file = p->file, .alignment = 1, .public = public};
+    return generic;
+}
+
+static void register_interface(VParser *p, bool public, bool heap) {
     VToken name = expect(p, V_NAME, "an interface name");
+    VTypeParams params = {0};
+    if (take(p, '[')) params = type_parameter_names(p);
     VLexer body = p->lex;
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after interface name");
     skip_block(&p->lex);
@@ -10731,8 +14142,15 @@ static void register_interface(VParser *p, bool public) {
     if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
         find_generic_record(module, name.text) >= 0)
         cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
-    VRecord *record = register_concrete_record(p, name, body, public);
-    record->is_interface = true;
+    if (params.count) {
+        VGenericRecord *generic = register_generic_record(p, name, params, body, public);
+        generic->is_interface = true;
+        generic->heap = heap;
+    } else {
+        VRecord *record = register_concrete_record(p, name, body, public);
+        record->is_interface = true;
+        record->heap = heap;
+    }
 }
 
 static void skip_alias_target(VParser *p) {
@@ -10759,10 +14177,26 @@ static void skip_alias_target(VParser *p) {
         p->depth--;
         return;
     }
-    if ((take(p, '&') || take(p, V_AND)) && kind(p) == '[') {
+    if (take(p, '&') || take(p, V_AND)) {
         enter(p);
         skip_alias_target(p);
         p->depth--;
+        return;
+    }
+    if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("thread"))) {
+        int at = line(p);
+        v_advance(&p->lex);
+        if (at == line(p) && (take(p, '!') || type_starts(kind(p)))) {
+            enter(p);
+            skip_alias_target(p);
+            p->depth--;
+        }
+        return;
+    }
+    if (kind(p) == V_CT_EVAL) {
+        int at = line(p);
+        v_advance(&p->lex);
+        if (!v_skip_group(&p->lex, '(')) cf_die(at, "V: expected a $comptime(...) type");
         return;
     }
     if (take(p, V_FN)) {
@@ -10821,7 +14255,7 @@ static uint32_t v_type_size(VParser *p, VType type, int at) {
         if (size > UINT32_MAX) cf_die(at, "V: sizeof exceeds u32");
         return (uint32_t)size;
     }
-    if (base != VT_VOID && (base == VT_STRING || channel_type(base) || c_abi_scalar(base) || c_pointer(base)))
+    if (base != VT_VOID && (base == VT_STRING || callback_type(base) || channel_type(base) || c_abi_scalar(base) || c_pointer(base)))
         return cf_type_size(abi_type(base));
     cf_die(at, "V: sizeof is unsupported for '%s'", type_name(type));
 }
@@ -10840,14 +14274,20 @@ static VStaticValue parse_sizeof(VParser *p, int at) {
         g_cf.str_used = previous;
         v_advance(&p->lex);
         expect(p, ')', "')' after sizeof operand");
-        return (VStaticValue){.type = VT_RUNE, .value.integer = size};
+        return (VStaticValue){.type = VT_U32, .value.integer = size};
+    }
+    bool wrapped = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("typeof")) && peek(p) == '(';
+    if (wrapped) {
+        v_advance(&p->lex);
+        v_advance(&p->lex);
     }
     VLexer after = p->lex;
     VType type = inference_expression(p, &after, 1, 0).type;
     if (type && after.token.kind == ')') p->lex = after;
     else type = parse_type(p);
+    if (wrapped) expect(p, ')', "')' after typeof operand");
     expect(p, ')', "')' after sizeof operand");
-    return (VStaticValue){.type = VT_RUNE, .value.integer = v_type_size(p, type, at)};
+    return (VStaticValue){.type = VT_U32, .value.integer = v_type_size(p, type, at)};
 }
 
 static VStaticValue parse_offsetof(VParser *p, int at) {
@@ -10858,20 +14298,22 @@ static VStaticValue parse_offsetof(VParser *p, int at) {
     VToken member = expect(p, V_NAME, "a field name in __offsetof");
     expect(p, ')', "')' after __offsetof field");
     if (p->scanning_static) return (VStaticValue){0};
-    if (!record_type(type)) cf_die(at, "V: __offsetof requires a struct or union");
+    if (!record_type(type) || interface_type(type)) cf_die(at, "V: __offsetof requires a struct or union");
     VRecord *record = record_of(type);
     layout_record(p, record);
     VField field;
     const VRecord *owner = select_field(record, member, &field);
     if (!owner) cf_die(at, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
     check_field_access(p, owner, &field, at);
-    return (VStaticValue){.type = VT_RUNE, .value.integer = field.offset};
+    return (VStaticValue){.type = VT_U32, .value.integer = field.offset};
 }
 
 static void register_alias(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "a type name");
     bool foreign = cf_str_eq(name.text, CF_STR_LIT("C")) && take(p, '.');
     if (foreign) name = expect(p, V_NAME, "a C type name");
+    VTypeParams params = {0};
+    if (!foreign && take(p, '[')) params = type_parameter_names(p);
     expect(p, '=', "'=' in type declaration");
     VLexer target = p->lex;
     skip_alias_target(p);
@@ -10890,19 +14332,28 @@ static void register_alias(VParser *p, bool public) {
         }
         return;
     }
-    if (take(p, '|')) {
-        do {
-            skip_alias_target(p);
-        } while (take(p, '|'));
-        if (p->declaring_records) {
-            uint16_t module = current_module(p);
-            if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
-                find_generic_record(module, name.text) >= 0)
-                cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
-            register_concrete_record(p, name, target, public)->is_sum = true;
-        }
-    } else if (p->declaring_records) {
-        register_named_type(p, name, public, current_module(p))->target = target;
+    bool sum = kind(p) == '|';
+    bool direct_variant = params.count == 1 && cf_str_eq(params.names[0], target.token.text);
+    while (take(p, '|')) {
+        if (params.count == 1 && cf_str_eq(params.names[0], token(p).text)) direct_variant = true;
+        skip_alias_target(p);
+    }
+    if (!p->declaring_records) return;
+    uint16_t module = current_module(p);
+    if (!sum && !params.count) {
+        register_named_type(p, name, public, module)->target = target;
+        return;
+    }
+    if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
+        find_generic_record(module, name.text) >= 0)
+        cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
+    if (params.count) {
+        VGenericRecord *generic = register_generic_record(p, name, params, target, public);
+        generic->is_sum = sum;
+        generic->direct_variant = sum && direct_variant;
+        generic->is_alias = !sum;
+    } else {
+        register_concrete_record(p, name, target, public)->is_sum = true;
     }
 }
 
@@ -10940,6 +14391,7 @@ static void register_builtin_enums(VParser *p) {
     type->base = VT_INT;
     type->enum_first = enum_members.count;
     type->enum_count = sizeof(states) / sizeof(*states);
+    type->enum_values = type->enum_count;
     for (size_t i = 0; i < type->enum_count; i++) add_enum_member(states[i], 0);
 
     static const VEnumMember flags[] = {
@@ -10953,18 +14405,20 @@ static void register_builtin_enums(VParser *p) {
     };
     name.text = CF_STR_LIT("ArrayFlags");
     type = register_named_type(p, name, true, V_BUILTIN_NAMESPACE);
+    type->flag_enum = true;
     array_flags_type = VT_ALIAS_BASE + named_types.count - 1;
-    type->base = VT_RUNE;
+    type->base = VT_U32;
     type->enum_first = enum_members.count;
     type->enum_count = sizeof(flags) / sizeof(*flags);
+    type->enum_values = type->enum_count;
     for (size_t i = 0; i < type->enum_count; i++) add_enum_member(flags[i], 0);
 }
 
 static VMemberAttributes parse_member_attributes(VParser *p, bool *required);
 
-static void register_enum(VParser *p, bool public, bool flag, VLexer attributes) {
+static void register_enum(VParser *p, bool public, bool flag, bool allow_multiple, VLexer attributes) {
     VToken name = expect(p, V_NAME, "an enum name");
-    VType base = flag ? VT_RUNE : VT_INT;
+    VType base = flag ? VT_U32 : VT_INT;
     if (take(p, V_AS)) {
         VToken backing = expect(p, V_NAME, "an enum backing type");
         base = builtin_type(backing);
@@ -11002,11 +14456,14 @@ static void register_enum(VParser *p, bool public, bool flag, VLexer attributes)
         if (overflow || (flag && next >= width))
             cf_die(member.line, "V: enum value overflows %s", type_name(base));
         int64_t value = integer_bits(base, flag ? UINT64_C(1) << next : next).value.integer;
+        bool duplicate_value = false;
         for (size_t i = type->enum_first; i < enum_members.count; i++) {
             if (cf_str_eq(member.text, enum_members.data[i].name))
                 cf_die(member.line, "V: duplicate enum member '%.*s'", CF_STR_FMT(member.text));
-            if (value == enum_members.data[i].value) cf_die(member.line, "V: duplicate enum value");
+            if (value == enum_members.data[i].value) duplicate_value = true;
         }
+        if (duplicate_value && !allow_multiple) cf_die(member.line, "V: duplicate enum value");
+        type->enum_values += !duplicate_value;
         VMemberAttributes attributes = parse_member_attributes(p, NULL);
         add_enum_member((VEnumMember){member.text, value, attributes}, member.line);
         overflow = next++ == max;
@@ -11024,16 +14481,19 @@ static void resolve_alias_type(VParser *p, VType type) {
     enter(p);
     VLexer after = p->lex;
     uint16_t file = p->file, bindings = p->bindings;
+    VComptimeFrame *frame = p->comptime_frame;
     const char *path = g_cf.diagnostic_file;
     p->lex = alias->target;
     p->file = alias->file;
-    p->bindings = 0;
+    p->bindings = alias->bindings;
+    p->comptime_frame = NULL;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     VType aliased = parse_type(p);
     VType base = underlying(aliased);
+    /* A nested generic alias can grow the named type table. */
+    alias = &named_types.data[type - VT_ALIAS_BASE];
     if (alias->module == V_C_NAMESPACE && !(c_abi_scalar(base) || c_pointer(base)))
         cf_die(alias->target.token.line, "V: C type aliases require a scalar or pointer");
-    alias = &named_types.data[type - VT_ALIAS_BASE];
     alias->aliased = aliased;
     alias->base = base;
     alias->enum_base = enum_identity(aliased);
@@ -11042,6 +14502,7 @@ static void resolve_alias_type(VParser *p, VType type) {
     p->lex = after;
     p->file = file;
     p->bindings = bindings;
+    p->comptime_frame = frame;
     p->depth--;
 }
 
@@ -11063,8 +14524,74 @@ static VTypeParams type_parameter_names(VParser *p) {
     return params;
 }
 
+typedef struct {
+    uint32_t alignment, size;
+    uint8_t pack;
+    bool custom_pack;
+} VLayoutAttributes;
+
+static bool implements_clause(VLexer lex) {
+    return lex.token.kind == V_NAME && cf_str_eq(lex.token.text, CF_STR_LIT("implements"));
+}
+
+static void skip_implements(VParser *p) {
+    if (!implements_clause(p->lex)) return;
+    v_advance(&p->lex);
+    do { skip_alias_target(p); } while (take(p, ','));
+}
+
+/* A struct can precede both its interfaces and the methods that satisfy them.
+ * Revisit its declaration once the methods and concrete field types are known. */
+static void check_implements(VParser *p, const VRecord *record) {
+    if (!implements_clause(record->body)) return;
+    VLexer after = p->lex;
+    uint16_t file = p->file, bindings = p->bindings;
+    const char *path = g_cf.diagnostic_file;
+    p->file = record->file;
+    p->bindings = record->bindings;
+    g_cf.diagnostic_file = p->program->files[p->file].path;
+    p->lex = record->body;
+    v_advance(&p->lex);
+    do {
+        int at = line(p);
+        VType required = parse_type(p);
+        if (!interface_type(required)) cf_die(at, "V: implements requires an interface type");
+        if (!comptime_implements(p, record->type, required))
+            cf_die(at, "V: '%s' does not implement '%s'", record->name, type_name(required));
+    } while (take(p, ','));
+    p->file = file;
+    p->bindings = bindings;
+    p->lex = after;
+    g_cf.diagnostic_file = path;
+}
+
+/* An offset on the last field selects the explicit layout rules for the
+ * whole declaration. Notice it when collecting the body, even for an
+ * unused generic or C declaration that will never be laid out. */
+static bool skip_record_body(VParser *p) {
+    expect(p, '{', "'{' after struct name");
+    bool offsets = false;
+    while (!take(p, '}')) {
+        if (!kind(p)) cf_die(line(p), "V: unterminated struct");
+        if (kind(p) == '{') {
+            skip_block(&p->lex);
+        } else if (take(p, '@')) {
+            expect(p, '[', "'[' in field attribute");
+            while (!take(p, ']')) {
+                if (!kind(p)) cf_die(line(p), "V: unterminated field attribute");
+                if (cf_str_eq(token(p).text, CF_STR_LIT("offset"))) offsets = true;
+                if (cf_str_eq(token(p).text, CF_STR_LIT("size")))
+                    cf_die(line(p), "V: size applies to structs, not fields");
+                while (kind(p) && kind(p) != ';' && kind(p) != ']') v_advance(&p->lex);
+                take(p, ';');
+            }
+        } else v_advance(&p->lex);
+    }
+    return offsets;
+}
+
 static void register_record(VParser *p, bool public, bool params, bool noinit, bool heap,
-                            uint8_t pack, uint32_t alignment) {
+                            VLayoutAttributes layout, VMemberAttributes attributes) {
     bool is_union = take(p, V_UNION);
     if (!is_union) expect(p, V_STRUCT, "'struct'");
     VToken name = expect(p, V_NAME, is_union ? "a union name" : "a struct name");
@@ -11073,26 +14600,50 @@ static void register_record(VParser *p, bool public, bool params, bool noinit, b
     if (find_record(module, name.text) || find_alias(module, name.text) ||
         find_generic_record(module, name.text) >= 0)
         cf_die(name.line, "V: duplicate struct '%.*s'", CF_STR_FMT(name.text));
-    if (!alignment) alignment = 1;
+    uint32_t alignment = layout.alignment ? layout.alignment : 1;
+    VRecord *record = NULL;
     if (take(p, '[')) {
         if (is_union) cf_die(name.line, "V: generic unions are unsupported");
         VTypeParams type_params = type_parameter_names(p);
-        if (generic_records.count == UINT16_MAX) cf_die(name.line, "V: too many generic structs");
-        VGenericRecord *data = V_RESERVE(generic_records, generic_records.count + 1, name.line, "V: cannot allocate generic structs");
-        data[generic_records.count++] = (VGenericRecord){.name = name.text, .type_params = type_params,
-            .body = p->lex, .module = module, .file = p->file, .pack = pack, .alignment = alignment,
-            .public = public, .params = params, .noinit = noinit, .heap = heap};
+        VGenericRecord *generic = register_generic_record(p, name, type_params, p->lex, public);
+        generic->attributes = attributes;
+        generic->pack = layout.pack;
+        generic->alignment = alignment;
+        generic->params = params;
+        generic->noinit = noinit;
+        generic->heap = heap;
     } else {
-        VRecord *record = register_concrete_record(p, name, p->lex, public);
+        record = register_concrete_record(p, name, p->lex, public);
+        record->attributes = attributes;
         record->params = params;
         record->noinit = noinit;
         record->heap = heap;
         record->is_union = is_union;
-        record->pack = pack;
+        record->pack = layout.pack;
         record->alignment = alignment;
     }
-    if (kind(p) != '{') cf_die(line(p), "V: expected '{' after struct name");
-    skip_block(&p->lex);
+    skip_implements(p);
+    bool offsets = skip_record_body(p);
+    if (offsets || layout.size) {
+        if (!record || is_union) cf_die(name.line, "V: explicit layout requires a non-empty, non-generic V struct");
+        if (layout.custom_pack) cf_die(name.line, "V: explicit layout cannot be combined with _pack");
+        record->explicit_layout = true;
+        record->requested_size = layout.size;
+    }
+}
+
+static void local_struct_declaration(VParser *p) {
+    expect(p, V_STRUCT, "'struct'");
+    VToken name = expect(p, V_NAME, "a local struct name");
+    if (local_record(p, name.text) || declared_type(current_module(p), name.text))
+        cf_die(name.line, "V: duplicate struct '%.*s'", CF_STR_FMT(name.text));
+    VRecord *record = register_concrete_record(p, name, p->lex, false);
+    record->local = true;
+    record->bindings = p->bindings;
+    record->previous_local = p->local_record;
+    p->local_record = record->type;
+    record->explicit_layout = skip_record_body(p);
+    layout_record(p, record);
 }
 
 static bool foreign_record_declaration(VLexer lex) {
@@ -11119,7 +14670,7 @@ static void register_foreign_record(VParser *p, bool c_typedef) {
         data[c_records.count++] = (VCRecordDeclaration){.name = name.text, .body = p->lex,
                                                         .file = p->file, .c_typedef = c_typedef};
     }
-    skip_block(&p->lex);
+    if (skip_record_body(p)) cf_die(name.line, "V: explicit layout requires a V struct");
 }
 
 /* The tag occupies the first word, followed by space for one variant. */
@@ -11129,14 +14680,23 @@ static void layout_sum(VParser *p, VRecord *sum) {
         VToken variant = token(p);
         VType type = parse_type(p);
         if (sum->field_count == V_MAX_SUM_VARIANTS) cf_die(variant.line, "V: too many variants in '%s'", sum->name);
+        bool repeated = false;
         for (uint8_t i = 0; i < sum->field_count; i++) {
-            const VField *other = &sum->fields[i];
+            VField *other = &sum->fields[i];
             if (other->type != type) continue;
             /* Distinct V numeric names can share one native representation. */
             if (builtin_type(variant) && builtin_type((VToken){.text = other->name}) &&
                 !cf_str_eq(variant.text, other->name)) continue;
+            /* Specializing T | int with T = int leaves one runtime tag.
+             * Keep the concrete spelling to diagnose further duplicates. */
+            if (bound_type(p, variant.text) || bound_type(p, other->name)) {
+                if (!bound_type(p, variant.text)) other->name = variant.text;
+                repeated = true;
+                break;
+            }
             cf_die(variant.line, "V: duplicate variant '%.*s'", CF_STR_FMT(variant.text));
         }
+        if (repeated) continue;
         uint32_t size;
         if (record_type(type)) {
             VRecord *member = record_of(type);
@@ -11158,13 +14718,14 @@ static void layout_sum(VParser *p, VRecord *sum) {
     sum->size += sum->alignment;
 }
 
-static void add_interface_method(VRecord *record, VField method, int at) {
+static void add_interface_member(VRecord *record, VField method, int at) {
     int index = field_index(record, method.name);
     if (index >= 0) {
         VField *previous = &record->fields[index];
         if (!previous->embedded && !method.embedded)
             cf_die(at, "V: duplicate interface method '%.*s'", CF_STR_FMT(method.name));
-        if (previous->type != method.type || previous->mutable != method.mutable)
+        if (previous->interface_field != method.interface_field ||
+            previous->type != method.type || previous->mutable != method.mutable)
             cf_die(at, "V: conflicting signatures for interface method '%.*s'", CF_STR_FMT(method.name));
         previous->embedded &= method.embedded;
         previous->unsafe_call |= method.unsafe_call;
@@ -11173,7 +14734,7 @@ static void add_interface_method(VRecord *record, VField method, int at) {
     if (record->size > INT32_MAX - 16u) cf_die(at, "V: interface layout is too large");
     method.offset = record->size;
     add_field(record, method, at);
-    record->size += 16;
+    record->size += method.interface_field ? 8 : 16;
 }
 
 static void layout_interface(VParser *p, VRecord *record) {
@@ -11196,15 +14757,20 @@ static void layout_interface(VParser *p, VRecord *record) {
         VLexer start = p->lex;
         VToken name = expect_member_name(p, "an interface method or embedded type name");
         if (kind(p) == '(') {
-            VCallback sig = parse_callback_signature(p, NULL, true);
+            VCallback sig = parse_callback_signature(p, NULL, true, NULL);
             VType callback = callback_tag(sig.result, sig.params, sig.count, sig.mutable_params,
                                           sig.variadic, name.line);
-            add_interface_method(record, (VField){.name = name.text, .type = callback,
+            add_interface_member(record, (VField){.name = name.text, .type = callback,
                                  .mutable = mutable, .unsafe_call = unsafe_call}, name.line);
+        } else if (kind(p) != '.' && !isupper((unsigned char)name.text.ptr[0])) {
+            if (unsafe_call) cf_die(name.line, "V: unsafe attribute requires an interface method");
+            VType type = parse_type(p);
+            VArrayType array = array_type(type) ? array_of(type) : (VArrayType){0};
+            add_interface_member(record, (VField){.name = name.text, .type = type, .public = true,
+                .interface_field = true, .mutable = mutable, .array_binding = array_type(type) && !array.length,
+                .inline_array = array.length && !array_type(array.element)}, name.line);
         } else {
             if (unsafe_call) cf_die(name.line, "V: unsafe attribute requires an interface method");
-            if (kind(p) != '.' && !isupper((unsigned char)name.text.ptr[0]))
-                cf_die(name.line, "V: interface fields are unsupported");
             p->lex = start;
             VType parent = parse_type(p);
             if (!interface_type(parent)) cf_die(name.line, "V: an embedded interface must name an interface type");
@@ -11213,34 +14779,49 @@ static void layout_interface(VParser *p, VRecord *record) {
             for (uint32_t i = 0; i < embedded->field_count; i++) {
                 VField method = embedded->fields[i];
                 method.embedded = true;
-                add_interface_method(record, method, name.line);
+                add_interface_member(record, method, name.line);
             }
         }
         take(p, ';');
     }
 }
 
+static VToken metadata_argument(VParser *p) {
+    VToken argument = token(p);
+    if (!take(p, V_STRING) && !take(p, V_RAWSTRING) && !take(p, V_NAME) && !take(p, V_INTEGER) &&
+        !take(p, V_TRUE) && !take(p, V_FALSE) && !take(p, V_FLOAT))
+        cf_die(argument.line, "V: expected an attribute value");
+    return argument;
+}
+
+static void add_metadata(VMemberAttributes *attributes, VToken attr, VToken argument) {
+    if (!attributes->count) attributes->start = (uint32_t)field_attributes.count;
+    bool quoted = attr.kind == V_STRING || attr.kind == V_RAWSTRING;
+    if (field_attributes.count == UINT32_MAX) cf_die(attr.line, "V: too many field attributes");
+    VFieldAttribute *data = V_RESERVE(field_attributes, field_attributes.count + 1, attr.line, "V: cannot collect field attributes");
+    data[field_attributes.count++] = (VFieldAttribute){.name = attr.text, .argument = argument,
+        .quoted = quoted ? attr : (VToken){0}};
+    attributes->count++;
+}
+
 static VMemberAttributes parse_member_attributes(VParser *p, bool *required) {
-    VMemberAttributes attributes = {.start = (uint32_t)field_attributes.count};
+    VMemberAttributes attributes = {0};
     while (take(p, '@')) {
         expect(p, '[', "'[' in field attribute");
         do {
-            VToken attr = expect(p, V_NAME, "a field attribute name");
+            VToken attr = token(p);
+            if (!take(p, V_STRING) && !take(p, V_RAWSTRING)) expect(p, V_NAME, "a field attribute name");
             VToken argument = {0};
             if (required && cf_str_eq(attr.text, CF_STR_LIT("required"))) {
                 *required = true;
             } else if (cf_str_eq(attr.text, CF_STR_LIT("json"))) {
                 expect(p, ':', "':' after json field attribute");
-                argument = expect(p, V_STRING, "a JSON field name");
-            } else if (take(p, ':')) {
                 argument = token(p);
-                if (!take(p, V_STRING) && !take(p, V_NAME) && !take(p, V_INTEGER))
-                    cf_die(argument.line, "V: expected a field attribute value");
+                if (!take(p, V_RAWSTRING)) expect(p, V_STRING, "a JSON field name");
+            } else if (take(p, ':')) {
+                argument = metadata_argument(p);
             }
-            if (field_attributes.count == UINT32_MAX) cf_die(attr.line, "V: too many field attributes");
-            VFieldAttribute *data = V_RESERVE(field_attributes, field_attributes.count + 1, attr.line, "V: cannot collect field attributes");
-            data[field_attributes.count++] = (VFieldAttribute){.name = attr.text, .argument = argument};
-            attributes.count++;
+            add_metadata(&attributes, attr, argument);
         } while (take(p, ';') && kind(p) != ']');
         expect(p, ']', "']' after field attributes");
     }
@@ -11267,12 +14848,182 @@ static void register_array_field_default(VParser *p, VField *field, int at) {
     expect(p, '}', "'}' for an empty array default");
 }
 
+static uint32_t layout_number(VToken value, const char *name, int at) {
+    if (value.kind == V_INTEGER && value.text.len <= 10) {
+        uint64_t number = 0;
+        size_t i = 0;
+        while (i < value.text.len && isdigit((unsigned char)value.text.ptr[i])) {
+            number = number * 10 + (value.text.ptr[i] - '0');
+            i++;
+        }
+        if (i == value.text.len && number <= INT32_MAX) return (uint32_t)number;
+    }
+    cf_die(at, "V: %s requires a non-negative decimal integer up to 2147483647", name);
+}
+
+static void layout_struct_field(VParser *p, VRecord *record, VToken field, VField member) {
+    VType type = member.type;
+    if (field_index(record, field.text) >= 0)
+        cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
+    VRecord *nested = record_type(type) ? record_of(type) : NULL;
+    if (nested) layout_record(p, nested);
+    CType abi = abi_type(type);
+    uint32_t alignment = nested ? nested->alignment : cf_type_align(abi);
+    uint32_t size = nested ? nested->size : cf_type_size(abi);
+    VArrayType array = array_type(type) ? array_of(type) : (VArrayType){0};
+    bool inline_array = array.length && !array_type(array.element);
+    bool array_binding = member.mutable && array_type(type) && !array.length && !record->pack &&
+                         !record->is_union && record->module != V_C_NAMESPACE;
+    if (array_binding) size = V_ARRAY_HEADER;
+    /* Preserve byte counts on immutable V strings. Repeated indexing of a
+     * field must not scan the entire input for every bounds check. */
+    if (underlying(type) == VT_STRING && !member.mutable && !record->pack &&
+        !record->is_union && record->module != V_C_NAMESPACE) {
+        member.sized_string = true;
+        size = 16;
+    }
+    if (record->pack && array.length && !inline_array)
+        cf_die(field.line, "V: nested fixed array fields in packed structs are unsupported");
+    if (inline_array) {
+        VType element = array.element;
+        VRecord *element_record = record_type(element) ? record_of(element) : NULL;
+        if (element_record) layout_record(p, element_record);
+        uint64_t bytes = (uint64_t)array.length * element_stride(element);
+        if (bytes > INT32_MAX) cf_die(field.line, "V: fixed array field layout is too large");
+        size = (uint32_t)bytes;
+        alignment = element_record ? element_record->alignment : cf_type_align(abi_type(element));
+    }
+    if (member.shared) {
+        if (record->is_union || record->explicit_layout || record->module == V_C_NAMESPACE)
+            cf_die(field.line, "V: shared fields require normal V struct storage");
+        size = alignment = 8;
+        inline_array = array_binding = member.sized_string = false;
+    }
+    bool borrowed = !member.shared && borrows_array(inline_array ? array.element : type);
+    if (record->is_union && (borrowed || (!inline_array && underlying(type) != VT_STRING && !c_abi_scalar(underlying(type)) && !c_pointer(type) &&
+        (!nested || nested->is_sum || nested->is_interface))))
+        cf_die(field.line, "V: union fields require scalar, pointer, struct, or inline fixed-array storage without borrowed arrays");
+    record->has_array |= borrowed;
+    if (record->pack && alignment > record->pack) alignment = record->pack;
+    uint64_t offset = record->is_union ? 0 : ((uint64_t)record->size + alignment - 1) & ~(uint64_t)(alignment - 1);
+    bool positioned = false;
+    for (uint32_t i = 0; i < member.attributes.count; i++) {
+        const VFieldAttribute *attr = &field_attributes.data[member.attributes.start + i];
+        if (!cf_str_eq(attr->name, CF_STR_LIT("offset"))) continue;
+        if (!record->explicit_layout) cf_die(field.line, "V: offset requires a named V struct");
+        if (positioned) cf_die(field.line, "V: duplicate offset attribute");
+        positioned = true;
+        offset = layout_number(attr->argument, "offset", field.line);
+        if (offset < record->size) cf_die(field.line, "V: field offset overlaps a previous field");
+        if (offset % alignment)
+            cf_die(field.line, "V: field offset must be a multiple of %u or use @[packed]", alignment);
+    }
+    uint32_t record_alignment = alignment > record->alignment ? alignment : record->alignment;
+    if (offset + size + record_alignment - 1 > INT32_MAX)
+        cf_die(field.line, "V: struct layout is too large");
+    member.name = field.text;
+    member.offset = (uint32_t)offset;
+    member.inline_array = inline_array;
+    member.array_binding = array_binding;
+    add_field(record, member, field.line);
+    size += (uint32_t)offset;
+    if (size > record->size) record->size = size;
+    record->alignment = record_alignment;
+}
+
+static void finish_record_layout(VRecord *record) {
+    if (!record->size) record->size = 1;
+    record->size = align_size(record->size, record->alignment);
+    if (record->requested_size) {
+        if (record->requested_size < record->size || record->requested_size % record->alignment)
+            cf_die(record->body.token.line, "V: struct size must be at least %u and a multiple of %u",
+                   record->size, record->alignment);
+        record->size = record->requested_size;
+    }
+    record->laid_out = true;
+}
+
+static VValue convert_anonymous(VParser *p, VType type, VValue value, int at) {
+    const VRecord *to = record_of(type), *from = record_of(value.type);
+    VValue result = new_record(p, type);
+    for (uint32_t i = 0; i < to->field_count; i++) {
+        const VField *dst = &to->fields[i], *src = &from->fields[i];
+        if (!cf_str_eq(dst->name, src->name) || dst->type != src->type || dst->shared != src->shared)
+            cf_die(at, "V: incompatible anonymous struct fields");
+        store_field(p, result, dst, load_field(p, value, src));
+    }
+    return result;
+}
+
+static VRecord anonymous_shape(VParser *p, VToken start) {
+    return (VRecord){.module = current_module(p), .file = p->file, .anonymous_source = start.text.ptr,
+                     .is_union = start.kind == V_UNION, .alignment = 1};
+}
+
+static VRecord *intern_anonymous(VRecord *record, int at) {
+    finish_record_layout(record);
+    for (VType i = VT_RECORD_BASE; i < VT_RECORD_BASE + record_count; i++) {
+        const VRecord *prior = record_of(i);
+        if (!prior->anonymous_source || prior->module != record->module || prior->is_union != record->is_union ||
+            prior->field_count != record->field_count || strncmp(prior->name, ".anonymous_", 11)) continue;
+        unsigned j = 0;
+        while (j < record->field_count && prior->fields[j].type == record->fields[j].type &&
+               cf_str_eq(prior->fields[j].name, record->fields[j].name)) j++;
+        if (j == record->field_count) {
+            free(record->fields);
+            return record_of(i);
+        }
+    }
+    VRecord *saved = add_record(at);
+    record->type = saved->type;
+    *saved = *record;
+    snprintf(saved->name, sizeof(saved->name), ".anonymous_%u", saved->type);
+    return saved;
+}
+
+static VValue anonymous_literal(VParser *p, VToken start, VType expected) {
+    expect(p, '{', "'{' in anonymous literal");
+    if (option_type(expected)) expected = record_of(expected)->fields[0].type;
+    if (record_type(expected) && record_of(expected)->anonymous_source &&
+        record_of(expected)->is_union == (start.kind == V_UNION))
+        return record_init(p, record_of(expected), '}', start.line);
+    VRecord layout = anonymous_shape(p, start);
+    VRecord *record = &layout;
+    size_t base = array_items.count;
+    while (!take(p, '}')) {
+        if (record->is_union && record->field_count) cf_die(line(p), "V: a union literal can initialize only one field");
+        VToken field = expect_member_name(p, "an anonymous field name");
+        expect(p, ':', "':' after anonymous field name");
+        VValue item = expression(p, 1);
+        if (!item.type || result_type(item.type) || item.type == VT_NONE)
+            cf_die(field.line, "V: cannot infer anonymous field type");
+        VField member = {.type = item.type, .name = field.text, .mutable = true, .public = true};
+        layout_struct_field(p, record, field, member);
+        V_RESERVE(array_items, array_items.count + 1, field.line, "V: cannot collect anonymous fields");
+        array_items.data[array_items.count++] = item;
+        take(p, ',');
+    }
+    record = intern_anonymous(record, start.line);
+    VValue result = new_record(p, record->type);
+    for (uint32_t i = 0; i < record->field_count; i++)
+        store_field(p, result, &record->fields[i], array_items.data[base + i]);
+    array_items.count = base;
+    return result;
+}
+
 static void layout_fields(VParser *p, VRecord *record) {
+    skip_implements(p);
     expect(p, '{', "'{' after struct name");
     bool public_fields = false;
     bool mutable_fields = false;
     bool named_fields = false;
     while (!take(p, '}')) {
+        if (kind(p) == V_NAME && peek(p) == ':' && cf_str_eq(token(p).text, CF_STR_LIT("__global"))) {
+            v_advance(&p->lex);
+            v_advance(&p->lex);
+            public_fields = mutable_fields = true;
+            continue;
+        }
         if (((kind(p) == V_PUB || kind(p) == V_MUT) && peek(p) == ':') ||
             (kind(p) == V_PUB && peek(p) == V_MUT)) {
             public_fields = take(p, V_PUB);
@@ -11282,11 +15033,23 @@ static void layout_fields(VParser *p, VRecord *record) {
         }
         VLexer start = p->lex;
         VToken field = expect_member_name(p, "a struct field name");
+        VLexer bracket = p->lex;
+        bool array_field = kind(p) == '[' && v_skip_group(&bracket, '[') &&
+            !bracket.newline_before && type_starts(bracket.token.kind);
         bool embedded = kind(p) == '.' || (isupper((unsigned char)field.text.ptr[0]) &&
-            (line(p) != field.line || kind(p) == '}' || kind(p) == ';' || kind(p) == '['));
+            (line(p) != field.line || kind(p) == '}' || kind(p) == ';' || kind(p) == '=' ||
+             (kind(p) == '[' && !array_field)));
         if (embedded) p->lex = start;
+        bool shared = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("shared"));
+        if (shared) v_advance(&p->lex);
         CfStr spelling = token(p).text;
         VType type = parse_type(p);
+        if (record->explicit_layout) {
+            if (alias_type(type) || (!c_abi_scalar(type) && !int128_type(type)))
+                cf_die(field.line, "V: explicit layout requires primitive fields");
+            /* V int is a machine word on both hosted targets. Keep i32 distinct. */
+            if (cf_str_eq(spelling, CF_STR_LIT("int"))) type = VT_I64;
+        }
         VRecord *nested = record_type(type) ? record_of(type) : NULL;
         if (embedded) {
             if (named_fields) cf_die(field.line, "V: embedded types must precede named fields");
@@ -11296,90 +15059,75 @@ static void layout_fields(VParser *p, VRecord *record) {
                                          : cf_str_cstr(nested->name);
         }
         named_fields |= !embedded;
-        if (field_index(record, field.text) >= 0)
-            cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
-        if (nested) layout_record(p, nested);
-        CType abi = abi_type(type);
-        uint32_t alignment = nested ? nested->alignment : cf_type_align(abi);
-        uint32_t size = nested ? nested->size : cf_type_size(abi);
-        VArrayType array = array_type(type) ? array_of(type) : (VArrayType){0};
-        bool inline_array = array.length && !array_type(array.element);
-        bool array_binding = mutable_fields && array_type(type) && !array.length && !record->pack &&
-                             !record->is_union && record->module != V_C_NAMESPACE;
-        if (array_binding) size = V_ARRAY_HEADER;
-        if (record->pack && array.length && !inline_array)
-            cf_die(field.line, "V: nested fixed array fields in packed structs are unsupported");
-        if (inline_array) {
-            VType element = array.element;
-            VRecord *element_record = record_type(element) ? record_of(element) : NULL;
-            if (element_record) layout_record(p, element_record);
-            uint64_t bytes = (uint64_t)array.length * element_stride(element);
-            if (bytes > INT32_MAX) cf_die(field.line, "V: fixed array field layout is too large");
-            size = (uint32_t)bytes;
-            alignment = element_record ? element_record->alignment : cf_type_align(abi_type(element));
-        }
-        bool borrowed = borrows_array(inline_array ? array.element : type);
-        if (record->is_union && (borrowed || (!inline_array && !c_abi_scalar(underlying(type)) && !c_pointer(type) &&
-            (!nested || nested->is_sum || nested->is_interface))))
-            cf_die(field.line, "V: union fields require scalar, pointer, struct, or inline fixed-array storage without borrowed arrays");
-        record->has_array |= borrowed;
-        if (record->pack && alignment > record->pack) alignment = record->pack;
-        uint64_t offset = record->is_union ? 0 : ((uint64_t)record->size + alignment - 1) & ~(uint64_t)(alignment - 1);
-        uint32_t record_alignment = alignment > record->alignment ? alignment : record->alignment;
-        if (offset + size + record_alignment - 1 > INT32_MAX)
-            cf_die(field.line, "V: struct layout is too large");
-        VField *member = add_field(record, (VField){.name = field.text, .offset = (uint32_t)offset,
-                           .type = type, .public = public_fields,
-                           .mutable = mutable_fields || embedded, .embedded = embedded && !record->is_union,
-                           .inline_array = inline_array, .array_binding = array_binding}, field.line);
+        VField member = {.type = type, .shared = shared, .public = public_fields, .mutable = mutable_fields || embedded,
+                         .embedded = embedded && !record->is_union, .name = field.text};
         if (take(p, '=')) {
             if (record->is_union) {
                 if (record->union_default) cf_die(field.line, "V: a union can have only one field default");
-                record->union_default = record->field_count;
+                record->union_default = record->field_count + 1;
             }
-            if (option_type(type)) {
+            if (kind(p) == V_UNSAFE && !c_pointer(type) && !callback_type(type)) {
+                save_field_default(&member, p->lex);
+                v_advance(&p->lex);
+                skip_block(&p->lex);
+            } else if (kind(p) == V_CSTRING && c_pointer(type)) {
+                save_field_default(&member, p->lex);
+                v_advance(&p->lex);
+            } else if (option_type(type)) {
                 if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("none"))) {
                     v_advance(&p->lex);
                 } else {
-                    save_field_default(member, p->lex);
+                    save_field_default(&member, p->lex);
                     p->scanning_static = true;
                     parse_static_value(p, field.text);
                     p->scanning_static = false;
                 }
+            } else if (underlying(type) == VT_STRING && kind(p) == V_INTERPOLATED_STRING) {
+                save_field_default(&member, p->lex);
+                v_advance(&p->lex);
             } else if (channel_type(type)) {
                 VLexer start = p->lex;
                 if (underlying(parse_type(p)) != underlying(type) || kind(p) != '{')
                     cf_die(field.line, "V: expected a matching channel constructor as a field default");
-                save_field_default(member, start);
+                save_field_default(&member, start);
                 skip_block(&p->lex);
             } else if (record_type(single_pointer_target(type)) && kind(p) == '&') {
                 VLexer start = p->lex;
-                if (underlying(parse_type(p)) != underlying(type) || kind(p) != '{')
+                VType literal = parse_type(p);
+                bool concrete = interface_type(single_pointer_target(type)) && record_type(single_pointer_target(literal));
+                if ((!concrete && underlying(literal) != underlying(type)) || kind(p) != '{')
                     cf_die(field.line, "V: expected a matching struct reference literal as a field default");
-                save_field_default(member, start);
+                save_field_default(&member, start);
                 skip_block(&p->lex);
-            } else if (!defer_named_field_default(p, member, nested != NULL || array_type(type))) {
+            } else if (!defer_named_field_default(p, &member, nested != NULL || array_type(type) ||
+                                                   (callback_type(type) && !cf_str_eq(token(p).text, CF_STR_LIT("nil"))))) {
                 if (nested) {
-                    if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
+                    VLexer start = p->lex;
+                    VType literal = parse_type(p);
+                    if (nested->is_sum) layout_record(p, nested);
+                    bool accepted = nested->is_sum
+                        ? sum_variant_index(nested, literal, (CfStr){0}) >= 0
+                        : literal == type || (nested->is_interface && record_type(literal));
+                    if (!accepted || kind(p) != '{')
                         cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);
-                    save_field_default(member, p->lex);
+                    save_field_default(&member, literal == type ? p->lex : start);
                     skip_block(&p->lex);
                 } else if (array_type(type)) {
-                    register_array_field_default(p, member, field.line);
+                    register_array_field_default(p, &member, field.line);
                 } else {
-                    register_field_default(p, member);
+                    register_field_default(p, &member);
                 }
             }
         }
         /* byteptr and charptr share storage types with &u8 and &char but allow implicit nil. */
-        member->reference = record->module != V_C_NAMESPACE && (pointer_type(type) || underlying(type) == VT_C_STRING) &&
+        member.reference = record->module != V_C_NAMESPACE && (pointer_type(type) || underlying(type) == VT_C_STRING) &&
                             !cf_str_eq(spelling, CF_STR_LIT("byteptr")) && !cf_str_eq(spelling, CF_STR_LIT("charptr"));
-        member->attributes = parse_member_attributes(p, &member->required);
-        size += (uint32_t)offset;
-        if (size > record->size) record->size = size;
-        record->alignment = record_alignment;
+        member.attributes = parse_member_attributes(p, &member.required);
+        layout_struct_field(p, record, field, member);
         take(p, ';');
     }
+    if (record->explicit_layout && !record->field_count)
+        cf_die(record->body.token.line, "V: explicit layout requires a non-empty, non-generic V struct");
 }
 
 static void layout_record(VParser *p, VRecord *record) {
@@ -11388,21 +15136,23 @@ static void layout_record(VParser *p, VRecord *record) {
     record->laying_out = true;
     VLexer after = p->lex;
     uint16_t file = p->file, bindings = p->bindings;
+    VComptimeFrame *frame = p->comptime_frame;
     const char *path = g_cf.diagnostic_file;
     p->file = record->file;
     p->bindings = record->bindings;
+    p->comptime_frame = NULL;
     p->lex = record->body;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     if (record->is_sum) layout_sum(p, record);
     else if (record->is_interface) layout_interface(p, record);
     else layout_fields(p, record);
-    if (!record->size) record->size = 1;
-    record->size = align_size(record->size, record->alignment);
-    record->laid_out = true;
+    finish_record_layout(record);
     record->laying_out = false;
+    if (p->load_builtin_declarations) check_implements(p, record);
     p->lex = after;
     p->file = file;
     p->bindings = bindings;
+    p->comptime_frame = frame;
     g_cf.diagnostic_file = path;
 }
 
@@ -11413,7 +15163,9 @@ static VType option_tag(VParser *p, VType payload, int at) {
     }
 
     uint32_t size;
-    if (record_type(payload)) {
+    if (payload == VT_VOID) {
+        size = 0;
+    } else if (record_type(payload)) {
         VRecord *member = record_of(payload);
         layout_record(p, member);
         size = member->size;
@@ -11429,7 +15181,7 @@ static VType option_tag(VParser *p, VType payload, int at) {
                         .alignment = alignment, .module = V_MAX_MODULES,
                         .public = true, .has_array = borrows_array(payload),
                         .laid_out = true, .is_sum = true, .is_option = true};
-    int n = snprintf(option->name, sizeof(option->name), "?%s", type_name(payload));
+    int n = snprintf(option->name, sizeof(option->name), "?%s", payload ? type_name(payload) : "");
     if (n < 0 || (size_t)n >= sizeof(option->name)) cf_die(at, "V: option type name is too long");
     add_field(option, (VField){.type = payload, .offset = alignment, .mutable = true}, at);
     return record_tag(option);
@@ -11437,31 +15189,96 @@ static VType option_tag(VParser *p, VType payload, int at) {
 
 #include "declarations.inc"
 
-static unsigned inspect_function_body(VLexer lex) {
+/* A method value can keep the address of its receiver. Mark candidate
+ * locals before allocating their storage, just as for an explicit &. */
+static bool borrows_method_receiver(VLexer path, bool *escapes_array) {
+    if (path.token.kind != '.') return false;
+    v_advance(&path);
+    VToken member = path.token;
+    if (member.kind != V_NAME) return false;
+    v_advance(&path);
+    if (path.token.kind == '(') {
+        if (!cf_str_eq(member.text, CF_STR_LIT("map"))) return false;
+        v_advance(&path);
+        *escapes_array = maps_element_address(path);
+        return *escapes_array;
+    }
+    for (uint16_t link = function_heads[cf_str_hash(member.text) % MAX_CORES]; link; link = function_next[link - 1]) {
+        const VFunction *fn = &functions[link - 1];
+        if (fn->receiver && cf_str_eq(member.text, fn->name) &&
+            (fn->borrow_receiver || parameter_bit(fn->mutable_params, 0))) return true;
+    }
+    return false;
+}
+
+static unsigned inspect_body_tokens(VLexer lex, const char *expression_end, const char **closing) {
     unsigned depth = 0, count = 0;
-    addressed_names.count = 0;
+    const char *captures_end = NULL, *spawn_end = NULL;
     do {
         if (lex.token.kind == '{') depth++;
         if (lex.token.kind == '}') depth--;
+        if (closing && !depth) {
+            *closing = lex.next;
+            break;
+        }
+        /* The lexer emits one token for the whole string. Include references
+         * in each embedded expression when deciding which locals to retain. */
+        if (lex.token.kind == V_INTERPOLATED_STRING) {
+            const char *s = lex.token.text.ptr + 1, *end = s + lex.token.text.len - 2;
+            while (s < end) {
+                if (*s == '$' && s[1] == '{') {
+                    VLexer inner = {.next = s + 1, .token.line = lex.token.line};
+                    v_advance(&inner);
+                    count += inspect_body_tokens(inner, NULL, &s);
+                } else s += *s == '\\' ? 2 : 1;
+            }
+        }
+        VToken previous = lex.token;
         bool defer = lex.token.kind == V_DEFER;
         bool address = lex.token.kind == '&', mut_argument = lex.token.kind == V_MUT;
         v_advance(&lex);
         if (defer && lex.token.kind == '(') count++;
-        if (address || (mut_argument && lex.token.kind == V_NAME)) {
+        if (previous.kind == V_SPAWN && lex.token.kind == V_NAME) {
+            VLexer end = lex;
+            while (end.token.kind == V_NAME || end.token.kind == '.') v_advance(&end);
+            if (end.token.kind == '[') v_skip_group(&end, '[');
+            if (end.token.kind == '(' && v_skip_group(&end, '(')) spawn_end = end.token.text.ptr;
+        }
+        if (previous.kind == V_FN && lex.token.kind == '[') {
+            VLexer end = lex;
+            if (v_skip_group(&end, '[')) captures_end = end.token.text.ptr;
+        }
+        bool escapes_array = mut_argument && spawn_end && previous.text.ptr < spawn_end;
+        bool capture = mut_argument && captures_end && previous.text.ptr < captures_end;
+        bool receiver = previous.kind == V_NAME && borrows_method_receiver(lex, &escapes_array);
+        if (receiver || address || (mut_argument && lex.token.kind == V_NAME)) {
             VLexer after = lex;
-            VToken name = lex.token;
+            VToken name = receiver ? previous : lex.token;
             bool field = false;
+            bool direct = false;
             if (address) {
-                if (!scan_address_path(&after, &name, &field, 0)) continue;
+                if (lex.token.kind == V_NAME) {
+                    v_advance(&after);
+                    direct = after.token.kind != '[' && after.token.kind != '.' && after.token.kind != '(';
+                    after = lex;
+                }
+                if (!scan_address_path(&after, &name, &field, 0)) {
+                    /* &(value as Variant) points into the original sum storage. */
+                    if (lex.token.kind != '(' || after.token.kind != V_AS || name.kind != V_NAME) continue;
+                    field = true;
+                }
                 if (!field && lex.token.kind == '(') continue;
-            } else {
+            } else if (!receiver) {
                 v_advance(&after);
-                if (after.token.kind != ')' && after.token.kind != ',') continue;
+                if (!capture && after.token.kind != ')' && after.token.kind != ',') continue;
             }
             VAddressedName *known = addressed_name(name.text);
             if (known) {
                 known->field |= field;
                 known->explicit_address |= address;
+                known->mutable_capture |= capture;
+                known->escapes_array |= escapes_array;
+                known->direct |= direct;
                 continue;
             }
             VAddressedName *names = cf_vec_reserve(addressed_names.data, &addressed_names.capacity,
@@ -11469,10 +15286,15 @@ static unsigned inspect_function_body(VLexer lex) {
             if (!names) cf_die(lex.token.line, "V: cannot collect address-taken locals");
             addressed_names.data = names;
             names[addressed_names.count++] = (VAddressedName){.name = name.text, .field = field,
-                .explicit_address = address};
+                .explicit_address = address, .direct = direct, .mutable_capture = capture, .escapes_array = escapes_array};
         }
-    } while (depth);
+    } while (expression_end ? lex.token.text.ptr != expression_end && lex.token.kind : depth);
     return count;
+}
+
+static unsigned inspect_function_body(VLexer lex, const char *expression_end) {
+    addressed_names.count = 0;
+    return inspect_body_tokens(lex, expression_end, NULL);
 }
 
 static void lower_function_defer_exit(VParser *p) {
@@ -11534,7 +15356,7 @@ static void initialize_scalar_storage(VType type, uint32_t offset, VScalar value
 }
 
 static bool global_initializer_type(VType type) {
-    return record_type(type) || array_type(type) ||
+    return record_type(type) || array_type(type) || underlying(type) == VT_STRING ||
            (type != VT_VOID && !callback_type(type) && c_abi_type(type));
 }
 
@@ -11542,10 +15364,11 @@ static bool global_initializer_body(const VGlobal *global) {
     return global->initialize_default || global->expression.token.kind;
 }
 
-static bool global_needs_default(VType type) {
+static bool global_needs_default(VType type, bool runtime) {
+    if (underlying(type) == VT_STRING) return true;
     if (array_type(type)) {
         VArrayType array = array_of(type);
-        if (!array.length) return false;
+        if (!array.length) return runtime;
         type = array.element;
         /* Nested arrays use header pointers, even when their length is zero. */
         if (array_type(type) || underlying(type) == VT_STRING ||
@@ -11582,7 +15405,7 @@ static void prepare_globals(VParser *p) {
             continue;
         }
         if (!global->initializer.kind && !global->expression.token.kind) {
-            global->initialize_default = !global->initial.type && global_needs_default(global->type);
+            global->initialize_default = !global->initial.type && global_needs_default(global->type, has_runtime() || p->tests);
             if (!global->initialize_default &&
                 ((array_type(global->type) && !global->initial.type) ||
                  (option_type(global->type) && (!global->initial.type || global->initial.type == VT_NONE)))) {
@@ -11590,7 +15413,7 @@ static void prepare_globals(VParser *p) {
                 continue;
             }
         }
-        if ((global->initializer.kind || global_initializer_body(global)) && g_cf.main_core_id < 0 && !p->tests)
+        if ((global->initializer.kind || global_initializer_body(global)) && !has_runtime() && !p->tests)
             cf_die(global->line, "V: runtime global initializers need an application or test entry point");
         if (global->initializer.kind) {
             int id = find_function(p, global->module, global->initializer.text, VT_VOID);
@@ -11633,9 +15456,11 @@ static void prepare_globals(VParser *p) {
         uint32_t size = cf_type_size(abi);
         global->offset = reserve_global_storage(global->type, size, global->line);
         VStaticValue initial = global->initial;
+        if (p->program->files[global->file].translated && c_pointer(base) &&
+            initial.type == VT_INT && !initial.value.integer) initial.type = base;
         if (initial.type && initial.type != base) {
             if (initial.type != VT_INT || base == VT_BOOL || c_pointer(base) ||
-                ((base == VT_USIZE || base == VT_RUNE) && initial.value.integer < 0) ||
+                ((base == VT_USIZE || base == VT_U32) && initial.value.integer < 0) ||
                 (narrow_integer(base) && !fits_narrow_integer(base, initial.value.integer, false)))
                 cf_die(global->line, "V: expected a %s global initializer", type_name(global->type));
             initial = cast_static_value(initial, base, global->line);
@@ -11671,6 +15496,7 @@ static void lower_global_initializer(VParser *p, const VGlobal *global) {
     p->file = global->file;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     p->lex = global->expression;
+    if (CF_DEBUG) cf_debug_location(g_cf.diagnostic_file, global->line);
     if (global->initialize_default) p->lex.token.line = global->line;
     p->local = -1;
     p->bindings = 0;
@@ -11716,6 +15542,13 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
     p->lex = value->expression;
     const VFile *scope = &p->program->files[p->file];
     g_cf.diagnostic_file = scope->path;
+    VType type;
+    if (kind(p) == '&' || kind(p) == V_UNSAFE) {
+        VLexer operand = p->lex;
+        type = inference_expression(p, &operand, 1, 0).type;
+        if (!type) cf_die(line(p), "V: cannot infer constant initializer type");
+        goto inferred;
+    }
     VToken name = expect(p, V_NAME, "a constant initializer");
     int module = -1;
     if (kind(p) == '.')
@@ -11729,14 +15562,16 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
     }
     VToken owner = {0};
     int owner_module = -1;
+    VType receiver = VT_VOID;
     if (module != V_C_NAMESPACE && dotted_call(p->lex)) {
         owner = name;
-        owner_module = qualified ? module : type_member_module(p, owner.text);
+        const VConstant *target = accessible_constant(p, module, owner);
+        if (target) receiver = infer_constant_type(p, &constants.data[target - constants.data]);
+        else owner_module = qualified ? module : type_member_module(p, owner.text);
         v_advance(&p->lex);
         name = expect_member_name(p, "a static method name");
     }
 
-    VType type;
     if (kind(p) == '(') {
         if (module == V_C_NAMESPACE) {
             type = c_alias_type(p, name);
@@ -11748,7 +15583,9 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
             }
         } else if (owner.kind || !(type = call_cast_type(p, name, (uint16_t)module))) {
             int id = -1;
-            if (owner.kind) {
+            if (receiver) {
+                id = find_method(p, (VValue){.type = receiver}, name, true);
+            } else if (owner.kind) {
                 if (owner_module >= 0) id = find_static_method(p, (uint16_t)owner_module, owner, name, false);
             } else {
                 id = find_function(p, (uint16_t)module, name.text, VT_VOID);
@@ -11783,6 +15620,10 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
     }
     while (take(p, '.')) {
         VToken member = expect(p, V_NAME, "a constant field name");
+        if ((array_type(type) || underlying(type) == VT_STRING) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
+            type = VT_INT;
+            continue;
+        }
         if (!record_type(type)) cf_die(member.line, "V: constant field access requires a struct");
         const VRecord *record = record_of(type);
         VField field;
@@ -11791,8 +15632,13 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
         check_field_access(p, owner, &field, member.line);
         type = field.type;
     }
+    if (kind(p) == '[') {
+        type = path_value_type(p, type, &p->lex, true);
+        if (!type) cf_die(name.line, "V: invalid constant subscript");
+    }
     if (kind(p) == '+' && type != VT_STRING)
         cf_die(line(p), "V: runtime constant concatenation requires a string");
+inferred:
     value->type = type;
     value->resolving = false;
     p->file = file;
@@ -11808,7 +15654,7 @@ static void prepare_constant_getters(VParser *p) {
         VToken initializer = value->initializer;
         if (!initializer.kind) continue;
         g_cf.diagnostic_file = p->program->files[value->file].path;
-        if (g_cf.main_core_id < 0 && !p->tests)
+        if (!has_runtime() && !p->tests)
             cf_die(initializer.line, "V: runtime constants need a V application or test entry point");
         int id = find_function(p, value->module, initializer.text, VT_VOID);
         if (id < 0 && cf_str_eq(initializer.text, CF_STR_LIT("arguments"))) {
@@ -11830,7 +15676,7 @@ static void prepare_constant_getters(VParser *p) {
         if (!runtime_constant(value)) continue;
         int at = value->expression.token.kind ? value->expression.token.line : value->initializer.line;
         g_cf.diagnostic_file = p->program->files[value->file].path;
-        if (g_cf.main_core_id < 0 && !p->tests)
+        if (!has_runtime() && !p->tests)
             cf_die(at, "V: runtime constants need a V application or test entry point");
         VType type = infer_constant_type(p, value);
         if (type == VT_VOID || result_type(type))
@@ -11866,7 +15712,9 @@ static void lower_constant_getter(VParser *p, const VConstant *value) {
     p->defer_count = p->root_defer_count = p->function_defer_count = 0;
     p->block_depth = 1;
     p->in_constant = true;
+    p->reuse_slot = p->reuse_end = 0;
     p->core = &g_cf.cores[value->getter];
+    if (CF_DEBUG) cf_debug_location(g_cf.diagnostic_file, p->lex.token.line);
     p->core->start_node = g_cf.node_count;
     begin_array_scope(p);
     uint16_t state = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, value->state_offset);
@@ -11945,7 +15793,7 @@ static void prepare_program_init(VParser *p) {
         needed = runtime_constant(&constants.data[i]);
     for (size_t i = 0; !needed && i < globals.count; i++)
         needed = globals.data[i].initializer.kind || global_initializer_body(&globals.data[i]);
-    if (!needed || (g_cf.main_core_id < 0 && !p->tests)) return;
+    if (!needed || (!has_runtime() && !p->tests)) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for module initialization");
     p->startup_core = (int)g_cf.core_count++;
     functions[p->startup_core] = (VFunction){0};
@@ -12001,34 +15849,49 @@ static void lower_function(VParser *p, uint32_t id) {
     p->core = &g_cf.cores[id];
     p->core->start_node = g_cf.node_count;
     VFunction function = functions[id];
+    p->share_panics = true;
+    p->panic_count = 0;
     p->lex = function.body;
     p->file = function.file;
+    if (CF_DEBUG) cf_debug_location(p->program->files[p->file].path, p->lex.token.line);
     p->bindings = function.bindings;
     p->result_type = function.result;
     bool previous_unsafe = p->unsafe;
-    p->unsafe = function.unsafe_call;
+    p->unsafe = function.unsafe_call || p->program->files[function.file].translated;
     p->direct_array_access = function.direct_array_access;
     p->noreturn = function.noreturn && !function.inactive;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     p->local = -1;
     p->defer_count = p->function_defer_count = p->root_defer_count = p->label_count = p->return_count = 0;
+    p->reuse_slot = p->reuse_end = 0;
     p->function_defer_base = p->return_slot = WIRE_NONE;
     p->exit_label = UINT32_MAX;
     p->exit_slot = p->array_owner_slot = WIRE_NONE;
-    unsigned function_defers = function.inactive ? 0 : inspect_function_body(p->lex);
+    unsigned function_defers = function.inactive ? 0 : inspect_function_body(p->lex, function.expression_end);
     uint8_t hidden = indirect_result(function.result);
     if (hidden) slot(p);
     for (uint8_t i = 0; i < function.param_count; i++) {
         uint16_t index = i + hidden;
         CfStr name = g_cf.body_params[p->core->body_param_offset + index].name;
         VType type = function.params[i];
-        bool mutable = parameter_is_mutable(function.mutable_params, i);
-        add_local(p, (VToken){name, V_NAME, line(p)}, type, mutable);
+        bool mutable = parameter_bit(function.mutable_params, i);
+        /* Mutable scalars arrive by address, even for floating-point T. */
+        VType storage = mutable && uses_mutable_cell(type) ? VT_POINTER : type;
+        uint16_t slot = add_local(p, (VToken){name, V_NAME, line(p)}, storage, mutable);
+        p->locals[slot].type = type;
     }
     if (vlib_string_receiver(function.receiver, current_module(p))) {
         uint16_t length = slot(p);
         write_slot(p, length, normalize_register(p, read_slot(p, VT_INT, length)));
         p->locals[0].string_size = length + 1;
+        if (underlying(function.result) == VT_STRING) slot(p);
+    } else if (function.sized_params) {
+        for (uint8_t i = 0; i < function.param_count; i++) {
+            if (!sized_parameter(&function, i)) continue;
+            uint16_t length = slot(p);
+            write_slot(p, length, normalize_register(p, read_slot(p, VT_INT, length)));
+            p->locals[hidden + i].string_size = length + 1;
+        }
         if (underlying(function.result) == VT_STRING) slot(p);
     }
     if (owns_array_result(function.result)) p->array_owner_slot = typed_slot(p, VT_POINTER);
@@ -12039,9 +15902,12 @@ static void lower_function(VParser *p, uint32_t id) {
         uint16_t index = i + hidden;
         CfStr name = g_cf.body_params[p->core->body_param_offset + index].name;
         if (cf_str_eq(name, CF_STR_LIT("_"))) continue;
-        bool mutable = parameter_is_mutable(function.mutable_params, i);
+        bool mutable = parameter_bit(function.mutable_params, i);
         bool borrowed = mutable || (!i && function.borrow_receiver);
         VLocal *local = &p->locals[index];
+        local->shared = parameter_bit(function.shared_params, i);
+        local->reference_parameter = parameter_bit(function.reference_params, i) ||
+                                     (alias_type(type) && record_type(single_pointer_target(type)));
         VType base = underlying(type);
         if (mutable && uses_mutable_cell(type) && (i || !function.receiver)) {
             local->element_ref = true;
@@ -12049,7 +15915,7 @@ static void lower_function(VParser *p, uint32_t id) {
         }
         VValue value = read_slot(p, type, index);
         if (callback_type(type) && !p->core->is_static) (void)foreign_callback_value(p, value);
-        if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || base == VT_RUNE) {
+        if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || unsigned_word(base)) {
             value = normalize_register(p, value);
             write_slot(p, index, value);
         }
@@ -12062,12 +15928,20 @@ static void lower_function(VParser *p, uint32_t id) {
             }
             local->addressable_record = borrowed || retain;
             local->borrowed_record = borrowed;
-            local->stable_record = retain || (borrowed && record_of(type)->heap);
+            local->stable_record = retain || local->shared || (borrowed && record_of(type)->heap);
         } else if (array_type(type)) {
             local->borrowed_array = borrowed;
             local->array_parameter = true;
         } else if (base == VT_STRING) {
             init_string_local(p, index, value);
+            if (!mutable && (function.direct_array_access || function.sized_params)) {
+                /* Indexed reads still check string bounds. Resolve an
+                 * unknown length once instead of rescanning on each byte. */
+                VValue text = local_value(p, index);
+                VValue length = collection_length(p, text, line(p));
+                if (!local->string_size) local->string_size = typed_slot(p, VT_INT) + 1;
+                write_slot(p, local->string_size - 1, length);
+            }
         } else if (uses_mutable_cell(type)) {
             VAddressedName *addressed = addressed_name(name);
             if (addressed) init_scalar_local(p, index, value, addressed->explicit_address);
@@ -12084,15 +15958,20 @@ static void lower_function(VParser *p, uint32_t id) {
     }
     if ((int32_t)id == g_cf.main_core_id && p->startup_core >= 0)
         call(p, OP_CORE_CALL, p->startup_core, VT_VOID, NULL, 0, 0);
-    if (function.inactive || !block(p, NULL)) {
+    if (function.expression_end) {
+        bool terminated = function.result == VT_VOID && statement(p);
+        if (!terminated) return_statement(p, line(p));
+        if (token(p).text.ptr != function.expression_end) cf_die(line(p), "V: unexpected token in lambda body");
+    } else if (function.inactive || !block(p, NULL)) {
         if (p->noreturn)
             cf_die(function.body.token.line, "V: @[noreturn] function '%.*s' can reach the end",
                    CF_STR_FMT(function.name));
         bool void_result = result_type(p->result_type) && result_payload_type(p->result_type) == VT_VOID;
-        if (p->result_type != VT_VOID && !void_result && (int32_t)id != g_cf.main_core_id)
+        if (p->result_type != VT_VOID && !void_result && !void_option(p->result_type) && (int32_t)id != g_cf.main_core_id)
             cf_die(function.body.token.line, "V: function '%.*s' can reach the end without returning a value",
                    CF_STR_FMT(function.name));
         if (void_result) return_result(p, (VValue){.type = VT_VOID, .wire = WIRE_NONE}, line(p));
+        else if (void_option(p->result_type)) return_option_status(p, true, line(p));
         else return_statement(p, line(p));
     }
     if (p->function_defer_base != WIRE_NONE) lower_function_defer_exit(p);
@@ -12103,12 +15982,19 @@ static void lower_function(VParser *p, uint32_t id) {
         uint16_t wire = p->exit_slot == WIRE_NONE ? WIRE_NONE : read_slot(p, p->exit_type, p->exit_slot).wire;
         emit(p, OP_RET, flags(p->exit_type), 0, wire, WIRE_NONE, WIRE_NONE, 0);
     }
+    p->share_panics = false;
+    for (unsigned i = 0; i < p->panic_count; i++) {
+        mark(p, p->panic_blocks[i].target);
+        failure_exit(p, "V panic: ", literal(p, p->panic_blocks[i].message));
+        emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    }
     for (unsigned i = 0; i < p->label_count; i++) {
         VLabel entry = p->labels[i];
         if (!entry.defined) cf_die(entry.name.line, "V: unknown goto label '%.*s'", CF_STR_FMT(entry.name.text));
     }
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
+    p->reuse_slot = p->reuse_end = 0;
     p->unsafe = previous_unsafe;
     addressed_names.count = 0;
 }
@@ -12117,10 +16003,11 @@ static void test_call(VParser *p, int id) {
     const VFunction *function = &functions[id];
     VType type = function->result;
     bool fallible = result_type(type) && result_payload_type(type) == VT_VOID;
-    if (function->param_count || (type != VT_VOID && !fallible))
+    if (function->param_count || (type != VT_VOID && !fallible && !void_option(type)))
         cf_die(function->body.token.line, "V: test function '%s' must have no parameters or return payload",
                g_cf.cores[id].name);
     VValue result = invoke(p, OP_CORE_CALL, id, type, NULL, 0);
+    if (void_option(type)) guard_or_panic(p, load_field(p, result, &sum_tag_field).wire, "option not set");
     if (!fallible) return;
     VValue error = load_field(p, result, &result_error_field);
     uint32_t done = label(p);
@@ -12150,6 +16037,34 @@ static void lower_test_entry(VParser *p, uint32_t id) {
     if (end >= 0 && function_from_test_file(p, (uint32_t)end)) test_call(p, end);
     VValue status = constant(p, VT_INT, 0);
     emit(p, OP_RET, 0, 0, status.wire, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
+/* The native loader runs these hooks once per library lifetime. Give each
+ * input its own symbols when several V objects share a native link. */
+static void library_hook(VParser *p, IPCore *core, bool startup) {
+    uint32_t key = cf_str_hash(cf_str_cstr(p->program->files[0].path));
+    snprintf(core->name, sizeof(core->name), "__cf_v_%s_%08x", startup ? "init" : "fini", key);
+    core->is_static = false;
+    core->visibility = VIS_HIDDEN;
+    v_add_library_hook(core->name, startup);
+}
+
+static void lower_library(VParser *p) {
+    if (p->startup_core >= 0) library_hook(p, &g_cf.cores[p->startup_core], true);
+    if (p->allocations_offset == UINT32_MAX && p->strings_offset == UINT32_MAX &&
+        p->exit_callbacks_offset == UINT32_MAX) return;
+    if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for library cleanup");
+    p->core = &g_cf.cores[g_cf.core_count++];
+    cf_reset_core(p->core);
+    library_hook(p, p->core, false);
+    p->core->ret_type = abi_type(VT_VOID);
+    p->core->start_node = g_cf.node_count;
+    run_exit_callbacks(p);
+    if (p->strings_offset != UINT32_MAX) release_owned_strings(p);
+    if (p->allocations_offset != UINT32_MAX) release_allocations(p, application_allocations(p, 0));
+    emit(p, OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
 }
@@ -12209,6 +16124,10 @@ static void register_builtin_array(void) {
                                .offset = V_ARRAY_LENGTH}, 0);
     add_field(record, (VField){.name = CF_STR_LIT("cap"), .type = VT_INT, .public = true,
                                .offset = V_ARRAY_CAPACITY}, 0);
+    add_field(record, (VField){.name = CF_STR_LIT("flags"), .type = array_flags_type, .public = true,
+                               .offset = V_ARRAY_FLAGS}, 0);
+    add_field(record, (VField){.name = CF_STR_LIT("offset"), .type = VT_INT, .public = true,
+                               .offset = V_ARRAY_OFFSET}, 0);
     add_field(record, (VField){.name = CF_STR_LIT("element_size"), .type = VT_INT, .public = true,
                                .offset = V_ARRAY_ELEMENT_SIZE}, 0);
 }
@@ -12232,15 +16151,18 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_reset_header_bridges();
     for (size_t i = 0; i < link_artifacts.count; i++) free(link_artifacts.data[i]);
     link_artifacts.count = 0;
+    link_object_count = 0;
     for (size_t i = 0; i < source_cflags.count; i++) free(source_cflags.data[i]);
     source_cflags.count = 0;
     VParser p = {.program = &program, .local = -1, .tests = v_is_test_file(path), .startup_core = -1, .exit_core = -1,
-                 .failure_core = -1,
+                 .failure_core = -1, .interface_equal_core = -1, .string_alloc_core = -1, .literal_size_core = -1,
                  .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .strings_offset = UINT32_MAX,
                  .exit_callbacks_offset = UINT32_MAX, .workers_offset = UINT32_MAX};
     v_load_program(&program, path, source, builtin_c_condition, &p);
     v_check_output(&program, output_path);
     spawn_entries.count = 0;
+    record_helpers.count = 0;
+    interface_tags.count = 0;
     bound_header_calls.count = 0;
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
@@ -12248,7 +16170,20 @@ void v_compile_pipeline(const char *source, const char *path) {
     c_integer_constants.count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
                               .public = true, .laid_out = true, .size = 1, .alignment = 1};
+    named_types.count = 0;
+    enum_members.count = 0;
+    pending_enums.count = 0;
+    register_builtin_enums(&p);
     register_builtin_array();
+    *add_record(0) = (VRecord){.name = "i128", .type = VT_I128, .module = V_BUILTIN_NAMESPACE,
+                              .public = true, .laid_out = true, .size = 16, .alignment = 16};
+    *add_record(0) = (VRecord){.name = "u128", .type = VT_U128, .module = V_BUILTIN_NAMESPACE,
+                              .public = true, .laid_out = true, .size = 16, .alignment = 16};
+    VRecord *message = add_record(0);
+    *message = (VRecord){.name = "MessageError", .type = VT_MESSAGE_ERROR, .module = V_BUILTIN_NAMESPACE,
+                         .public = true, .laid_out = true, .size = 16, .alignment = 8};
+    add_field(message, (VField){.name = CF_STR_LIT("msg"), .type = VT_STRING, .public = true}, 0);
+    add_field(message, (VField){.name = CF_STR_LIT("code"), .type = VT_INT, .public = true, .offset = 8}, 0);
     field_defaults.count = 0;
     field_attributes.count = 0;
     closure_captures.count = 0;
@@ -12257,22 +16192,26 @@ void v_compile_pipeline(const char *source, const char *path) {
     literal_fields.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;
-    named_types.count = 0;
-    enum_members.count = 0;
-    pending_enums.count = 0;
-    register_builtin_enums(&p);
     enum_cases.count = 0;
     constants.count = 0;
+    binary_literals.count = 0;
     register_builtin_constants();
     globals.count = 0;
     array_constants.count = 0;
     static_array_items.count = 0;
     array_items.count = 0;
     callbacks.count = 0;
-    results.count = 0;
+    results.count = threads.count = 0;
     channels.count = 0;
     pointer_types.count = 0;
     generic_functions.count = 0;
+    body_ends.count = next_body = 0;
+    comptime_type_functions.count = 0;
+    computed_types.count = 0;
+    for (size_t i = 0; i < generated_field_names.count; i++) free(generated_field_names.data[i]);
+    generated_field_names.count = 0;
+    for (size_t i = 0; i < template_sources.count; i++) free(template_sources.data[i]);
+    template_sources.count = 0;
     for (size_t i = 0; i < arrays.count; i++) free(arrays.data[i].name);
     arrays.count = 0;
     empty_array_offset = UINT32_MAX;
@@ -12282,6 +16221,9 @@ void v_compile_pipeline(const char *source, const char *path) {
     for (int pass = 0; pass < 2; pass++) {
         p.declaring_records = pass == 0;
         for (uint16_t i = 0; i < program.file_count; i++) {
+            /* Lazy builtin files contain individually registered declarations,
+             * not a top-level declaration stream for the second pass. */
+            if (program.files[i].module == V_BUILTIN_NAMESPACE) continue;
             p.file = i;
             p.bridge_context = false;
             p.lex = program.files[i].declarations;
@@ -12295,11 +16237,16 @@ void v_compile_pipeline(const char *source, const char *path) {
                 layout_record(&p, record_of(type));
         }
     }
-    if (output_path && !cli_object) v_start_link_source_compiles();
+    /* Link workers hand their source inputs to the parent via the manifest. */
+    if (cli_input && !cli_object && !cli_worker && link_artifacts.count && !(g_cf.cli_flags & CLI_EMIT_ONLY))
+        v_start_link_source_compiles();
     if (link_artifacts.count && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int64_t parsed = cf_now_ns();
-    uint32_t definitions = g_cf.core_count;
     p.load_builtin_declarations = true;
+    size_t declared = record_count;
+    for (size_t i = 0; i < declared; i++)
+        check_implements(&p, record_of((VType)(VT_RECORD_BASE + i)));
+    uint32_t definitions = g_cf.core_count;
     for (size_t i = 0; i < constants.count; i++) resolve_constant(&p, &constants.data[i]);
     prepare_constant_getters(&p);
     prepare_globals(&p);
@@ -12323,9 +16270,11 @@ void v_compile_pipeline(const char *source, const char *path) {
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
     lower_program_failure(&p);
     lower_program_exit(&p);
-    wrap_entry(&p);
+    if (g_cf.main_core_id >= 0) wrap_entry(&p);
+    else if (g_cf.cli_flags & CLI_SHARED) lower_library(&p);
     v_check_output(&program, output_path);
     collect_c_header_bridges(&program);
+    v_group_header_bridges(&program);
     if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     cf_pkg_config_free(p.packages);
     if (native_batches.count) {

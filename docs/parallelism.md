@@ -1,5 +1,13 @@
 # Automatic Thread Parallelization
 
+Use `./cfabric --explain-parallel examples/c/raytracer.c` to see which C
+loops the compiler outlines and why others stay serial. This flag enables
+thread parallelism and writes the decisions to stderr. Combine it with
+`--parallel=N` to cap the workers. The report lists up to 1,024 loop
+decisions per translation unit and counts any omitted entries. An outlined
+loop can still run inline when the runtime has too little work or only one
+available thread. See the [paired measurements](compiler-audit.md#r01b-results).
+
 > This document is about parallelising the **program CFabric compiles**
 > (`--parallel`). For making the **compiler itself** faster — parallel `--link`,
 > harness parallelism, and per-pass timings — see
@@ -10,11 +18,13 @@ specifies how it exploits the other cores: **data-parallel `for` loops are
 automatically split across OS threads**, with no pragmas, no `-fopenmp`, no
 thread library in the source, and no new IR.
 
-Status: **threads and RTL unroll shipped**, RV64 harts scaffolded but blocked.
+Status: **threads and RTL unroll shipped** (C99 and TypeScript), RV64 harts scaffolded but blocked.
 `--parallel` parallelizes `raytracer.c` unmodified for a 4.61× speedup with
-byte-identical output (§2.4, §7); the RTL target gets N datapath lanes from the
-same flag. The two backends' structural limits and the debugging notes for the
-RV64 livelock are in §8 and §9.
+byte-identical output (§2.4, §7), and in TypeScript ([`src/frontend/ts/parallel.inc`](../src/frontend/ts/parallel.inc))
+parallelizes pure numeric nested `for` reduction loops and pure binary self-recursion
+(`fib` 5.21×, `mandelbrot` 5.08× combined with 2-wide NEON, §9.5); the RTL target
+gets N datapath lanes from the same flag. The two backends' structural limits and
+the debugging notes for the RV64 livelock are in §8 and §9.
 
 ---
 
@@ -68,6 +78,14 @@ such subtlety.
 CFabric targets (a 2.7 ms raytracer pays ~2 % overhead). No thread pool is
 required for v1.
 
+The C frontend estimates work in units of 16 per worker. Flat loops use
+thresholds of 262,144, 65,536 or 8,192 iterations for two workers according
+to body size and calls. Literal inner bounds reduce these thresholds in
+powers of two, down to 32 outer trips. Unknown inner bounds keep the full
+worker budget. The heuristic can misprice early exits and sibling loops.
+Known small loops stay serial. Dynamic loops scale the dispatch estimate
+independently of the real induction step.
+
 ### 2.3 Scaling
 
 Latency-bound ALU kernel, 100 M dependent iterations per unit:
@@ -119,43 +137,67 @@ next to it.
 
 ## 3. What "automatic" must prove
 
-A loop is a `doall` only if four things hold. Each has a deliberately
-conservative, token-level test — CFabric's frontend sees the source, so these
-are cheap pattern checks, not general dependence analysis.
+The C frontend filters candidates while parsing a counted loop, then checks
+the outlined body in the netlist before optimization. The counter must be
+local to the loop. The frontend recognizes signed 32-bit and 64-bit inclusive bounds,
+invariant starting values, reversed comparisons and constant steps in
+either direction. A `!=` exit needs a proven reachable endpoint.
+Array proofs currently require a signed 32-bit counter. For 64-bit scalar
+loops the dispatcher uses a single chunk near the signed limit to prevent
+overflow from an inactive lane or a cyclic step.
+The compiler binds the caller's guard constants and endpoint order after
+checking the worker. Only rejected outlines require another lowering pass.
+If a proof fails on replay, a final pass keeps all sites serial.
 
-**R1 — Disjoint writes.** Every store in the body must address memory that is
-either (a) in the current core's own frame (`OP_STACK_ADDR`-derived, including
-all `&local` and local arrays), or (b) an array access affine in the parallel
-induction variable. For (b), the coefficient of `iv` must be at least the
-footprint of the store (a GCD/Banerjee-lite check):
+**R1 — Disjoint writes.** Private stack slots belong to each worker. For each
+captured array, [affine analysis](../src/ir/affine.h) uses constants,
+the outer counter and bounded inner counters to enclose all accessed bytes.
+The [dependence check](../src/ir/dependence.h) combines reads and writes.
+With any write, a common byte stride times the loop step must have magnitude
+at least as large as the entire interval, including the last byte accessed.
 
-```
-img[(y*W + x)*3 + k]  k∈{0,1,2}  →  coefficient 3W = 960 ≥ 3   ⇒ disjoint
-```
+For `img[(y*320+x)*3+k]`, where `0 <= x < 320` and `0 <= k < 3`, row
+`y` touches bytes `960*y` through `960*y+959`. The next row starts at
+`960*y+960`. A recurrence such as `a[i] = a[i-1]+1` spans two elements
+with a stride of one, so it fails. A single entry-block definition can
+supply a row offset or derived base across a nested loop. Signed two-sided
+integer clamps and nonnegative constant masks bound indirect reads.
+Ambiguous writes, floating-point clamps and unproven narrowing stay serial.
 
-**R2 — Pure cores, and no shared arguments.** Calls to other IP cores are
-allowed only if the callee has no global stores and no unknown-extern calls —
-i.e. it writes only through its pointer parameters. `shade()` and `trace_hit()`
-qualify: they write `*out_t`, `*out_id`, `*rr`, which point into the caller's
-private frame. That "private frame" assumption is checked at the call site: a
-loop that passes a **global object** (or its address, or a value loaded from
-one) as an argument is rejected, because the callee may write through it. This
-is not hypothetical — `analyze_with_forcing_chains()` in
-`examples/c/sudoku_dlx.c` calls `assign_in(CAND, i, bit)`, which only stores via
-its `grid` parameter and therefore looked pure, while every iteration raced on
-the global `CAND`. The same rule catches `memcpy`/`memset` on a global buffer,
-which are otherwise whitelisted as pure externs. This needs a purity bit on
-`IPCore` (netlist pass over `OP_MEM_ST` bases) plus the argument check at the
-call site and in the netlist backstop (`OP_ARG` whose operand is
-global-derived).
+**Multiple arrays.** Two inputs can overlap if both are read-only. For each
+pair involving a write, the compiler first looks for evidence of a separate
+allocation. A direct, unpublished `malloc` or `calloc` result is independent
+of a different live capture. Two names for the same IR value stay serial
+when either is written.
 
-**R3 — Reductions.** `sum += expr`, `sum ^= expr` or `sum |= expr` on a local
-declared **outside** the loop becomes a per-chunk partial folded after the join
-in **chunk-index order**. Integer addition, xor and or are exactly associative,
-so the result is bit-identical to the serial loop; *floating-point* accumulators
-are therefore **rejected** — reordering FP addition changes the rounding, and
-that is not an optimization. `*=`, `&=`, `-=` are rejected too (no neutral
-element, or non-commutative).
+If separation remains unknown on a 64-bit host, the caller compares inclusive
+byte ranges before dispatch. They include the first and last visited
+indices, negative strides and the width of every access.
+They can cover unused gaps. Address wrap, an empty range or possible overlap
+selects one chunk. That worker uses the original iteration step, and unused
+reduction slots start at zero. Running 32 cyclic chunks on a single thread
+would reorder a recurrence. Disjoint ranges retain the usual worker budget.
+
+`--explain-parallel` reports `static separation` or `runtime alias check`.
+This describes the generated code. The actual choice depends on the addresses
+supplied at each call. The [dispatcher test](../tests/core/test_parallel.py)
+records chunk counts for [these calls](../tests/core/parallel_alias.c).
+
+**R2 — Calls and private arguments.** Summaries follow direct calls,
+including recursion, and reject unknown or ordered effects. The compiler
+requires private stack addresses for pointer arguments at each call edge.
+The raytracer can pass local outputs to `shade` and `trace_hit`. A helper
+that also reads shared data requires evidence that a captured array is a
+fresh, unpublished allocation. The sudoku helper that writes through a
+pointer to global `CAND` fails the private argument check. These facts live
+in temporary tables and leave the 16-byte node layout unchanged.
+
+**R3 — Reductions.** Independent integer accumulators may use `+=`, `^=`
+or `|=`. Standalone prefix and postfix `++` and `--` count as additive
+updates. Each accumulator uses one operator and folds its partials into
+the original value in chunk order. Reading a running result, including
+through another accumulator, prevents threading. Floating-point reductions
+stay serial to preserve rounding.
 
 **R4 — Captures.** Any outer local the body reads (`img`, `W`, `H`) is captured
 by value into a context struct on the **caller's stack**, whose address is
@@ -176,7 +218,7 @@ error, and it must never change its results.
 
 Three layers; the third requires no changes at all.
 
-### 4.1 Frontend — `try_synth_parallel_for()` (`src/c_synth.c`)
+### 4.1 Frontend — `try_synth_parallel_for()` (`src/frontend/c/c_synth_par.inc`)
 
 Hooked immediately after the SIMD attempt at `c_synth.c:3818`, where
 `in_s / in_e / body_pos / iv_name / iv_loc / bound / step` are all in hand.
@@ -209,28 +251,22 @@ end:
     ret
 ```
 
-`nchunks` is a compile-time constant (`CF_PAR_CHUNKS`, 32), so `partial[]` is a
-fixed-size stack array and the fold is 32 loads plus 32 combines.
+The dispatcher selects 32 chunks or one for a failed range check.
+Each reduction reserves 32 partial slots. All captures together, including
+the dynamic bound and reductions, share the 12-capture limit.
 
-### 4.2 Runtime — `cf_run_parallel()` (`src/runtime.c`)
+### 4.2 Runtime
 
-```c
-typedef void (*cf_par_fn)(int64_t chunk, int64_t nchunks, void *ctx);
-void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips);
-```
+The [shared dispatcher](../src/ir/parallel_dispatch.inc) is compiled into
+the JIT and embedded in the C helper for native builds. It uses a per-call
+job with a relaxed atomic ticket counter. The caller also runs work.
+The region lock keeps nested or competing calls inline. No pool is retained.
 
-`trips` is the caller's trip-count estimate; it exists only so a 3-iteration loop
-runs the chunks inline (`nt = trips / 16`) instead of paying for a spawn.
-
-- static `pthread_t[64]`, no allocation, no pool;
-- workers pull chunks from a static `_Atomic int` counter, so a slow E-core
-  thread cannot stall the P-cores on a static split;
-- the calling thread participates as a worker (saves one spawn);
-- if already inside a parallel region on this thread (thread-local guard), it
-  runs serially — nested parallel regions degrade instead of deadlocking;
-- exported and **pre-bound** in `cf_resolve_extern()`'s fast table (the same
-  mechanism that binds `printf` and `malloc`), so the JIT'd call needs no
-  `dlsym` and no `-rdynamic`.
+`--explain-parallel` prints one `[dispatch]` line per invocation on stderr.
+`threads` counts the caller and successful launches. `active` counts threads
+that claimed chunks. A single chunk preserves iteration order on overlap,
+address wrap or an empty range. A 32-chunk job may still run inline when
+the thread limit or estimated work is low, or the region lock is busy.
 
 ### 4.3 Backends
 
@@ -248,8 +284,7 @@ runs the chunks inline (`nt = trips / 16`) instead of paying for a spawn.
 
 - Loops are eligible in **any** core, not just `main`: the context block lives
   in the caller's frame, so a region is re-entrant, and a region entered from
-  inside another one degrades to serial via the runtime's thread-local depth
-  guard. Recursive callees are classified co-inductively (assume pure on a back
+  inside another one degrades to serial via the runtime's region lock. Recursive callees are classified co-inductively (assume pure on a back
   edge), so a self-recursive pure function like the raytracer's `shade()` is not
   mistaken for impure.
 - One loop nest level: a loop inside an already-outlined body is not itself
@@ -288,23 +323,23 @@ A parallel loop is a pure optimization, so the test is differential:
 
 ### 7.1 What is implemented
 
-- `src/c_synth.c` — `try_synth_parallel_for()` (eligibility, capture scan,
+- `src/frontend/c/c_synth_par.inc` — `try_synth_parallel_for()` (eligibility, capture scan,
   reduction classification, call-site emission), `synth_parallel_sites()`
   (deferred outlined-core synthesis), hooked into the generic `for` lowering so
-  that all existing unroll/SIMD specializations keep priority.
+  that SIMD keeps priority and multiple reductions can precede scalar unrolling.
 - `src/runtime.c` — `cf_run_parallel()`, `cf_hw_threads()`,
   `cf_set_par_threads()`; pre-bound in `cf_resolve_extern()`.
-- `src/opt.c` — `cf_opt_validate_parallel()`: proves every `__cf_par_*` core
+- `src/ir/opt.c` — `cf_opt_validate_parallel()`: proves every `__cf_par_*` core
   free of shared stores, impure externs, impure callees, shared-address
   arguments (`OP_ARG` fed by `OP_GLOB_ADDR`/`OP_STR_ADDR`) and port I/O before
   any optimization runs, and aborts with a diagnostic otherwise.
 - `src/main.c` — `--parallel`, `--parallel=N`, `--par-unroll=N` (forces the
   spatial-unroll path on a native target so the transformation is testable by
   differential comparison).
-- `src/c_synth.c` — `try_synth_unroll_for()`: N lanes plus a serial tail loop,
+- `src/frontend/c/c_synth_par.inc` — `try_synth_unroll_for()`: N lanes plus a serial tail loop,
   guarded by `par_body_unrollable()` (no memory subscript, no call, no control
   flow).
-- `src/opt.c` — `cf_opt_validate_unrolled()`: the netlist-level backstop over
+- `src/ir/opt.c` — `cf_opt_validate_unrolled()`: the netlist-level backstop over
   just the unrolled node range (no memory/call/I/O op inside it).
 
 ### 7.2 Verified behaviour
@@ -331,15 +366,12 @@ A parallel loop is a pure optimization, so the test is differential:
 
 - Loops are eligible in **any** core. The context block lives in the caller's
   frame, so a region is re-entrant; a region entered from inside another one
-  degrades to serial via the runtime's thread-local depth guard. Recursive
+  degrades to serial via the runtime's region lock. Recursive
   callees are classified co-inductively (assume pure on a back edge), so a
   self-recursive pure function like the raytracer's `shade()` is not mistaken
   for impure.
 - One nest level: a loop inside an already-outlined body is not itself outlined.
-- Reductions are integer-only and limited to `+=`, `^=`, `|=`. `*=`, `&=`, `-=`
-  and every floating-point accumulator are rejected rather than mis-folded — an
-  earlier revision folded every reduction with `OP_ADD` and silently corrupted
-  `xor_s` in `sort_quick.c`, which is why the op is now recorded per site.
+- Each integer accumulator has its own fold operator (see R3).
 - Index disjointness is guaranteed only by "the store address depends on the
   parallel iv" plus the validity check; `a[iv % 2]` would slip through. The
   constant-coefficient Banerjee test in R1 is the next soundness step.
@@ -351,9 +383,6 @@ A parallel loop is a pure optimization, so the test is differential:
   call. The module exposes one external memory port, so two lanes could not
   issue a load in the same cycle; and the backend has no cross-module call
   mechanism. This is a datapath-synthesis feature, not a general parallelizer.
-- Coverage is honest: 2 of 9 benchmark kernels are eligible. Collatz, the sieve,
-  `fib`, both sudokus and both sorts are loop-carried or recursion-bound, and
-  parallelizing them needs algorithmic changes, not a compiler flag.
 - Guarded off for `--verilog`, `--bare-metal`, wasm32 and RV64.
 
 ### 7.4 RV64 multi-hart: scaffolding landed, end-to-end blocked
@@ -417,10 +446,13 @@ interface (and of the Verilator testbench), not a flag.
 **RV64 bare metal.** See §7.4: the stub and dispatcher are done and
 regression-tested, but a parallel region livelocks with no trap logged.
 
-**Coverage.** 2 of 9 benchmark kernels are eligible. The other seven (Collatz,
-the sieve, `fib`, both sudokus, both sorts) are loop-carried or recursion-bound:
-parallelising them is an algorithmic change, not a compiler one. More analysis
-will not move that number.
+**Coverage.** Three of 17 standard kernels outline loops (Mandelbrot,
+Collatz and raytracer). The Collatz outer loop has independent trajectories
+and a shared integer count. On an M1 Max, 11 runs of the unchanged source
+gave medians of 10.842 ms serial and 1.586 ms parallel. In a separate
+13-pair comparison against `678f312f`, median compilation with `--parallel`
+rose from 326 to 393 µs. Both optional alias probes also outline loops,
+with the overlapping case using one chunk.
 
 ---
 
@@ -485,6 +517,28 @@ Notes for whoever picks this up. Every item below cost real time once.
   mistaken for impure and silently disables the region.
 - The loop head must invalidate the wire cache; the cache describes one basic
   block. Reusing it across a back edge produced code that never terminated.
+
+### 9.5 TypeScript frontend (`--parallel[=N]`)
+
+The TypeScript frontend ([`src/frontend/ts/parallel.inc`](../src/frontend/ts/parallel.inc))
+reuses the same `cf_run_parallel()` work-stealing runtime (in both JIT and
+standalone `--exe` builds) and the same `cf_opt_validate_parallel()` safety
+validator. Because TypeScript heap pools and refcounts are single-threaded,
+parallel outlining is restricted to provably pure, call-free, allocation-free
+numeric regions:
+
+1. **Nested numeric `for` reduction loops** (`try_emit_ts_parallel_loop`):
+   outlined into `__cf_par_N(chunk, nchunks, ctx)` with 32 cyclic chunks and
+   deterministic chunk-order folding. Inner loops inside workers still receive
+   `TS_TYPE_INT` versioning and 128-bit NEON/SSE2 vectorization (`mandelbrot.ts`:
+   24.72 → 4.87 ms, **5.08×** on Apple Silicon ARM64).
+2. **Pure `TY_F64` binary self-recursion** (`try_emit_ts_parallel_binrec`):
+   above threshold, expands 6 levels into 64 LPT-sorted tasks (largest
+   sub-problems first) over a private `.Lcf_ts_serial_N` helper that still
+   receives `pass_tail_accum_loop` (`fib.ts`: 124.71 → 23.92 ms, **5.21×**).
+
+See [`typescript-codegen.md`](typescript-codegen.md) for the full CFabric vs Bun
+benchmark matrix.
 
 ---
 

@@ -20,6 +20,8 @@ typedef struct CfTsString {
 enum { CF_TS_NUMBER_TEXT = 32 };
 
 CfTsString *__cf_ts_string_retain(CfTsString *string);
+CfTsString *cf_ts_new_string(size_t length);
+void cf_ts_free_string(CfTsString *string);
 void __cf_ts_string_release(CfTsString *string);
 bool __cf_ts_string_equal(const CfTsString *left, const CfTsString *right);
 void __cf_ts_string_log(const CfTsString *string);
@@ -47,6 +49,7 @@ void __cf_ts_any_release(CfTsAny *value);
 CfTsAny *__cf_ts_any_empty(bool is_null);
 CfTsAny *__cf_ts_any_from_number(double number);
 CfTsAny *__cf_ts_bigint(CfTsAny *value);
+CfTsAny *__cf_ts_bigint_from_u64(uint64_t value);
 CfTsAny *__cf_ts_arithmetic(const CfTsAny *left, const CfTsAny *right, long long op);
 double __cf_ts_numeric_compare(const CfTsAny *left, const CfTsAny *right);
 double __cf_ts_bitwise(double left, double right, long long op);
@@ -68,8 +71,10 @@ bool __cf_ts_any_truthy(const CfTsAny *value);
 CfTsAny *__cf_ts_any_array(void);
 CfTsAny *__cf_ts_any_object(void);
 double __cf_ts_array_push(CfTsAny *array, CfTsAny *value);
+void __cf_ts_array_push_fill_bool(CfTsAny *array, double count, bool boolean);
 CfTsAny *__cf_ts_array_filter_boolean(const CfTsAny *array);
 bool __cf_ts_string_includes(const CfTsString *text, const CfTsString *needle);
+double __cf_ts_string_index_of(const CfTsString *text, const CfTsString *needle, double from);
 CfTsString *__cf_ts_string_slice(const CfTsString *text, double start, double end);
 CfTsString *__cf_ts_string_trim(const CfTsString *text);
 double __cf_ts_math_extreme(double a, double b, bool maximum);
@@ -78,9 +83,19 @@ bool __cf_ts_nullish(const CfTsAny *value);
 CfTsString *__cf_ts_array_join(const CfTsAny *array, const CfTsString *separator);
 void __cf_ts_throw_error(const CfTsString *message);
 void __cf_ts_object_set(CfTsAny *object, CfTsString *key, CfTsAny *value);
+void __cf_ts_set_index(CfTsAny *object, double index, CfTsAny *value);
+void __cf_ts_set_bool_index(CfTsAny *object, double index, bool boolean);
+void __cf_ts_set_number(CfTsAny *object, double index, double number);
+double __cf_ts_remainder(double x, double y);
 CfTsAny *__cf_ts_any_get(const CfTsAny *value, const CfTsAny *key);
+CfTsAny *__cf_ts_get_name(const CfTsAny *value, const CfTsString *key);
+CfTsAny *__cf_ts_get_index(const CfTsAny *value, double index);
+double __cf_ts_get_number(const CfTsAny *value, double index);
+bool __cf_ts_get_bool(const CfTsAny *value, double index);
+double __cf_ts_get_length_number(const CfTsAny *value, const CfTsString *key);
 CfTsAny *__cf_ts_json_parse(const CfTsString *text);
 CfTsAny *__cf_ts_json_stringify(const CfTsAny *value);
+CfTsString *__cf_ts_json_stringify_text(const CfTsAny *value);
 
 
 #endif

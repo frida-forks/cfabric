@@ -56,6 +56,7 @@ typedef struct {
     char     *name;
     uint8_t   bind;        /* CfLinkBind */
     uint8_t   type;        /* CfLinkSymType */
+    uint8_t   visibility;  /* ELF st_other visibility */
     uint16_t  shndx;       /* section index, or SHN_* */
     uint64_t  value;       /* section-relative offset for ET_REL */
     uint64_t  size;
@@ -77,6 +78,9 @@ typedef struct {
     char          *name;   /* archive member / object name, for diagnostics */
     uint16_t       machine;/* ELF e_machine */
     bool           is64;
+    bool           big_endian;
+    uint8_t        osabi;
+    uint32_t       flags;  /* ELF e_flags */
     bool           from_archive; /* only pulled when it satisfies a reference */
     CfLinkSection *sections; uint32_t section_count;
     CfLinkSymbol  *symbols;  uint32_t symbol_count;
@@ -92,7 +96,9 @@ typedef struct {
     const char     *name;
     uint16_t        machine;   /* ELF e_machine */
     bool            is64;
+    bool            big_endian;
     CfLinkApplyFn   apply;
+    unsigned      (*field_size)(uint32_t type); /* NULL for word-sized fields */
 } CfLinkTarget;
 
 /* Linker-defined symbol (like ld --defsym).  `expr` selects a layout value:
@@ -118,7 +124,11 @@ typedef struct {
     int          verbose;
     const CfLinkDefSym *defsyms; uint32_t ndefsyms;
     const char *const  *keep_sections; uint32_t nkeep; /* GC roots by name prefix */
+    struct CfLinkImports *imports; /* optional z/OS side-deck declarations */
+    const char *export_dll; /* write an IMPORT side deck instead of an image */
 } CfLinkOptions;
+
+bool cf_link_is_side_deck(const char *path);
 
 /* Read one ELF object / archive into modules (appends to *mods). */
 bool cf_link_read_file(const char *path, CfLinkModule **mods, uint32_t *count,

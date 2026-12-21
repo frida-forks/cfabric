@@ -23,7 +23,7 @@ static uint16_t inl_emit(uint32_t *out_cnt, uint8_t op, uint8_t flags, uint8_t a
     nd.in2   = in2;
     nd.imm   = imm;
     uint16_t id = (uint16_t)(*out_cnt);
-    s_inl_buf[(*out_cnt)++] = nd;
+    rewrite_node((*out_cnt)++, nd, WIRE_NONE);
     return id;
 }
 
@@ -72,10 +72,12 @@ static bool pass_if_convert(IPCore *core) {
         if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
 
         /* Try early-return or diamond if-conversion at conditional branch `i` */
+        uint8_t fcmp_ifc_cc = 0;
+        bool can_ifc_br = (n.op != OP_BR_FCMP || can_fuse_br_fcmp(OP_BRZ, n.aux, &fcmp_ifc_cc));
         bool is_cond_br = (n.op == OP_BR_CMP || n.op == OP_BR_CMP_IMM || n.op == OP_BR_FCMP ||
                            n.op == OP_BRZ || n.op == OP_BRNZ);
         uint32_t cur_br_ord = is_cond_br ? br_ord++ : 0;
-        if (is_cond_br && out_cnt + 96 < INLINE_BUF_CAP) {
+        if (is_cond_br && can_ifc_br && out_cnt + 96 < INLINE_BUF_CAP) {
             uint64_t pgo_tk = 0, pgo_nt = 0;
             double br_H = -1.0;
             if (cf_pgo_get_branch(core->name, cur_br_ord, &pgo_tk, &pgo_nt)) {
@@ -161,7 +163,7 @@ static bool pass_if_convert(IPCore *core) {
                                                   WIRE_NONE, (int32_t)(uint16_t)n.next);
                             } else if (n.op == OP_BR_FCMP) {
                                 cond_w = inl_emit(&out_cnt, OP_FCMP, FLAG_PURE | FLAG_BOOL | (n.flags & FLAG_F32),
-                                                  invert_cc(n.aux), s_caller_map[n.in0], s_caller_map[n.in1],
+                                                  fcmp_ifc_cc, s_caller_map[n.in0], s_caller_map[n.in1],
                                                   WIRE_NONE, 0);
                             } else if (n.op == OP_BRZ) {
                                 uint16_t ci = s_caller_map[n.in0];
@@ -180,7 +182,7 @@ static bool pass_if_convert(IPCore *core) {
                                 if (kn.in2 != WIRE_NONE) kn.in2 = (kn.in2 > i) ? s_ifc_arm_map[kn.in2] : s_caller_map[kn.in2];
                                 kn.reg = REG_NONE;
                                 s_ifc_arm_map[k] = (uint16_t)out_cnt;
-                                s_inl_buf[out_cnt++] = kn;
+                                rewrite_node(out_cnt++, kn, k);
                             }
                             for (uint32_t k = else_pos + 1; k < (uint32_t)ret1_pos; k++) {
                                 Node kn = g_cf.nodes[k];
@@ -190,7 +192,7 @@ static bool pass_if_convert(IPCore *core) {
                                 if (kn.in2 != WIRE_NONE) kn.in2 = (kn.in2 > i) ? s_ifc_arm_map[kn.in2] : s_caller_map[kn.in2];
                                 kn.reg = REG_NONE;
                                 s_ifc_arm_map[k] = (uint16_t)out_cnt;
-                                s_inl_buf[out_cnt++] = kn;
+                                rewrite_node(out_cnt++, kn, k);
                             }
                             uint16_t v0 = g_cf.nodes[jmp_pos].in0;
                             uint16_t v1 = g_cf.nodes[ret1_pos].in0;
@@ -357,7 +359,7 @@ static bool pass_if_convert(IPCore *core) {
                                                   WIRE_NONE, (int32_t)(uint16_t)n.next);
                             } else if (n.op == OP_BR_FCMP) {
                                 cond_w = inl_emit(&out_cnt, OP_FCMP, FLAG_PURE | FLAG_BOOL | (n.flags & FLAG_F32),
-                                                  invert_cc(n.aux), s_caller_map[n.in0], s_caller_map[n.in1],
+                                                  fcmp_ifc_cc, s_caller_map[n.in0], s_caller_map[n.in1],
                                                   WIRE_NONE, 0);
                             } else if (n.op == OP_BRZ) {
                                 uint16_t ci = s_caller_map[n.in0];
@@ -417,7 +419,7 @@ static bool pass_if_convert(IPCore *core) {
                                     }
                                     kn.reg = REG_NONE;
                                     s_ifc_arm_map[k] = (uint16_t)out_cnt;
-                                    s_inl_buf[out_cnt++] = kn;
+                                    rewrite_node(out_cnt++, kn, k);
                                 }
                             }
 
@@ -519,13 +521,14 @@ static bool pass_if_convert(IPCore *core) {
         n.reg = REG_NONE;
         if (out_cnt >= INLINE_BUF_CAP) return false;
         s_caller_map[i] = (uint16_t)out_cnt;
-        s_inl_buf[out_cnt++] = n;
+        rewrite_node(out_cnt++, n, i);
     }
 
     if (!did_any) return false;
     if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
 
     uint32_t base = g_cf.node_count;
+    if (CF_DEBUG) commit_debug_lines(base, out_cnt);
     for (uint32_t k = 0; k < out_cnt; k++) {
         Node cn = s_inl_buf[k];
         if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
@@ -695,7 +698,7 @@ static bool pass_recognize_bit_idioms(IPCore *core) {
                         did_any = true;
                         /* Emit L_hdr: c += popcnt(m); m = 0; */
                         s_caller_map[i] = (uint16_t)out_cnt;
-                        s_inl_buf[out_cnt++] = n; /* OP_LABEL hdr_lbl */
+                        rewrite_node(out_cnt++, n, i); /* OP_LABEL hdr_lbl */
                         uint16_t wm = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
                                                WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sm);
                         if (is_32bit) {
@@ -726,13 +729,14 @@ static bool pass_recognize_bit_idioms(IPCore *core) {
         n.reg = REG_NONE;
         if (out_cnt >= INLINE_BUF_CAP) return false;
         s_caller_map[i] = (uint16_t)out_cnt;
-        s_inl_buf[out_cnt++] = n;
+        rewrite_node(out_cnt++, n, i);
     }
 
     if (!did_any) return false;
     if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
 
     uint32_t base = g_cf.node_count;
+    if (CF_DEBUG) commit_debug_lines(base, out_cnt);
     for (uint32_t k = 0; k < out_cnt; k++) {
         Node cn = s_inl_buf[k];
         if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
@@ -847,7 +851,8 @@ static void brs_branch(BrSinkCtx *ctx, uint8_t brop, uint16_t w, uint32_t target
             }
             if (brop == OP_BRNZ && brs_is_const(f, 1)) {
                 ctx->changed = true;
-                brs_branch(ctx, OP_BRNZ, sel, target, depth + 1);
+                /* (sel ? t : 1) is true when !sel or t. */
+                brs_branch(ctx, OP_BRZ, sel, target, depth + 1);
                 brs_branch(ctx, OP_BRNZ, t,   target, depth + 1);
                 return;
             }
@@ -883,11 +888,11 @@ static void brs_branch(BrSinkCtx *ctx, uint8_t brop, uint16_t w, uint32_t target
         s_inl_buf[branch].next = (uint16_t)cn->imm;
         return;
     }
-    if (cn->op == OP_FCMP) {
+    uint8_t fcc = 0;
+    if (cn->op == OP_FCMP && can_fuse_br_fcmp(eff, cn->aux, &fcc)) {
         ctx->changed = true;
         inl_emit(&ctx->out_cnt, OP_BR_FCMP, cn->flags & FLAG_F32,
-                 (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
-                 cn->in0, cn->in1, WIRE_NONE, (int32_t)target);
+                 fcc, cn->in0, cn->in1, WIRE_NONE, (int32_t)target);
         return;
     }
     if (cw != w) ctx->changed = true;
@@ -918,12 +923,13 @@ static bool pass_branch_sink(IPCore *core) {
         n.reg = REG_NONE;
         if (ctx.out_cnt >= INLINE_BUF_CAP) return false;
         s_caller_map[i] = (uint16_t)ctx.out_cnt;
-        s_inl_buf[ctx.out_cnt++] = n;
+        rewrite_node(ctx.out_cnt++, n, i);
     }
 
     if (!ctx.changed) return false;
     if (g_cf.node_count + ctx.out_cnt >= MAX_NODES) return false;
     uint32_t base = g_cf.node_count;
+    if (CF_DEBUG) commit_debug_lines(base, ctx.out_cnt);
     for (uint32_t k = 0; k < ctx.out_cnt; k++) {
         Node cn = s_inl_buf[k];
         if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
@@ -981,7 +987,7 @@ static bool pass_expand_const_div(IPCore *core) {
                            : (cf_target_ilp32() ? 32u : 64u);
         if ((n.op == OP_SDIV || n.op == OP_SMOD) &&
             is_int_const(n.in1, &d) && d >= 3 && is_pow2(d) < 0 &&
-            d <= (int64_t)((1u << (mag_width - 1u)) - 1u)) {
+            d <= (int64_t)((UINT64_C(1) << (mag_width - 1u)) - 1u)) {
             uint16_t mx = s_caller_map[n.in0];
             int16_t  xslot = (g_cf.nodes[n.in0].op == OP_FFLOP_RD) ? (int16_t)g_cf.nodes[n.in0].imm : -1;
 
@@ -1033,10 +1039,11 @@ static bool pass_expand_const_div(IPCore *core) {
         if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
         n.reg = REG_NONE;
         s_caller_map[i] = (uint16_t)out_cnt;
-        s_inl_buf[out_cnt++] = n;
+        rewrite_node(out_cnt++, n, i);
     }
 
     uint32_t base = g_cf.node_count;
+    if (CF_DEBUG) commit_debug_lines(base, out_cnt);
     for (uint32_t k = 0; k < out_cnt; k++) {
         Node cn = s_inl_buf[k];
         if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);

@@ -6,21 +6,22 @@ UNAME_M := $(shell uname -m)
 
 CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
-CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Isrc/link -Iinclude -MMD -MP
+CF_RT_HTTP ?= 1
+CFLAGS  := -O2 -Wall -Wextra -std=c99 -DCF_RT_HTTP=$(CF_RT_HTTP) -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Isrc/link -Iinclude -MMD -MP
 
-FRONTENDS ?= c fab vala v ts tforth lisp
+FRONTENDS ?= c fab vala v ts tforth lisp swift rust python holyc
 LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
 CHECKED_C ?= $(if $(filter c,$(FRONTENDS)),1,0)
 
 ifeq ($(strip $(FRONTENDS)),)
-    $(error FRONTENDS must select at least one of c, fab, vala, v, ts, tforth, lisp)
+    $(error FRONTENDS must select at least one of c, fab, vala, v, ts, tforth, lisp, swift, rust, python, holyc)
 endif
-ifneq ($(filter-out c fab vala v ts tforth lisp,$(FRONTENDS)),)
+ifneq ($(filter-out c fab vala v ts tforth lisp swift rust python holyc,$(FRONTENDS)),)
     $(error unknown frontend in FRONTENDS=$(FRONTENDS))
 endif
 ifeq ($(filter c,$(FRONTENDS)),)
-    ifneq ($(filter fab tforth lisp,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
-        $(error Fab, Typed Forth, Lisp, the legacy micro-languages, and checked C require the C frontend)
+    ifneq ($(filter fab tforth lisp swift,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
+        $(error Fab, Typed Forth, Lisp, Swift, the legacy micro-languages, and checked C require the C frontend)
     endif
 endif
 
@@ -31,22 +32,40 @@ FRONTEND_FLAGS := -DCF_FRONTEND_C=$(if $(filter c,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_TS=$(if $(filter ts,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_TYPED_FORTH=$(if $(filter tforth,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_LISP=$(if $(filter lisp,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_HOLYC=$(if $(filter holyc,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_SWIFT=$(if $(filter swift,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_RUST=$(if $(filter rust,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_PYTHON=$(if $(filter python,$(FRONTENDS)),1,0) \
                   -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0) \
                   -DCF_FRONTEND_CHECKED_C=$(if $(filter 1,$(CHECKED_C)),1,0)
 # ts_json.c is the input of tools/gen_ts_json_unit.py: JSON reaches programs as
 # catalog text, not as a linked object.
-FRONTEND_SRCS := src/frontend/frontend.c src/frontend/assembly.c \
+FRONTEND_SRCS := src/frontend/frontend.c src/frontend/assembly.c src/frontend/diag.c \
+                 src/frontend/module_path.c \
                  $(foreach lang,$(sort $(FRONTENDS)),$(wildcard src/frontend/$(lang)/*.c)) \
                  $(if $(filter 1,$(LEGACY_MICRO)),$(wildcard src/micro/micro_*.c))
 FRONTEND_SRCS := $(filter-out src/frontend/ts/ts_json.c,$(FRONTEND_SRCS))
+ifeq ($(LEGACY_MICRO),1)
+# Hosted Wren baseline: pinned upstream VM (see third_party/wren/README.cfabric.md).
+WREN_SRCS := src/frontend/wrenvm/wrenvm.c \
+             $(wildcard third_party/wren/src/vm/*.c) \
+             $(wildcard third_party/wren/src/optional/*.c)
+WREN_CFLAGS := -Ithird_party/wren/src/include -Ithird_party/wren/src/vm \
+               -Ithird_party/wren/src/optional \
+               -Wno-unused-parameter -Wno-unused-variable
+CFLAGS += $(WREN_CFLAGS)
+FRONTEND_SRCS += $(WREN_SRCS)
+endif
 ifneq ($(CHECKED_C),1)
     FRONTEND_SRCS := $(filter-out src/frontend/c/c_checked.c,$(FRONTEND_SRCS))
 endif
 
 CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
              src/link/link_core.c src/link/link_elf.c src/link/link_image.c src/link/link_targets.c \
-             src/ir/builder.c src/ir/codegen.c src/ir/function_gc.c src/ir/types.c \
+             src/link/link_s390x.c src/link/link_zos.c \
+             src/ir/builder.c src/ir/codegen.c src/ir/debug_lines.c src/arch/dwarf.c src/ir/function_gc.c src/ir/types.c \
              src/ir/rt_caps.c src/rt_core.c \
+             src/runtime/pyhost/pyhost_core.c \
              $(if $(filter 1,$(CHECKED_C)),src/ir/checked.c) \
              src/ir/opt.c \
              src/ir/timing.c \
@@ -68,6 +87,9 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/bitstream_or1k.c \
              src/arch/bm_or1k.c \
              src/arch/elf32_or1k.c \
+             src/arch/bitstream_s390x.c \
+             src/arch/s390x_enc.c \
+             src/arch/elf64_s390x.c \
              src/arch/elf32_riscv.c \
              src/arch/bitstream_xtensa.c \
              src/arch/xtensa_enc.c \
@@ -86,17 +108,25 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/arm32_thumb_enc.c \
              src/arch/bitstream_arm32_thumb.c \
              src/arch/elf32_arm.c \
+             src/arch/bitstream_llvm.c \
              src/arch/bitstream_wasm.c \
              src/arch/jvm_classfile.c \
              src/arch/object.c \
              src/arch/coff_x64.c \
              src/arch/pe_x64.c \
+             src/arch/pe_x86.c \
+             src/arch/x64_object.c \
+             src/arch/elf32_hosted.c \
+             src/arch/rv64_object.c \
+             src/arch/macho_x64.c \
+             src/arch/elf_x64.c \
              src/gpu/gpu_emitter.c \
              src/gpu/gpu_runtime.c \
              src/gpu/gpu_metal.c \
              src/gpu/gpu_autoloop.c \
              src/arch/bm_arm64.c \
              src/arch/bm_x64.c \
+             src/arch/console.c \
              src/arch/bm_x86.c \
              src/arch/bm_rv64.c \
              src/arch/bm_xtensa.c \
@@ -116,10 +146,33 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
 CLI_SRCS := src/main.c $(CORE_SRCS)
 LIB_SRCS := src/api.c  $(CORE_SRCS)
 
-CLI_OBJS := $(patsubst src/%.c,build/%.o,$(CLI_SRCS))
-LIB_OBJS := $(patsubst src/%.c,build/%.o,$(LIB_SRCS))
+# Object mapping for both in-tree src/ sources and vendored third_party/ C.
+wren_obj_path = $(patsubst third_party/%.c,build/third_party/%.o,$(patsubst src/%.c,build/%.o,$(1)))
+wren_obj_path_x64 = $(patsubst third_party/%.c,build_x64/third_party/%.o,$(patsubst src/%.c,build_x64/%.o,$(1)))
+CLI_OBJS := $(call wren_obj_path,$(CLI_SRCS))
+LIB_OBJS := $(call wren_obj_path,$(LIB_SRCS))
 
 TARGET   := cfabric
+
+# cfpkg is a standalone zero-dependency package/build tool. It does not link
+# against the compiler or depend on which FRONTENDS were selected.
+CFPKG_TARGET    := cfpkg
+CFPKG_CFLAGS    ?= -O2 -Wall -Wextra -Werror -std=c99 -Itools/cfpkg
+CFPKG_SRCS      := tools/cfpkg/main.c tools/cfpkg/commands.c \
+                   tools/cfpkg/manifest.c tools/cfpkg/util.c \
+                   tools/cfpkg/sha256.c tools/cfpkg/toml.c \
+                   tools/cfpkg/provider.c tools/cfpkg/provider_rust.c \
+                   tools/cfpkg/provider_python.c \
+                   tools/cfpkg/import_cargo.c tools/cfpkg/import_pyproject.c \
+                   tools/cfpkg/import_requirements.c
+CFPKG_HEADERS   := tools/cfpkg/cfpkg.h tools/cfpkg/commands.h \
+                   tools/cfpkg/manifest.h tools/cfpkg/util.h \
+                   tools/cfpkg/sha256.h tools/cfpkg/toml.h \
+                   tools/cfpkg/provider.h tools/cfpkg/provider_rust.h \
+                   tools/cfpkg/provider_python.h \
+                   tools/cfpkg/import_cargo.h tools/cfpkg/import_pyproject.h \
+                   tools/cfpkg/import_requirements.h
+CFPKG_SELFTEST  := build/cfpkg_selftest
 
 ifeq ($(UNAME_S),Darwin)
     LIB_TARGET     := libcfabric.dylib
@@ -127,8 +180,8 @@ ifeq ($(UNAME_S),Darwin)
     LIB_LDFLAGS    := -dynamiclib -install_name @rpath/libcfabric.dylib
     # On Apple Silicon, also support building an x86-64 slice testable under Rosetta 2
     X64_CFLAGS     := $(CFLAGS) -arch x86_64
-    X64_CLI_OBJS   := $(patsubst src/%.c,build_x64/%.o,$(CLI_SRCS))
-    X64_LIB_OBJS   := $(patsubst src/%.c,build_x64/%.o,$(LIB_SRCS))
+    X64_CLI_OBJS   := $(call wren_obj_path_x64,$(CLI_SRCS))
+    X64_LIB_OBJS   := $(call wren_obj_path_x64,$(LIB_SRCS))
     X64_TARGET     := cfabric-x64
     X64_LIB_TARGET := libcfabric-x64.dylib
 else
@@ -141,26 +194,48 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-v test-v-upstream test-ts test-tforth test-checked check asan size fuzz install uninstall test-jvm test-jvm-diff bench-jvm test-fifo test-sched test-fpga-hls test-lisp \
+.PHONY: all lib x64 clean test test-rust test-gpu test-par test-portable test-vala test-v test-v-upstream test-ts test-tforth test-checked check asan size fuzz install uninstall test-jvm test-llvm test-jvm-diff bench-jvm test-fifo test-sched test-fpga-hls test-lisp test-holyc test-holyc-upstream test-swift test-swift-rtl test-swift-synth test-swift-all test-micro-q2 test-micro-malformed test-rtl-budgets test-cfpkg \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         test-arm32 test-arm32-enc test-arm32-thumb-enc test-arm32-qemu test-arm32-object \
         test-rv32-qemu test-rv32-object test-ppc32-qemu test-ppc32-object \
         test-mips32-qemu test-mips32-object test-or1k-qemu \
-        test-coverage test-coverage-run \
-        test-pdp11 test-pdp11-enc test-pdp11-emu test-pdp11-sav test-pdp11-simh \
+        test-s390x test-s390x-enc test-s390x-image test-s390x-object test-s390x-link \
+        test-coverage test-coverage-run test-selfhost \
+        test-pdp11 test-pdp11-enc test-pdp11-emu test-pdp11-sav test-pdp11-simh test-wren test-wrenvm test-wren-native bench-wren \
         pdp11-example pdp11-mandelbrot pdp11-screenshot \
-        test-windows test-sqlite test-8086 test-8086-emu test-8086-dosbox 8086-example \
+        test-windows test-macho test-elf-vm test-bsd-vm clean-bsd-vm clean-elf-vm test-sqlite test-8086 test-8086-emu test-8086-dosbox 8086-example \
+        test-dos32 test-dos32-dosbox test-console-images gb-dos dos32-mandelbrot dos32-mandelbrot-run \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
-        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
+        bench-examples bench-compile bench-ts bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
         demo-gameboy-web demo-gameboy-web-serve fpga-mosaic netlist-graph \
         doom-progress doom-link doom-graph doom-run doom-play doom-wad
 
-all: $(TARGET) $(LIB_TARGET)
+all: $(TARGET) $(LIB_TARGET) $(CFPKG_TARGET)
 
 lib: $(LIB_TARGET)
+
+# Distinct files give each loader instance private compiler scratch.
+# Replace by rename so a running host can keep using its existing mappings.
+SESSION_WORKERS := $(foreach i,1 2 3,build/workers/$(i)/$(LIB_TARGET))
+.PHONY: session-workers test-session-workers
+session-workers: $(SESSION_WORKERS)
+
+test-session-workers: session-workers
+	python3 tests/integration/test_session_workers.py
+
+$(SESSION_WORKERS): $(LIB_TARGET)
+	@mkdir -p $(dir $@)
+	cp $< $@.tmp
+	mv $@.tmp $@
+
+$(CFPKG_TARGET): $(CFPKG_SRCS) $(CFPKG_HEADERS)
+	$(CC) $(CFPKG_CFLAGS) -o $@ $(CFPKG_SRCS)
+
+$(CFPKG_SELFTEST): tests/cfpkg/selftest.c tools/cfpkg/toml.c tools/cfpkg/provider.c tools/cfpkg/manifest.c tools/cfpkg/sha256.c tools/cfpkg/util.c tools/cfpkg/import_requirements.c $(CFPKG_HEADERS) | build
+	$(CC) $(CFPKG_CFLAGS) -o $@ tests/cfpkg/selftest.c tools/cfpkg/toml.c tools/cfpkg/provider.c tools/cfpkg/manifest.c tools/cfpkg/sha256.c tools/cfpkg/util.c tools/cfpkg/import_requirements.c
 
 build:
 	mkdir -p build
@@ -177,9 +252,28 @@ build/.cflags: FORCE | build
 	@printf '%s\n' '$(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
+# Embed the HolyC prelude so installed compilers need no source tree.
+build/holyc_prelude.inc build_x64/holyc_prelude.inc: src/frontend/holyc/prelude.hc
+build/holyc_extensions.inc build_x64/holyc_extensions.inc: src/frontend/holyc/extensions.hc
+build/holyc_exe.inc build_x64/holyc_exe.inc: src/frontend/holyc/exe.hc
+HOLYC_INCLUDES = holyc_prelude.inc holyc_extensions.inc holyc_exe.inc
+$(addprefix build/,$(HOLYC_INCLUDES)) $(addprefix build_x64/,$(HOLYC_INCLUDES)):
+	@mkdir -p $(dir $@)
+	@sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$$/\\n"/' $< > $@
+build/frontend/holyc/holyc.o: build/holyc_prelude.inc build/holyc_extensions.inc
+build/frontend/holyc/exe.o: build/holyc_exe.inc
+build_x64/frontend/holyc/holyc.o: build_x64/holyc_prelude.inc build_x64/holyc_extensions.inc
+build_x64/frontend/holyc/exe.o: build_x64/holyc_exe.inc
+
 build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -Ibuild -c -o $@ $<
+
+ifeq ($(LEGACY_MICRO),1)
+build/third_party/wren/%.o: third_party/wren/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -Ibuild -c -o $@ $<
+endif
 
 
 # -MMD -MP (see CFLAGS) keeps a .d beside every .o, so a header edit rebuilds
@@ -205,6 +299,12 @@ build_x64/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build_x64/.cflags |
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(X64_CFLAGS) -Ibuild_x64 -c -o $@ $<
 
+ifeq ($(LEGACY_MICRO),1)
+build_x64/third_party/wren/%.o: third_party/wren/%.c src/ir/cfabric_ir.h include/cfabric.h build_x64/.cflags | build_x64
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(X64_CFLAGS) -Ibuild_x64 -c -o $@ $<
+endif
+
 $(X64_TARGET): $(X64_CLI_OBJS)
 	$(CC) $(X64_CFLAGS) -o $@ $(X64_CLI_OBJS) $(LDFLAGS)
 
@@ -221,14 +321,25 @@ endif
 test: all x64
 	python3 tests/backends/gpu/test_gpu_targets.py
 	python3 tests/differential/run_tests.py --wasm
+	python3 tests/backends/test_llvm.py $(FRONTENDS)
 	python3 tests/integration/test_libcfabric.py
+	python3 tests/integration/test_api_lifetime.py
+	$(MAKE) test-session-workers
 	$(MAKE) test-checked
+	$(MAKE) test-cfpkg
 	python3 tests/frontends/vala/test_vala.py
 	$(if $(filter v,$(FRONTENDS)),python3 tests/frontends/v/test_v.py)
+	$(if $(filter rust,$(FRONTENDS)),python3 tests/frontends/micro/test_microrust.py)
 	python3 tests/frontends/ts/test_ts.py
+	$(if $(filter swift,$(FRONTENDS)),python3 tests/frontends/swift/test_swift.py --tier fast,@:)
 	$(if $(filter 1,$(LEGACY_MICRO)),python3 tests/frontends/micro/test_micro_java.py)
+	$(if $(filter 1,$(LEGACY_MICRO)),python3 tests/frontends/micro/test_micro_wren.py)
+	$(if $(filter 1,$(LEGACY_MICRO)),python3 tests/frontends/wren/test_wrenvm.py)
+	$(if $(filter 1,$(LEGACY_MICRO)),python3 tests/frontends/wren/test_wren_native.py)
 	$(if $(filter tforth,$(FRONTENDS)),python3 tests/frontends/tforth/test_tforth.py)
 	$(if $(filter lisp,$(FRONTENDS)),python3 tests/frontends/lisp/test_lisp.py)
+	$(if $(filter holyc,$(FRONTENDS)),python3 tests/frontends/holyc/test_holyc.py)
+	$(if $(filter swift,$(FRONTENDS)),python3 tests/frontends/swift/test_swift.py --tier fast,@:)
 	python3 tests/integration/test_pkgconfig.py
 	python3 tests/backends/fpga/test_verilog_and_bm.py
 	python3 tests/backends/rv64/test_rv64_qemu.py
@@ -250,6 +361,8 @@ test: all x64
 	python3 tests/frontends/c/test_redeclarations.py
 	python3 tests/core/test_switch_dispatch.py
 	python3 tests/integration/test_tooling.py
+	python3 tests/integration/test_dwarf.py
+	$(MAKE) test-memory-analysis
 	python3 tests/core/test_parallel.py
 	python3 tests/linker/test_varargs.py
 	python3 tests/linker/test_link.py
@@ -258,6 +371,11 @@ test: all x64
 
 # Same suites as `test`, but independent ones run concurrently.  Every suite
 # uses its own temp directory; this is the fast local gate.
+.PHONY: test-memory-analysis
+test-memory-analysis: | build
+	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -o build/test_memory_analysis tests/core/test_memory_analysis.c
+	./build/test_memory_analysis
+
 test-par: all x64
 	python3 tools/run_suites.py
 
@@ -281,11 +399,22 @@ test-xtensa-enc:
 test-z80-enc:
 	@python3 tests/backends/z80/test_z80_enc.py
 
+test-z80-cpc: $(TARGET)
+	@python3 tests/backends/z80/test_z80_cpc.py
+
+test-z80-msx2: $(TARGET)
+	@python3 tests/backends/z80/test_z80_msx2.py
+
 z80-mandelbrot: $(TARGET)
 	@mkdir -p build/z80
 	./$(TARGET) --arch=z80 -o build/z80/mandel_cpm.com examples/mandelbrot_z80.c
 	./$(TARGET) --arch=z80 -o build/z80/mandel_spectrum.sna examples/mandelbrot_spectrum.c
 	./$(TARGET) --arch=z80 -o build/z80/mandel_msx.rom examples/mandelbrot_msx.c
+
+cpc-mandelbrot: $(TARGET)
+	@mkdir -p build/cpc
+	./$(TARGET) --cpc -o build/cpc/mandel_cpc.dsk examples/mandelbrot_cpc.c
+	./$(TARGET) --cpc -o build/cpc/mandel_cpc.sna examples/mandelbrot_cpc.c
 
 gb-mandelbrot: $(TARGET)
 	@mkdir -p build/gb
@@ -358,6 +487,24 @@ test-arm32-object: $(TARGET)
 
 test-arm32: test-arm32-enc test-arm32-thumb-enc test-arm32-qemu test-arm32-object
 
+# s390x: encoder diff against llvm-mc, ELF64 object structure, and image runs
+# under the in-tree interpreter (no qemu-s390x user mode on macOS).
+test-s390x-enc: $(TARGET)
+	@python3 tests/test_s390x_enc.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-s390x-object: $(TARGET)
+	@python3 tests/test_s390x_object.py
+	@python3 tests/test_s390x_literals.py
+
+test-s390x-image: $(TARGET)
+	@python3 tests/test_s390x_image.py
+
+test-s390x-link: $(TARGET)
+	@python3 tests/test_s390x_link.py
+
+test-s390x: test-s390x-enc test-s390x-object test-s390x-image test-s390x-link
+
 # Cross-target coverage matrix (tests/coverage/target_matrix.py): compile every
 # tests/programs program on every 32-bit target, or run them under QEMU with
 # the bare-metal runtime.
@@ -419,6 +566,29 @@ test-8086-dosbox: $(TARGET)
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 test-8086: test-8086-emu test-8086-dosbox
+
+# MS-DOS 32-bit protected-mode MZ target (.EXE, direct GDT/CR0 switch, no
+# DPMI host).  Skips (77) when dosbox is not installed.
+test-dos32-dosbox: $(TARGET)
+	@python3 tests/backends/dos32/test_dos32_dosbox.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-console-images: $(TARGET)
+	@python3 tests/backends/dos32/test_console_images.py
+
+test-dos32: test-console-images test-dos32-dosbox
+
+gb-dos: $(TARGET)
+	@mkdir -p build/gb
+	./$(TARGET) --target=i386-dos -o build/gb/GBDOS.EXE examples/c/gameboy/gb_dos.c
+
+dos32-mandelbrot: $(TARGET)
+	@mkdir -p build/dos32
+	./$(TARGET) --target=i386-dos -o build/dos32/MANDEL.EXE examples/mandelbrot_dos32.c
+
+dos32-mandelbrot-run: dos32-mandelbrot
+	dosbox -c "mount c $(CURDIR)/build/dos32" -c "c:" \
+	       -c "MANDEL.EXE hold" -c "exit" -exit
 
 8086-example: $(TARGET)
 	@mkdir -p build/8086
@@ -612,9 +782,68 @@ test-fpga-hls: all
 test-tforth: all
 	python3 tests/frontends/tforth/test_tforth.py
 
+test-holyc: all
+	$(if $(filter holyc,$(FRONTENDS)),,$(error test-holyc requires the HolyC frontend in FRONTENDS))
+	python3 tests/frontends/holyc/test_holyc.py
+
+AHOLYC_ROOT ?= ../aholyc
+test-holyc-upstream: $(TARGET)
+	$(if $(filter holyc,$(FRONTENDS)),,$(error test-holyc-upstream requires the HolyC frontend in FRONTENDS))
+	python3 tests/frontends/holyc/run_upstream.py "$(AHOLYC_ROOT)" $(if $(filter c,$(FRONTENDS)),--with-c)
+
+HOLYC_LANG_ROOT ?= ../holyc-lang
+.PHONY: test-holyc-lang
+test-holyc-lang: $(TARGET)
+	$(if $(filter holyc,$(FRONTENDS)),,$(error test-holyc-lang requires the HolyC frontend in FRONTENDS))
+	python3 tests/frontends/holyc/run_holyc_lang.py "$(HOLYC_LANG_ROOT)"
+
 # Lisp source through the compiler: compile-time reader, native JIT, Verilog HLS.
 test-lisp: all
 	python3 tests/frontends/lisp/test_lisp.py
+
+# Swift source through the compiler: direct IR lowering, native checksums.
+# Verilator and Yosys run in separate tiers (parallel/content-addressed cache).
+SWIFT_TEST_JOBS ?= 4
+test-swift: all
+	python3 tests/frontends/swift/test_swift.py --tier fast
+test-swift-rtl: all
+	python3 tests/frontends/swift/test_swift.py --tier rtl --jobs $(SWIFT_TEST_JOBS)
+test-swift-synth: all
+	python3 tests/frontends/swift/test_swift.py --tier synth --jobs $(SWIFT_TEST_JOBS)
+	python3 tests/performance/rtl_budgets.py
+test-swift-all: all
+	python3 tests/frontends/swift/test_swift.py --tier all --jobs $(SWIFT_TEST_JOBS)
+test-rust: all
+	python3 tests/frontends/micro/test_microrust.py
+test-cfpkg: $(CFPKG_TARGET) $(CFPKG_SELFTEST)
+	python3 tests/cfpkg/test_cfpkg.py
+
+# Self-hosting gate: compile every translation unit of the compiler with the
+# compiler itself (tests/selfhost/test_selfhost.py).  The flags mirror the ones
+# the C toolchain gets above, because a unit that only compiles with a different
+# set of -D/-I is not self-hosted.  A `--link` compile never sets CLI_HOSTED, so
+# the preprocessor's hosted block leaves __APPLE__/__MACH__ to the toolchain;
+# pass them here or src/main.c drops its whole POSIX half.
+SELFHOST_FLAGS := $(FRONTEND_FLAGS) -D_GNU_SOURCE --grow-buffers \
+                  -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga \
+                  -Isrc/micro -Isrc/link -Iinclude -Ibuild
+ifeq ($(LEGACY_MICRO),1)
+    SELFHOST_FLAGS += -Ithird_party/wren/src/include -Ithird_party/wren/src/vm \
+                      -Ithird_party/wren/src/optional
+endif
+ifeq ($(UNAME_S),Darwin)
+    SELFHOST_FLAGS += -D__APPLE__=1 -D__MACH__=1
+endif
+test-selfhost: $(TARGET)
+	python3 tests/selfhost/test_selfhost.py --cc ./$(TARGET) \
+	    --cflags '$(SELFHOST_FLAGS)' --smoke tests/programs/01_arith_and_unsigned.c \
+	    $(CLI_SRCS)
+test-micro-q2: all
+	python3 tests/frontends/micro/test_micro_q2.py
+test-micro-malformed: all
+	python3 tests/fuzz/fuzz_micro.py --cases 120
+test-rtl-budgets: all
+	python3 tests/performance/rtl_budgets.py
 
 CHECKED_TEST_OBJS := $(if $(filter 1,$(CHECKED_C)),,build/ir/checked.o)
 build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows build/test_checked_heap: build/%: tests/core/checked/%.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
@@ -624,6 +853,18 @@ test-checked: build/test_checked_ir build/test_checked_cleanup build/test_checke
 	python3 tests/core/checked/test_checked_ir.py build/test_checked_ir --cleanup-fixture build/test_checked_cleanup --heap-fixture build/test_checked_heap --compiler ./$(TARGET) $(if $(filter 1,$(CHECKED_C)),,--disabled)
 	env -u CF_NO_OPT ./build/test_checked_borrows
 	CF_NO_OPT=1 ./build/test_checked_borrows
+
+test-llvm: $(TARGET)
+	python3 tests/backends/test_llvm.py $(FRONTENDS)
+
+.PHONY: test-llvm-diff test-llvm-holyc-upstream
+test-llvm-diff: $(TARGET)
+	$(if $(filter c,$(FRONTENDS)),,$(error test-llvm-diff requires the C frontend in FRONTENDS))
+	python3 tests/differential/run_tests.py --llvm
+
+test-llvm-holyc-upstream: $(TARGET)
+	$(if $(filter holyc,$(FRONTENDS)),,$(error test-llvm-holyc-upstream requires the HolyC frontend in FRONTENDS))
+	python3 tests/frontends/holyc/run_upstream.py "$(AHOLYC_ROOT)" --llvm --with-c
 
 test-jvm: all
 	python3 tests/test_jvm_target.py
@@ -641,18 +882,39 @@ test-jvm-diff: all
 bench-jvm: all
 	python3 bench/jvm/run.py
 
+test-wren: all
+	python3 tests/frontends/micro/test_micro_wren.py
+
+test-wrenvm: all
+	python3 tests/frontends/wren/test_wrenvm.py
+
+test-wren-native: all
+	python3 tests/frontends/wren/test_wren_native.py
+
+bench-wren: all
+	python3 bench/benchmark_wren.py --runs 7
+
 test-portable: all
+	python3 tests/core/test_target_triples.py
+	python3 tests/linker/test_elf_selfcontained.py
+	python3 tests/linker/test_bsd_elf.py
+	python3 tests/linker/test_bsd_vm_helpers.py
+	python3 tests/linker/test_macho_selfcontained.py
+	python3 tests/linker/test_hosted_internal.py
 	$(MAKE) test-checked
 	$(MAKE) test-rt
 	$(MAKE) test-sched
+	$(MAKE) test-cfpkg
 	python3 tests/test_jvm_target.py
 	python3 tests/jvm_diff.py
 	python3 tests/frontends/vala/test_vala.py
 	$(if $(filter v,$(FRONTENDS)),python3 tests/frontends/v/test_v.py)
+	$(if $(filter rust,$(FRONTENDS)),python3 tests/frontends/micro/test_microrust.py)
 	python3 tests/frontends/ts/test_ts.py
 	$(if $(filter 1,$(LEGACY_MICRO)),python3 tests/frontends/micro/test_micro_java.py)
 	$(if $(filter tforth,$(FRONTENDS)),python3 tests/frontends/tforth/test_tforth.py)
 	$(if $(filter lisp,$(FRONTENDS)),python3 tests/frontends/lisp/test_lisp.py)
+	$(if $(filter holyc,$(FRONTENDS)),python3 tests/frontends/holyc/test_holyc.py)
 	python3 tests/integration/test_pkgconfig.py
 	python3 tests/backends/gpu/test_gpu_targets.py
 	python3 tests/differential/run_tests.py
@@ -671,6 +933,7 @@ test-portable: all
 	python3 tests/integration/gameboy/test_gameboy.py
 	python3 tests/integration/test_juggler.py
 	python3 tests/integration/test_tooling.py
+	python3 tests/integration/test_dwarf.py
 	python3 tests/linker/test_link.py
 	python3 tests/linker/test_link_parallel.py
 
@@ -678,6 +941,35 @@ test-portable: all
 # Wine is installed, native execution of the generated executables.
 test-windows: all
 	python3 tests/linker/test_windows_target.py
+	python3 tests/linker/test_windows_other_targets.py
+
+test-macho: all
+	python3 tests/linker/test_macho_selfcontained.py
+
+test-elf-vm: all
+	CF_ELF_VM=1 python3 tests/linker/test_elf_runtime.py
+
+# Remove extracted Linux rootfs directories and generated initramfs images
+# while keeping the downloaded kernels and rootfs archives in build/elfvm/.
+clean-elf-vm:
+	rm -rf build/elfvm/*/rootfs build/elfvm/*/initramfs.cpio.gz
+
+test-bsd-vm: all
+	CF_BSD_VM=1 python3 tests/linker/test_bsd_vm.py
+
+# Remove decompressed BSD VM images and generated seed ISOs while keeping the
+# downloaded archives and extracted OpenBSD libc/ld.so libraries.  The BSD VM
+# runtime suite re-creates the working images on demand.
+clean-bsd-vm:
+	rm -f build/bsdvm/freebsd/freebsd.qcow2 build/bsdvm/freebsd/seed.iso \
+	      build/bsdvm/freebsd-arm64/freebsd.qcow2 build/bsdvm/freebsd-arm64/seed.iso \
+	      build/bsdvm/freebsd-riscv64/freebsd.qcow2 build/bsdvm/freebsd-riscv64/seed.iso \
+	      build/bsdvm/netbsd/live.img build/bsdvm/netbsd/seed.iso \
+	      build/bsdvm/netbsd-arm64/install.img build/bsdvm/netbsd-arm64/seed.iso \
+	      build/bsdvm/openbsd-riscv64/seed-fat.img \
+	      build/bsdvm/riscv64-fw/u-boot-qemu.deb \
+	      build/bsdvm/dragonfly/dfly.img build/bsdvm/dragonfly/seed.iso
+	rm -rf build/bsdvm/openbsd/seed build/bsdvm/openbsd-arm64/seed build/bsdvm/openbsd-riscv64/seed
 
 # Opt-in: build the upstream SQLite amalgamation with CFabric and run a
 # differential smoke test.  Downloads a pinned zip into build/sqlite/ on first
@@ -779,6 +1071,9 @@ bench-examples: all
 
 bench-compile: all
 	python3 bench/compile_matrix.py
+
+bench-ts: all
+	python3 bench/ts/matrix.py --out bench/ts/results.txt
 
 # Doom (82 TUs) compile-time / code-size row.  Needs a doomgeneric checkout.
 #   make bench-doom DOOM_SRC=/path/to/doomgeneric
@@ -891,7 +1186,7 @@ demo-juggler-ham: tigr_cocoa
 	./tigr_cocoa --define JUGGLER_HAM=1 $(JUGGLER_PARTS) --cart examples/c/juggler/juggler_cart.c
 
 clean:
-	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib \
+	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) $(CFPKG_TARGET) cfabric-x64 libcfabric-x64.dylib \
 	       tigr_sdl tigr_cocoa doom_mac \
 	       tigr_demo.ppm juggler.ppm prog.wasm doom_frame.ppm cf_hosted_surface.tmp
 
@@ -961,6 +1256,7 @@ install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/include
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/lib/pkgconfig
 	$(INSTALL) -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+	$(INSTALL) -m 755 $(CFPKG_TARGET) $(DESTDIR)$(PREFIX)/bin/$(CFPKG_TARGET)
 	$(INSTALL) -m 644 include/cfabric.h $(DESTDIR)$(PREFIX)/include/cfabric.h
 	$(INSTALL) -m 644 include/cfabric-ts.h $(DESTDIR)$(PREFIX)/include/cfabric-ts.h
 	$(INSTALL) -m 644 include/cfabric-native.d.ts $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts
@@ -972,6 +1268,7 @@ endif
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) \
+	      $(DESTDIR)$(PREFIX)/bin/$(CFPKG_TARGET) \
 	      $(DESTDIR)$(PREFIX)/include/cfabric.h \
 	      $(DESTDIR)$(PREFIX)/include/cfabric-ts.h \
 	      $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts \

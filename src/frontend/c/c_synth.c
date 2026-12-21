@@ -11,11 +11,13 @@
  *     hardware math (sqrt/fabs/floor/abs) & bare-metal MMIO intrinsics
  * ============================================================================ */
 #include "c_synth_internal.h"
+#include "c_preprocess.h"
 #include "c_virtual_decls.h"
 #include "rt_caps.h"
 #include "rt_core.h"
 
 #include <ctype.h>
+#include "memory_effects.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +31,7 @@ typedef struct {
     uint16_t slot;         /* Flip-Flop slot (if !on_stack && global_idx < 0) */
     int16_t  global_idx;   /* >= 0 if static local lowered to GlobalVar, else -1 */
     uint8_t  on_stack;     /* 1 if &local taken, local array, or struct */
+    uint8_t  is_vla;       /* 1 for `T a[n]`: the slot holds a run-time pointer */
 } LocalVar;
 
 typedef struct {
@@ -189,7 +192,10 @@ static uint32_t s_static_literal_count;
  * Token & Type Utilities
  * ============================================================================ */
 static uint8_t type_to_mem_kind(CType t) {
-    if (t.ptr_depth > 0) return cf_target_ilp32() ? MEM_U32 : MEM_I64;
+    if (t.ptr_depth > 0) {
+        if (cf_target_8086()) return MEM_U16;
+        return cf_target_ilp32() ? MEM_U32 : MEM_I64;
+    }
     switch (t.base) {
     case TY_BOOL: case TY_U8: return MEM_U8;
     case TY_I8:   return MEM_I8;
@@ -525,6 +531,7 @@ static void c_type_hls_info(CType t, uint8_t *bits, bool *is_unsigned) {
 }
 
 static inline void set_node_hls_type(uint16_t w, CType t) {
+    if (!(g_cf.cli_flags & CLI_VERILOG)) return;
     uint8_t bits = 64;
     bool uns = false;
     c_type_hls_info(t, &bits, &uns);
@@ -875,6 +882,17 @@ static CType usual_arith_type(CType a, CType b) {
     if (a.unsupported_long_double || b.unsupported_long_double) return long_double_type();
     if (a.base == TY_F64 || b.base == TY_F64) return make_type(TY_F64);
     if (a.base == TY_F32 || b.base == TY_F32) return make_type(TY_F32);
+    if (cf_target_8086()) {
+        /* Integer promotion first: char, bool and signed short promote to
+         * 16-bit int; unsigned short (and unsigned int) stays unsigned.
+         * Then long (32-bit) wins over int; unsigned wins within a rank. */
+        bool is_long = a.base == TY_I32 || a.base == TY_U32 ||
+                       b.base == TY_I32 || b.base == TY_U32;
+        bool is_uns = a.base == TY_U32 || b.base == TY_U32 ||
+                      a.base == TY_U16 || b.base == TY_U16;
+        if (is_long) return make_type(is_uns ? TY_U32 : TY_I32);
+        return make_type(is_uns ? TY_U16 : TY_I16);
+    }
     if (a.base == TY_U64 || b.base == TY_U64) return make_type(TY_U64);
     if (a.base == TY_I64 || b.base == TY_I64) return make_type(TY_I64);
     if (a.base == TY_U32 || b.base == TY_U32) return make_type(TY_U32);
@@ -956,6 +974,28 @@ typedef struct {
 static CType int_literal_type(const Token *t) {
     bool u = (t->len & 1) != 0;
     bool l = (t->len & 2) != 0;
+    if (cf_target_8086()) {
+        /* 16-bit int, 32-bit long.  Hex/octal/binary literals may take the
+         * unsigned type at each rank (C99 6.4.4.1). */
+        bool nondec = (t->len & 4) != 0;
+        uint64_t v = (uint64_t)t->val;
+        if (l) {
+            if (u || nondec) return make_type(v <= UINT32_MAX ? (u || v > INT32_MAX ? TY_U32 : TY_I32)
+                                                              : TY_U64);
+            if (v <= INT32_MAX) return make_type(TY_I32);
+            return make_type(TY_I64);
+        }
+        if (!u && !nondec) {
+            if (v <= INT16_MAX) return make_type(TY_I16);
+            if (v <= INT32_MAX) return make_type(TY_I32);
+            return make_type(TY_I64);
+        }
+        if (!u && v <= INT16_MAX) return make_type(TY_I16);
+        if (v <= UINT16_MAX) return make_type(TY_U16);
+        if (v <= INT32_MAX) return make_type(TY_I32);
+        if (v <= UINT32_MAX) return make_type(TY_U32);
+        return make_type(u ? TY_U64 : TY_I64);
+    }
     bool wide = l || (u ? (uint64_t)t->val > UINT32_MAX : t->val > INT32_MAX || t->val < INT32_MIN);
     return make_type(wide ? (u ? TY_U64 : TY_I64) : (u ? TY_U32 : TY_I32));
 }
@@ -1059,7 +1099,7 @@ static long double fp_arithmetic(uint16_t op, long double l, long double r, CTyp
 }
 
 static ConstInt const_fp_binary(uint16_t op, ConstInt lhs, ConstInt rhs, int line) {
-    CType int_type = make_type(TY_I32);
+    CType int_type = cf_int_type(false);
     if (op == TOK_LAND) return int_constant(const_truth(lhs) && const_truth(rhs), int_type);
     if (op == TOK_LOR) return int_constant(const_truth(lhs) || const_truth(rhs), int_type);
     CType type = usual_arith_type(lhs.type, rhs.type);
@@ -1082,6 +1122,24 @@ static ConstInt const_fp_binary(uint16_t op, ConstInt lhs, ConstInt rhs, int lin
 
 static bool s_const_expr_in_array_bound;
 
+/* Probing state for a block-scope array bound that may be a run-time value.
+ * Nothing is emitted by the constant-expression parser, so the declaration
+ * path can rewind to the first token and synthesize it as an expression. */
+static bool s_array_bound_probe;
+static bool s_array_bound_vla;
+
+void cf_array_bound_probe_begin(void) {
+    s_array_bound_probe = true;
+    s_array_bound_vla = false;
+}
+
+bool cf_array_bound_probe_end(void) {
+    bool vla = s_array_bound_vla;
+    s_array_bound_probe = false;
+    s_array_bound_vla = false;
+    return vla;
+}
+
 bool cf_const_expr_in_array_bound(bool enable) {
     bool previous = s_const_expr_in_array_bound;
     s_const_expr_in_array_bound = enable;
@@ -1090,13 +1148,67 @@ bool cf_const_expr_in_array_bound(bool enable) {
 
 /* int, or the type of an L'', u'' or U'' literal. */
 static CType char_literal_type(const Token *t) {
-    return make_type(t->len > 1 ? (uint16_t)(t->len - 1) : TY_I32);
+    return make_type(t->len > 1 ? (uint16_t)(t->len - 1) : (cf_target_8086() ? TY_I16 : TY_I32));
 }
 
-static ConstInt parse_const_primary(bool evaluate) {
+static void skip_const_generic_assoc(void) {
+    int depth = 0;
+    while (peek_kind() != TOK_EOF) {
+        uint16_t tk = peek_kind();
+        if (depth == 0 && (tk == TOK_COMMA || tk == TOK_RPAREN)) break;
+        if (tk == TOK_LPAREN || tk == TOK_LBRACK || tk == TOK_LBRACE) depth++;
+        else if (tk == TOK_RPAREN || tk == TOK_RBRACK || tk == TOK_RBRACE) {
+            if (depth > 0) depth--;
+        }
+        cf_token_pos++;
+    }
+}
+
+/* _Generic in a constant expression: pick the association by the controlling
+ * expression's type, then evaluate only that one. */
+static ConstInt parse_const_generic(bool evaluate) {
+    uint32_t line = cur_line();
+    cf_token_pos++; /* _Generic */
+    expect_tok(TOK_LPAREN, "'(' after _Generic");
+    ConstInt ctrl = parse_const_cond(evaluate);
+    CType ctype = ctrl.type;
+    if (ctype.is_array) {
+        ctype.is_array = 0;
+        ctype = cf_ptr_to(ctype);
+    }
+    expect_tok(TOK_COMMA, "',' after _Generic controlling expression");
+    int32_t match_pos = -1, default_pos = -1;
+    while (peek_kind() != TOK_RPAREN && peek_kind() != TOK_EOF) {
+        if (peek_kind() == TOK_KW_DEFAULT) {
+            cf_token_pos++;
+            expect_tok(TOK_COLON, "':' after default in _Generic");
+            if (default_pos < 0) default_pos = (int32_t)cf_token_pos;
+        } else {
+            CType assoc = cf_parse_type_name();
+            expect_tok(TOK_COLON, "':' after type in _Generic");
+            if (match_pos < 0 && assoc.base == ctype.base && assoc.ptr_depth == ctype.ptr_depth &&
+                assoc.fn_sig == ctype.fn_sig)
+                match_pos = (int32_t)cf_token_pos;
+        }
+        skip_const_generic_assoc();
+        if (peek_kind() == TOK_COMMA) cf_token_pos++;
+        else break;
+    }
+    expect_tok(TOK_RPAREN, "')' after _Generic");
+    int32_t chosen = match_pos >= 0 ? match_pos : default_pos;
+    if (chosen < 0) cf_die((int)line, "_Generic: no matching type and no default");
+    uint32_t end_pos = cf_token_pos;
+    cf_token_pos = (uint32_t)chosen;
+    ConstInt result = parse_const_cond(evaluate);
+    cf_token_pos = end_pos;
+    return result;
+}
+
+static ConstInt parse_const_primary(bool evaluate);
+static ConstInt parse_const_primary_base(bool evaluate) {
     CF_CHECK_STACK();
     Token *t = cur_tok();
-    CType int_type = make_type(TY_I32);
+    CType int_type = cf_int_type(false);
     switch (t->kind) {
     case TOK_INT: cf_token_pos++; return int_constant(t->val, int_literal_type(t));
     case TOK_CHAR: cf_token_pos++; return int_constant(t->val, char_literal_type(t));
@@ -1126,14 +1238,23 @@ static ConstInt parse_const_primary(bool evaluate) {
             expect_tok(TOK_LPAREN, "'(' after offsetof");
             return int_constant(parse_offsetof_args(), word_int_type(true));
         }
+        if (cf_str_eq(name, CF_STR_LIT("_Generic"))) return parse_const_generic(evaluate);
         int e = cf_synth_find_symbol(SYM_ENUM, name);
         if (e >= 0) {
             cf_token_pos++;
             return (ConstInt){(uint64_t)s_enum_values[e], int_type, 0};
         }
+        if (s_array_bound_probe) {
+            /* Not a constant: the caller decides whether this declarator may
+             * use run-time storage (block-scope object) or must diagnose. */
+            s_array_bound_vla = true;
+            cf_token_pos++;
+            return int_constant(0, int_type);
+        }
         if (s_const_expr_in_array_bound)
-            cf_die((int)t->line, "variable-length arrays are not supported "
-                                 "(array bound must be a constant expression)");
+            cf_die((int)t->line, "array bound must be a constant expression (a "
+                                 "variable-length array is only supported for an "
+                                 "automatic block-scope object)");
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
         break;
     }
@@ -1207,7 +1328,7 @@ static void check_const_arithmetic(uint16_t op, uint64_t lhs, uint64_t rhs, CTyp
 static ConstInt const_binary(uint16_t op, ConstInt lhs, ConstInt rhs, bool evaluate, int line) {
     if (const_is_fp(lhs.type) || const_is_fp(rhs.type)) return const_fp_binary(op, lhs, rhs, line);
     bool shift = op == TOK_LSHIFT || op == TOK_RSHIFT;
-    CType int_type = make_type(TY_I32);
+    CType int_type = cf_int_type(false);
     CType type = usual_arith_type(lhs.type, shift ? int_type : rhs.type);
     bool unsigned_op = ty_is_unsigned(type);
     uint64_t l = int_constant(lhs.bits, type).bits;
@@ -1256,6 +1377,32 @@ static ConstInt parse_const_prec(int min_prec, bool evaluate) {
         bool eval_rhs = evaluate && (op != TOK_LAND || const_truth(lhs)) && (op != TOK_LOR || !const_truth(lhs));
         lhs = const_binary(op, lhs, parse_const_prec(prec + 1, eval_rhs), evaluate, line);
     }
+}
+
+/* Postfix member access on a constant: `((struct tm *)0)->tm_sec` and the
+ * like appear in static initializers that describe host layouts.  The value is
+ * the base constant plus the member offset; the type is what callers need. */
+static ConstInt parse_const_primary(bool evaluate) {
+    ConstInt value = parse_const_primary_base(evaluate);
+    for (;;) {
+        uint16_t k = peek_kind();
+        if (k != TOK_DOT && k != TOK_ARROW) break;
+        bool arrow = k == TOK_ARROW;
+        cf_token_pos++;
+        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected a member name");
+        CfStr name = tok_name(cur_tok());
+        cf_token_pos++;
+        CType type = value.type;
+        if (arrow) {
+            if (!type.ptr_depth) cf_die((int)cur_line(), "'->' on a non-pointer");
+            type = cf_deref_type(type);
+        }
+        if (!ty_is_struct(type)) cf_die((int)cur_line(), "member access on a non-struct");
+        RecordMember member = require_field(type_record(type), name);
+        value = int_constant((int64_t)((uint64_t)value.bits + member.offset),
+                             member.field->type);
+    }
+    return value;
 }
 
 static ConstInt parse_const_cond(bool evaluate) {
@@ -1539,7 +1686,8 @@ no_address:
 }
 
 static void parse_glob_scalar_init(uint32_t off, CType ty) {
-    uint8_t addr_mk = ((ty.fn_sig || ty.ptr_depth) && cf_target_ilp32()) ? MEM_U32 : MEM_I64;
+    uint8_t addr_mk = ((ty.fn_sig || ty.ptr_depth) && cf_target_8086()) ? MEM_U16
+                    : ((ty.fn_sig || ty.ptr_depth) && cf_target_ilp32()) ? MEM_U32 : MEM_I64;
     GlobalInit init = {.data_off = off, .mem_kind = addr_mk};
     CType address_type = {0};
     if ((ty.fn_sig || ty.ptr_depth) && parse_static_address(&init, &address_type, false, false)) {
@@ -1564,6 +1712,16 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
     CF_CHECK_STACK();
     bool flexible = standalone && ty_is_struct(*ty);
     uint32_t extent = 0;
+    /* Peel redundant grouping around the literal, e.g. ((T){...}); the
+     * matching ')' is consumed once the initializer is done. */
+    uint32_t grouped = 0;
+    while (ty_is_struct(*ty) &&
+           g_cf.tokens[cf_token_pos + grouped].kind == TOK_LPAREN &&
+           g_cf.tokens[cf_token_pos + grouped + 1].kind == TOK_LPAREN &&
+           !cf_is_type_start(cf_token_pos + grouped + 1) &&
+           is_compound_literal(cf_token_pos + grouped + 1))
+        grouped++;
+    cf_token_pos += grouped;
     if (ty_is_struct(*ty) && is_compound_literal(cf_token_pos)) {
         cf_token_pos++;
         CType literal = cf_parse_type_name();
@@ -1588,8 +1746,13 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
             InitSlot slot = init_next_slot(&cursor);
             if (peek_kind() != TOK_LBRACE) {
                 CType value = make_type(TY_VOID);
-                if ((is_init_array(slot.type) || ty_is_struct(slot.type)) && is_compound_literal(cf_token_pos)) {
-                    uint32_t saved = cf_token_pos++;
+                if ((is_init_array(slot.type) || ty_is_struct(slot.type)) && is_grouped_compound_literal(cf_token_pos)) {
+                    uint32_t saved = cf_token_pos;
+                    while (g_cf.tokens[cf_token_pos].kind == TOK_LPAREN &&
+                           g_cf.tokens[cf_token_pos + 1].kind == TOK_LPAREN &&
+                           !cf_is_type_start(cf_token_pos + 1))
+                        cf_token_pos++;
+                    cf_token_pos++; /* the literal's '(' */
                     value = cf_parse_type_name();
                     cf_token_pos = saved;
                 }
@@ -1631,6 +1794,7 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
     } else {
         parse_glob_scalar_init(data_off, *ty);
     }
+    while (grouped--) expect_tok(TOK_RPAREN, "')' after record literal initializer");
     uint32_t nominal = cf_type_size(*ty);
     return extent > nominal ? extent : nominal;
 }
@@ -1723,6 +1887,7 @@ static void save_object_ir(FuncBodyInfo *body) {
         s_object_ir = nodes;
         s_object_ir_capacity = capacity;
     }
+    if (CF_DEBUG) cf_debug_save(s_object_ir_used);
     body->ir_offset = s_object_ir_used;
     body->ir_count = g_cf.node_count;
     memcpy(s_object_ir + s_object_ir_used, g_cf.nodes, g_cf.node_count * sizeof(*g_cf.nodes));
@@ -1754,6 +1919,7 @@ bool cf_load_object_batch(void) {
         uint32_t start = g_cf.node_count, end = start + body->ir_count;
         if (end > MAX_NODES) break;
         IPCore *core = &g_cf.cores[body->core_id];
+        if (CF_DEBUG) cf_debug_load(body->ir_offset, start, body->ir_count);
         core->start_node = start;
         core->end_node = end;
         for (uint32_t i = 0; i < body->ir_count; i++) {
@@ -1808,8 +1974,8 @@ static uint32_t parse_function_asm_label(void) {
         cf_die((int)cur_line(), "function assembler labels require native object output");
     cf_token_pos++;
     expect_tok(TOK_LPAREN, "'(' before function assembler label");
-    uint32_t label = (uint32_t)cur_tok()->val + 1;
     CfStr text = asm_string();
+    uint32_t label = (uint32_t)(text.ptr - g_cf.str_pool) + 1;
     if (!text.len || isdigit((unsigned char)text.ptr[0]))
         cf_die((int)cur_line(), "invalid function assembler label");
     for (size_t i = 0; i < text.len; i++) {
@@ -1875,6 +2041,7 @@ static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes at
     int cid = cf_synth_find_symbol(SYM_CORE, name);
     if (cid >= 0) {
         g_cf.cores[cid].no_inline |= no_inline;
+        g_cf.cores[cid].inline_hint |= attrs.inline_hint;
         g_cf.cores[cid].weak |= weak;
         merge_function_nullability(&g_cf.cores[cid].nullability, &nullability);
     }
@@ -1962,6 +2129,7 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         uint32_t saved_consts = g_cf.const_count;
         uint32_t saved_labels = g_cf.label_count;
         uint32_t saved_strings = g_cf.str_used;
+        if (CF_DEBUG) cf_debug_at(fb->body_tok, g_cf.tokens[fb->body_tok].line);
         s_cur_core_id = fb->core_id;
         s_cur_core    = &g_cf.cores[fb->core_id];
         s_cur_core->start_node      = g_cf.node_count;
@@ -1970,7 +2138,7 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         s_cur_core->num_fp_flops    = 0;
         s_cur_core->local_mem_bytes = 0;
 
-        {
+        if (g_cf.cli_flags & CLI_VERILOG) {
             uint32_t fn_line = g_cf.tokens[fb->body_tok].line;
             if (cf_hls_pragma_take(fn_line, CF_HLS_PRAGMA_KERNEL, NULL)) {
                 s_cur_core->hls_kernel = 1;
@@ -2011,7 +2179,7 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         /* Allocate Flip-Flops for parameters (and spill to stack if &param taken) */
         for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
             CType pty = g_cf.param_types[s_cur_core->param_offset + p];
-            if (p < 16) {
+            if ((g_cf.cli_flags & CLI_VERILOG) && p < 16) {
                 uint8_t pbits = 64;
                 bool puns = false;
                 c_type_hls_info(pty, &pbits, &puns);
@@ -2107,7 +2275,7 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
                 emit_node(OP_RET, 0, ARG_QUAD, zero, WIRE_NONE, WIRE_NONE, 0);
             } else if (ty_is_wide_int(s_cur_core->ret_type)) {
                 uint16_t zero = wide_from_const(0);
-                emit_node(OP_RET, 0, 0, zero, WIRE_NONE, WIRE_NONE, 8);
+                emit_node(OP_RET, 0, 0, zero, WIRE_NONE, WIRE_NONE, (int32_t)cf_wide_bytes());
             } else {
                 uint16_t z = ty_is_f32(s_cur_core->ret_type) ? emit_const_f32(0.0f)
                            : (ty_is_float(s_cur_core->ret_type) ? emit_const_f64(0) : emit_const_int(0));
@@ -2346,8 +2514,9 @@ static void define_runtime_capability(CfRtCap cap, CfStr name) {
     c->is_static  = 1;
     /* A port capability must survive as a call: the Verilog emitter turns the
      * call into handshake port drives, which inlining would erase. */
-    c->no_inline  = cf_rt_cap_kind(cap) == CF_RT_KIND_PORT;
-    {
+    c->no_inline  = cf_rt_cap_kind(cap) == CF_RT_KIND_PORT ||
+                    cf_rt_cap_keep_call(cap);
+    if (g_cf.cli_flags & CLI_VERILOG) {
         uint8_t bits = 64;
         bool uns = false;
         c_type_hls_info(ret_type, &bits, &uns);
@@ -2355,10 +2524,10 @@ static void define_runtime_capability(CfRtCap cap, CfStr name) {
         c->hls_ret_unsigned = uns ? 1u : 0u;
     }
     for (uint8_t p = 0; p < nparams; p++) {
-        uint8_t bits = 64;
-        bool uns = false;
-        c_type_hls_info(params[p], &bits, &uns);
-        if (p < 16) {
+        if ((g_cf.cli_flags & CLI_VERILOG) && p < 16) {
+            uint8_t bits = 64;
+            bool uns = false;
+            c_type_hls_info(params[p], &bits, &uns);
             c->hls_param_bits[p]     = bits;
             c->hls_param_unsigned[p] = uns ? 1u : 0u;
         }
@@ -2373,7 +2542,8 @@ static void define_runtime_capability(CfRtCap cap, CfStr name) {
 }
 
 static void define_runtime_capabilities(void) {
-    uint64_t seen = 0;
+    bool seen[CF_RT_CAP_COUNT];
+    memset(seen, 0, sizeof seen);
     for (uint32_t i = 0; i < g_cf.tok_count; i++) {
         const Token *t = &g_cf.tokens[i];
         if (t->kind != TOK_IDENT || t->len < 5) continue;
@@ -2392,14 +2562,29 @@ static void define_runtime_capabilities(void) {
                    "runtime capability '%.*s' is CORE: it is compiled C with no netlist body, "
                    "so it needs a native link step (JIT, --exe or --link); not -c or --verilog",
                    CF_STR_FMT(name));
-        if ((unsigned)cap >= 64u) continue;
-        if (seen & (1ull << (unsigned)cap)) continue;
-        seen |= 1ull << (unsigned)cap;
+        if ((unsigned)cap >= CF_RT_CAP_COUNT) continue;
+        if (seen[(unsigned)cap]) continue;
+        seen[(unsigned)cap] = true;
         define_runtime_capability(cap, name);
     }
 }
 
-void cf_synth_program(bool check_overflow, bool generated_source) {
+static bool cf_init_is_tls(uint32_t offset) {
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        const GlobalVar *var = &g_cf.globals[i];
+        if (var->thread_local && offset >= var->data_off &&
+            offset - var->data_off < var->byte_size)
+            return true;
+    }
+    return false;
+}
+
+static void synth_program_pass(bool check_overflow, bool generated_source) {
+    s_par_site_count = 0;
+    s_par_reports_used = 0;
+    if (g_cf.par_threads) memset(s_par_summary, 0, sizeof(s_par_summary));
+    s_in_par_synth = false;
+    s_par_body = NULL;
     s_check_overflow = check_overflow;
     s_generated_source = generated_source;
     cf_reset_ir();
@@ -2495,6 +2680,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                         c->is_static   = 1;
                     }
                     g_cf.cores[cid].no_inline |= attrs.no_inline;
+                    g_cf.cores[cid].inline_hint |= attrs.inline_hint;
                     FnNullability nullability = function_nullability(sig, &attrs);
                     merge_function_nullability(&g_cf.cores[cid].nullability, &nullability);
                 }
@@ -2546,6 +2732,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                     sym_index_add(SYM_CORE, cid, name);
                 }
                 IPCore *c = &g_cf.cores[cid];
+                bool inline_hint = attrs.inline_hint || (cid >= 0 && c->inline_hint);
                 cf_reset_core(c);
                 cf_str_terminate(c->name, name);
                 c->ret_type    = ty;
@@ -2560,6 +2747,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                                  cf_str_eq(pnames[0], CF_STR_LIT(CF_TFORTH_RESULT_LENGTH));
                 c->visibility = visibility;
                 c->no_inline = no_inline;
+                c->inline_hint = inline_hint;
                 c->weak = attrs.weak || (eid >= 0 && g_cf.externs[eid].weak);
                 c->nullability = nullability;
 
@@ -2823,6 +3011,8 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
     bool preinit_scalars = cf_jit_preinit_scalars();
     uint32_t dynamic_inits = 0;
     if (preinit_scalars) {
+        /* The JIT copies TLS objects from the data arena on first access.
+         * Populate their pointer and bit-field initializers there too. */
         for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
             const GlobalInit *init = &g_cf.global_inits[i];
             if (init->sym_kind != INIT_VALUE && cf_function_gc_init_live(init->data_off))
@@ -2830,6 +3020,8 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
         }
     } else {
         dynamic_inits = g_cf.global_init_count;
+        for (uint32_t i = 0; i < g_cf.global_init_count; i++)
+            if (cf_init_is_tls(g_cf.global_inits[i].data_off)) dynamic_inits--;
     }
 
     /* ---- Emit __cf_init_globals core (covers globals + static function locals!) ---- */
@@ -2849,10 +3041,21 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
         for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
             const GlobalInit *init = &g_cf.global_inits[i];
             if (preinit_scalars && init->sym_kind == INIT_VALUE) continue;
+            if (!preinit_scalars && cf_init_is_tls(init->data_off)) continue;
             if (!cf_function_gc_init_live(init->data_off)) continue;
             uint16_t ga = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)init->data_off);
             uint8_t mk = init->mem_kind;
+            if (cf_target_8086() && init->sym_kind == INIT_VALUE &&
+                (mk == MEM_I32 || mk == MEM_U32)) {
+                /* 8086 has no 32-bit store: wide `long` globals are
+                 * initialised as two little-endian 16-bit words. */
+                uint16_t lo = emit_const_int((int16_t)(init->val & 0xFFFF));
+                uint16_t hi = emit_const_int((int16_t)(((uint64_t)init->val >> 16) & 0xFFFF));
+                emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U16, 0), ga, WIRE_NONE, lo, 0);
+                emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U16, 0), ga, WIRE_NONE, hi, 2);
+                continue;
+            }
             uint16_t vw;
             if (init->sym_kind == INIT_CORE || init->sym_kind == INIT_EXTERN) {
                 vw = emit_node(OP_CORE_ADDR, FLAG_PURE, init->sym_kind == INIT_EXTERN,
@@ -2899,6 +3102,38 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
         }
     }
     cf_unit_transition(CF_UNIT_SYNTHESIZED);
+}
+
+static void synth_with_dependence_checks(bool check_overflow, bool generated_source) {
+    uint32_t strings = g_cf.str_used;
+    s_par_previous_count = -1;
+    synth_program_pass(check_overflow, generated_source);
+    if (!s_par_site_count) return;
+
+    /* Only a rejected outline requires source-order re-lowering. */
+    bool retry = false;
+    s_par_previous_count = (int)s_par_site_count;
+    for (uint32_t i = 0; i < s_par_site_count; i++) {
+        s_par_previous[i].body = s_par_sites[i].body_pos;
+        s_par_previous[i].reason = s_par_sites[i].rejected;
+        if (s_par_sites[i].rejected) retry = true;
+    }
+    if (!retry) return;
+    g_cf.str_used = strings;
+    synth_program_pass(check_overflow, generated_source);
+    for (uint32_t i = 0; i < s_par_site_count; i++) {
+        if (!s_par_sites[i].rejected) continue;
+        /* Re-lowering can change constant facts at later sites. */
+        s_par_previous_count = 0;
+        g_cf.str_used = strings;
+        synth_program_pass(check_overflow, generated_source);
+        break;
+    }
+}
+
+void cf_synth_program(bool check_overflow, bool generated_source) {
+    synth_with_dependence_checks(check_overflow, generated_source);
+    if (g_cf.explain_parallel) par_print_reports();
 }
 
 #ifdef CF_EMBED

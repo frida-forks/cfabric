@@ -10,11 +10,43 @@
  * chunks; per-chunk reduction partials are folded back in chunk order, which
  * keeps integer results bit-identical to the serial loop.
  *
- * Safety is enforced after synthesis (cf_opt_netlist): a parallel core may not
- * store to a global, call a non-pure core, or call an impure extern, and every
- * store must be indexed by the parallel induction variable or target its own
- * frame. Anything unproven is rejected, never silently raced.
+ * Check pointer captures before committing the outline. The IR validator
+ * additionally checks global stores, volatile accesses and callee purity.
  * ============================================================================ */
+#include "dependence.h"
+
+static uint32_t for_clause_end(uint32_t p, uint16_t delimiter) {
+    unsigned depth = 0;
+    for (;; p++) {
+        uint16_t k = g_cf.tokens[p].kind;
+        if (k == TOK_EOF || (!depth && k == delimiter)) return p;
+        if (k == TOK_LPAREN || k == TOK_LBRACK) depth++;
+        if (depth && (k == TOK_RPAREN || k == TOK_RBRACK)) depth--;
+    }
+}
+
+/* Also recognize j = i + K inside a fully unrolled outer loop. */
+static bool for_constant_init(uint32_t start, uint32_t end, CfStr iv, int64_t *value) {
+    if (end < start + 4) return false;
+    const Token *t = &g_cf.tokens[end-2];
+    if (t->kind != TOK_INT) return false;
+    int64_t base = 0;
+    bool minus = t[-1].kind == TOK_MINUS;
+    if (minus || t[-1].kind == TOK_PLUS) {
+        if (end < start + 5) return false;
+        if (t[-2].kind == TOK_IDENT) {
+            if (end < start + 6) return false;
+            int id = cf_synth_find_local(tok_name(t-2));
+            if (id < 0 || !slot_const_value(s_locals[id].slot, &base)) return false;
+            t--;
+        }
+        t--;
+    }
+    if (t[-1].kind != TOK_ASSIGN || !tok_is_ident_eq(t-2, iv)) return false;
+    int64_t k = g_cf.tokens[end-2].val;
+    return minus ? !__builtin_sub_overflow(base, k, value) : !__builtin_add_overflow(base, k, value);
+}
+
 #define CF_PAR_MAX_SITES 16
 #define CF_PAR_MAX_CAPS  12
 #define CF_PAR_CHUNKS    32
@@ -23,7 +55,14 @@ typedef struct {
     CfStr    name;
     CType    type;
     uint32_t ctx_off;
-    uint8_t  is_red;
+    uint8_t  red_op;
+    uint16_t slot;
+    bool known;
+    bool fresh;
+    uint16_t source;
+    uint16_t stride, low, high, readonly, first_mul, last_mul;
+    CfAccessWindow window;
+    int32_t value;
 } ParCap;
 
 typedef struct {
@@ -34,127 +73,74 @@ typedef struct {
     CfStr    iv_name;
     CType    iv_type;
     int64_t  init_c, step_c;
+    bool inclusive, dynamic_start;
+    uint8_t compare;
     uint8_t  bound_is_const;
     int64_t  bound_c;
     CfStr    bound_name;
     uint32_t ncaps;
     ParCap   caps[CF_PAR_MAX_CAPS];
+    ParCap *arrays[CF_PAR_MAX_CAPS];
+    unsigned narrays;
+    bool needs_guard;
+    CfAffineBinding facts[CF_PAR_MAX_CAPS + 9];
+    uint32_t nfacts;
+    const char *rejected;
+    uint8_t work_shift;
     uint32_t ctx_size;
-    int32_t  red_cap;
-    uint8_t  red_op;          /* OP_ADD / OP_XOR / OP_OR */
+    uint32_t nred;
 } ParSite;
 
 static ParSite  s_par_sites[CF_PAR_MAX_SITES];
 static uint32_t s_par_site_count;
 static bool     s_in_par_synth;      /* synthesizing an outlined body: no nesting */
 
-/* Calls that cannot appear in a parallel body: shared state, or a scheduler/
- * allocator the runtime must not enter from several threads at once. */
-static const CfStr k_par_impure_call[] = {
-    CF_STR_INIT("printf"), CF_STR_INIT("fprintf"), CF_STR_INIT("sprintf"), CF_STR_INIT("snprintf"),
-    CF_STR_INIT("puts"), CF_STR_INIT("putchar"), CF_STR_INIT("fputc"), CF_STR_INIT("fputs"),
-    CF_STR_INIT("fwrite"), CF_STR_INIT("fopen"), CF_STR_INIT("fclose"), CF_STR_INIT("fread"),
-    CF_STR_INIT("fseek"), CF_STR_INIT("ftell"), CF_STR_INIT("fflush"), CF_STR_INIT("exit"),
-    CF_STR_INIT("abort"), CF_STR_INIT("malloc"), CF_STR_INIT("calloc"), CF_STR_INIT("realloc"),
-    CF_STR_INIT("free"), CF_STR_INIT("rand"), CF_STR_INIT("srand"), CF_STR_INIT("time"),
-    CF_STR_INIT("clock"), CF_STR_INIT("getenv"), CF_STR_INIT("system"), CF_STR_INIT("strtok"),
-    CF_STR_INIT("localtime"), CF_STR_INIT("scanf"), CF_STR_INIT("fscanf"), CF_STR_INIT("sscanf"),
-};
-
-static bool par_body_calls_impure(uint32_t s, uint32_t e) {
-    for (uint32_t p = s; p + 1 < e; p++) {
-        if (g_cf.tokens[p].kind != TOK_IDENT) continue;
-        if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
-        CfStr nm = tok_name(&g_cf.tokens[p]);
-        for (size_t i = 0; i < sizeof(k_par_impure_call) / sizeof(k_par_impure_call[0]); i++) {
-            if (cf_str_eq(nm, k_par_impure_call[i])) return true;
-        }
-    }
-    return false;
-}
-
-/* Cheap pre-filter for "this body writes a global": skips a call site we would
- * have to abort on later. The netlist validator is still the authority (it also
- * catches writes through pointers); this only keeps the common case silent. */static bool par_body_writes_global(uint32_t s, uint32_t e) {
-    for (uint32_t g = 0; g < g_cf.global_count; g++) {
-        CfStr gname = symbol_name(SYM_GLOBAL, g);
-        for (uint32_t p = s; p < e; p++) {
-            if (!tok_is_ident_eq(&g_cf.tokens[p], gname)) continue;
-            if (p > s) {
-                uint16_t prev = g_cf.tokens[p - 1].kind;
-                if (prev == TOK_DOT || prev == TOK_ARROW) continue;   /* field access */
-            }
-            uint32_t q = p + 1;
-            for (;;) {                                  /* skip g[...] and g.f / g->f */
-                if (q < e && g_cf.tokens[q].kind == TOK_LBRACK) {
-                    int depth = 0;
-                    while (q < e) {
-                        if (g_cf.tokens[q].kind == TOK_LBRACK) depth++;
-                        else if (g_cf.tokens[q].kind == TOK_RBRACK && --depth == 0) { q++; break; }
-                        q++;
-                    }
-                } else if (q + 1 < e && (g_cf.tokens[q].kind == TOK_DOT ||
-                                         g_cf.tokens[q].kind == TOK_ARROW) &&
-                           g_cf.tokens[q + 1].kind == TOK_IDENT) {
-                    q += 2;
-                } else {
-                    break;
-                }
-            }
-            if (q >= e) continue;
-            uint16_t nx = g_cf.tokens[q].kind;
-            if (nx == TOK_ASSIGN || nx == TOK_INC || nx == TOK_DEC ||
-                nx == TOK_PLUSEQ || nx == TOK_MINUSEQ || nx == TOK_STAREQ ||
-                nx == TOK_SLASHEQ || nx == TOK_PERCENTEQ || nx == TOK_AMPEQ ||
-                nx == TOK_PIPEEQ || nx == TOK_CARETEQ ||
-                nx == TOK_LSHIFTEQ || nx == TOK_RSHIFTEQ) return true;
-        }
-    }
-    return false;
-}
-
 static bool par_decls_name(uint32_t s, uint32_t e, CfStr name) {
-    for (uint32_t p = s; p + 1 < e; p++) {
-        uint16_t tk = g_cf.tokens[p].kind;
-        bool is_ty = (tk == TOK_IDENT) || (tk >= TOK_KW_VOID && tk <= TOK_KW_VOLATILE);
-        if (!is_ty) continue;
-        uint32_t q = p + 1;
-        while (q < e && g_cf.tokens[q].kind == TOK_STAR) q++;
-        if (q >= e || g_cf.tokens[q].kind != TOK_IDENT) continue;
-        uint16_t after = (q + 1 < e) ? g_cf.tokens[q + 1].kind : TOK_SEMI;
-        if (after != TOK_ASSIGN && after != TOK_SEMI && after != TOK_COMMA &&
-            after != TOK_LBRACK && after != TOK_RPAREN) continue;
-        if (tok_is_ident_eq(&g_cf.tokens[q], name)) return true;
+    for (uint32_t p = s + 1; p < e; p++) {
+        if (!tok_is_ident_eq(&g_cf.tokens[p], name)) continue;
+        uint32_t q = p;
+        while (q > s && g_cf.tokens[q-1].kind == TOK_STAR) q--;
+        if (q > s && cf_is_type_start(q-1)) return true;
     }
     return false;
 }
 
-/* Every occurrence of `name` must be the target of the same compound
- * assignment, and only order-independent ops are supported. */
-static bool par_reduction_only(uint32_t s, uint32_t e, CfStr name,
-                               bool *seen, uint8_t *op_out) {
-    *seen = false;
-    uint16_t first = 0;
-    for (uint32_t p = s; p < e; p++) {
-        if (!tok_is_ident_eq(&g_cf.tokens[p], name)) continue;
-        if (p > s) {
-            uint16_t prev = g_cf.tokens[p - 1].kind;
-            if (prev == TOK_INC || prev == TOK_DEC || prev == TOK_AMP) return false;
-        }
-        if (p + 1 >= e) return false;
-        uint16_t next = g_cf.tokens[p + 1].kind;
-        if (next != TOK_PLUSEQ && next != TOK_MINUSEQ && next != TOK_STAREQ &&
-            next != TOK_PIPEEQ && next != TOK_AMPEQ && next != TOK_CARETEQ &&
-            next != TOK_LSHIFTEQ && next != TOK_RSHIFTEQ) return false;
-        if (!*seen) { first = next; *seen = true; }
-        else if (next != first) return false;
+/* A reduction must discard the update's value. In particular, x = n++
+ * and sum += (n += i) observe the running accumulator. */
+static bool par_statement_start(const Token *t, uint32_t s, uint32_t p) {
+    if (p == s) return true;
+    uint16_t prev = t[--p].kind;
+    if (prev != TOK_RPAREN)
+        return prev == TOK_LBRACE || prev == TOK_RBRACE || prev == TOK_SEMI || prev == TOK_KW_ELSE;
+    unsigned depth = 1;
+    while (p > s && depth) {
+        uint16_t k = t[--p].kind;
+        depth += (k == TOK_RPAREN) - (k == TOK_LPAREN);
     }
-    /* Only ops whose neutral per-chunk accumulator is 0 fold correctly here. */
-    if      (first == TOK_PLUSEQ)  *op_out = OP_ADD;
-    else if (first == TOK_CARETEQ) *op_out = OP_XOR;
-    else if (first == TOK_PIPEEQ)  *op_out = OP_OR;
-    else return false;
-    return true;
+    return p > s && (t[p-1].kind == TOK_KW_IF || t[p-1].kind == TOK_KW_FOR || t[p-1].kind == TOK_KW_WHILE);
+}
+
+static uint8_t par_reduction(uint32_t s, uint32_t e, CfStr name) {
+    const Token *t = g_cf.tokens;
+    uint8_t op = 0;
+    int depth = 0;
+    for (uint32_t p = s; p < e; p++) {
+        depth += (t[p].kind == TOK_LPAREN) - (t[p].kind == TOK_RPAREN);
+        if (!tok_is_ident_eq(&t[p], name)) continue;
+        if (depth) return 0;
+        bool prefix = p > s && (t[p-1].kind == TOK_INC || t[p-1].kind == TOK_DEC);
+        if (p+1 >= e || !par_statement_start(t, s, p-prefix)) return 0;
+        uint16_t k = prefix ? t[p-1].kind : t[p+1].kind;
+        if (k == TOK_INC || k == TOK_DEC) {
+            uint32_t end = p + (prefix ? 1 : 2);
+            if (end >= e || t[end].kind != TOK_SEMI) return 0;
+            k = TOK_PLUSEQ;
+        }
+        uint8_t next = k == TOK_PLUSEQ ? OP_ADD : k == TOK_CARETEQ ? OP_XOR : k == TOK_PIPEEQ ? OP_OR : 0;
+        if (!next || (op && op != next)) return 0;
+        op = next;
+    }
+    return op;
 }
 
 /* Reject control flow that would cross the parallel split. */
@@ -193,22 +179,8 @@ static int par_get_extern_id(void) {
     return eid;
 }
 
-static uint8_t par_mem_kind(CType t) {
-    if (t.ptr_depth > 0 || t.is_array) return cf_target_ilp32() ? MEM_U32 : MEM_I64;
-    switch (t.base) {
-    case TY_F64: return MEM_F64;
-    case TY_I8:  return MEM_I8;
-    case TY_U8:  return MEM_U8;
-    case TY_I16: return MEM_I16;
-    case TY_U16: return MEM_U16;
-    case TY_I64:
-    case TY_U64: return MEM_I64;
-    default:     return MEM_I32;
-    }
-}
-
 static bool par_cap_ok(CType t) {
-    if (t.is_array || ty_is_struct(t)) return false;
+    if (t.volatile_quals || t.is_array || ty_is_struct(t)) return false;
     if (ty_is_f32(t)) return false;          /* keep 8-byte ctx slots exact */
     if (t.ptr_depth > 0) return true;
     return t.base == TY_I8 || t.base == TY_U8 || t.base == TY_I16 || t.base == TY_U16 ||
@@ -216,118 +188,444 @@ static bool par_cap_ok(CType t) {
            t.base == TY_F64;
 }
 
-static bool par_add_capture(ParSite *ps, CfStr name, CType ty, bool is_red) {
-    for (uint32_t i = 0; i < ps->ncaps; i++) {
-        if (cf_str_eq(ps->caps[i].name, name)) return true;
-    }
+static bool par_add_capture(ParSite *ps, CfStr name, CType ty, uint8_t red_op) {
     if (ps->ncaps >= CF_PAR_MAX_CAPS) return false;
     ParCap *c = &ps->caps[ps->ncaps];
-    memset(c, 0, sizeof(*c));
     c->name = name;
     c->type    = ty;
-    c->ctx_off = ps->ncaps * 8u;
-    c->is_red  = is_red ? 1 : 0;
+    c->red_op = red_op;
+    if (red_op) c->ctx_off = ps->nred++ * CF_PAR_CHUNKS * 8u;
     ps->ncaps++;
     return true;
 }
 
 /* Store one capture / reduction partial slot. Helpers for the call site. */
 static void par_ctx_store(uint16_t ctxp, uint32_t off, CType ty, uint16_t val) {
-    uint8_t mk = par_mem_kind(ty);
+    uint8_t mk = type_to_mem_kind(ty);
     uint8_t fl = (mk == MEM_F64) ? FLAG_FLOAT : 0;
     emit_node(OP_MEM_ST, fl, MEM_AUX(mk, 0), ctxp, WIRE_NONE, val, (int32_t)off);
 }
 
-/* Is this already-synthesized core safe to call from a parallel region?
- * Forward-declared callees have no nodes yet: not provable, so rejected.
- * Recursion is handled co-inductively (assume pure on a back edge), matching
- * the greatest-fixpoint demotion in cf_opt_validate_parallel() -- otherwise a
- * self-recursive pure function like the raytracer's shade() is misclassified. */
-static bool par_core_pure_rec(int cid, int depth, uint8_t *seen) {
-    if (cid < 0 || (uint32_t)cid >= g_cf.core_count || depth > 16) return false;
-    if (seen[cid]) return true;                          /* back edge: assume pure */
+/* A pointer parameter is private only when every incoming edge supplies a
+ * stack address. Match the complete source argument list, failing closed on
+ * hidden arguments, indirect calls and ABI expansions. */
+static bool par_private_args(uint32_t call, const IPCore *callee) {
+    if (g_cf.nodes[call].aux != callee->num_params) return false;
+    for (int p = callee->num_params - 1; p >= 0; p--) {
+        while (call && g_cf.nodes[call-1].op == OP_FFLOP_WR) call--;
+        if (!call) return false;
+        const Node *arg = &g_cf.nodes[--call];
+        if (arg->op != OP_ARG) return false;
+        CType t = g_cf.param_types[callee->param_offset + p];
+        if ((t.ptr_depth || t.is_array) &&
+            (arg->in0 >= call || g_cf.nodes[arg->in0].op != OP_STACK_ADDR)) return false;
+    }
+    return true;
+}
+
+static bool par_safe_extern(int id) {
+    if (id < 0 || (uint32_t)id >= g_cf.extern_count) return false;
+    const char *name = g_cf.externs[id].name;
+    return cf_par_extern_pure(name) && strncmp(name, "mem", 3) && strncmp(name, "str", 3);
+}
+
+/* Summarize the reachable graph once per root. Every call edge is checked
+ * even on recursion. Only the complete root result can be cached. */
+enum { PAR_SHARED_READ = 1, PAR_PRIVATE_WRITE = 2, PAR_UNSAFE = 4, PAR_KNOWN = 8 };
+static uint8_t s_par_summary[MAX_CORES];
+static uint8_t par_effects_rec(int cid, int depth, uint8_t *seen) {
+    if (cid < 0 || (uint32_t)cid >= g_cf.core_count || depth > 16) return PAR_UNSAFE;
+    if (seen[cid]) return 0;
     seen[cid] = 1;
-    IPCore *c = &g_cf.cores[cid];
-    if (!c->is_defined) return false;
-    if (strncmp(c->name, "__cf_par_", 9) == 0) return false;
-    if (c->end_node <= c->start_node) return false;      /* not synthesized yet */
+    const IPCore *c = &g_cf.cores[cid];
+    if (!c->is_defined || c->end_node <= c->start_node ||
+        !strncmp(c->name, "__cf_par_", 9)) return PAR_UNSAFE;
+    uint8_t effects = 0;
     for (uint32_t i = c->start_node; i < c->end_node; i++) {
         const Node *n = &g_cf.nodes[i];
-        if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) return false;
-        if (n->op == OP_EXTERN_CALL &&
-            (n->imm < 0 || (uint32_t)n->imm >= g_cf.extern_count ||
-             !cf_par_extern_pure(g_cf.externs[n->imm].name))) return false;
-        if ((n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
-            !par_core_pure_rec(n->imm, depth + 1, seen)) return false;
-    }
-    return true;
-}
-
-static bool par_core_pure(int cid) {
-    static uint8_t seen[MAX_CORES];
-    memset(seen, 0, sizeof(seen));
-    return par_core_pure_rec(cid, 0, seen);
-}
-
-/* Every core the body calls must already be provably pure. */
-/* A call in the loop body that hands a global object (array, its address, or a
- * value read from one) to a callee may let that callee write shared memory.
- * Doom-style helpers are the common case: `assign_in(CAND, i, bit)` is "pure"
- * by par_core_pure because it only stores through its pointer parameter, yet
- * every parallel iteration would race on the global CAND.  Without
- * interprocedural alias analysis the safe rule is that no call in an outlined
- * body receives a global. */
-static bool par_body_passes_shared(uint32_t s, uint32_t e) {
-    for (uint32_t p = s; p + 1 < e; p++) {
-        if (g_cf.tokens[p].kind != TOK_IDENT) continue;
-        if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
-        int depth = 0;
-        for (uint32_t q = p + 1; q < e; q++) {
-            uint16_t tk = g_cf.tokens[q].kind;
-            if (tk == TOK_LPAREN) { depth++; continue; }
-            if (tk == TOK_RPAREN) { if (--depth == 0) break; continue; }
-            if (tk != TOK_IDENT) continue;
-            if (q > p + 1) {
-                uint16_t prev = g_cf.tokens[q - 1].kind;
-                if (prev == TOK_DOT || prev == TOK_ARROW) continue;   /* field */
-            }
-            CfStr nm = tok_name(&g_cf.tokens[q]);
-            if (cf_synth_find_symbol(SYM_GLOBAL, nm) >= 0) return true;
+        if (n->flags & FLAG_DEAD) continue;
+        CfMemoryAccess m = cf_memory_access(n);
+        if (m.effects & (CF_MEM_ORDERED | CF_MEM_UNKNOWN)) return PAR_UNSAFE;
+        if (n->op == OP_FFLOP_WR && (uint32_t)n->imm < c->num_params &&
+            g_cf.param_types[c->param_offset + n->imm].ptr_depth) return PAR_UNSAFE;
+        if (m.effects & CF_MEM_WRITE) {
+            if (n->in0 >= i) return PAR_UNSAFE;
+            const Node *base = &g_cf.nodes[n->in0];
+            if (base->op != OP_STACK_ADDR &&
+                (base->op != OP_FFLOP_RD || (uint32_t)base->imm >= c->num_params ||
+                 !g_cf.param_types[c->param_offset + base->imm].ptr_depth)) return PAR_UNSAFE;
+            effects |= PAR_PRIVATE_WRITE;
+        }
+        if ((m.effects & CF_MEM_READ) && (n->in0 >= i || g_cf.nodes[n->in0].op != OP_STACK_ADDR))
+            effects |= PAR_SHARED_READ;
+        if (n->op == OP_ARG && cf_par_addr_shared(n->in0, 0)) return PAR_UNSAFE;
+        if (n->op == OP_EXTERN_CALL && !par_safe_extern(n->imm)) return PAR_UNSAFE;
+        if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) {
+            if ((uint32_t)n->imm >= g_cf.core_count ||
+                !par_private_args(i, &g_cf.cores[n->imm])) return PAR_UNSAFE;
+            effects |= par_effects_rec(n->imm, depth + 1, seen);
         }
     }
-    return false;
+    return effects;
 }
 
-static bool par_body_callees_pure(uint32_t s, uint32_t e) {
-    for (uint32_t p = s; p + 1 < e; p++) {
-        if (g_cf.tokens[p].kind != TOK_IDENT) continue;
-        if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
-        CfStr nm = tok_name(&g_cf.tokens[p]);
-        int cid = cf_synth_find_symbol(SYM_CORE, nm);
-        if (cid < 0) continue;                           /* extern: filtered earlier */
-        if (!par_core_pure(cid)) return false;
+static uint8_t par_summary(int cid) {
+    if ((uint32_t)cid >= g_cf.core_count) return PAR_UNSAFE;
+    if (s_par_summary[cid]) return s_par_summary[cid];
+    static uint8_t seen[MAX_CORES];
+    memset(seen, 0, g_cf.core_count);
+    uint8_t result = par_effects_rec(cid, 0, seen);
+    if (!(result & PAR_UNSAFE)) s_par_summary[cid] = result | PAR_KNOWN;
+    return result;
+}
+
+/* A helper can read globals while writing an image only if there was no
+ * opportunity to publish the allocation before entering the region. */
+static bool par_fresh_allocation(uint16_t w) {
+    if (w >= g_cf.node_count) return false;
+    const Node *n = &g_cf.nodes[w];
+    if (n->op != OP_EXTERN_CALL || (uint32_t)n->imm >= g_cf.extern_count) return false;
+    const char *name = g_cf.externs[n->imm].name;
+    if (strcmp(name, "malloc") && strcmp(name, "calloc")) return false;
+    for (uint32_t i = w+1; i < g_cf.node_count; i++) {
+        const Node *u = &g_cf.nodes[i];
+        if (u->in0 == w || u->in1 == w || u->in2 == w) return false;
     }
     return true;
+}
+
+/* Only constant-valued captures, the outer IV and bounded inner loops
+ * contribute facts. Never use an inner range outside its own loop body. */
+static ParSite *s_par_body;
+static struct {
+    uint32_t body;
+    const char *reason;
+} s_par_previous[CF_PAR_MAX_SITES];
+static int s_par_previous_count;
+
+static void par_add_fact(ParSite *ps, uint16_t slot, uint32_t first, uint32_t end, CfAffine a) {
+    if (ps->nfacts < sizeof(ps->facts) / sizeof(ps->facts[0]))
+        ps->facts[ps->nfacts++] = (CfAffineBinding){slot, first, end, a};
+}
+
+static void par_inner_range(uint16_t slot, uint32_t first, int64_t start, int64_t step,
+                            bool constant, int64_t limit, const LocalVar *bound, bool inclusive) {
+    ParSite *ps = s_par_body;
+    if (!constant) {
+        if (!bound) return;
+        bool found = false;
+        for (uint32_t j = 0; j < ps->ncaps; j++) {
+            const ParCap *cap = &ps->caps[j];
+            if (cap->slot == bound->slot && cap->known) {
+                limit = cap->value;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+    }
+    if (limit >= INT32_MAX && inclusive) return;
+    limit += inclusive;
+    if (start < 0 || start >= limit || step <= 0 || limit > INT32_MAX ||
+        step > INT32_MAX - limit + 1) return;
+    par_add_fact(ps, slot, first, g_cf.node_count, (CfAffine){0, (int32_t)start, (int32_t)limit-1});
+}
+
+/* The caller precedes the worker in the netlist. Bind its private
+ * constants once the worker's byte intervals are known, before optimization. */
+static void par_bind_constant(uint16_t w, int32_t value) {
+    Node *n = &g_cf.nodes[w];
+    g_cf.consts[n->imm] = value;
+    if (value < 0) n->flags &= ~FLAG_NONNEG;
+}
+
+static const char *par_prove_window(ParSite *ps, uint32_t first, uint32_t end) {
+    bool down = ps->step_c < 0;
+    int64_t start = ps->dynamic_start ? (down ? INT32_MAX : INT32_MIN) : ps->init_c;
+    int64_t last = ps->bound_is_const ? ps->bound_c : (down ? INT32_MIN : INT32_MAX);
+    /* Scalar-only workers never query the 32-bit array proof range. */
+    if (ps->iv_type.base == TY_I64 && !ps->narrays) start = last = 0;
+    else if (last > INT32_MAX || last < INT32_MIN || start < INT32_MIN || start > INT32_MAX)
+        return "unsupported iteration range";
+    if (!ps->inclusive) last += down ? 1 : -1;
+    CfAffineEnv env = {g_cf.nodes, g_cf.consts, end, g_cf.const_count, ps->facts, ps->nfacts,
+                       (int32_t)(down ? last : start), (int32_t)(down ? start : last), first};
+    bool shared_read = false;
+    for (uint32_t i = first; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        CfMemoryAccess m = cf_memory_access(n);
+        if (m.effects & (CF_MEM_ORDERED | CF_MEM_UNKNOWN)) return "ordered or unknown memory effect";
+        if (n->op == OP_ARG && cf_par_addr_shared(n->in0, 0)) return "shared argument";
+        if (n->op == OP_EXTERN_CALL && !par_safe_extern(n->imm)) return "unproven external call";
+        if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) {
+            uint8_t effects = par_summary(n->imm);
+            if ((effects & PAR_UNSAFE) || !par_private_args(i, &g_cf.cores[n->imm])) return "unproven private arguments";
+            if (effects & PAR_SHARED_READ) shared_read = true;
+        }
+        if (!(m.effects & (CF_MEM_READ | CF_MEM_WRITE))) continue;
+        if (n->in0 >= i) return "unknown memory base";
+        const Node *base = &g_cf.nodes[n->in0];
+        if (base->op == OP_STACK_ADDR) continue;
+        if (!ps->narrays && !(m.effects & CF_MEM_WRITE)) continue;
+        CfAffine a;
+        if (!cf_affine_bytes(&env, n, &a)) return "unproven affine offset";
+        ParCap *cap = NULL;
+        unsigned budget = 64;
+        for (uint16_t w = n->in0; w < i && budget; ) {
+            budget--;
+            base = &g_cf.nodes[w];
+            if (base->op == OP_FFLOP_RD) {
+                for (unsigned j = 0; j < ps->narrays; j++)
+                    if (ps->arrays[j]->slot == base->imm) cap = ps->arrays[j];
+                if (cap) break;
+                w = cf_affine_definition(&env, w);
+                continue;
+            }
+            /* Pointer arithmetic has already scaled the displacement to bytes. */
+            if (base->op == OP_ADD || base->op == OP_SUB) {
+                CfAffine d;
+                if (!cf_affine_eval(&env, base->in1, &budget, &d) ||
+                    (base->op == OP_SUB && !cf_affine_scale(d, -1, &d)) ||
+                    !cf_affine_add(a, d, &a)) return "unproven pointer offset";
+            } else if (base->op != OP_COPY) break;
+            w = base->in0;
+        }
+        if (!cap) return "unproven array base";
+        if (!cf_access_window_add(&cap->window, a, (m.effects & CF_MEM_WRITE) != 0))
+            return "inconsistent array strides";
+    }
+    for (unsigned i = 0; i < ps->narrays; i++) {
+        const ParCap *a = ps->arrays[i];
+        if (!a->window.seen) return "no direct array access";
+        if (!cf_access_window_disjoint(&a->window, ps->step_c))
+            return "overlapping iteration ranges";
+        if (shared_read && a->window.written && !a->fresh)
+            return "callee may read the output array";
+        for (unsigned j = 0; j < i; j++) {
+            const ParCap *b = ps->arrays[j];
+            if (!a->window.written && !b->window.written) continue;
+            /* An unpublished allocation cannot already be reachable through
+             * a different capture. Two names for the same wire still alias. */
+            if (a->source == b->source) return "same array capture";
+        }
+        if (ps->needs_guard) {
+            CfAffine v = a->window.bytes;
+            par_bind_constant(a->stride, v.stride);
+            par_bind_constant(a->low, v.lo);
+            par_bind_constant(a->high, v.hi);
+            par_bind_constant(a->readonly, !a->window.written);
+            if ((v.stride < 0) != down) {
+                Node *lo = &g_cf.nodes[a->first_mul], *hi = &g_cf.nodes[a->last_mul];
+                uint16_t first_iv = lo->in0;
+                lo->in0 = hi->in0;
+                hi->in0 = first_iv;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* Resolve derived bases and actual writes in the IR. */
+static bool par_candidate_accesses(ParSite *ps) {
+    for (uint32_t i = 0; i < ps->ncaps; i++) {
+        ParCap *cap = &ps->caps[i];
+        if (!cap->type.ptr_depth) continue;
+        if (cap->type.ptr_depth != 1 || cap->red_op || cap->type.volatile_quals)
+            return false;
+        ps->arrays[ps->narrays++] = cap;
+    }
+    if (ps->narrays && (ps->iv_type.base != TY_I32 ||
+        (!ps->bound_is_const && ps->caps[0].type.base != TY_I32))) return false;
+    const Token *t = g_cf.tokens;
+    uint32_t end = ps->body_end;
+    if (ident_modified_in_tokens(ps->body_pos, end, ps->iv_name) ||
+        par_decls_name(ps->body_pos, end, ps->iv_name)) return false;
+    for (uint32_t p = ps->body_pos; p < end; p++) {
+        if (t[p].kind == TOK_IDENT) {
+            CfStr name = tok_name(&t[p]);
+            int global = cf_synth_find_symbol(SYM_GLOBAL, name);
+            int ext = cf_synth_find_symbol(SYM_EXTERN, name);
+            if (global >= 0 && (ps->narrays || g_cf.globals[global].type.ptr_depth ||
+                                ident_modified_in_tokens(ps->body_pos, end, name))) return false;
+            if (ext >= 0 && g_cf.externs[ext].is_var) return false;
+            if (global >= 0 && p+1 < end && t[p+1].kind == TOK_LBRACK) {
+                uint32_t q = for_clause_end(p+2, TOK_RBRACK);
+                if (q+1 < end && (t[q+1].kind == TOK_ASSIGN ||
+                    (t[q+1].kind >= TOK_PLUSEQ && t[q+1].kind <= TOK_RSHIFTEQ))) return false;
+            }
+        }
+        if (!ps->narrays) continue;
+        if (t[p].kind == TOK_ARROW) return false;
+        /* A data-dependent inner walk cannot supply a bounded induction
+         * fact. Avoid speculatively outlining its moving subscripts. */
+        if (t[p].kind == TOK_KW_WHILE || t[p].kind == TOK_KW_DO) {
+            for (uint32_t q = p+1; q+2 < end; q++)
+                if (t[q].kind == TOK_LBRACK && t[q+1].kind == TOK_IDENT &&
+                    ident_modified_in_tokens(p, end, tok_name(&t[q+1]))) return false;
+        }
+        /* Permit bit masks such as (x + y) & 31, never &array[i]. */
+        if (t[p].kind == TOK_AMP && (p + 1 >= end || t[p + 1].kind != TOK_INT)) {
+            if (p + 1 >= end || t[p+1].kind != TOK_IDENT ||
+                cf_synth_find_local(tok_name(&t[p+1])) >= 0) return false;
+        }
+        if (t[p].kind != TOK_IDENT) continue;
+        for (unsigned j = 0; j < ps->narrays; j++)
+            if (tok_is_ident_eq(&t[p], ps->arrays[j]->name) &&
+                (p + 1 >= end || (t[p+1].kind != TOK_LBRACK && t[p+1].kind != TOK_PLUS &&
+                                  t[p+1].kind != TOK_MINUS))) return false;
+    }
+    return true;
+}
+
+static uint16_t par_binary(uint8_t op, uint16_t a, uint16_t b) {
+    return emit_node(op, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
+}
+
+static uint16_t par_compare(uint8_t cc, uint16_t a, uint16_t b) {
+    return emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc, a, b, WIRE_NONE, 0);
+}
+
+/* The signed 32-bit IV and stride product fits a word. Address wrap
+ * reverses the unsigned ordering implied by the displacement sign. */
+static uint16_t par_endpoint(uint16_t base, uint16_t iv, uint16_t stride, uint16_t bias,
+                             uint16_t *mul, uint16_t *ok) {
+    *mul = par_binary(OP_MUL, iv, stride);
+    uint16_t offset = par_binary(OP_ADD, *mul, bias);
+    uint16_t addr = par_binary(OP_ADD, base, offset);
+    uint16_t negative = par_compare(CC_LT, offset, emit_const_int(0));
+    uint16_t below = par_compare(CC_LO, addr, base);
+    *ok = par_binary(OP_AND, *ok, par_compare(CC_EQ, negative, below));
+    return addr;
+}
+
+static uint16_t par_guard_chunks(const ParSite *ps, uint16_t start, uint16_t distance, uint16_t chunks) {
+    uint16_t lo[CF_PAR_MAX_CAPS], hi[CF_PAR_MAX_CAPS];
+    uint16_t ok = par_compare(CC_LT, emit_const_int(0), distance);
+    uint16_t span = par_binary(OP_SUB, distance, emit_const_int(1));
+    bool down = ps->step_c < 0;
+    int64_t magnitude = down ? -ps->step_c : ps->step_c;
+    if (magnitude > 1) {
+        uint16_t step = emit_const_int(magnitude);
+        span = par_binary(OP_MUL, par_binary(OP_SDIV, span, step), step);
+    }
+    uint16_t last = par_binary(down ? OP_SUB : OP_ADD, start, span);
+    for (unsigned i = 0; i < ps->narrays; i++) {
+        ParCap *a = ps->arrays[i];
+        a->stride = emit_const_int(0);
+        a->low = emit_const_int(0);
+        a->high = emit_const_int(0);
+        a->readonly = emit_const_int(0);
+        lo[i] = par_endpoint(a->source, start, a->stride, a->low, &a->first_mul, &ok);
+        hi[i] = par_endpoint(a->source, last, a->stride, a->high, &a->last_mul, &ok);
+        for (unsigned j = 0; j < i; j++) {
+            uint16_t inputs = par_binary(OP_AND, a->readonly, ps->arrays[j]->readonly);
+            uint16_t before = par_compare(CC_LO, hi[i], lo[j]);
+            uint16_t after = par_compare(CC_LO, hi[j], lo[i]);
+            ok = par_binary(OP_AND, ok, par_binary(OP_OR, inputs, par_binary(OP_OR, before, after)));
+        }
+    }
+    /* One chunk sets the worker's IV step to the original source step.
+     * Running 32 cyclic chunks on one thread would still reorder writes. */
+    return emit_node(OP_MUX, FLAG_PURE, 0, chunks, emit_const_int(1), ok, 0);
+}
+
+/* The runtime budgets 16 work units per worker. Discount a flat loop,
+ * then credit the approximate inner trip counts, saturating at full cost.
+ * Unknown inner bounds keep the original dispatch budget. */
+static uint8_t par_work_shift(uint32_t first, uint32_t end) {
+    unsigned weight = end - first, credit = 0;
+    const Token *t = g_cf.tokens;
+    for (uint32_t p = first; p + 1 < end; p++) {
+        if (t[p].kind == TOK_KW_WHILE || t[p].kind == TOK_KW_DO) return 0;
+        if (t[p].kind == TOK_IDENT && t[p+1].kind == TOK_LPAREN) weight += 128;
+        if (t[p].kind != TOK_KW_FOR) continue;
+        uint32_t q = for_clause_end(p+2, TOK_SEMI);
+        if (q+4 >= end || t[q+4].kind != TOK_SEMI || t[q+3].kind != TOK_INT) return 0;
+        /* Round the estimated work up so a nearly full batch can use
+         * all available workers, e.g. 240 expensive samples per row. */
+        int64_t n = t[q+3].val;
+        if (n > 1) for (n--; n && credit < 13; n >>= 1) credit++;
+    }
+    unsigned shift = weight <= 48 ? 13 : weight <= 128 ? 11 : 8;
+    return credit < shift ? shift - credit : 0;
+}
+
+/* Buffer reports until dependence checks have committed a lowering pass.
+ * A failed speculative outline must never print an acceptance. */
+typedef struct {
+    uint32_t line;
+    const char *reason;
+    const ParSite *site;
+} ParReport;
+
+static ParReport s_par_reports[1024];
+static uint32_t s_par_reports_used;
+
+static ParReport *par_begin_report(void) {
+    if (!g_cf.explain_parallel) return NULL;
+    unsigned i = s_par_reports_used++;
+    if (i >= sizeof(s_par_reports) / sizeof(s_par_reports[0])) return NULL;
+    s_par_reports[i] = (ParReport){cur_line(), s_in_par_synth ? "nested region" :
+                                   "specialized loop lowering", NULL};
+    return &s_par_reports[i];
+}
+
+static void par_print_reports(void) {
+    for (unsigned i = 0; i < s_par_reports_used; i++) {
+        if (i >= sizeof(s_par_reports) / sizeof(s_par_reports[0])) {
+            fprintf(stderr, "[parallel] omitted %u further loops\n", s_par_reports_used - i);
+            break;
+        }
+        const ParReport *r = &s_par_reports[i];
+        const ParSite *ps = r->site;
+        fprintf(stderr, "[parallel] line %u ", r->line);
+        if (!ps) {
+            fprintf(stderr, "serial (%s)\n", r->reason);
+            continue;
+        }
+        fprintf(stderr, "outlined %s", g_cf.cores[ps->core_id].name);
+        if (ps->narrays > 1)
+            fprintf(stderr, " arrays=%u %s", ps->narrays,
+                    ps->needs_guard ? "runtime alias check" : "static separation");
+        for (unsigned j = 0; j < ps->narrays; j++) {
+            CfAffine window = ps->arrays[j]->window.bytes;
+            fprintf(stderr, " stride=%lld span=%lld bytes",
+                    (long long)window.stride * ps->step_c,
+                    (long long)window.hi - window.lo + 1);
+        }
+        if (ps->nred) fprintf(stderr, " %u integer reduction%s", ps->nred, ps->nred == 1 ? "" : "s");
+        fprintf(stderr, " worker threshold=%u trips\n", 32u << ps->work_shift);
+    }
 }
 
 static const char *s_par_reject = "ok";
-#define PAR_REJECT(r) do { s_par_reject = (r); return false; } while (0)
+#define PAR_REJECT(r) do { \
+    s_par_reject = (r); \
+    if (getenv("CF_PAR_DIAG")) \
+        fprintf(stderr, "[par] %-20s line=%u iv=%.*s REJECT: %s\n", \
+                s_cur_core->name, g_cf.tokens[body_pos].line, \
+                (int)iv_name.len, iv_name.ptr, (r)); \
+    return false; \
+} while (0)
 
 static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
                                    CfStr iv_name, const LocalVar *iv_loc,
                                    bool bound_is_const, int64_t bound_c,
                                    const LocalVar *bound_loc,
-                                   int64_t init_c, int64_t step_c) {
+                                   int64_t init_c, int64_t step_c, bool inclusive, bool dynamic_start,
+                                   uint32_t prev_locals, bool multi_only) {
+    if (iv_loc < &s_locals[prev_locals]) PAR_REJECT("loop counter visible after join");
+    if (cf_ptr_size() != 8) PAR_REJECT("requires 64-bit range checks");
+    if (g_cf.target_arch != HOST_ARCH || (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)))
+        PAR_REJECT("requires hosted native runtime");
+    if (!g_cf.par_threads || g_cf.par_unroll) PAR_REJECT("threading disabled");
     if (s_in_par_synth) PAR_REJECT("nested");                     /* no nested regions */
     if (strncmp(s_cur_core->name, "__cf_par_", 9) == 0) PAR_REJECT("in par core");
     if (s_par_site_count >= CF_PAR_MAX_SITES) PAR_REJECT("max sites");
     if (!par_cap_ok(iv_loc->type)) PAR_REJECT("iv type");
-    if (par_body_calls_impure(body_pos, body_end)) PAR_REJECT("impure call");
-    if (par_body_writes_global(body_pos, body_end)) PAR_REJECT("global write");
-    if (!par_body_callees_pure(body_pos, body_end)) PAR_REJECT("impure callee");
-    if (par_body_passes_shared(body_pos, body_end)) PAR_REJECT("shared arg");
-    if (g_cf.node_count + 4096 >= MAX_NODES) return false;
-    if (s_cur_core->local_mem_bytes > 8192) return false;
+    if (g_cf.node_count + 4096 >= MAX_NODES) PAR_REJECT("node budget");
+    if (s_cur_core->local_mem_bytes > 8192) PAR_REJECT("stack budget");
     if (par_body_has_escaping_flow(body_pos, body_end)) PAR_REJECT("escaping flow");
     /* Struct/union locals make the declaration scan unreliable: refuse. */
     for (uint32_t p = body_pos; p < body_end; p++) {
@@ -342,17 +640,33 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     ps->scope = s_current_scope;
     ps->iv_name = iv_name;
     ps->iv_type        = iv_loc->type;
+    if (iv_loc->type.base == TY_I32 && (inclusive || dynamic_start || step_c < 0) &&
+        (bound_is_const ? bound_c > INT32_MAX : bound_loc->type.base != TY_I32))
+        PAR_REJECT("unsupported inclusive width");
+    ps->inclusive = inclusive;
+    ps->dynamic_start = dynamic_start;
+    ps->compare = step_c < 0 ? (inclusive ? CC_GE : CC_GT) : (inclusive ? CC_LE : CC_LT);
     ps->init_c         = init_c;
     ps->step_c         = step_c;
     ps->bound_is_const = bound_is_const ? 1 : 0;
     ps->bound_c        = bound_c;
-    ps->red_cap        = -1;
+
+    ps->work_shift = par_work_shift(body_pos, body_end);
+    int64_t limit = bound_c;
+    int64_t magnitude = step_c < 0 ? -step_c : step_c;
+    if (!dynamic_start && (bound_is_const || slot_const_value(bound_loc->slot, &limit))) {
+        int64_t distance;
+        if (__builtin_sub_overflow(step_c < 0 ? init_c : limit, step_c < 0 ? limit : init_c, &distance))
+            PAR_REJECT("trip count overflow");
+        if (distance <= ((32LL << ps->work_shift) - 1) * magnitude - inclusive)
+            PAR_REJECT("too little work for two workers");
+    }
 
     /* The bound is evaluated in the outlined core, so capture it if dynamic. */
     if (!bound_is_const) {
-        if (!bound_loc || !par_cap_ok(bound_loc->type)) return false;
+        if (!bound_loc || !par_cap_ok(bound_loc->type)) PAR_REJECT("unsupported bound");
         ps->bound_name = s_local_names[bound_loc - s_locals];
-        if (!par_add_capture(ps, ps->bound_name, bound_loc->type, false)) return false;
+        if (!par_add_capture(ps, ps->bound_name, bound_loc->type, false)) PAR_REJECT("capture limit");
     }
 
     /* ---- Capture scan: every outer local the body touches must be captured
@@ -360,34 +674,39 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     for (uint32_t p = body_pos; p < body_end; p++) {
         if (g_cf.tokens[p].kind != TOK_IDENT) continue;
         CfStr nm = tok_name(&g_cf.tokens[p]);
+        if (p+1 < body_end && g_cf.tokens[p+1].kind == TOK_LPAREN) {
+            int core = cf_synth_find_symbol(SYM_CORE, nm);
+            int ext = cf_synth_find_symbol(SYM_EXTERN, nm);
+            if (core >= 0 && (par_summary(core) & PAR_UNSAFE)) PAR_REJECT("impure callee");
+            if (ext >= 0 && !par_safe_extern(ext)) PAR_REJECT("impure call");
+        }
         if (cf_str_eq(nm, iv_name)) continue;
-        if (par_decls_name(body_pos, body_end, nm)) continue;   /* body-local */
         int li = cf_synth_find_local(nm);
-        if (li < 0) continue;                                   /* global / function */
+        if (li < 0) continue;  /* body-local, global or function */
+        unsigned j = 0;
+        while (j < ps->ncaps && !cf_str_eq(ps->caps[j].name, nm)) j++;
+        if (j < ps->ncaps) continue;
+        if (par_decls_name(body_pos, body_end, nm)) PAR_REJECT("shadowed capture");
         LocalVar *lv = &s_locals[li];
         if (lv->on_stack || !par_cap_ok(lv->type)) PAR_REJECT("uncapturable local");
 
-        bool seen = false;
-        uint8_t rop = 0;
-        bool red = par_reduction_only(body_pos, body_end, nm, &seen, &rop);
-        if (!red) {
-            /* read-only use: reject if the body writes it at all */
-            if (ident_modified_in_tokens(body_pos, body_end, nm)) return false;
-            if (!par_add_capture(ps, nm, lv->type, false)) return false;
-        } else {
-            if (ps->red_cap >= 0) return false;                 /* one reduction in v1 */
-            /* Integer reductions are exactly associative, so folding per-chunk
-             * partials is bit-identical to the serial loop. FP addition is not,
-             * and changing a program's rounding is not an "optimization". */
-            if (ty_is_float(lv->type)) return false;
-            if (!par_add_capture(ps, nm, lv->type, true)) return false;
-            ps->red_cap = (int32_t)(ps->ncaps - 1);
-            ps->red_op  = rop;
-        }
+        uint8_t op = par_reduction(body_pos, body_end, nm);
+        if (!op && ident_modified_in_tokens(body_pos, body_end, nm)) PAR_REJECT("modified capture");
+        if (op && ty_is_float(lv->type)) PAR_REJECT("floating-point reduction");
+        if (!par_add_capture(ps, nm, lv->type, op)) PAR_REJECT("capture limit");
     }
 
+    if (multi_only && ps->nred < 2) return false;
+    if (!par_candidate_accesses(ps)) PAR_REJECT("unproven pointer independence");
+
+    if (s_par_previous_count >= 0) {
+        int i = 0;
+        while (i < s_par_previous_count && s_par_previous[i].body != body_pos) i++;
+        if (i == s_par_previous_count) PAR_REJECT("unproven memory dependence");
+        if (s_par_previous[i].reason) PAR_REJECT(s_par_previous[i].reason);
+    }
     /* ---- Reserve the outlined core ---- */
-    if (g_cf.core_count >= MAX_CORES) return false;
+    if (g_cf.core_count >= MAX_CORES) PAR_REJECT("core capacity");
     int cid = (int)g_cf.core_count++;
     IPCore *pc = &g_cf.cores[cid];
     cf_reset_core(pc);
@@ -405,7 +724,10 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     pc->is_static  = 1;
 
     ps->core_id  = cid;
-    ps->ctx_size = ps->ncaps * 8u + CF_PAR_CHUNKS * 8u;
+    uint32_t partial_bytes = ps->nred * CF_PAR_CHUNKS * 8u;
+    uint32_t capture = partial_bytes;
+    ps->ctx_size = partial_bytes + (ps->ncaps - ps->nred + dynamic_start) * 8u;
+    if (!ps->ctx_size) ps->ctx_size = 8;
 
     /* ---- Call site: ctx on the caller's stack ---- */
     uint32_t ctx_off = (s_cur_core->local_mem_bytes + 15u) & ~15u;
@@ -415,25 +737,58 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
 
     for (uint32_t i = 0; i < ps->ncaps; i++) {
         ParCap *c = &ps->caps[i];
-        if (c->is_red) continue;                    /* caller's value folded after join */
+        if (c->red_op) continue;
+        c->ctx_off = capture;
+        capture += 8u;
         int li = cf_synth_find_local(c->name);
         if (li < 0) return false;
         LocalVar *lv = &s_locals[li];
+        int64_t value;
+        if (is_unroll_int_var(lv) && slot_const_value(lv->slot, &value) &&
+            value >= INT32_MIN && value <= INT32_MAX) {
+            c->value = (int32_t)value;
+            c->known = true;
+        }
         uint16_t w = read_flop(lv->slot);
+        if (c->type.ptr_depth) {
+            c->source = w;
+            c->fresh = par_fresh_allocation(w);
+        }
         par_ctx_store(ctxp, c->ctx_off, c->type, w);
     }
 
-    uint16_t trips_w;
-    if (bound_is_const) {
-        trips_w = emit_const_int((bound_c - init_c) / step_c);
-    } else {
-        uint16_t bw = read_flop(bound_loc->slot);
-        trips_w = emit_node(OP_SUB, FLAG_PURE, 0, bw, emit_const_int(init_c), WIRE_NONE, 0);
-    }
+    uint16_t start = dynamic_start ? read_flop(iv_loc->slot) : emit_const_int(init_c);
+    if (dynamic_start) par_ctx_store(ctxp, ps->ctx_size - 8, make_type(TY_I64), start);
+    uint16_t bound = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+    uint16_t trips_w = step_c < 0 ? par_binary(OP_SUB, start, bound) : par_binary(OP_SUB, bound, start);
+    if (inclusive) trips_w = par_binary(OP_ADD, trips_w, emit_const_int(1));
 
+    uint16_t distance = trips_w;
+    unsigned shift = ps->work_shift;
+    /* Round a dynamic loop's step down to a power of two for a cheap
+     * upper bound on trips. The estimate never controls loop termination. */
+    for (int64_t step = magnitude; step > 1 && shift < 62; step >>= 1) shift++;
+    if (shift)
+        trips_w = emit_node(OP_ASR_IMM, FLAG_PURE, shift, trips_w, WIRE_NONE, WIRE_NONE, 0);
     uint16_t body_ptr = emit_node(OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cid);
     uint16_t nch_w    = emit_const_int(CF_PAR_CHUNKS);
 
+    unsigned unknown = 0;
+    for (unsigned i = 0; i < ps->narrays; i++) unknown += !ps->arrays[i]->fresh;
+    ps->needs_guard = unknown > 1;
+    if (ps->needs_guard) nch_w = par_guard_chunks(ps, start, distance, nch_w);
+    if (iv_loc->type.base == TY_I64) {
+        /* Leave room for inactive lanes and the last cyclic increment.
+         * Near either limit use the original step, even for empty ranges. */
+        int64_t margin = magnitude * CF_PAR_CHUNKS;
+        uint16_t edge = emit_const_int(step_c < 0 ? INT64_MIN + margin : INT64_MAX - margin);
+        uint8_t cc = step_c < 0 ? CC_GE : CC_LE;
+        uint16_t ok = par_binary(OP_AND, par_compare(cc, start, edge), par_compare(cc, bound, edge));
+        nch_w = emit_node(OP_MUX, FLAG_PURE, 0, nch_w, emit_const_int(1), ok, 0);
+    }
+    /* A single chunk writes only the first partial of each reduction. */
+    if (ps->nred && (ps->needs_guard || iv_loc->type.base == TY_I64))
+        emit_zero_stack_bytes(ctx_off, partial_bytes);
     uint16_t argw[4] = { body_ptr, nch_w, ctxp, trips_w };
     for (uint8_t i = 0; i < 4; i++) {
         uint16_t an = emit_node(OP_ARG, 0, i, argw[i], WIRE_NONE, WIRE_NONE, 0);
@@ -443,26 +798,29 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     flush_dirty_flops();
     emit_node(OP_EXTERN_CALL, 0, 4, WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
 
-    /* ---- Fold the per-chunk partials back into the reduction ---- */
-    if (ps->red_cap >= 0) {
-        ParCap *rc = &ps->caps[ps->red_cap];
+    /* Fold each accumulator with its own operator and original value. */
+    for (uint32_t i = 0; i < ps->ncaps; i++) {
+        ParCap *rc = &ps->caps[i];
+        if (!rc->red_op) continue;
         int li = cf_synth_find_local(rc->name);
         if (li < 0) return false;
         LocalVar *lv = &s_locals[li];
-        uint8_t mk = par_mem_kind(rc->type);
-        uint8_t fl = (mk == MEM_F64) ? FLAG_FLOAT : 0;
-        uint16_t acc = emit_node(OP_MEM_LD, fl | FLAG_PURE, MEM_AUX(mk, 0), ctxp, WIRE_NONE, WIRE_NONE,
-                                 (int32_t)(ps->ncaps * 8u));
-        for (uint32_t c = 1; c < CF_PAR_CHUNKS; c++) {
-            uint16_t part = emit_node(OP_MEM_LD, fl | FLAG_PURE, MEM_AUX(mk, 0), ctxp, WIRE_NONE, WIRE_NONE,
-                                      (int32_t)(ps->ncaps * 8u + c * 8u));
-            acc = emit_node(ps->red_op, FLAG_PURE | (fl ? FLAG_FLOAT : 0), 0, acc, part, WIRE_NONE, 0);
+        uint8_t mk = type_to_mem_kind(rc->type);
+        uint16_t acc = read_flop(lv->slot);
+        for (uint32_t c = 0; c < CF_PAR_CHUNKS; c++) {
+            uint16_t part = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(mk, 0), ctxp, WIRE_NONE, WIRE_NONE,
+                                      (int32_t)(rc->ctx_off + c * 8u));
+            acc = par_binary(rc->red_op, acc, part);
         }
-        uint16_t prev = read_flop(lv->slot);
-        uint16_t sum  = emit_node(ps->red_op, FLAG_PURE | (fl ? FLAG_FLOAT : 0), 0, prev, acc, WIRE_NONE, 0);
-        write_flop(lv->slot, coerce_wire(sum, make_type(fl ? TY_F64 : TY_I64), lv->type));
+        write_flop(lv->slot, coerce_wire(acc, make_type(TY_I64), lv->type));
     }
 
+    if (getenv("CF_PAR_DIAG")) {
+        fprintf(stderr, "[par] %-20s line=%u iv=%.*s READY: %s (caps=%u%s)\n",
+                s_cur_core->name, g_cf.tokens[body_pos].line,
+                (int)iv_name.len, iv_name.ptr, pc->name, ps->ncaps,
+                ps->nred ? ", reduction" : "");
+    }
     s_par_site_count++;
     return true;
 }
@@ -691,13 +1049,15 @@ static void synth_parallel_sites(void) {
         for (uint32_t i = 0; i < ps->ncaps; i++) {
             ParCap *c = &ps->caps[i];
             LocalVar *lv = par_new_local(c->name, c->type);
-            if (c->is_red) {
-                uint16_t z = ty_is_float(c->type) ? emit_const_f64(0) : emit_const_int(0);
-                write_flop(lv->slot, coerce_wire(z, ty_is_float(c->type) ? make_type(TY_F64)
-                                                                         : make_type(TY_I64), c->type));
+            c->slot = lv->slot;
+            if (c->known)
+                par_add_fact(ps, lv->slot, core->start_node, MAX_NODES,
+                             (CfAffine){0, c->value, c->value});
+            if (c->red_op) {
+                write_flop(lv->slot, emit_const_int(0));
                 continue;
             }
-            uint8_t mk = par_mem_kind(c->type);
+            uint8_t mk = type_to_mem_kind(c->type);
             uint8_t fl = (mk == MEM_F64) ? (FLAG_FLOAT | FLAG_PURE) : FLAG_PURE;
             uint16_t v = emit_node(OP_MEM_LD, fl, MEM_AUX(mk, 0), read_flop(ctx_slot),
                                    WIRE_NONE, WIRE_NONE, (int32_t)c->ctx_off);
@@ -711,8 +1071,12 @@ static void synth_parallel_sites(void) {
         /* i = init + chunk * step */
         uint16_t ch = read_flop(0);
         uint16_t m  = emit_node(OP_MUL, FLAG_PURE, 0, ch, emit_const_int(ps->step_c), WIRE_NONE, 0);
-        uint16_t i0 = emit_node(OP_ADD, FLAG_PURE, 0, m, emit_const_int(ps->init_c), WIRE_NONE, 0);
-        write_flop(iv_slot, coerce_wire(i0, word_int_type(false), ps->iv_type));
+        uint16_t start = ps->dynamic_start
+            ? emit_node(OP_MEM_LD, 0, MEM_I64, read_flop(ctx_slot), WIRE_NONE, WIRE_NONE, ps->ctx_size - 8)
+            : emit_const_int(ps->init_c);
+        uint16_t i0 = par_binary(OP_ADD, m, start);
+        /* Keep chunk counters wide even when inactive lanes exceed INT_MAX. */
+        write_flop(iv_slot, i0);
         flush_and_invalidate_flops();
 
         /* bound wire: constant, or the captured local */
@@ -725,7 +1089,7 @@ static void synth_parallel_sites(void) {
         uint16_t iv0, bw0;
         iv0 = read_flop(iv_slot);
         bw0 = ps->bound_is_const ? emit_const_int(ps->bound_c) : read_flop(s_locals[bi].slot);
-        uint16_t c0 = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, bw0, WIRE_NONE, 0);
+        uint16_t c0 = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, ps->compare, iv0, bw0, WIRE_NONE, 0);
         emit_cond_branch(OP_BRZ, c0, lbl_end);
         emit_label(lbl_top);
 
@@ -737,9 +1101,14 @@ static void synth_parallel_sites(void) {
         cf_token_pos = ps->body_pos;
         uint32_t prev_type_scope = s_current_scope;
         s_current_scope = ps->scope;
+        uint32_t first = g_cf.node_count;
+        par_add_fact(ps, iv_slot, first, MAX_NODES, (CfAffine){1,0,0});
+        s_par_body = ps;
         s_in_par_synth = true;
         synth_stmt();
         s_in_par_synth = false;
+        s_par_body = NULL;
+        ps->rejected = par_prove_window(ps, first, g_cf.node_count);
         s_current_scope = prev_type_scope;
         s_local_count = prev_locals;
         s_loop_sp--;
@@ -751,35 +1120,22 @@ static void synth_parallel_sites(void) {
         uint16_t nch = read_flop(1);
         uint16_t str = emit_node(OP_MUL, FLAG_PURE, 0, nch, emit_const_int(ps->step_c), WIRE_NONE, 0);
         uint16_t ivn = emit_node(OP_ADD, FLAG_PURE, 0, ivc, str, WIRE_NONE, 0);
-        write_flop(iv_slot, coerce_wire(ivn, word_int_type(false), ps->iv_type));
+        write_flop(iv_slot, ivn);
         flush_dirty_flops();
         /* if (i < bound) goto top */
         uint16_t ivc2 = read_flop(iv_slot);
         uint16_t bw2  = ps->bound_is_const ? emit_const_int(ps->bound_c) : read_flop(s_locals[bi].slot);
-        uint16_t c2   = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, ivc2, bw2, WIRE_NONE, 0);
+        uint16_t c2   = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, ps->compare, ivc2, bw2, WIRE_NONE, 0);
         emit_cond_branch(OP_BRNZ, c2, lbl_top);
         emit_label(lbl_end);
 
-        /* Write this chunk's reduction partial (or zero) into ctx->partial[chunk]. */
-        uint32_t part_off = ps->ncaps * 8u;
-        {
-            uint16_t cw = read_flop(0);
-            uint16_t st; CType st_ty;
-            if (ps->red_cap >= 0) {
-                ParCap *rc = &ps->caps[ps->red_cap];
-                int li = cf_synth_find_local(rc->name);
-                st = read_flop(s_locals[li].slot);
-                st_ty = rc->type;
-            } else {
-                st = emit_const_int(0);
-                st_ty = make_type(TY_I64);
+        if (ps->nred) {
+            uint16_t off = par_binary(OP_MUL, read_flop(0), emit_const_int(8));
+            uint16_t addr = par_binary(OP_ADD, read_flop(ctx_slot), off);
+            for (uint32_t i = 0; i < ps->ncaps; i++) {
+                ParCap *rc = &ps->caps[i];
+                if (rc->red_op) par_ctx_store(addr, rc->ctx_off, rc->type, read_flop(rc->slot));
             }
-            uint8_t mk = par_mem_kind(st_ty);
-            uint8_t fl = (mk == MEM_F64) ? FLAG_FLOAT : 0;
-            uint16_t offs = emit_node(OP_MUL, FLAG_PURE, 0, cw, emit_const_int(8), WIRE_NONE, 0);
-            uint16_t addr = emit_node(OP_ADD, FLAG_PURE, 0, read_flop(ctx_slot), offs, WIRE_NONE, 0);
-            flush_dirty_flops();
-            emit_node(OP_MEM_ST, fl, MEM_AUX(mk, 0), addr, WIRE_NONE, st, (int32_t)part_off);
         }
         flush_and_invalidate_flops();
         emit_node(OP_RET, FLAG_PURE, 0, emit_const_int(0), WIRE_NONE, WIRE_NONE, 0);
@@ -806,26 +1162,32 @@ static uint32_t simd_split_pair2(uint32_t in_s, uint32_t in_e) {
     return 0;
 }
 
+static const char *s_simd_reason = "unmatched_shape";
+
 static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                                CfStr iv_name, LocalVar *iv_loc,
                                bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
-    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    s_simd_reason = "unmatched_shape";
+    if (g_cf.cli_flags & CLI_VERILOG) { s_simd_reason = "verilog"; return false; }
     /* The SIMD templates emit their own arithmetic, which would bypass the
      * per-operation overflow checks; keep those loops scalar when enabled. */
-    if (s_check_overflow) return false;
-    if (g_cf.target_arch == ARCH_RV64) return false; /* RV64IMAFD baseline: scalar/unrolled path */
+    if (s_check_overflow) { s_simd_reason = "overflow_check"; return false; }
+    if (g_cf.target_arch == ARCH_RV64) { s_simd_reason = "no_simd_arch"; return false; }
     if (g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_Z80 ||
         g_cf.target_arch == ARCH_6502 || g_cf.target_arch == ARCH_M68K ||
         g_cf.target_arch == ARCH_I8086 || g_cf.target_arch == ARCH_PDP11 ||
         g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_RV32 ||
-        g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K || g_cf.target_arch == ARCH_X86)
-        return false; /* no 128-bit SIMD on these targets */
-    if (g_cf.target_arch == ARCH_WASM) return false; /* scalar MVP; Wasm SIMD is a later phase */
-    if (g_cf.target_arch == ARCH_JVM) return false;  /* scalar stack IR; SIMD is a later phase */
-    if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
-    if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
+        g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K ||
+        g_cf.target_arch == ARCH_S390X || g_cf.target_arch == ARCH_X86)
+        { s_simd_reason = "no_simd_arch"; return false; }
+    if (g_cf.target_arch == ARCH_LLVM) { s_simd_reason = "llvm_backend"; return false; }
+    if (g_cf.target_arch == ARCH_WASM) { s_simd_reason = "wasm_mvp"; return false; }
+    if (g_cf.target_arch == ARCH_JVM)  { s_simd_reason = "jvm_scalar"; return false; }
+    if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL))
+        { s_simd_reason = "x64_bare_metal"; return false; }
+    if (s_cur_core->num_locals + 10 >= MAX_LOCALS) { s_simd_reason = "locals_full"; return false; }
     uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
-    if (in_len < 6 || g_cf.tokens[in_e - 1].kind != TOK_SEMI) return false;
+    if (in_len < 6 || g_cf.tokens[in_e - 1].kind != TOK_SEMI) { s_simd_reason = "body_too_short"; return false; }
 
     CfStr n0, n1, n2;
 
@@ -1668,7 +2030,7 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                                CfStr iv_name, LocalVar *iv_loc,
                                bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
     static int dbg = -1;
-    if (dbg < 0) dbg = getenv("CF_SIMD_DEBUG") ? 1 : 0;
+    if (dbg < 0) dbg = (getenv("CF_SIMD_DEBUG") || getenv("CF_VEC_DIAG")) ? 1 : 0;
     /* CF_NO_SIMD=1 disables vectorisation entirely, so the value of the SIMD
      * templates can be measured instead of assumed. */
     static int no_simd = -1;
@@ -1679,9 +2041,9 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
     if (dbg) {
         uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
         uint32_t line = (in_s < g_cf.tok_count) ? g_cf.tokens[in_s].line : 0u;
-        fprintf(stderr, "[simd] %-8s L%-4u in_len=%-3u arch=%d bound_const=%d | ",
-                ok ? "MATCH" : "no match", line, in_len, (int)g_cf.target_arch,
-                (int)bound_is_const);
+        fprintf(stderr, "[simd] %-8s core=%-20s L%-4u in_len=%-3u reason=%-16s | ",
+                ok ? "MATCH" : "no match", s_cur_core->name, line, in_len,
+                ok ? "template" : s_simd_reason);
         for (uint32_t k = in_s; k < in_e && k < in_s + 14u; k++) {
             const Token *t = &g_cf.tokens[k];
             if (t->kind == TOK_IDENT || t->kind == TOK_INT)
@@ -1706,7 +2068,7 @@ static bool try_synth_simd_minmax_for(uint32_t in_s, uint32_t in_e, uint32_t bod
         g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_RV32 ||
         g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 ||
         g_cf.target_arch == ARCH_OR1K || g_cf.target_arch == ARCH_WASM ||
-        g_cf.target_arch == ARCH_JVM) return false;
+        g_cf.target_arch == ARCH_JVM || g_cf.target_arch == ARCH_LLVM) return false;
     if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
     if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
     uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
@@ -1849,6 +2211,11 @@ static bool try_synth_simd_minmax_for(uint32_t in_s, uint32_t in_e, uint32_t bod
     write_flop(iv_loc->slot, fiv);
     flush_and_invalidate_flops();
     emit_simd_tail_loop(body_pos, iv_loc, bound_is_const, bound_c, bound_loc, lbl_rem_check, lbl_end);
+    if (getenv("CF_SIMD_DEBUG") || getenv("CF_VEC_DIAG")) {
+        uint32_t line = (in_s < g_cf.tok_count) ? g_cf.tokens[in_s].line : 0u;
+        fprintf(stderr, "[simd] MATCH    core=%-20s L%-4u in_len=%-3u reason=minmax\n",
+                s_cur_core->name, line, in_len);
+    }
     return true;
 }
 
@@ -1869,7 +2236,7 @@ static bool try_synth_simd_shift_max_for(uint32_t in_s, uint32_t in_e, uint32_t 
         g_cf.target_arch == ARCH_ARM32 || g_cf.target_arch == ARCH_RV32 ||
         g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 ||
         g_cf.target_arch == ARCH_OR1K || g_cf.target_arch == ARCH_WASM ||
-        g_cf.target_arch == ARCH_JVM) return false;
+        g_cf.target_arch == ARCH_JVM || g_cf.target_arch == ARCH_LLVM) return false;
     if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
     if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
     if (in_e <= in_s || in_e - in_s > 24) return false;

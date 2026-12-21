@@ -56,10 +56,17 @@ typedef enum {
     CF_RT_CAP_POOL_ALLOC, /* bump-allocate, 0 when exhausted */
     CF_RT_CAP_POOL_USED,  /* bytes handed out */
     CF_RT_CAP_POOL_RESET, /* hand it all back */
+    CF_RT_CAP_POOL8_ALLOC, /* 8-byte aligned bounded arena allocation */
+    CF_RT_CAP_BLOCK_COPY8, /* copy 64-bit words */
+    CF_RT_CAP_BLOCK_FILL8, /* fill 64-bit words */
     CF_RT_CAP_FIFO_INIT,  /* reset a channel */
     CF_RT_CAP_FIFO_PUSH,  /* enqueue one word */
     CF_RT_CAP_FIFO_POP,   /* dequeue one word */
     CF_RT_CAP_FIFO_COUNT, /* occupancy */
+    CF_RT_CAP_ACTOR_INIT, /* reset an actor mailbox */
+    CF_RT_CAP_ACTOR_SEND, /* nonblocking enqueue */
+    CF_RT_CAP_ACTOR_RECV, /* dequeue one message */
+    CF_RT_CAP_ACTOR_READY,/* whether the mailbox has a message */
     CF_RT_CAP_MIX32,      /* 32-bit hash combine, the first CORE capability */
     CF_RT_CAP_TS_STRING_RETAIN,  /* TypeScript string reference count */
     CF_RT_CAP_TS_STRING_RELEASE,
@@ -107,6 +114,157 @@ typedef enum {
     CF_RT_CAP_LISP_VM_CAPTURE, /* the same, plus environments (tagged dialect) */
     CF_RT_CAP_LISP_CAPTURES,   /* whether the last compile needs the capture VM */
     CF_RT_CAP_SCHED_NEXT,  /* which actor runs next: round-robin over readiness */
+    CF_RT_CAP_ACTOR_NEXT,  /* actor-facing alias of the scheduler decision */
+    CF_RT_CAP_GC_INIT,     /* create a tracing GC heap */
+    CF_RT_CAP_GC_SET_TRACE,/* install language trace/cleanup hooks */
+    CF_RT_CAP_GC_SET_ROOT, /* install language root-scan hook */
+    CF_RT_CAP_GC_SET_STRESS,/* collect before every allocation */
+    CF_RT_CAP_GC_ALLOC,    /* allocate a traced payload object */
+    CF_RT_CAP_GC_MARK,     /* mark a payload object from a hook */
+    CF_RT_CAP_GC_COLLECT,  /* run a full collection */
+    CF_RT_CAP_GC_SET_THRESHOLD, /* set collection byte threshold */
+    CF_RT_CAP_GC_DESTROY,  /* destroy heap and free all allocations */
+    CF_RT_CAP_FIBER_CREATE,/* create a fiber over an owned stack/context */
+    CF_RT_CAP_FIBER_RESUME,/* switch into a fiber */
+    CF_RT_CAP_FIBER_YIELD, /* switch back to the resumer */
+    CF_RT_CAP_FIBER_SWITCH,/* symmetric switch to a fiber (or main) */
+    CF_RT_CAP_FIBER_SWITCH_FN,/* return direct fast-switch function pointer */
+    CF_RT_CAP_FIBER_DONE,  /* whether a fiber has completed */
+    CF_RT_CAP_FIBER_FREE,  /* release a fiber's stack/context */
+    CF_RT_CAP_WREN_BIND,   /* bind Wren auxiliary runtime hook table */
+    CF_RT_CAP_WREN_SEQ_TO_LIST,
+    CF_RT_CAP_WREN_SEQ_EACH,
+    CF_RT_CAP_WREN_SEQ_ALL,
+    CF_RT_CAP_WREN_SEQ_ANY,
+    CF_RT_CAP_WREN_SEQ_COUNT_ALL,
+    CF_RT_CAP_WREN_SEQ_COUNT_FN,
+    CF_RT_CAP_WREN_SEQ_CONTAINS,
+    CF_RT_CAP_WREN_SEQ_REDUCE1,
+    CF_RT_CAP_WREN_SEQ_REDUCE2,
+    CF_RT_CAP_WREN_SEQ_JOIN,
+    CF_RT_CAP_WREN_STR_SPLIT,
+    CF_RT_CAP_WREN_STR_REPLACE,
+    CF_RT_CAP_WREN_STR_TRIM,
+    CF_RT_CAP_WREN_LIST_SORT,
+    CF_RT_CAP_MAP_CREATE,  /* create an insertion-ordered byte-cell map */
+    CF_RT_CAP_MAP_FREE,    /* free an ordered map */
+    CF_RT_CAP_MAP_GET,     /* look up a key */
+    CF_RT_CAP_MAP_SET,     /* insert/update a key */
+    CF_RT_CAP_MAP_COUNT,   /* number of entries */
+    CF_RT_CAP_MAP_KEY_AT,  /* key pointer by insertion index */
+    CF_RT_CAP_MAP_VAL_AT,  /* value pointer by insertion index */
+    CF_RT_CAP_UTF8_COUNT,  /* UTF-8 code-point count */
+    CF_RT_CAP_UTF8_DECODE_LEN, /* UTF-8 byte sequence length */
+    CF_RT_CAP_UTF8_DECODE, /* decode one UTF-8 code point */
+    CF_RT_CAP_UTF8_ENCODE_LEN, /* encoded UTF-8 byte length */
+    CF_RT_CAP_UTF8_ENCODE, /* encode one UTF-8 code point */
+    CF_RT_CAP_UTF8_CP_TO_BYTE, /* code-point index to byte offset */
+    CF_RT_CAP_STR_HASH,    /* stable string hash */
+    CF_RT_CAP_STR_FIND,    /* byte-substring search from offset */
+    CF_RT_CAP_STR_CONTAINS,/* byte-substring search */
+    CF_RT_CAP_IC_GET,      /* monomorphic inline-cache lookup/resolve */
+    CF_RT_CAP_IC_CLEAR,    /* invalidate an inline-cache entry */
+    CF_RT_CAP_EXC_CREATE,  /* create a reusable exception frame stack */
+    CF_RT_CAP_EXC_FREE,
+    CF_RT_CAP_EXC_SET_HOOKS,
+    CF_RT_CAP_EXC_PUSH,
+    CF_RT_CAP_EXC_POP,
+    CF_RT_CAP_EXC_THROW,
+    CF_RT_CAP_EXC_CURRENT_TAG,
+    CF_RT_CAP_EXC_CURRENT_PAYLOAD,
+    CF_RT_CAP_EXC_CLEAR,
+    CF_RT_CAP_VEC_CREATE,  /* create a reusable dynamic 64-bit value vector */
+    CF_RT_CAP_VEC_FREE,
+    CF_RT_CAP_VEC_LEN,
+    CF_RT_CAP_VEC_GET,
+    CF_RT_CAP_VEC_SET,
+    CF_RT_CAP_VEC_PUSH,
+    CF_RT_CAP_VEC_POP,
+    CF_RT_CAP_VEC_CLEAR,
+    CF_RT_CAP_VEC_REVERSE,
+    CF_RT_CAP_VEC_EXTEND,
+    CF_RT_CAP_VEC_SLICE,
+    CF_RT_CAP_INTERN_CREATE, /* create a reusable string interning table */
+    CF_RT_CAP_INTERN_FREE,
+    CF_RT_CAP_INTERN_GET,
+    CF_RT_CAP_CELL_NEW,      /* reusable closure cell box */
+    CF_RT_CAP_CELL_GET,
+    CF_RT_CAP_CELL_SET,
+    CF_RT_CAP_CLOSURE_NEW,   /* reusable closure (fn + cells) */
+    CF_RT_CAP_CLOSURE_SET_CELL,
+    CF_RT_CAP_CLOSURE_GET_CELL,
+    CF_RT_CAP_CLOSURE_FN,
+    CF_RT_CAP_CLASS_NEW,     /* reusable class descriptor with single inheritance */
+    CF_RT_CAP_CLASS_SET_ATTR,
+    CF_RT_CAP_CLASS_GET_ATTR,
+    CF_RT_CAP_CLASS_BASE,
+    CF_RT_CAP_OBJ_NEW,       /* reusable object instance */
+    CF_RT_CAP_OBJ_CLASS,
+    CF_RT_CAP_OBJ_ISINSTANCE,
+    CF_RT_CAP_OBJ_SET_ATTR,
+    CF_RT_CAP_OBJ_GET_ATTR,
+    CF_RT_CAP_DICT_NEW,      /* reusable insertion-ordered int/str dict */
+    CF_RT_CAP_DICT_LEN,
+    CF_RT_CAP_DICT_SET,
+    CF_RT_CAP_DICT_GET,
+    CF_RT_CAP_DICT_HAS,
+    CF_RT_CAP_DICT_KEY_AT,
+    CF_RT_CAP_DICT_VAL_AT,
+    CF_RT_CAP_SO_LEN,        /* reusable heap string ops */
+    CF_RT_CAP_SO_EQ,
+    CF_RT_CAP_SO_CONCAT,
+    CF_RT_CAP_SO_REPEAT,
+    CF_RT_CAP_SO_UPPER,
+    CF_RT_CAP_SO_LOWER,
+    CF_RT_CAP_SO_STRIP,
+    CF_RT_CAP_SO_SLICE,
+    CF_RT_CAP_SO_STARTSWITH,
+    CF_RT_CAP_SO_ENDSWITH,
+    CF_RT_CAP_SO_FIND,
+    CF_RT_CAP_SO_REPLACE,
+    CF_RT_CAP_SO_FROM_I64,
+    CF_RT_CAP_SO_CHR,
+    CF_RT_CAP_SO_ORD,
+    CF_RT_CAP_RNG_SEED,      /* reusable xoshiro256** PRNG */
+    CF_RT_CAP_RNG_NEXT_U64,
+    CF_RT_CAP_RNG_RANDINT,
+    CF_RT_CAP_RNG_UNIFORM01,
+    CF_RT_CAP_HEX_ENCODE,    /* reusable hex & SHA-256 */
+    CF_RT_CAP_SHA256_HEX,
+    CF_RT_CAP_RE_MATCH,      /* reusable compact regex matcher */
+    CF_RT_CAP_RE_SEARCH,
+    CF_RT_CAP_JSON_QUOTE,    /* reusable JSON helpers */
+    CF_RT_CAP_JSON_GET_STR,
+    CF_RT_CAP_JSON_GET_I64,
+    CF_RT_CAP_CLASS_NEW_MULTI,
+    CF_RT_CAP_CLASS_NAME,
+    CF_RT_CAP_CLASS_ISSUBCLASS,
+    CF_RT_CAP_OBJ_HAS_ATTR,
+    CF_RT_CAP_OBJ_DEL_ATTR,
+    CF_RT_CAP_DYN_BOX,
+    CF_RT_CAP_DYN_KIND,
+    CF_RT_CAP_DYN_UNBOX,
+    CF_RT_CAP_DICT_DEL,
+    CF_RT_CAP_DICT_POP,
+    CF_RT_CAP_DICT_UPDATE,
+    CF_RT_CAP_DICT_SETDEFAULT,
+    CF_RT_CAP_ASYNC_SPAWN,
+    CF_RT_CAP_ASYNC_RUN,
+    CF_RT_CAP_ASYNC_AWAIT,
+    CF_RT_CAP_ASYNC_YIELD_NOW,
+    CF_RT_CAP_ASYNC_DONE,
+    CF_RT_CAP_ASYNC_RESULT,
+#ifndef CF_RT_HTTP
+#define CF_RT_HTTP 1
+#endif
+#if CF_RT_HTTP
+    CF_RT_CAP_HTTP_APP_NEW,
+    CF_RT_CAP_HTTP_ROUTE,
+    CF_RT_CAP_HTTP_ROUTE_MATCH,
+    CF_RT_CAP_HTTP_QUERY_GET,
+    CF_RT_CAP_HTTP_DISPATCH,
+    CF_RT_CAP_HTTP_SERVE,
+#endif
 
     CF_RT_CAP_COUNT
 } CfRtCap;
@@ -136,12 +294,27 @@ const char *cf_rt_cap_source(CfRtCap cap);
 /* How the capability is realized, and whether that needs a channel module. */
 CfRtKind cf_rt_cap_kind(CfRtCap cap);
 
+/* Capabilities that must stay as a call so their body is emitted once and
+ * shared by every call site (bulk memory helpers). */
+bool cf_rt_cap_keep_call(CfRtCap cap);
+
 /* Which runtime a capability belongs to. CF_RT_GROUP_C is the catalog a C
  * program addresses by name; CF_RT_GROUP_TS is the TypeScript runtime, whose
  * helpers a TS program calls by their own names, so the unit is selected by
  * language rather than by a token in the source. */
 enum { CF_RT_GROUP_C = 0, CF_RT_GROUP_TS = 1, CF_RT_GROUP_LISP = 2,
-       CF_RT_GROUP_COUNT = 3 };
+       CF_RT_GROUP_GC = 3, CF_RT_GROUP_FIBER = 4, CF_RT_GROUP_MAP = 5,
+       CF_RT_GROUP_STR = 6, CF_RT_GROUP_IC = 7, CF_RT_GROUP_WREN = 8,
+       CF_RT_GROUP_EXC = 9, CF_RT_GROUP_VEC = 10, CF_RT_GROUP_INTERN = 11,
+       CF_RT_GROUP_OBJ = 12, CF_RT_GROUP_STROPS = 13, CF_RT_GROUP_RNG = 14,
+       CF_RT_GROUP_HASH = 15, CF_RT_GROUP_RE = 16, CF_RT_GROUP_JSON = 17,
+       CF_RT_GROUP_ASYNC = 18,
+#if CF_RT_HTTP
+       CF_RT_GROUP_HTTP = 19,
+       CF_RT_GROUP_COUNT = 20 };
+#else
+       CF_RT_GROUP_COUNT = 19 };
+#endif
 
 /* The C symbol a CORE capability's unit defines. Equals the capability name
  * unless the runtime already owns the symbol (the TypeScript runtime's helpers

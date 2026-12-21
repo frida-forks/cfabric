@@ -54,7 +54,7 @@
  * Darwin passes them on the stack, Linux in registers -- keyed wrongly, a
  * variadic call silently passes its arguments in the wrong place (the JIT'd
  * compiler printed "hi 1868884960" for "hi %d" with 42). */
-#if defined(__APPLE__) || defined(__CFABRIC__)
+#if defined(__APPLE__) || (defined(__CFABRIC__) && defined(__CF_TARGET_DARWIN__))
 #define CF_ABI_DARWIN 1
 #else
 #define CF_ABI_DARWIN 0
@@ -198,6 +198,12 @@
 #define ARCH_METAL        6   /* Apple: MSL compiled in-process via the Metal framework */
 #define ARCH_XTENSA       7   /* Espressif ESP32/S2/S3: Xtensa LX6/LX7, 32-bit ILP32 */
 #define ARCH_Z80          8   /* Zilog Z80: 8-bit CPU, 16-bit addressing */
+
+/* Z80 output platform, selected by the CLI/extension (see CFState.z80_machine). */
+#define CF_Z80_MACHINE_GENERIC 0   /* CP/M, ZX Spectrum, Game Boy */
+#define CF_Z80_MACHINE_CPC     1   /* Amstrad CPC 464/664 */
+#define CF_Z80_MACHINE_MSX1    2   /* MSX1 (TMS9918A) */
+#define CF_Z80_MACHINE_MSX2    3   /* MSX2 (V9938) */
 #define ARCH_6502         9   /* MOS 6502: 8-bit CPU, 16-bit addressing */
 #define ARCH_M68K         10  /* Motorola 68000: 32-bit big-endian ILP32 */
 #define ARCH_X86          11  /* Intel IA-32: 32-bit little-endian ILP32 */
@@ -209,6 +215,8 @@
 #define ARCH_MIPS32       17  /* MIPS32 (big-endian, O32 ABI): ILP32 */
 #define ARCH_OR1K         18  /* OpenRISC 1000 (big-endian): ILP32 */
 #define ARCH_JVM          19  /* JVM: classfile v49, shadow-heap C99 subset */
+#define ARCH_LLVM         20  /* Readable LP64 LLVM IR for Clang. */
+#define ARCH_S390X        21  /* IBM z/Architecture (big-endian LP64): Linux, z/OS */
 
 /* IA-32 instruction-set level.  i386 is the architectural baseline; i686 is
  * the P6 (Pentium Pro) level, which adds cmov, bswap and fcmov.  The level is
@@ -216,6 +224,8 @@
 #define CF_CPU_DEFAULT    0
 #define CF_CPU_X86_I386   1
 #define CF_CPU_X86_I686   2
+#define CF_CPU_DOS_386    3   /* MS-DOS 16-bit real mode, 80386 instructions */
+#define CF_CPU_DOS_8086   4   /* strict Intel 8086 instruction set */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -235,6 +245,12 @@ enum CfTargetOs {
     CF_OS_LINUX = 0,
     CF_OS_DARWIN,
     CF_OS_WINDOWS,
+    CF_OS_FREEBSD,
+    CF_OS_NETBSD,
+    CF_OS_OPENBSD,
+    CF_OS_DRAGONFLY,
+    CF_OS_DOS,
+    CF_OS_ZOS,       /* z/OS UNIX System Services (ELF64, OS linkage) */
 };
 
 #if defined(__APPLE__)
@@ -282,6 +298,10 @@ enum CfTargetOs {
 #define CLI_RT_SYNTH      (1u << 28) /* --rt=synth: use synthesized CORE units where they exist */
 #define CLI_RT_EMBEDDED   (1u << 29) /* --rt=embedded was asked for explicitly */
 #define CLI_SHARED        (1u << 30) /* shared library with host-controlled lifetime */
+#define CLI_DEBUG         (1u << 31) /* native DWARF line tables */
+#define CF_X64_FIX_MACHO_TLS 15u     /* x86-64 Mach-O TLV descriptor displacement */
+#define CF_X64_FIX_TLS_INDEX 16u     /* x86-64 PE TLS module-index displacement */
+#define CF_X86_FIX_TLS_INDEX 9u      /* IA-32 PE TLS module-index absolute */
 #define CF_TFORTH_RESULT_LENGTH "__tf_result_len" /* first parameter of a private owned result */
 
 /* ============================================================================
@@ -438,7 +458,13 @@ enum CondCode {
     CC_LO = 6,        /* <  (unsigned) */
     CC_LS = 7,        /* <= (unsigned) */
     CC_HI = 8,        /* >  (unsigned) */
-    CC_HS = 9         /* >= (unsigned) */
+    CC_HS = 9,        /* >= (unsigned) */
+    /* Negated ordered floating-point comparisons (unordered compares true).
+     * These are produced only where the backend can honor NaN semantics. */
+    CC_NGT = 10,      /* !(>)  */
+    CC_NGE = 11,      /* !(>=) */
+    CC_NLT = 12,      /* !(<)  */
+    CC_NLE = 13       /* !(<=) */
 };
 
 /* 128-bit SIMD Vector Lane Kinds (stored in aux of OP_V*) */
@@ -591,6 +617,9 @@ enum NetOp {
     OP_VHSUM,         /* horizontal sum of 128-bit in0 (aux=VEC_*) -> scalar */
     OP_VPADAL,        /* in0 = u32x4 accumulator, in1 = u8x16 source:
                        * acc += pairwise-widen(src) twice (aux = VEC_I8x16) */
+    OP_VPACK2,        /* pack two f64 scalars (in0, in1) into VEC_F64x2 */
+    OP_VFCMP_LE,      /* 128-bit lane in0 <= in1 -> all-ones/0 mask (aux=VEC_F64x2) */
+    OP_VANY,          /* non-zero GPR iff any bit in 128-bit in0 is non-zero */
     /* Bare-Metal MMIO & CPU Intrinsics */
     OP_PEEK8,
     OP_PEEK32,
@@ -833,6 +862,7 @@ typedef struct {
     bool     weak_undefined;
     FnNullability nullability;
     uint32_t asm_label;         /* offset plus one into the string pool */
+    uint32_t jit_tls_ref;       /* JIT TLS descriptor offset plus one in the literal pool */
     void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
 
@@ -918,6 +948,10 @@ typedef struct {
     uint8_t  hls_pipeline_ii;            /* #pragma cf hls pipeline II */
     uint8_t  hls_param_bits[16];         /* Parameter bitwidths 1..64 (0 = unspecified) */
     uint8_t  hls_param_unsigned[16];     /* 1 if unsigned parameter type */
+    /* --size-report only: what the frontend calls this core, and where. */
+    char        *origin;
+    const char  *origin_file;
+    uint32_t     origin_line;
 } IPCore;
 
 static inline bool cf_core_has_body(const IPCore *core) {
@@ -1020,12 +1054,17 @@ typedef struct {
     uint32_t  jit_len;
     uint16_t  z80_code_base;
     uint8_t   z80_is_gb;       /* 1 = Game Boy Sharp SM83 (LR35902) mode */
+    uint8_t   z80_machine;     /* CF_Z80_MACHINE_*: output platform for Z80 */
     uint16_t  m6502_code_base;
     uint16_t  m6502_stack_top;
     uint8_t   m6502_target;    /* 0=raw, 1=c64(.prg), 2=apple2(.a2), 3=apple1(.a1/.mon) */
     uint32_t  m68k_code_base;
     uint8_t   m68k_target;     /* 0=raw(.bin), 1=atari_st(.prg/.tos), 2=amiga(.adf) */
-    uint16_t  i8086_code_base; /* MS-DOS .COM: first byte of compiled code */
+    bool      i8086_exe;
+    uint8_t   console_code_len; /* nonzero for direct DOS or CP/M console code */
+    bool      console_only;    /* frontend requires constant output on this target */
+    bool      dos_vga13;
+    char      dos_preload[64];
     uint8_t   pdp11_rt11;      /* 1 = -o *.sav: RT-11 image, EMT console I/O */
     uint32_t  jit_slab_size;   /* requested minimum before init, mapped size afterwards */
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */
@@ -1035,17 +1074,25 @@ typedef struct {
 
     /* Compilation Config & Telemetry */
     uint32_t  cli_flags;
+    bool      tls_desc;      /* emit TLSDESC TLS accesses where supported */
     int       c_std;           /* 0 = default (C17), 99 = C99, 11 = C11, 17 = C17, 23 = C23 */
+    bool      holyc_core;      /* -std=holyc disables HolyC extensions */
     /* Zero-malloc (static text buffers) is the default. Set --grow-buffers,
      * CF_GROW_BUFFERS=1 or cf_set_buffer_growth(1) to allow heap growth. */
     bool      allow_buffer_growth;
+#ifndef CF_EMBED
+    struct CfDebug *debug;      /* allocated only for -g output */
+#endif
+    bool      size_report;      /* --size-report: rank emitted functions by code size */
     int       target_arch;
     int       target_cpu;      /* ISA level within target_arch (CF_CPU_*) */
     int       target_os;       /* enum CfTargetOs; defaults to the host OS */
     const char *target_platform; /* Explicit platform selection for frontend conditions */
+    bool      explain_parallel; /* report C loop decisions to stderr */
     int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
     int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */
-    bool      no_opt;          /* true (-O0 / CF_NO_OPT=1): skip optimization passes */
+    bool      cli_no_opt;      /* -O0 requested, applied per supported frontend */
+    bool      no_opt;          /* skip optimization passes for the current input */
     bool      java_assertions; /* -ea enables assert statements in Java source */
     int64_t   compile_ns;
     int64_t   parse_ns;
@@ -1062,6 +1109,7 @@ typedef struct {
     uint32_t  static_bss_size;
     bool      object_ir_batched;
     bool      function_gc_prepared;
+    bool      function_gc_keep_exports; /* standalone runtime unit linked into another image */
     bool      partial_object_ir;
     bool      object_batching;   /* CF_OBJECT_JOBS requested on x86-64 */
     uint8_t   unit_state;        /* CFUnitState */
@@ -1136,6 +1184,7 @@ extern CFState *cf_embed_state;
 extern CFState g_cf;
 #define CF_PGO_TABLE(n) (n)
 #endif
+#include "debug_lines.h"
 
 typedef enum {
     CF_UNIT_RESET = 0,
@@ -1176,11 +1225,24 @@ static inline bool cf_target_ilp16(void) {
     return g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502 ||
            g_cf.target_arch == ARCH_I8086 || g_cf.target_arch == ARCH_PDP11;
 }
+static inline bool cf_target_cpm(void) {
+    return g_cf.target_arch == ARCH_Z80 && !g_cf.z80_is_gb && !g_cf.z80_code_base;
+}
 static inline bool cf_target_pdp11(void) {
     return g_cf.target_arch == ARCH_PDP11;
 }
 static inline bool cf_target_8086(void) {
     return g_cf.target_arch == ARCH_I8086;
+}
+/* MS-DOS defaults to the 80386 instruction set; --cpu=8086 requests the
+ * strict 8086 encodings for machines and emulators without a 386. */
+static inline bool cf_target_8086_cpu386(void) {
+    return g_cf.target_arch == ARCH_I8086 && g_cf.target_cpu != CF_CPU_DOS_8086;
+}
+
+/* 32-bit protected-mode MS-DOS (IA-32, direct PM switch, no DPMI host). */
+static inline bool cf_target_dos32(void) {
+    return g_cf.target_arch == ARCH_X86 && g_cf.target_os == CF_OS_DOS;
 }
 static inline bool cf_target_ilp32(void) {
     return g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K ||
@@ -1191,20 +1253,31 @@ static inline bool cf_target_ilp32(void) {
 /* Byte order of the target's multi-byte scalars. */
 static inline bool cf_target_big_endian(void) {
     return g_cf.target_arch == ARCH_M68K || g_cf.target_arch == ARCH_PPC32 ||
-           g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K;
+           g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K ||
+           g_cf.target_arch == ARCH_S390X;
 }
 
-/* 64-bit integers on a 32-bit target: a value is the address of an 8-byte
- * object, lowered into machine-word IR on the two halves.  The object uses
- * the target's native word order (low word first on little-endian targets,
- * high word first on big-endian ones) so it aliases a native 64-bit scalar. */
+/* Integers wider than the target's native word are lowered to a small
+ * multi-word object: on a 32-bit target a 64-bit integer is two 32-bit limbs,
+ * and on the 16-bit 8086 a 32-bit `long` is two 16-bit limbs.  The value is
+ * the address of the object; the halves use the target's native word order
+ * (low limb first on little-endian targets) so it aliases a native scalar. */
 static inline bool ty_is_wide_int(CType t) {
+    if (t.ptr_depth > 0 || t.is_array) return false;
+    if (g_cf.target_arch == ARCH_I8086)
+        return t.base == TY_I32 || t.base == TY_U32;
     return (g_cf.target_arch == ARCH_X86 || g_cf.target_arch == ARCH_ARM32 ||
             g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_PPC32 ||
             g_cf.target_arch == ARCH_MIPS32 || g_cf.target_arch == ARCH_OR1K) &&
-           t.ptr_depth == 0 && !t.is_array &&
            (t.base == TY_I64 || t.base == TY_U64);
 }
+
+/* Geometry of wide integers on this target: 32 bits (two 16-bit limbs) on the
+ * 8086, otherwise 64 bits (two 32-bit limbs). */
+static inline uint32_t cf_wide_bits(void) { return cf_target_8086() ? 32u : 64u; }
+static inline uint32_t cf_wide_limb_bits(void) { return cf_wide_bits() / 2u; }
+static inline uint32_t cf_wide_bytes(void) { return cf_wide_bits() / 8u; }
+static inline uint32_t cf_wide_limb_bytes(void) { return cf_wide_limb_bits() / 8u; }
 
 /* IA-32 at the P6 level: cmov, bswap and fcmov are available. */
 static inline bool cf_x86_686(void) {
@@ -1212,6 +1285,86 @@ static inline bool cf_x86_686(void) {
 }
 static inline bool cf_target_windows(void) {
     return g_cf.target_os == CF_OS_WINDOWS;
+}
+/* Target-dependent layouts in textual LLVM IR follow the host CPU. */
+static inline int cf_abi_arch(void) {
+    return g_cf.target_arch == ARCH_LLVM ? HOST_ARCH : g_cf.target_arch;
+}
+static inline bool cf_target_darwin(void) {
+    return g_cf.target_os == CF_OS_DARWIN;
+}
+static inline bool cf_target_bsd(void) {
+    return g_cf.target_os == CF_OS_FREEBSD || g_cf.target_os == CF_OS_NETBSD ||
+           g_cf.target_os == CF_OS_OPENBSD || g_cf.target_os == CF_OS_DRAGONFLY;
+}
+static inline bool cf_elf_direct_entry(void) {
+    return cf_target_bsd();
+}
+static inline uint8_t cf_elf_osabi_byte(void) {
+    switch (g_cf.target_os) {
+    case CF_OS_FREEBSD: return 9;
+    case CF_OS_NETBSD: return 2;
+    case CF_OS_OPENBSD: return 12;
+    case CF_OS_DRAGONFLY: return 0;
+    default: return 0;
+    }
+}
+static inline const char *cf_elf_libc_soname(void) {
+    switch (g_cf.target_os) {
+    case CF_OS_FREEBSD: return "libc.so.7";
+    case CF_OS_NETBSD: return "libc.so.12";
+    case CF_OS_OPENBSD: return "libc.so.102.0";
+    case CF_OS_DRAGONFLY: return "libc.so.8";
+    default: return "libc.so.6";
+    }
+}
+/* glibc keeps libm separate from libc. The BSD libm sonames vary by release,
+ * so only the Linux image writers request this DT_NEEDED. */
+static inline const char *cf_elf_libm_soname(void) {
+    return g_cf.target_os == CF_OS_LINUX ? "libm.so.6" : NULL;
+}
+static inline bool cf_elf_symbol_needs_libm(const char *name) {
+    static const char *const libm[] = {
+        "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
+        "cbrt", "ceil", "copysign", "cos", "cosh", "erf", "erfc", "exp",
+        "exp2", "expm1", "fabs", "fdim", "floor", "fma", "fmax", "fmin",
+        "fmod", "frexp", "hypot", "ilogb", "j0", "j1", "jn", "ldexp",
+        "lgamma", "llrint", "llround", "log", "log10", "log1p", "log2",
+        "logb", "lrint", "lround", "modf", "nan", "nearbyint", "nextafter",
+        "nexttoward", "pow", "remainder", "remquo", "rint", "round",
+        "scalbln", "scalbn", "sin", "sinh", "sqrt", "tan", "tanh",
+        "tgamma", "trunc", "y0", "y1", "yn", NULL
+    };
+    for (size_t i = 0; libm[i]; i++)
+        if (!strcmp(name, libm[i])) return true;
+    size_t n = strlen(name);
+    if (n > 1 && (name[n - 1] == 'f' || name[n - 1] == 'l') && n < 32) {
+        char stem[32];
+        memcpy(stem, name, n - 1);
+        stem[n - 1] = '\0';
+        for (size_t i = 0; libm[i]; i++)
+            if (!strcmp(stem, libm[i])) return true;
+    }
+    return false;
+}
+static inline const char *cf_elf_interp_path(void) {
+    switch (g_cf.target_os) {
+    case CF_OS_FREEBSD: return "/libexec/ld-elf.so.1";
+    case CF_OS_NETBSD: return "/usr/libexec/ld.elf_so";
+    case CF_OS_OPENBSD: return "/usr/libexec/ld.so";
+    case CF_OS_DRAGONFLY: return "/libexec/ld-elf.so.2";
+    default:
+        if (g_cf.target_arch == ARCH_ARM64) return "/lib/ld-linux-aarch64.so.1";
+        if (g_cf.target_arch == ARCH_RV64) return "/lib/ld-linux-riscv64-lp64d.so.1";
+        if (g_cf.target_arch == ARCH_X86) return "/lib/ld-linux.so.2";
+        if (g_cf.target_arch == ARCH_ARM32) return "/lib/ld-linux-armhf.so.3";
+        if (g_cf.target_arch == ARCH_RV32) return "/lib/ld-linux-riscv32-ilp32d.so.1";
+        if (g_cf.target_arch == ARCH_PPC32) return "/lib/ld.so.1";
+        if (g_cf.target_arch == ARCH_MIPS32) return "/lib/ld.so.1";
+        if (g_cf.target_arch == ARCH_OR1K) return "/lib/ld.so.1";
+        if (g_cf.target_arch == ARCH_S390X) return "/lib/ld64.so.1";
+        return "/lib64/ld-linux-x86-64.so.2";
+    }
 }
 static inline bool cf_target_llp64(void) {
     return cf_target_windows() && !cf_target_ilp32() && !cf_target_ilp16();
@@ -1240,7 +1393,11 @@ static inline bool cf_wchar_is_unsigned(void) {
 static inline bool cf_wint_is_unsigned(void) {
     return g_cf.target_os != CF_OS_DARWIN;
 }
-static inline bool cf_char_is_unsigned(void) { return cf_target_ilp32() || cf_target_aapcs64_unsigned(); }
+static inline bool cf_char_is_unsigned(void) {
+    /* s390x Linux and z/OS both define plain char as unsigned. */
+    if (g_cf.target_arch == ARCH_S390X) return true;
+    return cf_target_ilp32() || cf_target_aapcs64_unsigned();
+}
 
 static inline bool cf_batches_object_ir(void) {
     if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) || g_cf.par_threads) return false;
@@ -1267,9 +1424,9 @@ static inline bool cf_bulk_mem_ok(void) {
     if (g_cf.cli_flags & (CLI_VERILOG | CLI_GPU_RUN | CLI_GPU_DUMP))
         return false;
     return g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
-           g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_ARM32 ||
+           g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_LLVM || g_cf.target_arch == ARCH_ARM32 ||
            g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_MIPS32 ||
-           g_cf.target_arch == ARCH_OR1K;
+           g_cf.target_arch == ARCH_OR1K || g_cf.target_arch == ARCH_S390X;
 }
 
 /* Computed goto (`&&label`, `goto *p`) needs the backend to materialise a code
@@ -1280,7 +1437,8 @@ static inline bool cf_computed_goto_ok(void) {
            g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_ARM32 ||
            g_cf.target_arch == ARCH_RV32 || g_cf.target_arch == ARCH_MIPS32 ||
            g_cf.target_arch == ARCH_PPC32 || g_cf.target_arch == ARCH_OR1K ||
-           g_cf.target_arch == ARCH_JVM;
+           g_cf.target_arch == ARCH_S390X ||
+           g_cf.target_arch == ARCH_JVM || g_cf.target_arch == ARCH_LLVM;
 }
 
 static inline bool cf_jit_preinit_scalars(void) {
@@ -1426,6 +1584,11 @@ void     cf_fabric_flush_icache(void *ptr, size_t len);
  * cursor into the slab, not its base: checking against the full slab size let
  * a second cf_compile() write up to 4 MB past the end of the mmap. */
 uint32_t cf_jit_capacity(void);
+uint32_t cf_emit_asm_body(IPCore *core, uint32_t offset, uint32_t *capacity);
+
+static inline bool cf_standalone_asm(void) {
+    return g_cf.core_count && g_cf.cores[0].is_asm && !g_cf.node_count;
+}
 uint32_t cf_grow_object_buffer(uint32_t used, uint32_t additional);
 
 /* --- Separate compilation / link mode (CLI_LINK) --- */
@@ -1439,6 +1602,14 @@ uint8_t *cf_jit_tls_addr(uint8_t *unit, uint32_t offset, uint32_t size);
 /* Drop per-thread TLS blocks when a compilation unit's data is discarded. */
 void cf_jit_tls_invalidate(void);
 const char *cf_jit_strings_ptr(void);
+/* Each JIT import has a template descriptor followed by its NUL-terminated
+ * name. A null template selects host lookup on the calling thread. */
+typedef struct { uint8_t *image; uint32_t size; } CfJitTlsRef;
+const char *cf_jit_tls_ref(ExternFn *symbol);
+void    *cf_jit_tls_extern_addr(const char *ref);
+/* Ordinary patch offsets are in the code slab (at most 256 MB). This bit
+ * marks a descriptor in the data arena, also across forked link workers. */
+#define CF_LINK_TLS_RELOC 0x80000000u
 void     cf_discard_jit_unit_data(void);
 void     cf_link_end(void);
 int      cf_link_active(void);
@@ -1512,6 +1683,7 @@ static inline uint32_t cf_new_label(int line) {
 void     cf_add_include_dir(const char *dir);
 void     cf_reset_ir(void);
 void     cf_reset_core(IPCore *core);
+void     cf_core_origin(IPCore *core, const char *file, uint32_t line, const char *fmt, ...);
 void     cf_record_local_object(IPCore *core, uint32_t off, uint32_t size);
 uint32_t cf_reserve_param_types(uint8_t count);
 uint16_t cf_append_fn_sig(FnSig sig, int line);
@@ -1536,14 +1708,17 @@ static inline bool cf_bits_is_unsigned(uint8_t packed) {
 }
 
 static inline void cf_ir_set_node_bits(uint16_t id, uint8_t bits, bool is_unsigned) {
-    if (id < MAX_NODES) g_cf.node_bits[id] = cf_bits_pack(bits, is_unsigned);
+    if ((g_cf.cli_flags & CLI_VERILOG) && id < MAX_NODES) g_cf.node_bits[id] = cf_bits_pack(bits, is_unsigned);
 }
 
 static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
                                     uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
     uint16_t id = (uint16_t)g_cf.node_count++;
     g_cf.nodes[id] = (Node){op, flags, REG_NONE, aux, a, b, c, 0, imm};
-    g_cf.node_bits[id] = 0;
+    if (g_cf.cli_flags & (CLI_VERILOG | CLI_DEBUG)) {
+        if (CF_DEBUG) CF_DEBUG->nodes[id] = CF_DEBUG->current;
+        else g_cf.node_bits[id] = 0;
+    }
     return id;
 }
 /* Update a live, thread-confined 64-bit count and return the new value.
@@ -1567,17 +1742,6 @@ void    *cf_resolve_extern(const char *name);
 /* --- Parallel-region safety predicates (shared by c_synth.c and opt.c) ---
  * c_synth.c uses them to skip a call site it would have to abort on later;
  * opt.c re-checks the emitted netlist as the authority. */
-static inline bool cf_par_op_stores(uint8_t op) {
-    switch (op) {
-    case OP_MEM_ST: case OP_VSTORE:
-    case OP_POKE8:  case OP_POKE32: case OP_POKE64:
-    case OP_OUTB:   case OP_OUTW:
-        return true;
-    default:
-        return false;
-    }
-}
-
 static inline bool cf_par_extern_pure(const char *name) {
     static const char *const k_pure[] = {
         "sqrt", "fabs", "floor", "ceil", "fmin", "fmax", "fmod", "pow",
@@ -1614,6 +1778,7 @@ static inline bool cf_par_addr_shared(uint16_t w, uint32_t depth) {
 /* --- Fork-Join Parallel Loop Runtime (runtime.c) --- */
 typedef void (*cf_par_fn)(int64_t chunk, int64_t nchunks, void *ctx);
 void     cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips);
+extern bool cf_par_trace;
 void     cf_set_par_threads(int n);
 int      cf_hw_threads(void);
 
@@ -1686,6 +1851,23 @@ bool     cf_arm64_write_elf(FILE *out);
 bool     cf_arm64_write_elf_osabi(FILE *out, uint8_t osabi);
 bool     cf_arm64_write_macho(FILE *out);
 bool     cf_arm64_write_macho_platform(FILE *out, uint32_t platform);
+void     cf_arm64_referenced_externs(bool used[MAX_EXTERNS]);
+bool     cf_arm64_write_macho_executable(const char *path, const char *identifier);
+bool     cf_arm64_write_macho_dylib(const char *path, const char *identifier,
+                                    const char *install_name);
+int      cf_arm64_link_files(const char *const *paths, int count, const char *out_path,
+                             bool shared);
+int      cf_arm64_write_elf_executable(const char *path);
+int      cf_arm64_write_elf_shared(const char *path, const char *soname);
+int      cf_arm64_link_elf_files(const char *const *paths, int count, const char *out_path,
+                                 bool shared);
+/* In-memory hosted object capture and multi-object linking (arm64 Mach-O/ELF). */
+struct CfDwarf;
+void    *cf_arm64_capture_object(void);
+void     cf_arm64_release_object(void *object);
+int      cf_arm64_link_objects(void *const *objects, int count, const char *out_path,
+                               const char *identifier, bool shared, bool elf,
+                               struct CfDwarf *dbg);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
 void     cf_x64_emit_start(void);
@@ -1710,7 +1892,8 @@ enum CfX86FixKind {
     CF_X86_FIX_ABS_STRING,
     CF_X86_FIX_ABS_CORE,
     CF_X86_FIX_ABS_EXTERN,
-    CF_X86_FIX_LBL_ABS32
+    CF_X86_FIX_LBL_ABS32,
+    CF_X86_FIX_ABS_TLS
 };
 uint32_t cf_x86_fixup_count(void);
 void     cf_x86_fixup_get(uint32_t index, uint32_t *patch_off, uint32_t *kind, uint32_t *target);
@@ -1720,13 +1903,58 @@ bool     cf_elf32_x86_write(FILE *out);
 uint32_t cf_x64_fixup_count(void);
 uint32_t cf_x64_label_offset(uint32_t id);
 uint32_t cf_rv64_label_offset(uint32_t id);
+int      cf_rv64_write_elf_object(const char *path);
+int      cf_rv64_write_elf_executable(const char *path);
+int      cf_rv64_write_elf_shared(const char *path, const char *soname);
+int      cf_rv64_link_files(const char *const *paths, int count, const char *out_path,
+                            bool shared);
 void     cf_x64_fixup_get(uint32_t index, uint32_t *patch_off, uint32_t *kind,
                           uint32_t *target_id);
 void     cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
                             bool strings_in_data, uint64_t (*import_va)(const char *));
+void     cf_x64_patch_image_ex(uint64_t text_va, uint64_t data_va, uint64_t string_va,
+                               bool strings_in_data, uint64_t (*import_va)(const char *),
+                               uint64_t (*import_got_va)(const char *));
 uint32_t cf_x64_import_count(void);
 const char *cf_x64_import_name(uint32_t index);
+void     cf_pe_x64_snapshot_tls(uint32_t base);
 int      cf_pe_x64_write(const char *path, bool linked);
+int      cf_pe_x64_write_dll(const char *path, bool linked);
+int      cf_macho_x64_write(const char *path, const char *identifier, struct CfDwarf *debug);
+int      cf_pe_arm64_write(const char *path, bool linked);
+int      cf_pe_arm64_write_dll(const char *path, bool linked);
+uint32_t cf_coff_arm64_write(const char *path);
+int      cf_arm64_link_pe_files(const char *const *paths, int count, const char *out_path,
+                                bool shared);
+int      cf_pe_x86_write(const char *path, bool linked);
+int      cf_pe_x86_write_dll(const char *path, bool linked);
+int      cf_coff_x86_write(const char *path);
+int      cf_x86_link_pe_files(const char *const *paths, int count, const char *out_path,
+                              bool shared);
+int      cf_x86_write_elf_executable(const char *path);
+int      cf_x86_link_elf_files(const char *const *paths, int count, const char *out_path,
+                               bool shared);
+int      cf_x86_write_elf_shared(const char *path, const char *soname);
+int      cf_elf32_hosted_write(const char *path);
+int      cf_elf32_hosted_write_shared(const char *path, const char *soname);
+int      cf_elf32_hosted_link_files(const char *const *paths, int count, const char *out_path,
+                                    bool shared);
+int      cf_x64_link_elf_files(const char *const *paths, int count, const char *out_path,
+                               bool shared);
+int      cf_x64_write_elf_object(const char *path);
+int      cf_x64_write_macho_object(const char *path);
+int      cf_x64_write_macho_dylib(const char *path, const char *identifier,
+                                  const char *install_name);
+int      cf_x64_link_macho_files(const char *const *paths, int count, const char *out_path,
+                                 bool shared);
+int      cf_x64_write_elf_executable(const char *path, struct CfDwarf *debug);
+/* x86-64 in-memory hosted object capture and multi-object executable link. */
+void    *cf_x64_capture_object(void);
+void     cf_x64_release_object(void *object);
+int      cf_x64_link_objects(void *const *objects, int count, const char *out_path,
+                             const char *identifier, bool shared, bool elf,
+                             struct CfDwarf *debug);
+int      cf_x64_write_elf_shared(const char *path, const char *soname);
 int      cf_coff_x64_write(const char *path);
 uint32_t cf_link_init_count(void);
 uint32_t cf_link_init_at(uint32_t index);
@@ -1737,6 +1965,42 @@ void     cf_bitstream_emit_rv32(void);
 void     cf_bitstream_emit_ppc32(void);
 void     cf_bitstream_emit_mips32(void);
 void     cf_bitstream_emit_or1k(void);
+void     cf_bitstream_emit_s390x(void);
+#define CF_S390X_SAVE_AREA 160u /* caller-provided area before stack arguments */
+
+/* s390x fixup kinds.  BRANCH and RESOLVED are emitter-internal; the rest are
+ * consumed by the ELF writer.  POOL_* fixups point at one 8-byte literal-pool
+ * slot holding an address, CALL_* at a BRASL displacement field. */
+#define CF_S390X_FIX_BRANCH       0u
+#define CF_S390X_FIX_CORE_CALL    1u
+#define CF_S390X_FIX_EXTERN_CALL  2u
+#define CF_S390X_FIX_POOL_STR     3u
+#define CF_S390X_FIX_POOL_GLOB    4u
+#define CF_S390X_FIX_POOL_CORE    5u
+#define CF_S390X_FIX_POOL_LABEL   6u
+#define CF_S390X_FIX_POOL_TEXT    7u
+#define CF_S390X_FIX_POOL_ZERO    8u
+#define CF_S390X_FIX_RESOLVED     9u
+#define CF_S390X_FIX_POOL_EXTERN 10u
+
+typedef struct {
+    uint32_t off;
+    uint32_t target;
+    uint8_t  kind;
+} CfS390xFixup;
+
+typedef struct { uint16_t wire; uint8_t size; } S390xArg;
+typedef struct { uint32_t off; uint32_t slot; } S390xLarl;
+typedef struct { uint32_t off; uint32_t target; uint8_t kind; } S390xPool;
+
+uint32_t cf_s390x_fixup_count(void);
+void     cf_s390x_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind,
+                            uint32_t *target);
+uint32_t cf_s390x_label_offset(uint32_t id);
+int      cf_s390x_write_elf_object(const char *path);
+void     cf_bm_s390x_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                               uint32_t entry_off, uint32_t init_off, bool has_init,
+                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 /* OpenRISC fixup records, consumed by the ELF32 OR1K object writer. */
 enum CfOr1kFixup {
     CF_OR1K_FIX_BRANCH = 0, /* intra-core l.bf/l.bnf, resolved by the emitter */
@@ -1748,7 +2012,8 @@ enum CfOr1kFixup {
     CF_OR1K_FIX_LABEL_ADDR,
     CF_OR1K_FIX_TEXT_ADDR,  /* movhi/ori pair -> an image offset */
     CF_OR1K_FIX_SWITCH_ENTRY,
-    CF_OR1K_FIX_EXTERN_CALL
+    CF_OR1K_FIX_EXTERN_CALL,
+    CF_OR1K_FIX_OBJ_EXTERN
 };
 uint32_t cf_or1k_fixup_count(void);
 void     cf_or1k_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
@@ -1765,7 +2030,8 @@ enum CfMips32Fixup {
     CF_MIPS32_FIX_LABEL_ADDR,
     CF_MIPS32_FIX_TEXT_ADDR,  /* lui/addiu pair -> an image offset */
     CF_MIPS32_FIX_SWITCH_ENTRY,
-    CF_MIPS32_FIX_EXTERN_CALL
+    CF_MIPS32_FIX_EXTERN_CALL,
+    CF_MIPS32_FIX_OBJ_EXTERN
 };
 uint32_t cf_mips32_fixup_count(void);
 void     cf_mips32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
@@ -1782,7 +2048,8 @@ enum CfPpc32Fixup {
     CF_PPC32_FIX_LABEL_ADDR,
     CF_PPC32_FIX_TEXT_ADDR, /* LIS/ORI pair -> an image offset */
     CF_PPC32_FIX_SWITCH_ENTRY,
-    CF_PPC32_FIX_EXTERN_CALL
+    CF_PPC32_FIX_EXTERN_CALL,
+    CF_PPC32_FIX_OBJ_EXTERN
 };
 uint32_t cf_ppc32_fixup_count(void);
 void     cf_ppc32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
@@ -1798,11 +2065,21 @@ enum CfRv32Fixup {
     CF_RV32_FIX_CORE_ADDR,  /* LUI/ADDI pair -> a core's code */
     CF_RV32_FIX_LABEL_ADDR,
     CF_RV32_FIX_SWITCH_ENTRY,
-    CF_RV32_FIX_EXTERN_CALL
+    CF_RV32_FIX_EXTERN_CALL,
+    CF_RV32_FIX_OBJ_EXTERN,
+    CF_RV32_FIX_OBJ_TLS     /* LUI/ADDI pair for a TLS GOT slot address */
 };
 uint32_t cf_rv32_fixup_count(void);
 void     cf_rv32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
 uint32_t cf_rv32_label_offset(uint32_t label);
+bool     cf_emit_console_program(void);
+bool     cf_console_puts(const ExternFn *fn);
+bool     cf_console_putchar(const ExternFn *fn);
+void     cf_write_console_program(const char *path);
+bool     cf_write_mz_header(FILE *file, uint32_t module_size, uint16_t extra,
+                            uint16_t ss, uint16_t sp);
+uint16_t cf_i8086_startup_size(void);
+uint16_t cf_cpm_startup_size(void);
 void     cf_bitstream_emit_x86(void);
 void     cf_bitstream_emit_xtensa(void);
 void     cf_bitstream_emit_z80(void);
@@ -1827,11 +2104,13 @@ enum CfArm32Fixup {
     CF_ARM32_FIX_OBJ_GLOB,   /* MOVW/MOVT pair against a global */
     CF_ARM32_FIX_OBJ_CORE,   /* MOVW/MOVT pair against a function */
     CF_ARM32_FIX_OBJ_EXTERN, /* MOVW/MOVT pair against an extern */
-    CF_ARM32_FIX_EXTERN_CALL
+    CF_ARM32_FIX_EXTERN_CALL,
+    CF_ARM32_FIX_OBJ_TLS     /* absolute word holding a TLS GOT slot address */
 };
 uint32_t cf_arm32_fixup_count(void);
 void     cf_arm32_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
 uint32_t cf_arm32_label_offset(uint32_t label);
+char    *cf_llvm_ir(size_t *length);
 void     cf_bitstream_emit_wasm(void);
 /* JVM target: lower every core through the typed stack IR and write one
  * classfile.  Strings live after the data arena in a shadow byte heap. */
@@ -1945,6 +2224,12 @@ void     cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32
 void     cf_bm_i8086_write_exe(const char *out_path, const uint8_t *code, uint32_t code_len,
                                uint32_t entry_off, uint32_t init_off, bool has_init,
                                const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_x86_dos32_write(const char *out_path, const uint8_t *code, uint32_t code_len,
+                               uint32_t entry_off, uint32_t init_off, bool has_init,
+                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+const uint8_t *cf_dos32_wrapper(bool line, uint32_t *len);
+void     cf_x86_dos32_patch(uint8_t *code, uint32_t code_base, uint32_t str_base,
+                            uint32_t data_base);
 void     cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_len,
                            uint32_t entry_off, uint32_t init_off, bool has_init,
                            const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);

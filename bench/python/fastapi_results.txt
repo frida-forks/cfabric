@@ -1,0 +1,10 @@
+# 3-Way HTTP Load Matrix: CPython+FastAPI vs CFabric Hybrid+FastAPI vs Native CF_RT_GROUP_HTTP
+Servers: CPython 3.15 + fastapi 0.168.3 | CFabric Hybrid auto-JIT | 35 KB Native ARM64 HTTP/1.1
+
+| Endpoint | CPython+FastAPI RPS | Hybrid+FastAPI RPS | **Native HTTP RPS** | Native vs CPython | Native p50 | CPython p50 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `/health` | 1,986 | 2,002 | **8,321** | **4.2×** | **0.110ms** | 0.48ms |
+| `/compute/prime/999983` | 2,031 | 1,914 | **8,213** | **4.0×** | **0.147ms** | 0.47ms |
+| `/compute/collatz/837799` | 1,660 | 1,853 | **7,571** | **4.6×** | **0.149ms** | 0.60ms |
+| `/compute/collatz_max/2000` | 83 | 1,126 | **2,193** | **26.4×** | **0.427ms** | 11.90ms |
+| `/compute/prime_count/10000` | 164 | 1,154 | **2,306** | **14.0×** | **0.425ms** | 6.40ms |

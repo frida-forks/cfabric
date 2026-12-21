@@ -16,6 +16,7 @@
  * boundaries (arguments, returns, call results) and for memory copies.
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "object.h"
 #include "rv64_enc.h"
 
 #include <string.h>
@@ -51,7 +52,9 @@ enum Rv32FixKind {
     RFIX_CORE_ADDR = CF_RV32_FIX_CORE_ADDR,  /* LUI+ADDI -> a core's code */
     RFIX_LABEL_ADDR = CF_RV32_FIX_LABEL_ADDR, /* LUI+ADDI -> a code label (per core) */
     RFIX_SWITCH_ENTRY = CF_RV32_FIX_SWITCH_ENTRY, /* jump-table word: label - pair address */
-    RFIX_EXTERN_CALL = CF_RV32_FIX_EXTERN_CALL    /* JAL ra to an extern symbol (object mode) */
+    RFIX_EXTERN_CALL = CF_RV32_FIX_EXTERN_CALL,   /* JAL ra to an extern symbol (object mode) */
+    RFIX_OBJ_EXTERN = CF_RV32_FIX_OBJ_EXTERN,
+    RFIX_OBJ_TLS = CF_RV32_FIX_OBJ_TLS
 };
 
 typedef struct {
@@ -773,6 +776,7 @@ static uint32_t s_va_base;       /* offset from s0 to that saved block */
 
 static void emit_core(IPCore *core) {
     core->jit_offset = s_off;
+    if (CF_DEBUG) cf_debug_core(core);
     s_argc = 0;
     s_va_home = core->uses_va_start != 0;
     s_va_base = 0;
@@ -931,6 +935,7 @@ static void emit_core(IPCore *core) {
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         const Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || g_cf_remat[i]) continue;
+        if (CF_DEBUG) cf_debug_pc(s_off, CF_DEBUG->nodes[i]);
         uint16_t dst = (uint16_t)(core->num_extra_flops + n->next);
 
         switch (n->op) {
@@ -1488,9 +1493,39 @@ static void emit_core(IPCore *core) {
             emit_pc_addr(RFIX_GLOB, (uint32_t)n->imm, RV_A0);
             store_wire(core, i, RV_A0);
             break;
+        case OP_TLS_ADDR: {
+            if (n->aux)
+                cf_die(0, "RV32 hosted TLS: extern thread-local is not supported yet");
+            if (g_cf.cli_flags & CLI_SHARED) {
+                /* a0 = __tls_get_addr(&tls_index) */
+                add_fixup(RFIX_OBJ_TLS, s_off, (uint32_t)n->imm);
+                rv_lui(RV_A0, 0);
+                rv_addi(RV_A0, RV_A0, 0);
+                add_fixup(RFIX_EXTERN_CALL, s_off, cf_elf32_tls_resolver());
+                rv_jal(RV_RA, 0);
+                store_wire(core, i, RV_A0);
+                break;
+            }
+            /* a0 = tp, a1 = TP-relative offset loaded from a linker GOT slot. */
+            rv_addi(RV_A0, 4u, 0); /* mv a0, tp */
+            add_fixup(RFIX_OBJ_TLS, s_off, (uint32_t)n->imm);
+            rv_lui(RV_A1, 0);
+            rv_addi(RV_A1, RV_A1, 0);
+            rv_lw(RV_A1, RV_A1, 0);
+            rv_add(RV_A0, RV_A0, RV_A1);
+            store_wire(core, i, RV_A0);
+            break;
+        }
         case OP_CORE_ADDR:
-            if (n->aux == 1) cf_die(0, "RV32: external function addresses are not supported");
-            emit_pc_addr(RFIX_CORE_ADDR, (uint32_t)n->imm, RV_A0);
+            if (n->aux == 1) {
+                if (!obj_mode()) cf_die(0, "RV32: external function addresses require object mode");
+                uint32_t at = s_off;
+                rv_lui(RV_A0, 0);
+                rv_addi(RV_A0, RV_A0, 0);
+                add_fixup(RFIX_OBJ_EXTERN, at, (uint32_t)n->imm);
+            } else {
+                emit_pc_addr(RFIX_CORE_ADDR, (uint32_t)n->imm, RV_A0);
+            }
             store_wire(core, i, RV_A0);
             break;
         case OP_MEM_LD: {

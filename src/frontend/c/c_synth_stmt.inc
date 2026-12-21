@@ -113,7 +113,7 @@ static CfStr asm_string(void) {
     if (peek_kind() != TOK_STR) cf_die((int)cur_line(), "expected assembly string");
     const Token *t = cur_tok();
     cf_token_pos++;
-    return cf_str(g_cf.str_pool + t->val, t->len);
+    return cf_c_metadata_text(t);
 }
 
 #include "c_inline_asm.inc"
@@ -160,11 +160,12 @@ static uint16_t switch_eq(uint16_t value, int64_t key, CType type) {
         uint16_t c = coerce_wire(emit_const_int(key), word_int_type(false), type);
         return emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, value, c, WIRE_NONE, 0);
     }
+    int32_t hi_off = (int32_t)cf_wide_limb_bytes();
     uint16_t h = wide_from_const((uint64_t)key);
     uint16_t lo = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ,
                             wide_ld(value, 0), wide_ld(h, 0), WIRE_NONE, 0);
     uint16_t hi = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ,
-                            wide_ld(value, 4), wide_ld(h, 4), WIRE_NONE, 0);
+                            wide_ld(value, hi_off), wide_ld(h, hi_off), WIRE_NONE, 0);
     return emit_node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, lo, hi, WIRE_NONE, 0);
 }
 static uint16_t switch_ge(uint16_t value, int64_t key, CType type, bool is_unsigned) {
@@ -173,8 +174,9 @@ static uint16_t switch_ge(uint16_t value, int64_t key, CType type, bool is_unsig
         return emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_HS : CC_GE,
                          value, c, WIRE_NONE, 0);
     }
+    int32_t hi_off = (int32_t)cf_wide_limb_bytes();
     uint16_t h = wide_from_const((uint64_t)key);
-    uint16_t ah = wide_ld(value, 4), bh = wide_ld(h, 4);
+    uint16_t ah = wide_ld(value, hi_off), bh = wide_ld(h, hi_off);
     uint16_t al = wide_ld(value, 0), bl = wide_ld(h, 0);
     uint16_t hi_gt = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL,
                               is_unsigned ? CC_HI : CC_GT, ah, bh, WIRE_NONE, 0);
@@ -190,8 +192,9 @@ static uint16_t switch_le(uint16_t value, int64_t key, CType type, bool is_unsig
         return emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_LS : CC_LE,
                          value, c, WIRE_NONE, 0);
     }
+    int32_t hi_off = (int32_t)cf_wide_limb_bytes();
     uint16_t h = wide_from_const((uint64_t)key);
-    uint16_t ah = wide_ld(value, 4), bh = wide_ld(h, 4);
+    uint16_t ah = wide_ld(value, hi_off), bh = wide_ld(h, hi_off);
     uint16_t al = wide_ld(value, 0), bl = wide_ld(h, 0);
     uint16_t hi_lt = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL,
                               is_unsigned ? CC_LO : CC_LT, ah, bh, WIRE_NONE, 0);
@@ -334,6 +337,7 @@ static CF_NOINLINE bool synth_self_tail_call(void) {
 }
 
 static void synth_stmt_value(ExprVal *value) {
+    if (CF_DEBUG) cf_debug_at(cf_token_pos, cur_line());
     CF_CHECK_STACK();
     uint16_t k = peek_kind();
     if (k == TOK_KW_CASE || k == TOK_KW_DEFAULT) {
@@ -426,10 +430,10 @@ static void synth_stmt_value(ExprVal *value) {
             tok_is_ident_eq(cur_tok(), symbol_name(SYM_CORE, s_cur_core_id)) &&
             g_cf.tokens[cf_token_pos + 1].kind == TOK_LPAREN &&
             s_cur_core->local_mem_bytes == 0 &&
-            !((CF_ABI_DARWIN || cf_target_windows()) && g_cf.target_arch == ARCH_ARM64 &&
+            !((cf_target_darwin() || cf_target_windows()) && g_cf.target_arch == ARCH_ARM64 &&
               s_cur_core->is_variadic) &&
             !cf_preemptible_function(s_cur_core) && !cf_core_has_quad_abi(s_cur_core) &&
-            !ty_is_struct(s_cur_core->ret_type)) {
+            g_cf.target_arch != ARCH_I8086 && !ty_is_struct(s_cur_core->ret_type)) {
             uint32_t p = cf_token_pos + 2;
             int depth = 1;
             while (g_cf.tokens[p].kind != TOK_EOF && depth > 0) {
@@ -444,7 +448,7 @@ static void synth_stmt_value(ExprVal *value) {
         uint16_t rw = convert_value(rv.wire, rv.type, s_cur_core->ret_type);
         flush_and_invalidate_flops();
         emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), ty_is_quad(s_cur_core->ret_type) ? ARG_QUAD : 0,
-                  rw, WIRE_NONE, WIRE_NONE, ty_is_wide_int(s_cur_core->ret_type) ? 8 : 0);
+                  rw, WIRE_NONE, WIRE_NONE, ty_is_wide_int(s_cur_core->ret_type) ? (int32_t)cf_wide_bytes() : 0);
         return;
     }
 
@@ -563,12 +567,12 @@ static void synth_stmt_value(ExprVal *value) {
 
     /* for (init; cond; step) body — loop-rotated + general counted-loop unrolling! */
     if (k == TOK_KW_FOR) {
-        /* Parallelization facts stashed for the generic lowering path below. */
+        ParReport *report = par_begin_report();
         int par_unroll_lanes = g_cf.par_threads;
-        LocalVar *par_iv_loc = NULL, *par_bound_loc = NULL;
-        CfStr     par_iv_name = {0};
-        int64_t   par_init_c = 0, par_step_c = 0, par_bound_c = 0;
-        bool      par_bound_const = false, par_eligible = false;
+        LocalVar *iv_loc = NULL, *bound_loc = NULL;
+        CfStr iv_name = {0};
+        int64_t init_c0 = 0, step_c = 0, bound_c = 0;
+        bool bound_is_const = false, par_eligible = false, dynamic_start = false;
 
         cf_token_pos++;
         uint32_t prev_locals = s_local_count;
@@ -589,158 +593,109 @@ static void synth_stmt_value(ExprVal *value) {
             synth_expr();
             expect_tok(TOK_SEMI, "';' in for init");
         }
-        uint32_t init_end = cf_token_pos; /* token just after ';' */
 
-        /* Check if init was a simple constant assignment to iv: [type] iv = [-]INT ; */
-        bool has_const_init = false;
-        int64_t init_c0 = 0;
-        CfStr init_iv_name = {0};
-        if (init_end >= init_start + 4 && g_cf.tokens[init_end - 1].kind == TOK_SEMI) {
-            uint32_t eq_p = init_end - 1;
-            if (init_end >= init_start + 4 &&
-                g_cf.tokens[init_end - 2].kind == TOK_INT &&
-                g_cf.tokens[init_end - 3].kind == TOK_ASSIGN &&
-                g_cf.tokens[init_end - 4].kind == TOK_IDENT) {
-                init_iv_name = tok_name(&g_cf.tokens[init_end - 4]);
-                init_c0 = g_cf.tokens[init_end - 2].val;
-                has_const_init = true;
-            } else if (init_end >= init_start + 5 &&
-                       g_cf.tokens[init_end - 2].kind == TOK_INT &&
-                       g_cf.tokens[init_end - 3].kind == TOK_MINUS &&
-                       g_cf.tokens[init_end - 4].kind == TOK_ASSIGN &&
-                       g_cf.tokens[init_end - 5].kind == TOK_IDENT) {
-                init_iv_name = tok_name(&g_cf.tokens[init_end - 5]);
-                init_c0 = -g_cf.tokens[init_end - 2].val;
-                has_const_init = true;
-            } else if (init_end >= init_start + 6 &&
-                       g_cf.tokens[init_end - 2].kind == TOK_INT &&
-                       (g_cf.tokens[init_end - 3].kind == TOK_PLUS ||
-                        g_cf.tokens[init_end - 3].kind == TOK_MINUS) &&
-                       g_cf.tokens[init_end - 4].kind == TOK_IDENT &&
-                       g_cf.tokens[init_end - 5].kind == TOK_ASSIGN &&
-                       g_cf.tokens[init_end - 6].kind == TOK_IDENT) {
-                /* Affine init: `iv = <ident> +/- K`.  Folds to a constant when
-                 * <ident> currently holds a literal, i.e. when this loop sits
-                 * inside an outer loop that is being unrolled.  Triangular
-                 * patterns like the 3-body `for (j = i + 1; j < 3; j++)` only
-                 * unroll (and therefore only constant-fold their array indices)
-                 * this way. */
-                CfStr src_name = tok_name(&g_cf.tokens[init_end - 4]);
-                int src_idx = cf_synth_find_local(src_name);
-                int64_t base = 0;
-                if (src_idx >= 0 && slot_const_value(s_locals[src_idx].slot, &base)) {
-                    int64_t k = (int64_t)g_cf.tokens[init_end - 2].val;
-                    init_iv_name = tok_name(&g_cf.tokens[init_end - 6]);
-                    init_c0 = (g_cf.tokens[init_end - 3].kind == TOK_MINUS) ? base - k : base + k;
-                    has_const_init = true;
-                }
-            }
-            (void)eq_p;
-        }
-
-        /* Pre-scan cond, step, and body boundaries to detect general unrollable counted loops */
         uint32_t cond_pos = cf_token_pos;
-        uint32_t cond_end = cond_pos;
-        {
-            int depth = 0;
-            while (g_cf.tokens[cond_end].kind != TOK_EOF) {
-                uint16_t tk = g_cf.tokens[cond_end].kind;
-                if (tk == TOK_LPAREN || tk == TOK_LBRACK) depth++;
-                else if (tk == TOK_RPAREN || tk == TOK_RBRACK) { if (depth > 0) depth--; }
-                else if (tk == TOK_SEMI && depth == 0) break;
-                cond_end++;
-            }
-        }
-        uint32_t step_pos = (g_cf.tokens[cond_end].kind == TOK_SEMI) ? cond_end + 1 : cond_end;
-        uint32_t step_end = step_pos;
-        {
-            int depth = 0;
-            while (g_cf.tokens[step_end].kind != TOK_EOF) {
-                uint16_t tk = g_cf.tokens[step_end].kind;
-                if (tk == TOK_LPAREN) depth++;
-                else if (tk == TOK_RPAREN) { if (depth == 0) break; depth--; }
-                step_end++;
-            }
-        }
+        uint32_t cond_end = for_clause_end(cond_pos, TOK_SEMI);
+        uint32_t step_pos = cond_end + (g_cf.tokens[cond_end].kind == TOK_SEMI);
+        uint32_t step_end = for_clause_end(step_pos, TOK_RPAREN);
         uint32_t body_pos = (g_cf.tokens[step_end].kind == TOK_RPAREN) ? step_end + 1 : step_end;
         uint32_t body_end = (body_pos > step_end) ? skip_for_body_stmt(body_pos) : 0;
 
-        /* Pattern-match counted loop: iv < bound ; (iv++ | ++iv | iv += step) */
-        uint16_t cond_kind = (cond_end - cond_pos == 3) ? g_cf.tokens[cond_pos + 1].kind : 0;
-        bool cond_ne = (cond_kind == TOK_NE);
-        if (body_end > body_pos && cond_end - cond_pos == 3 &&
-            g_cf.tokens[cond_pos].kind == TOK_IDENT &&
-            (cond_kind == TOK_LT || cond_ne) &&
-            s_cur_core->num_locals + 4 < MAX_LOCALS &&
-            g_cf.node_count + 1024 < MAX_NODES) {
-            CfStr iv_name = tok_name(&g_cf.tokens[cond_pos]);
+        /* Find the counter from the increment, including reversed comparisons. */
+        const Token *step = &g_cf.tokens[step_pos];
+        const Token *left = &g_cf.tokens[cond_pos], *right = left;
+        uint16_t cond_kind = 0;
+        if (cond_end - cond_pos == 3) {
+            right += 2;
+            cond_kind = left[1].kind;
+            const Token *counter = step + (step->kind == TOK_INC || step->kind == TOK_DEC);
+            if (counter->kind == TOK_IDENT && tok_is_ident_eq(right, tok_name(counter))) {
+                right = left;
+                left += 2;
+                if (cond_kind == TOK_GT) cond_kind = TOK_LT;
+                else if (cond_kind == TOK_GE) cond_kind = TOK_LE;
+                else if (cond_kind == TOK_LT) cond_kind = TOK_GT;
+                else if (cond_kind == TOK_LE) cond_kind = TOK_GE;
+            }
+        }
+        bool cond_ne = cond_kind == TOK_NE, inclusive = cond_kind == TOK_LE || cond_kind == TOK_GE;
+        bool descending = cond_kind == TOK_GT || cond_kind == TOK_GE;
+        if (body_end > body_pos && left->kind == TOK_IDENT &&
+            (cond_kind == TOK_LT || cond_ne || ((inclusive || descending) && g_cf.par_threads)) &&
+            s_cur_core->num_locals + 4 < MAX_LOCALS && g_cf.node_count + 1024 < MAX_NODES) {
+            iv_name = tok_name(left);
             int iv_idx = cf_synth_find_local(iv_name);
-            LocalVar *iv_loc = (iv_idx >= 0) ? &s_locals[iv_idx] : NULL;
+            iv_loc = (iv_idx >= 0) ? &s_locals[iv_idx] : NULL;
 
-            bool bound_is_const = false, bound_is_var = false;
-            int64_t bound_c = 0;
+            bool bound_is_var = false;
             CfStr bound_name = {0};
-            LocalVar *bound_loc = NULL;
-            if (g_cf.tokens[cond_pos + 2].kind == TOK_INT) {
+            if (right->kind == TOK_INT) {
                 bound_is_const = true;
-                bound_c = g_cf.tokens[cond_pos + 2].val;
-            } else if (g_cf.tokens[cond_pos + 2].kind == TOK_IDENT) {
-                bound_name = tok_name(&g_cf.tokens[cond_pos + 2]);
+                bound_c = right->val;
+            } else if (right->kind == TOK_IDENT) {
+                bound_name = tok_name(right);
                 int b_idx = cf_synth_find_local(bound_name);
                 bound_loc = (b_idx >= 0) ? &s_locals[b_idx] : NULL;
                 if (is_unroll_int_var(bound_loc) && bound_loc != iv_loc) bound_is_var = true;
             }
 
             bool step_is_const = false, step_is_var = false;
-            int64_t step_c = 0;
             CfStr step_name = {0};
             LocalVar *step_loc = NULL;
             uint32_t step_len = step_end - step_pos;
-            if (step_len == 2 &&
-                ((tok_is_ident_eq(&g_cf.tokens[step_pos], iv_name) && g_cf.tokens[step_pos + 1].kind == TOK_INC) ||
-                 (g_cf.tokens[step_pos].kind == TOK_INC && tok_is_ident_eq(&g_cf.tokens[step_pos + 1], iv_name)))) {
-                step_is_const = true;
-                step_c = 1;
-            } else if (step_len == 3 &&
-                       tok_is_ident_eq(&g_cf.tokens[step_pos], iv_name) &&
-                       g_cf.tokens[step_pos + 1].kind == TOK_PLUSEQ) {
-                if (g_cf.tokens[step_pos + 2].kind == TOK_INT && g_cf.tokens[step_pos + 2].val > 0) {
-                    step_is_const = true;
-                    step_c = g_cf.tokens[step_pos + 2].val;
-                } else if (g_cf.tokens[step_pos + 2].kind == TOK_IDENT) {
-                    step_name = tok_name(&g_cf.tokens[step_pos + 2]);
-                    int s_idx = cf_synth_find_local(step_name);
-                    step_loc = (s_idx >= 0) ? &s_locals[s_idx] : NULL;
-                    if (is_unroll_int_var(step_loc) && step_loc != iv_loc) step_is_var = true;
+            bool starts_iv = tok_is_ident_eq(step, iv_name);
+            uint16_t op = step_len == 2 ? step[starts_iv ? 1 : 0].kind : 0;
+            if (step_len == 2 && (starts_iv || tok_is_ident_eq(step+1, iv_name)) &&
+                (op == TOK_INC || op == TOK_DEC)) {
+                step_c = op == TOK_INC ? 1 : -1;
+            } else if (starts_iv && step_len == 3 &&
+                       (step[1].kind == TOK_PLUSEQ || step[1].kind == TOK_MINUSEQ)) {
+                if (step[2].kind == TOK_INT && step[2].val > 0) {
+                    step_c = step[1].kind == TOK_PLUSEQ ? step[2].val : -step[2].val;
+                } else if (step[1].kind == TOK_PLUSEQ && step[2].kind == TOK_IDENT) {
+                    step_name = tok_name(step+2);
+                    int id = cf_synth_find_local(step_name);
+                    step_loc = id >= 0 ? &s_locals[id] : NULL;
+                    step_is_var = is_unroll_int_var(step_loc) && step_loc != iv_loc;
                 }
+            } else if (starts_iv && step_len == 5 && step[1].kind == TOK_ASSIGN &&
+                       tok_is_ident_eq(step+2, iv_name) && step[4].kind == TOK_INT && step[4].val > 0) {
+                if (step[3].kind == TOK_PLUS) step_c = step[4].val;
+                if (step[3].kind == TOK_MINUS) step_c = -step[4].val;
             }
+            step_is_const = step_c != 0 && step_c >= -INT32_MAX && step_c <= INT32_MAX;
+            if ((step_c < 0) != descending && !cond_ne) goto generic_for;
 
             bool has_nested, has_ctrl, has_cont, has_branch, has_call, has_decl, has_jump;
             scan_for_body_features(body_pos, body_end,
                                    &has_nested, &has_ctrl, &has_cont,
                                    &has_branch, &has_call, &has_decl, &has_jump);
 
-            bool iv_ok = is_unroll_int_var(iv_loc) &&
-                         !has_nested && !has_jump &&
-                         !ident_modified_in_tokens(body_pos, body_end, iv_name) &&
-                         (!bound_is_var || !ident_modified_in_tokens(body_pos, body_end, bound_name)) &&
-                         (!step_is_var  || !ident_modified_in_tokens(body_pos, body_end, step_name));
-            bool const_init_match = has_const_init && cf_str_eq(init_iv_name, iv_name);
+            bool stable = is_unroll_int_var(iv_loc) &&
+                          !ident_modified_in_tokens(body_pos, body_end, iv_name) &&
+                          (!bound_is_var || !ident_modified_in_tokens(body_pos, body_end, bound_name)) &&
+                          (!step_is_var || !ident_modified_in_tokens(body_pos, body_end, step_name));
+            bool iv_ok_nested = stable && !has_jump;
+            bool iv_ok = iv_ok_nested && !has_nested && !(s_par_body && s_par_body->narrays);
+            bool const_init_match = for_constant_init(init_start, cond_pos, iv_name, &init_c0);
             uint32_t body_len = body_end - body_pos;
-
-            /* Record parallelizability for the generic path (after the fast paths). */
-            par_eligible = !cond_ne && !has_jump && is_unroll_int_var(iv_loc) && const_init_match &&
-                           step_is_const && step_c > 0 &&
-                           (bound_is_const || bound_is_var) &&
-                           !ident_modified_in_tokens(body_pos, body_end, iv_name);
-            if (par_eligible) {
-                par_iv_loc      = iv_loc;
-                par_bound_loc   = bound_loc;
-                par_init_c      = init_c0;
-                par_step_c      = step_c;
-                par_bound_c     = bound_c;
-                par_bound_const = bound_is_const;
-                par_iv_name = iv_name;
+            dynamic_start = !const_init_match && stable &&
+                            iv_loc >= &s_locals[prev_locals] && s_var_wire[iv_loc->slot] != WIRE_NONE;
+            if (cond_ne) {
+                if (!const_init_match || !bound_is_const || !step_is_const ||
+                    init_c0 < 0 || init_c0 > INT32_MAX || bound_c < 0 || bound_c > INT32_MAX ||
+                    (bound_c - init_c0) % step_c || (bound_c - init_c0) / step_c < 0)
+                    goto generic_for;
+                descending = step_c < 0;
+            }
+            par_eligible = iv_ok_nested && (const_init_match || dynamic_start) && step_is_const &&
+                           (bound_is_const || bound_is_var);
+            if (inclusive || descending || cond_ne) goto generic_for;
+            uint32_t in_s = body_pos, in_e = body_end;
+            if (body_len >= 2 && g_cf.tokens[in_s].kind == TOK_LBRACE &&
+                g_cf.tokens[in_e-1].kind == TOK_RBRACE) {
+                in_s++;
+                in_e--;
             }
 
             /* Masked blit (V8): a ternary byte select inside a pointer-walk
@@ -748,21 +703,10 @@ static void synth_stmt_value(ExprVal *value) {
              * gets its own matcher first.  The ternary's ':' trips the
              * has_jump label heuristic, and the exact body match below is a
              * stronger check than that heuristic anyway. */
-            bool iv_ok_blit = is_unroll_int_var(iv_loc) && !has_nested &&
-                              !ident_modified_in_tokens(body_pos, body_end, iv_name) &&
-                              (!bound_is_var || !ident_modified_in_tokens(body_pos, body_end, bound_name)) &&
-                              (!step_is_var  || !ident_modified_in_tokens(body_pos, body_end, step_name));
             if (has_branch && !has_ctrl && !has_call && !has_decl &&
-                iv_ok_blit && step_is_const && step_c == 1 && const_init_match &&
+                stable && !has_nested && step_is_const && step_c == 1 && const_init_match &&
                 (!cond_ne || init_c0 == 0) &&
                 (bound_is_const || bound_is_var)) {
-                uint32_t in_s = body_pos, in_e = body_end;
-                if (in_e >= in_s + 2 &&
-                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
-                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
-                    in_s++;
-                    in_e--;
-                }
                 if (try_synth_simd_blit(in_s, in_e, body_pos, iv_loc,
                                         bound_is_const, bound_c, bound_loc)) {
                     cf_token_pos = body_end;
@@ -780,13 +724,6 @@ static void synth_stmt_value(ExprVal *value) {
             if (iv_ok && !cond_ne && !has_branch && !has_ctrl && !has_call && !has_decl &&
                 body_len <= 34 && (bound_is_const || bound_is_var) &&
                 step_is_const && step_c == 1) {
-                uint32_t in_s = body_pos, in_e = body_end;
-                if (in_e >= in_s + 2 &&
-                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
-                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
-                    in_s++;
-                    in_e--;
-                }
                 if (try_synth_simd_for(in_s, in_e, body_pos, iv_name, iv_loc,
                                        bound_is_const, bound_c, bound_loc)) {
                     cf_token_pos = body_end;
@@ -797,8 +734,6 @@ static void synth_stmt_value(ExprVal *value) {
 
             /* Case A: Full unroll small constant-trip inner loops (1..4 trips, 5..12 call-free trips
              * within size budget, or tiny 1..4-trip call-free nested loops like 3x3/3-body). */
-            bool iv_ok_nested = is_unroll_int_var(iv_loc) && !has_jump &&
-                                !ident_modified_in_tokens(body_pos, body_end, iv_name);
             if (!cond_ne && (iv_ok || (iv_ok_nested && has_nested)) &&
                 const_init_match && bound_is_const && step_is_const && step_c > 0 &&
                 bound_c > init_c0 && body_len <= 160) {
@@ -960,13 +895,6 @@ static void synth_stmt_value(ExprVal *value) {
             if (!has_nested && !has_ctrl && !has_jump &&
                 step_is_const && step_c == 1 && body_len <= 26 &&
                 (bound_is_const || bound_is_var)) {
-                uint32_t in_s = body_pos, in_e = body_end;
-                if (in_e >= in_s + 2 &&
-                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
-                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
-                    in_s++;
-                    in_e--;
-                }
                 if (try_synth_simd_shift_max_for(in_s, in_e, body_pos, iv_name, iv_loc,
                                                  bound_is_const, bound_c, bound_loc)) {
                     cf_token_pos = body_end;
@@ -979,13 +907,6 @@ static void synth_stmt_value(ExprVal *value) {
             if (iv_ok && has_branch && !has_ctrl && !has_call &&
                 step_is_const && step_c == 1 && body_len <= 36 &&
                 (bound_is_const || bound_is_var)) {
-                uint32_t in_s = body_pos, in_e = body_end;
-                if (in_e >= in_s + 2 &&
-                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
-                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
-                    in_s++;
-                    in_e--;
-                }
                 if (try_synth_simd_minmax_for(in_s, in_e, body_pos, iv_name, iv_loc,
                                               bound_is_const, bound_c, bound_loc)) {
                     cf_token_pos = body_end;
@@ -1005,13 +926,6 @@ static void synth_stmt_value(ExprVal *value) {
                 (!step_is_const || step_c <= 1024)) {
 
                 /* Unwrap optional single-statement { ... } for idiom detection */
-                uint32_t in_s = body_pos, in_e = body_end;
-                if (in_e >= in_s + 2 &&
-                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
-                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
-                    in_s++;
-                    in_e--;
-                }
                 uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
 
                 /* General 128-bit SIMD Auto-Vectorizer (V1..V5: fill, copy, bitwise/arith, SAXPY, sum/dot) */
@@ -1359,6 +1273,17 @@ static void synth_stmt_value(ExprVal *value) {
                     }
                 }
 
+                /* Prefer SIMD first, then independent reductions, then scalar unrolling. */
+                if (par_eligible && g_cf.par_threads && !s_in_par_synth &&
+                    try_synth_parallel_for(body_pos, body_end, iv_name, iv_loc,
+                                           bound_is_const, bound_c, bound_loc, init_c0, step_c,
+                                           inclusive, dynamic_start, prev_locals, true)) {
+                    if (report) report->site = &s_par_sites[s_par_site_count-1];
+                    cf_token_pos = body_end;
+                    s_local_count = prev_locals;
+                    return;
+                }
+
                 /* General C3: 4x parallel-offset unroll + 1x remainder (SAXPY, dot, general loops) */
                 int lim4_slot = alloc_temp_int_slot();
 
@@ -1455,6 +1380,7 @@ static void synth_stmt_value(ExprVal *value) {
             }
         }
 
+generic_for: ;
         uint32_t lbl_top  = alloc_label();
         uint32_t lbl_step = alloc_label();
         uint32_t lbl_end  = alloc_label();
@@ -1467,35 +1393,29 @@ static void synth_stmt_value(ExprVal *value) {
         }
 
         /* RTL / explicit spatial unroll: N datapath lanes in one FSM state. */
-        if (par_eligible && (g_cf.par_threads > 1 || hls_unroll_uf > 1) && par_unroll_lanes > 0 &&
+        if (par_eligible && !inclusive && !descending && !dynamic_start && (g_cf.par_threads > 1 || hls_unroll_uf > 1) && par_unroll_lanes > 0 &&
             !(g_cf.cli_flags & CLI_BARE_METAL) &&
             ((g_cf.cli_flags & CLI_VERILOG) || g_cf.par_unroll) &&
-            try_synth_unroll_for(body_pos, body_end, par_iv_loc,
-                                 par_bound_const, par_bound_c, par_bound_loc,
-                                 par_step_c, par_unroll_lanes)) {
+            try_synth_unroll_for(body_pos, body_end, iv_loc,
+                                 bound_is_const, bound_c, bound_loc,
+                                 step_c, par_unroll_lanes)) {
             s_local_count = prev_locals;
             return;
         }
 
-        /* Automatic thread parallelization (--parallel): split this loop across
-         * cores when the body provably writes nothing shared. Must stay after the
-         * SIMD/unroll specialisations so those keep priority, and must consume the
-         * loop's tokens when it succeeds. Any core is eligible: the context block
-         * lives in the caller's frame, so regions are re-entrant, and a region
-         * entered from inside another one degrades to serial (runtime depth guard). */
-        if (g_cf.par_threads > 0 && par_eligible &&
-            !(g_cf.cli_flags & CLI_VERILOG) &&
-            /* Threads need a host runtime. RV64 bare metal has an SMP dispatcher
-             * (src/bm_rv64.c) but the region path is not enabled yet: it
-             * livelocks, with no trap logged. Gate it off rather than ship it. */
-            !(g_cf.cli_flags & CLI_BARE_METAL) && g_cf.target_arch == HOST_ARCH &&
-            try_synth_parallel_for(body_pos, body_end, par_iv_name, par_iv_loc,
-                                   par_bound_const, par_bound_c, par_bound_loc,
-                                   par_init_c, par_step_c)) {
+        /* Range products use a native 64-bit word. Cross targets must not
+         * gain a dependency on the host dispatcher. */
+        if (!par_eligible) s_par_reject = "unsupported loop form";
+        else if (try_synth_parallel_for(body_pos, body_end, iv_name, iv_loc,
+                                   bound_is_const, bound_c, bound_loc,
+                                   init_c0, step_c, inclusive, dynamic_start, prev_locals, false)) {
+            if (report) report->site = &s_par_sites[s_par_site_count-1];
             cf_token_pos = body_end;
             s_local_count = prev_locals;
             return;
         }
+
+        if (report) report->reason = s_par_reject;
 
         /* Entry guard */
         bool has_cond = (peek_kind() != TOK_SEMI);
@@ -1513,27 +1433,19 @@ static void synth_stmt_value(ExprVal *value) {
         expect_tok(TOK_SEMI, "';' in for cond");
         emit_block_label(lbl_top);
 
-        /* Record step tokens, skip to ')' so body synthesizes before step */
-        step_pos = cf_token_pos;
-        bool has_step = (peek_kind() != TOK_RPAREN);
-        if (has_step) {
-            int depth = 0;
-            while (peek_kind() != TOK_EOF) {
-                if (peek_kind() == TOK_LPAREN) depth++;
-                else if (peek_kind() == TOK_RPAREN) {
-                    if (depth == 0) break;
-                    depth--;
-                }
-                cf_token_pos++;
-            }
-        }
+        bool has_step = step_pos != step_end;
+        cf_token_pos = step_end;
         expect_tok(TOK_RPAREN, "')' in for");
 
         s_break_lbl[s_loop_sp]      = lbl_end;
         s_cont_lbl[s_loop_sp]       = lbl_step;
         s_loop_is_switch[s_loop_sp] = 0;
         s_loop_sp++;
+        uint32_t inner_first = g_cf.node_count;
         synth_stmt();
+        if (s_par_body && par_eligible && !dynamic_start && iv_loc->type.base == TY_I32)
+            par_inner_range(iv_loc->slot, inner_first, init_c0, step_c,
+                            bound_is_const, bound_c, bound_loc, inclusive);
         s_loop_sp--;
 
         emit_block_label(lbl_step);

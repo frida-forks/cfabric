@@ -1,6 +1,4 @@
 /* Expression parsing, operator lowering and string concatenation. */
-static TsValue concatenate(TsParser *p, TsValue lhs, TsValue rhs, int line);
-
 enum { PREC_EQUAL = 6, PREC_RELATION, PREC_SHIFT, PREC_ADD, PREC_MULTIPLY, PREC_POWER, PREC_UNARY };
 
 static TsValue template_literal(TsParser *p) {
@@ -11,12 +9,11 @@ static TsValue template_literal(TsParser *p) {
         TsValue item = expression(p, 1);
         /* An object conversion may have side effects. Run it before
          * evaluating the next interpolation, keeping scalar parts unboxed. */
-        if (item.type == TS_TYPE_ANY)
-            item = throwing_builtin(p, CF_STR_LIT("__cf_ts_interpolate"), TS_TYPE_ANY, &item, 1);
+        item = interpolate(p, item);
         value = concatenate(p, value, item, part.line);
         part = p->lex.token;
         if (part.kind != TS_TEMPLATE_END && part.kind != TS_TEMPLATE_MIDDLE)
-            cf_die(part.line, "TypeScript: expected '}' in template literal");
+            ts_die(part.line, "expected '}' in template literal");
         if (part.text.len > 2) value = concatenate(p, value, string_literal(p, part), part.line);
         advance(&p->lex);
     }
@@ -24,10 +21,110 @@ static TsValue template_literal(TsParser *p) {
 }
 
 static bool boxed_numeric(TsValue v) {
-    return v.type == TS_TYPE_ANY || v.type == TS_TYPE_BIGINT;
+    return v.type == TS_TYPE_ANY || v.type == TS_TYPE_BIGINT || v.type == TS_TYPE_BIGINT_U64;
+}
+
+static bool bigint_u64_wire(TsParser *p, TsValue v, uint16_t *out_wire, uint64_t *out_const, bool *is_const) {
+    *is_const = false;
+    if (v.type == TS_TYPE_BIGINT_U64) {
+        *out_wire = v.wire;
+        return true;
+    }
+    const CfTsBigInt *bi = bigint_constant(v);
+    if (bi && !bi->negative && bi->length <= 2) {
+        uint64_t w = bi->length == 0 ? 0 : bi->length == 1 ? (uint64_t)bi->words[0] :
+                     (((uint64_t)bi->words[1] << 32) | bi->words[0]);
+        *out_const = w;
+        *is_const = true;
+        *out_wire = constant(p, 0, (int64_t)w);
+        return true;
+    }
+    return false;
+}
+
+static bool token_is_mask64(TsParser *p, TsToken tok) {
+    if (tok.kind == TS_BIGINT &&
+        (cf_str_eq(tok.text, CF_STR_LIT("0xffffffffffffffffn")) ||
+         cf_str_eq(tok.text, CF_STR_LIT("0xFFFFFFFFFFFFFFFFn")) ||
+         cf_str_eq(tok.text, CF_STR_LIT("18446744073709551615n"))))
+        return true;
+    if (tok.kind == TS_NAME) {
+        const TsLocal *loc = find_local(p, tok.text);
+        if (loc && loc->const_bi_off) {
+            const CfTsBigInt *bi = (const CfTsBigInt *)(g_cf.str_pool + (loc->const_bi_off - 1));
+            if (!bi->negative && bi->length == 2 &&
+                bi->words[0] == 0xffffffffu && bi->words[1] == 0xffffffffu)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool paren_is_u64_masked(TsParser *p) {
+    TsLexer saved = p->lex;
+    unsigned depth = 1;
+    int prev = '(';
+    bool safe = true;
+    while (p->lex.token.kind && depth) {
+        int k = p->lex.token.kind;
+        if (k == '(') depth++;
+        else if (k == ')') {
+            depth--;
+            if (!depth) { advance(&p->lex); break; }
+        } else {
+            if (k == '/' || k == '%' || k == TS_POWER || k == '~' || k == ',' ||
+                k == '?' || k == '=' || k == TS_COMPOUND || k == TS_LOGICAL_ASSIGN)
+                safe = false;
+            if (k == '>' && p->lex.next[0] == '>' && prev != TS_NAME && prev != TS_BIGINT)
+                safe = false;
+            if (k == '-' && (prev == '(' || prev == '+' || prev == '-' || prev == '*' ||
+                             prev == '&' || prev == '|' || prev == '^' || prev == '<' || prev == '>'))
+                safe = false;
+        }
+        prev = k;
+        advance(&p->lex);
+    }
+    bool ok = safe && depth == 0 && p->lex.token.kind == '&';
+    if (ok) {
+        advance(&p->lex);
+        ok = token_is_mask64(p, p->lex.token);
+    }
+    p->lex = saved;
+    return ok;
 }
 
 static TsValue numeric_op(TsParser *p, int line, int kind, TsValue lhs, TsValue rhs) {
+    if (lhs.type == TS_TYPE_BIGINT_U64 || rhs.type == TS_TYPE_BIGINT_U64) {
+        uint16_t lw = WIRE_NONE, rw = WIRE_NONE;
+        uint64_t lc = 0, rc = 0;
+        bool l_is_c = false, r_is_c = false;
+        if (kind == '&' || kind == '|' || kind == '^') {
+            if (bigint_u64_wire(p, lhs, &lw, &lc, &l_is_c) &&
+                bigint_u64_wire(p, rhs, &rw, &rc, &r_is_c)) {
+                if (kind == '&' && r_is_c && rc == UINT64_MAX && lhs.type == TS_TYPE_BIGINT_U64)
+                    return lhs;
+                if (kind == '&' && l_is_c && lc == UINT64_MAX && rhs.type == TS_TYPE_BIGINT_U64)
+                    return rhs;
+                uint8_t bop = kind == '&' ? OP_AND : kind == '|' ? OP_OR : OP_XOR;
+                return ts_value(TS_TYPE_BIGINT_U64, op(p, bop, 0, lw, rw));
+            }
+        } else if (kind == 'R' && lhs.type == TS_TYPE_BIGINT_U64) {
+            if (bigint_u64_wire(p, rhs, &rw, &rc, &r_is_c) && r_is_c && rc < 64) {
+                return ts_value(TS_TYPE_BIGINT_U64, op(p, OP_LSR, 0, lhs.wire, rw));
+            }
+        } else if (p->u64_mod_depth > 0 && (kind == '+' || kind == '-' || kind == '*' || kind == 'L')) {
+            if (bigint_u64_wire(p, lhs, &lw, &lc, &l_is_c) &&
+                bigint_u64_wire(p, rhs, &rw, &rc, &r_is_c)) {
+                if (kind == 'L') {
+                    if (r_is_c && rc < 64)
+                        return ts_value(TS_TYPE_BIGINT_U64, op(p, OP_SHL, 0, lw, rw));
+                } else {
+                    uint8_t aop = kind == '+' ? OP_ADD : kind == '-' ? OP_SUB : OP_MUL;
+                    return ts_value(TS_TYPE_BIGINT_U64, op(p, aop, 0, lw, rw));
+                }
+            }
+        }
+    }
     const CfTsBigInt *a = bigint_constant(lhs), *b = bigint_constant(rhs);
     bool shift = kind == 'L' || kind == 'R';
     if (a && b && a->length <= TS_FOLD_WORDS && b->length <= TS_FOLD_WORDS &&
@@ -42,11 +139,20 @@ static TsValue numeric_op(TsParser *p, int line, int kind, TsValue lhs, TsValue 
     TsValue args[3];
     args[0] = coerce(p, line, TS_TYPE_ANY, lhs);
     args[1] = unary ? args[0] : coerce(p, line, TS_TYPE_ANY, rhs);
+    bool imm0 = lhs.type == TS_TYPE_BIGINT && g_cf.nodes[lhs.wire].op == OP_STR_ADDR && args[0].wire == lhs.wire;
+    bool imm1 = !unary && rhs.type == TS_TYPE_BIGINT && g_cf.nodes[rhs.wire].op == OP_STR_ADDR && args[1].wire == rhs.wire;
+    bool safe_borrow = lhs.type == TS_TYPE_BIGINT && (unary || rhs.type == TS_TYPE_BIGINT) &&
+                       (kind == '+' || kind == '-' || kind == '*' || kind == '&' ||
+                        kind == '|' || kind == '^' || kind == 'N' || kind == '~' ||
+                        ((kind == 'L' || kind == 'R') && imm1));
+    bool bor0 = safe_borrow && !imm0 && cancel_local_retain(p, &args[0], false);
+    if (unary) args[1] = args[0];
+    bool bor1 = safe_borrow && !unary && !imm1 && cancel_local_retain(p, &args[1], false);
     args[2] = ts_value(TY_I64, constant(p, FLAG_NONNEG, kind));
     begin_throwing_call(p);
     TsValue result = runtime_call(p, CF_STR_LIT("__cf_ts_arithmetic"), TS_TYPE_ANY, args, 3);
-    if (!unary) release_value(p, args[1]);
-    release_value(p, args[0]);
+    if (!unary && !imm1 && !bor1) release_value(p, args[1]);
+    if (!imm0 && !bor0) release_value(p, args[0]);
     end_throwing_call(p);
     if (lhs.type == TS_TYPE_BIGINT && rhs.type == TS_TYPE_BIGINT) result.type = TS_TYPE_BIGINT;
     return result;
@@ -56,11 +162,53 @@ static TsValue bitwise_op(TsParser *p, TsToken token, TsValue lhs, TsValue rhs) 
     int kind = token.kind == TS_SHL ? 'L' : token.kind == TS_SHR ? 'R' :
                token.kind == TS_USHR ? 'U' : token.kind;
     if (boxed_numeric(lhs) || boxed_numeric(rhs)) return numeric_op(p, token.line, kind, lhs, rhs);
-    TsValue args[3];
-    args[0] = coerce(p, token.line, TY_F64, lhs);
-    args[1] = coerce(p, token.line, TY_F64, rhs);
-    args[2] = ts_value(TY_I64, constant(p, FLAG_NONNEG, kind));
-    return runtime_call(p, CF_STR_LIT("__cf_ts_bitwise"), TY_F64, args, 3);
+    TsValue a = coerce(p, token.line, TY_F64, lhs);
+    TsValue b = coerce(p, token.line, TY_F64, rhs);
+    /* Inline exact int32 fast path for JS bitwise ops (e.g. `(lo + hi) >> 1`).
+     * Falls back to __cf_ts_bitwise for NaN, Inf, fractional, or out-of-int32 inputs. */
+    uint32_t slow = label(p), done = label(p);
+    uint16_t out = slot(p, TY_F64);
+    uint16_t ai = op(p, OP_FTOI, 0, a.wire, WIRE_NONE);
+    uint16_t a32 = op(p, OP_SXTW, 0, ai, WIRE_NONE);
+    uint16_t aback = op(p, OP_ITOF, FLAG_FLOAT, a32, WIRE_NONE);
+    uint16_t a_ok = emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, CC_EQ, aback, a.wire, 0);
+    branch(p, OP_BRZ, a_ok, slow);
+    uint16_t bi = op(p, OP_FTOI, 0, b.wire, WIRE_NONE);
+    uint16_t b32 = op(p, OP_SXTW, 0, bi, WIRE_NONE);
+    uint16_t bback = op(p, OP_ITOF, FLAG_FLOAT, b32, WIRE_NONE);
+    uint16_t b_ok = emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, CC_EQ, bback, b.wire, 0);
+    branch(p, OP_BRZ, b_ok, slow);
+    uint16_t res_f;
+    if (kind == '~') {
+        uint16_t neg1 = constant(p, 0, -1);
+        uint16_t r = op(p, OP_XOR, 0, a32, neg1);
+        uint16_t r32 = op(p, OP_SXTW, 0, r, WIRE_NONE);
+        res_f = op(p, OP_ITOF, FLAG_FLOAT, r32, WIRE_NONE);
+    } else if (kind == 'R' || kind == 'L' || kind == 'U') {
+        uint16_t mask31 = constant(p, FLAG_NONNEG, 31);
+        uint16_t sh_w = op(p, OP_AND, 0, b32, mask31);
+        if (kind == 'U') {
+            uint16_t au = op(p, OP_UXTW, 0, a32, WIRE_NONE);
+            uint16_t r = op(p, OP_LSR, 0, au, sh_w);
+            res_f = op(p, OP_UTOF, FLAG_FLOAT, r, WIRE_NONE);
+        } else {
+            uint16_t r = op(p, kind == 'R' ? OP_ASR : OP_SHL, 0, a32, sh_w);
+            uint16_t r32 = op(p, OP_SXTW, 0, r, WIRE_NONE);
+            res_f = op(p, OP_ITOF, FLAG_FLOAT, r32, WIRE_NONE);
+        }
+    } else {
+        uint8_t bop = kind == '&' ? OP_AND : kind == '|' ? OP_OR : OP_XOR;
+        uint16_t r = op(p, bop, 0, a32, b32);
+        uint16_t r32 = op(p, OP_SXTW, 0, r, WIRE_NONE);
+        res_f = op(p, OP_ITOF, FLAG_FLOAT, r32, WIRE_NONE);
+    }
+    write_slot(p, ts_value(TY_F64, res_f), out);
+    branch(p, OP_JMP, WIRE_NONE, done);
+    branch(p, OP_LABEL, WIRE_NONE, slow);
+    TsValue args[3] = {a, b, ts_value(TY_I64, constant(p, FLAG_NONNEG, kind))};
+    write_slot(p, runtime_call(p, CF_STR_LIT("__cf_ts_bitwise"), TY_F64, args, 3), out);
+    branch(p, OP_LABEL, WIRE_NONE, done);
+    return ts_value(TY_F64, read_slot(p, TY_F64, out));
 }
 
 static TsValue operand(TsParser *p) {
@@ -68,7 +216,10 @@ static TsValue operand(TsParser *p) {
     if (tok.kind == TS_TEMPLATE_HEAD || (tok.kind == TS_TEMPLATE_END && *tok.text.ptr == '`'))
         return template_literal(p);
     if (take(p, '(')) {
+        bool masked = paren_is_u64_masked(p);
+        if (masked) p->u64_mod_depth++;
         TsValue value = sequence_expression(p);
+        if (masked) p->u64_mod_depth--;
         expect(p, ')', "')'");
         return value;
     }
@@ -83,7 +234,7 @@ static TsValue operand(TsParser *p) {
     }
     if (take(p, TS_AWAIT)) {
         if (!p->async_body && (g_cf.main_core_id < 0 || p->core != &g_cf.cores[g_cf.main_core_id]))
-            cf_die(tok.line, "TypeScript: await requires an async function or module scope");
+            ts_die(tok.line, "await requires an async function or module scope");
         p->await_depth++;
         TsValue value = expression(p, PREC_UNARY);
         p->await_depth--;
@@ -127,7 +278,7 @@ static TsValue operand(TsParser *p) {
         expect(p, '.', "'.' after console");
         TsToken method = name_token(p);
         if (!cf_str_eq(method.text, CF_STR_LIT("log")) && !cf_str_eq(method.text, CF_STR_LIT("error")))
-            cf_die(method.line, "TypeScript: console supports only log() and error()");
+            ts_die(method.line, "console supports only log() and error()");
         return intrinsic_value(p, method.text);
     }
     if (take(p, TS_THIS)) {
@@ -174,12 +325,15 @@ static TsValue operand(TsParser *p) {
             return runtime_call(p, CF_STR_LIT("__cf_ts_object_constructor"), TS_TYPE_ANY, NULL, 0);
         if (binding && binding->kind == TS_BUILTIN && !find_local(p, name.text))
             return binding->lower(p, binding->id, name.line);
+        if (binding && binding->kind == TS_NAMESPACE && files[binding->id].namespace_object &&
+            !find_local(p, name.text) && p->lex.token.kind != '.') return namespace_value(p, binding->id);
         if (p->lex.token.kind == '(' ||
             (p->lex.token.kind == '.' && !variable(p, name.text))) return parse_call(p, name);
         return local_value(p, name);
     }
-    if (tok.kind == TS_FUNCTION) cf_die(tok.line, "TypeScript: function expressions are unsupported");
-    cf_die(tok.line, "TypeScript: expected an expression");
+    if (tok.kind == TS_FUNCTION) ts_die(tok.line, "function expressions are unsupported");
+    if (tok.kind == TS_YIELD) ts_die(tok.line, "unsupported yield expression in native code");
+    ts_die(tok.line, "expected an expression");
 }
 
 /* Combine shifts only in operator position. Nested types such as
@@ -220,21 +374,26 @@ static uint16_t compare(TsParser *p, int kind, TsValue a, TsValue b) {
     if (a.type == TY_BOOL)
         return emit(p, OP_CMP, FLAG_PURE | FLAG_BOOL, kind == TS_EQ ? CC_EQ : CC_NE,
                     a.wire, b.wire, 0);
+    if (a.type == TS_TYPE_INT && b.type == TS_TYPE_INT) {
+        uint8_t cc = kind == TS_EQ ? CC_EQ : kind == TS_NE ? CC_NE :
+                     kind == '<' ? CC_LT : kind == TS_LE ? CC_LE :
+                     kind == '>' ? CC_GT : CC_GE;
+        return emit(p, OP_CMP, FLAG_PURE | FLAG_BOOL, cc, a.wire, b.wire, 0);
+    }
 
     if (kind == '<' || kind == TS_LE) {
         TsValue swap = a;
         a = b;
         b = swap;
     }
-    bool equality = kind == TS_EQ || kind == TS_NE;
+    if (kind == TS_EQ || kind == TS_NE)
+        return emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, kind == TS_EQ ? CC_EQ : CC_NE,
+                    a.wire, b.wire, 0);
     uint8_t cc = (kind == '<' || kind == '>') ? CC_GT : CC_GE;
     /* GE and GT are false for NaN on both native backends. Keep the integer
      * result so a branch on false cannot invert the floating-point comparison. */
     uint16_t ordered = emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, cc, a.wire, b.wire, 0);
-    if (!equality) return boolean_bit(p, ordered);
-    uint16_t reverse = emit(p, OP_FCMP, FLAG_PURE | FLAG_BOOL, CC_GE, b.wire, a.wire, 0);
-    uint16_t result = op(p, OP_AND, FLAG_BOOL, ordered, reverse);
-    return kind == TS_NE ? op(p, OP_LNOT, FLAG_BOOL, result, WIRE_NONE) : result;
+    return boolean_bit(p, ordered);
 }
 
 static bool string_like(TsValue value) {
@@ -242,7 +401,7 @@ static bool string_like(TsValue value) {
 }
 
 static void check_string_conversion(TsValue value, int line) {
-    if (value.type == TY_VOID) cf_die(line, "TypeScript: cannot convert void to string");
+    if (value.type == TY_VOID) ts_die(line, "cannot convert void to string");
 }
 
 static uint32_t part_count(TsValue value) {
@@ -254,7 +413,7 @@ static TsValue concatenate(TsParser *p, TsValue lhs, TsValue rhs, int line) {
     check_string_conversion(rhs, line);
     uint32_t count = part_count(lhs) + part_count(rhs);
     if (count > MAX_NODES || p->concat_count >= MAX_NODES)
-        cf_die(line, "TypeScript: too many concatenation operands");
+        ts_die(line, "too many concatenation operands");
     uint16_t index = (uint16_t)p->concat_count++;
     concats[index] = (TsConcat){lhs, rhs, count};
     return ts_value(TS_TYPE_CONCAT, index);
@@ -320,7 +479,7 @@ static uint64_t runtime_part_kind(TsValue value) {
     case TY_BOOL: return CF_TS_PART_BOOLEAN;
     case TS_TYPE_ANY: case TS_TYPE_BIGINT: return CF_TS_PART_ANY;
     }
-    cf_die(0, "TypeScript: invalid concatenation operand");
+    ts_die(0, "invalid concatenation operand");
 }
 
 static void store_part_word(TsParser *p, uint16_t base, int32_t offset, uint16_t wire, bool number) {
@@ -335,17 +494,26 @@ static TsValue emit_parts(TsParser *p, uint32_t count, bool log) {
     uint32_t bytes = count * sizeof(CfTsStringPart);
     if (bytes > p->core->local_mem_bytes) p->core->local_mem_bytes = bytes;
     uint16_t base = emit(p, OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, 0);
+    uint64_t borrowed_mask = 0;
     for (uint32_t i = 0; i < count; i++) {
         TsValue part = concat_parts[i];
+        if (part.type == TS_TYPE_INT) part = coerce(p, 0, TY_F64, part);
+        if (i < 64 && part.type == TS_TYPE_STRING &&
+            cancel_local_retain(p, &part, false))
+            borrowed_mask |= UINT64_C(1) << i;
         int32_t at = (int32_t)(i * sizeof(CfTsStringPart));
         uint16_t kind = constant(p, FLAG_NONNEG, (int64_t)runtime_part_kind(part));
         store_part_word(p, base, at + offsetof(CfTsStringPart, kind), kind, false);
         store_part_word(p, base, at + offsetof(CfTsStringPart, value), part.wire, part.type == TY_F64);
+        concat_parts[i] = part;
     }
     TsValue args[] = {ts_value(TS_TYPE_PARTS, base), ts_value(TY_I64, constant(p, FLAG_NONNEG, count))};
     CfStr name = log ? CF_STR_LIT("__cf_ts_log_parts") : CF_STR_LIT("__cf_ts_join_parts");
     TsValue result = runtime_call(p, name, log ? TY_VOID : TS_TYPE_STRING, args, 2);
-    for (uint32_t i = count; i > 0; i--) release_value(p, concat_parts[i - 1]);
+    for (uint32_t i = count; i > 0; i--) {
+        if (i - 1 < 64 && (borrowed_mask & (UINT64_C(1) << (i - 1)))) continue;
+        release_value(p, concat_parts[i - 1]);
+    }
     return result;
 }
 
@@ -357,10 +525,31 @@ static TsValue materialize(TsParser *p, TsValue value) {
 }
 
 static TsValue dynamic_binary(TsParser *p, TsToken token, TsValue lhs, TsValue rhs) {
+    bool add = token.kind == '+';
+    if (add && lhs.type == TS_TYPE_ANY && (rhs.type == TY_F64 || rhs.type == TS_TYPE_INT)) {
+        TsValue rf = coerce(p, token.line, TY_F64, rhs);
+        uint32_t slow = label(p), done = label(p);
+        uint16_t out = slot(p, TS_TYPE_ANY);
+        uint16_t tag = emit(p, OP_MEM_LD, 0, MEM_U32, lhs.wire, WIRE_NONE,
+                            (int32_t)offsetof(CfTsAny, tag));
+        uint16_t is_num = emit(p, OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_EQ, tag, WIRE_NONE, CF_TS_NUMBER);
+        branch(p, OP_BRZ, is_num, slow);
+        uint16_t lv = emit(p, OP_MEM_LD, FLAG_FLOAT, MEM_F64, lhs.wire, WIRE_NONE,
+                           (int32_t)offsetof(CfTsAny, as));
+        TsValue sum = ts_value(TY_F64, op(p, OP_FADD, FLAG_FLOAT, lv, rf.wire));
+        TsValue boxed = runtime_call(p, CF_STR_LIT("__cf_ts_any_from_number"), TS_TYPE_ANY, &sum, 1);
+        write_slot(p, boxed, out);
+        release_value(p, lhs);
+        branch(p, OP_JMP, WIRE_NONE, done);
+        branch(p, OP_LABEL, WIRE_NONE, slow);
+        TsValue args[2] = {lhs, coerce(p, token.line, TS_TYPE_ANY, rf)};
+        write_slot(p, throwing_builtin(p, CF_STR_LIT("__cf_ts_any_add"), TS_TYPE_ANY, args, 2), out);
+        branch(p, OP_LABEL, WIRE_NONE, done);
+        return ts_value(TS_TYPE_ANY, read_slot(p, TS_TYPE_ANY, out));
+    }
     TsValue args[2];
     args[0] = coerce(p, token.line, TS_TYPE_ANY, lhs);
     args[1] = coerce(p, token.line, TS_TYPE_ANY, rhs);
-    bool add = token.kind == '+';
     if (add) return throwing_builtin(p, CF_STR_LIT("__cf_ts_any_add"), TS_TYPE_ANY, args, 2);
     TsValue result = call_builtin(p, CF_STR_LIT("__cf_ts_any_equal"), TY_BOOL, args, 2);
     if (token.kind == TS_NE) result.wire = op(p, OP_LNOT, FLAG_BOOL, result.wire, WIRE_NONE);
@@ -378,7 +567,7 @@ static TsValue arithmetic(TsParser *p, TsToken token, TsValue lhs, TsValue rhs) 
     rhs = coerce(p, token.line, TY_F64, rhs);
     if (token.kind == '%' || token.kind == TS_POWER) {
         TsValue args[] = {lhs, rhs};
-        CfStr helper = token.kind == '%' ? CF_STR_LIT("fmod") : CF_STR_LIT("pow");
+        CfStr helper = token.kind == '%' ? CF_STR_LIT("__cf_ts_remainder") : CF_STR_LIT("pow");
         return runtime_call(p, helper, TY_F64, args, 2);
     }
     uint8_t kind = token.kind == '+' ? OP_FADD : token.kind == '-' ? OP_FSUB :
@@ -414,11 +603,11 @@ static int right_precedence(int prec, int first, int line) {
     if (prec != PREC_POWER) return prec + 1;
     if (first == '-' || first == '+' || first == '!' || first == '~' ||
         first == TS_TYPEOF || first == TS_VOID || first == TS_AWAIT || first == TS_DELETE)
-        cf_die(line, "TypeScript: parenthesize unary expression before '**'");
+        ts_die(line, "parenthesize unary expression before '**'");
     return prec; /* Exponentiation is right-associative. */
 }
 
-static TsValue expression(TsParser *p, int min_precedence) {
+static TsValue expression_for(TsParser *p, int min_precedence, uint8_t expected) {
     enter(p);
     TsToken first = p->lex.token;
     bool assign = min_precedence == 1;
@@ -433,6 +622,8 @@ static TsValue expression(TsParser *p, int min_precedence) {
     if (assign && first.kind == TS_NAME && cf_str_eq(first.text, CF_STR_LIT("async")) &&
         first.line == after.token.line && (after.token.kind == TS_FUNCTION || arrow_head(after))) {
         p->lex = after;
+        if (after.token.kind == TS_FUNCTION && peek_kind(p) == '*')
+            ts_die(first.line, "native async generators are unsupported");
         uint32_t id = g_cf.core_count;
         TsValue fn = inline_closure(p);
         functions[id].async = true;
@@ -447,7 +638,7 @@ static TsValue expression(TsParser *p, int min_precedence) {
         p->lex = after;
         lhs = update_local(p, first, prefix);
     } else {
-        lhs = member_access(p, operand(p), assign, prefix);
+        lhs = member_access(p, operand(p), assign, prefix, expected);
     }
     int logical = 0;
     for (;;) {
@@ -462,13 +653,21 @@ static TsValue expression(TsParser *p, int min_precedence) {
         advance_binary(p, tok.kind);
         if (prec <= 2) {
             if (logical && (logical == TS_NULLISH) != (tok.kind == TS_NULLISH))
-                cf_die(tok.line, "TypeScript: parenthesize mixed nullish and logical operators");
+                ts_die(tok.line, "parenthesize mixed nullish and logical operators");
             logical = tok.kind;
             lhs = short_circuit(p, tok, lhs, prec);
             continue;
         }
 
-        TsValue rhs = expression(p, right_precedence(prec, first.kind, tok.line));
+        uint8_t rhs_expected = TY_VOID;
+        if ((lhs.type == TY_F64 || lhs.type == TS_TYPE_INT) &&
+            (tok.kind == '+' || tok.kind == '-' || tok.kind == '*' || tok.kind == '/' ||
+             tok.kind == '%' || tok.kind == TS_POWER ||
+             tok.kind == '<' || tok.kind == '>' || tok.kind == TS_LE || tok.kind == TS_GE ||
+             tok.kind == '|' || tok.kind == '&' || tok.kind == '^' ||
+             tok.kind == TS_SHL || tok.kind == TS_SHR || tok.kind == TS_USHR))
+            rhs_expected = TS_TYPE_NUM_RHS;
+        TsValue rhs = expression_for(p, right_precedence(prec, first.kind, tok.line), rhs_expected);
         if (tok.kind == TS_LOOSE_EQ || tok.kind == TS_LOOSE_NE) {
             TsValue args[] = {coerce(p, tok.line, TS_TYPE_ANY, lhs), coerce(p, tok.line, TS_TYPE_ANY, rhs)};
             lhs = call_builtin(p, CF_STR_LIT("__cf_ts_loose_equal"), TY_BOOL, args, 2);
@@ -509,6 +708,27 @@ static TsValue expression(TsParser *p, int min_precedence) {
             release_value(p, args[1]);
             release_value(p, args[0]);
             if (tok.kind == TS_NE) lhs.wire = op(p, OP_LNOT, FLAG_BOOL, lhs.wire, WIRE_NONE);
+        } else if (prec == PREC_EQUAL && lhs.type != rhs.type &&
+                   !((lhs.type == TY_F64 || lhs.type == TS_TYPE_INT) &&
+                     (rhs.type == TY_F64 || rhs.type == TS_TYPE_INT))) {
+            lhs = dynamic_binary(p, tok, lhs, rhs);
+        } else if ((lhs.type == TS_TYPE_INT || rhs.type == TS_TYPE_INT) &&
+                   (lhs.type == TS_TYPE_INT || lhs.type == TY_F64) &&
+                   (rhs.type == TS_TYPE_INT || rhs.type == TY_F64)) {
+            int64_t ci;
+            if (lhs.type == TS_TYPE_INT && rhs.type == TS_TYPE_INT) {
+                lhs = ts_value(TY_BOOL, compare(p, tok.kind, lhs, rhs));
+            } else if (lhs.type == TS_TYPE_INT && exact_int_const(rhs, &ci)) {
+                lhs = ts_value(TY_BOOL, compare(p, tok.kind, lhs,
+                               ts_value(TS_TYPE_INT, constant(p, 0, ci))));
+            } else if (rhs.type == TS_TYPE_INT && exact_int_const(lhs, &ci)) {
+                lhs = ts_value(TY_BOOL, compare(p, tok.kind,
+                               ts_value(TS_TYPE_INT, constant(p, 0, ci)), rhs));
+            } else {
+                lhs = coerce(p, tok.line, TY_F64, lhs);
+                rhs = coerce(p, tok.line, TY_F64, rhs);
+                lhs = ts_value(TY_BOOL, compare(p, tok.kind, lhs, rhs));
+            }
         } else {
             uint8_t type = prec == PREC_EQUAL && lhs.type == TY_BOOL ? TY_BOOL : TY_F64;
             lhs = coerce(p, tok.line, type, lhs);
@@ -520,26 +740,53 @@ static TsValue expression(TsParser *p, int min_precedence) {
         int line = p->lex.token.line;
         TsValue test = to_condition(p, lhs, line);
         uint32_t otherwise = label(p), end = label(p);
-        uint16_t index = slot(p, TS_TYPE_ANY);
         branch(p, OP_BRZ, test.wire, otherwise);
-        write_slot(p, coerce(p, line, TS_TYPE_ANY, expression(p, 1)), index);
+        TsValue yes = expression_for(p, 1, expected);
+        /* Only specialize a known scalar destination. An inferred local
+         * initialized from a conditional keeps its dynamic type. */
+        uint8_t type = yes.type == expected && (expected == TY_F64 || expected == TY_BOOL)
+            ? expected : TS_TYPE_ANY;
+        uint16_t index = slot(p, type);
+        write_slot(p, coerce(p, line, type, yes), index);
         expect(p, ':', "':' in conditional expression");
         branch(p, OP_JMP, WIRE_NONE, end);
         branch(p, OP_LABEL, WIRE_NONE, otherwise);
-        write_slot(p, coerce(p, line, TS_TYPE_ANY, expression(p, 1)), index);
+        TsValue no = expression_for(p, 1, type);
+        if (type != TS_TYPE_ANY && no.type != type) {
+            /* Mixed arms still join as any. Box the saved scalar only
+             * along its own path, without evaluating either arm twice. */
+            uint16_t boxed = slot(p, TS_TYPE_ANY);
+            uint32_t join = label(p);
+            write_slot(p, coerce(p, line, TS_TYPE_ANY, no), boxed);
+            branch(p, OP_JMP, WIRE_NONE, join);
+            branch(p, OP_LABEL, WIRE_NONE, end);
+            TsValue saved = ts_value(type, read_slot(p, type, index));
+            write_slot(p, coerce(p, line, TS_TYPE_ANY, saved), boxed);
+            type = TS_TYPE_ANY;
+            index = boxed;
+            end = join;
+        } else write_slot(p, coerce(p, line, type, no), index);
         branch(p, OP_LABEL, WIRE_NONE, end);
-        lhs = ts_value(TS_TYPE_ANY, read_slot(p, TS_TYPE_ANY, index));
+        lhs = ts_value(type, read_slot(p, type, index));
     }
     p->depth--;
     return lhs;
 }
 
+static TsValue expression(TsParser *p, int min_precedence) {
+    return expression_for(p, min_precedence, TY_VOID);
+}
+
 /* Consume commas only where the grammar permits a full Expression. */
-static TsValue sequence_expression(TsParser *p) {
-    TsValue value = expression(p, 1);
+static TsValue sequence_for(TsParser *p, uint8_t expected) {
+    TsValue value = expression_for(p, 1, expected);
     while (take(p, ',')) {
         release_value(p, materialize(p, value));
-        value = expression(p, 1);
+        value = expression_for(p, 1, expected);
     }
     return value;
+}
+
+static TsValue sequence_expression(TsParser *p) {
+    return sequence_for(p, TY_VOID);
 }

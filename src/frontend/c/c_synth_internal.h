@@ -15,6 +15,7 @@ typedef struct {
     uint8_t visibility;
     bool packed;
     bool no_inline;
+    bool inline_hint;
     bool weak;
     bool thread_local;
     bool dll_import;
@@ -32,7 +33,7 @@ static inline bool uses_arm_va_record(void) { return cf_ir_uses_arm_va_record();
 
 /* x86-64 SysV: va_list is __va_list_tag[1]. */
 static inline bool uses_sysv_va_record(void) {
-    return g_cf.target_arch == ARCH_X64 && !cf_target_windows();
+    return cf_abi_arch() == ARCH_X64 && !cf_target_windows();
 }
 
 static inline CType builtin_va_list_type(void) {
@@ -72,6 +73,21 @@ int64_t cf_parse_const_expr(void);
  * an identifier can be reported as a VLA rather than as a generic
  * non-constant expression.  Returns the previous state. */
 bool cf_const_expr_in_array_bound(bool enable);
+
+/* Block-scope `T a[n]` may take a run-time bound.  The declarator parser first
+ * probes the bound as a constant expression; a non-constant identifier is
+ * reported instead of diagnosed (cf_array_bound_probe_end), and the tokens are
+ * left in place for the declaration path to synthesize as a live expression.
+ * `cf_array_bound_vla_allowed` is set for that one declarator. */
+extern bool cf_array_bound_vla_allowed;
+void cf_array_bound_probe_begin(void);
+bool cf_array_bound_probe_end(void);
+/* Consumes the pending variable-length bound: true and its first token when the
+ * last dimension parsed was not a constant expression. */
+bool cf_take_array_bound_vla(uint32_t *bound_start);
+/* Dynamic stack storage (OP_ALLOCA): checks the target supports it and marks
+ * the core as lowering SP during the body. */
+void cf_require_dynamic_stack(int line);
 bool cf_is_static_assert(void);
 void cf_parse_static_assert(void);
 
@@ -146,9 +162,23 @@ static inline void reject_unsupported_long_double(CType t, const char *construct
 }
 
 /* The C machine word integer type (`long`, `size_t`, `ptrdiff_t`).  On ILP32
- * targets that is 32 bits even though 64-bit integers exist. */
+ * targets that is 32 bits even though 64-bit integers exist; on the 16-bit
+ * DOS target it is the 16-bit int. */
 static inline CType word_int_type(bool is_unsigned) {
+    if (cf_target_8086()) return make_type(is_unsigned ? TY_U16 : TY_I16);
     if (cf_target_ilp32()) return make_type(is_unsigned ? TY_U32 : TY_I32);
+    return make_type(is_unsigned ? TY_U64 : TY_I64);
+}
+
+/* The target's plain `int`/`unsigned int` type. */
+static inline CType cf_int_type(bool is_unsigned) {
+    if (cf_target_8086()) return make_type(is_unsigned ? TY_U16 : TY_I16);
+    return make_type(is_unsigned ? TY_U32 : TY_I32);
+}
+
+/* Canonical CType for a wide integer on this target. */
+static inline CType cf_wide_int_type(bool is_unsigned) {
+    if (cf_target_8086()) return make_type(is_unsigned ? TY_U32 : TY_I32);
     return make_type(is_unsigned ? TY_U64 : TY_I64);
 }
 
@@ -212,8 +242,12 @@ static inline uint32_t string_unit(const Token *t, uint32_t i) {
     const uint8_t *units = (const uint8_t *)g_cf.str_pool + string_pool_offset(t);
     if (t->kind == TOK_STR) return units[i];
     uint32_t size = cf_type_size(string_element_type(t));
+    units += (size_t)i * size;
     uint32_t value = 0;
-    memcpy(&value, units + (size_t)i * size, size);
+    for (uint32_t j = 0; j < size; j++) {
+        uint32_t byte = cf_target_big_endian() ? size - 1u - j : j;
+        value |= (uint32_t)units[byte] << (8u * j);
+    }
     return value;
 }
 

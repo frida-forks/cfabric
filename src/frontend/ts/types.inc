@@ -1,5 +1,7 @@
 /* Type annotations and native ABI types. */
 static uint8_t parse_type(TsParser *p, bool allow_void, bool native_spec, bool allow_int32);
+static uint8_t parse_type_elem(TsParser *p, bool allow_void, bool native_spec, bool allow_int32,
+                               uint8_t *elem_out);
 
 /* An import("path").Name in an erased declaration has no runtime edge.
  * Skip delimiters without the executable body's reference discovery. */
@@ -19,7 +21,7 @@ static void skip_type_group(TsParser *p, int open, int close) {
  * before '='. Consume just one '>' and lex the suffix in its own context. */
 static void close_type_arguments(TsParser *p) {
     if (*p->lex.token.text.ptr != '>')
-        cf_die(p->lex.token.line, "TypeScript: expected '>' after type arguments");
+        ts_die(p->lex.token.line, "expected '>' after type arguments");
     p->lex.next = p->lex.token.text.ptr + 1;
     advance(&p->lex);
 }
@@ -42,7 +44,7 @@ static void type_parameters(TsParser *p, bool bind) {
         TsToken name = name_token(p);
         if (bind) {
             if (type_param_count == MAX_CORES)
-                cf_die(name.line, "TypeScript: too many type parameters");
+                ts_die(name.line, "too many type parameters");
             type_params[type_param_count] = (TsTypeParam){name.text, p->type_params};
             p->type_params = ++type_param_count;
         }
@@ -171,6 +173,24 @@ static uint8_t type_atom(TsParser *p, bool allow_void, bool native_spec, bool al
         const TsBinding *binding = find_binding(p->file, tok.text);
         if (binding && binding->kind == TS_HANDLE_TYPE) return TS_TYPE_HANDLE;
         if (!native_spec) {
+            if (!binding && cf_str_eq(tok.text, CF_STR_LIT("ReturnType")) && take(p, '<')) {
+                /* A named function already has a concrete return ABI. Other
+                 * callable types (including indexed access) stay structural. */
+                TsLexer start = p->lex;
+                uint8_t result = TS_TYPE_ANY;
+                if (take(p, TS_TYPEOF) && p->lex.token.kind == TS_NAME && peek_kind(p) == '>') {
+                    const TsBinding *fn = find_binding(p->file, p->lex.token.text);
+                    if (fn && fn->kind == TS_FUNC) result = g_cf.cores[fn->id].ret_type.base;
+                }
+                p->lex = start;
+                enter(p);
+                parse_type(p, false, false, false);
+                close_type_arguments(p);
+                p->depth--;
+                if (result == TS_TYPE_HANDLE)
+                    ts_die(tok.line, "NativeHandle requires a direct binding");
+                return result == TY_VOID && !allow_void ? TS_TYPE_ANY : result;
+            }
             if (!binding && (cf_str_eq(tok.text, CF_STR_LIT("Readonly")) ||
                              cf_str_eq(tok.text, CF_STR_LIT("NonNullable"))) && take(p, '<')) {
                 enter(p);
@@ -178,7 +198,7 @@ static uint8_t type_atom(TsParser *p, bool allow_void, bool native_spec, bool al
                 close_type_arguments(p);
                 p->depth--;
                 if (inner == TS_TYPE_HANDLE)
-                    cf_die(tok.line, "TypeScript: NativeHandle requires a direct binding");
+                    ts_die(tok.line, "NativeHandle requires a direct binding");
                 return inner;
             }
             if (binding && binding->kind == TS_TYPE && binding->id) return binding->id;
@@ -188,7 +208,7 @@ static uint8_t type_atom(TsParser *p, bool allow_void, bool native_spec, bool al
                 if (item && item->kind == TS_TYPE && item->id) return item->id;
                 if (item && (item->kind == TS_TYPE || item->kind == TS_CLASS_DECL || item->kind == TS_ENUM_OBJECT))
                     return TS_TYPE_ANY;
-                cf_die(key.line, "TypeScript: unknown exported type '%.*s'", CF_STR_FMT(key.text));
+                ts_die(key.line, "unknown exported type '%.*s'", CF_STR_FMT(key.text));
             }
             int kind = collection_kind(tok.text);
             if (cf_str_eq(tok.text, CF_STR_LIT("ReadonlyMap"))) kind = 0;
@@ -198,7 +218,8 @@ static uint8_t type_atom(TsParser *p, bool allow_void, bool native_spec, bool al
                 return TS_TYPE_ANY;
             }
             bool record = cf_str_eq(tok.text, CF_STR_LIT("Record"));
-            bool pair = record || cf_str_eq(tok.text, CF_STR_LIT("Pick")) || cf_str_eq(tok.text, CF_STR_LIT("Omit"));
+            bool pair = record || cf_str_eq(tok.text, CF_STR_LIT("Pick")) || cf_str_eq(tok.text, CF_STR_LIT("Omit")) ||
+                        (!binding && (cf_str_eq(tok.text, CF_STR_LIT("Extract")) || cf_str_eq(tok.text, CF_STR_LIT("Exclude"))));
             bool promise = cf_str_eq(tok.text, CF_STR_LIT("Promise"));
             if (pair || promise || cf_str_eq(tok.text, CF_STR_LIT("Array")) ||
                 cf_str_eq(tok.text, CF_STR_LIT("Partial")) || cf_str_eq(tok.text, CF_STR_LIT("Required")) ||
@@ -215,7 +236,13 @@ static uint8_t type_atom(TsParser *p, bool allow_void, bool native_spec, bool al
                 p->depth--;
                 return TS_TYPE_ANY;
             }
-            if (binding && binding->kind == TS_TYPE && take(p, '<')) {
+            bool iterator = cf_str_eq(tok.text, CF_STR_LIT("Generator")) ||
+                            cf_str_eq(tok.text, CF_STR_LIT("AsyncGenerator")) ||
+                            cf_str_eq(tok.text, CF_STR_LIT("Iterator")) ||
+                            cf_str_eq(tok.text, CF_STR_LIT("IterableIterator")) ||
+                            cf_str_eq(tok.text, CF_STR_LIT("AsyncIterableIterator"));
+            if (iterator && p->lex.token.kind != '<') return TS_TYPE_ANY;
+            if ((iterator || (binding && binding->kind == TS_TYPE)) && take(p, '<')) {
                 enter(p);
                 do { parse_type(p, true, false, false); } while (take(p, ','));
                 close_type_arguments(p);
@@ -233,19 +260,21 @@ static uint8_t type_atom(TsParser *p, bool allow_void, bool native_spec, bool al
                              binding->kind == TS_ENUM_OBJECT))) return TS_TYPE_ANY;
             if (!binding && p->registering) {
                 if (p->forward_count == MAX_CORES)
-                    cf_die(tok.line, "TypeScript: too many forward type references");
+                    ts_die(tok.line, "too many forward type references");
                 forward_types[p->forward_count++] = tok;
                 return TS_TYPE_ANY;
             }
         }
         if (allow_int32 && cf_str_eq(tok.text, CF_STR_LIT("Int32"))) return TY_I32;
     }
-    cf_die(tok.line, "TypeScript: unsupported type '%.*s'", CF_STR_FMT(tok.text));
+    ts_die(tok.line, "unsupported type '%.*s'", CF_STR_FMT(tok.text));
 }
 
 /* Structural types share the boxed representation of objects and JSON.
  * The native module ABI requires a single concrete type. */
-static uint8_t parse_type(TsParser *p, bool allow_void, bool native_spec, bool allow_int32) {
+static uint8_t parse_type_elem(TsParser *p, bool allow_void, bool native_spec, bool allow_int32,
+                               uint8_t *elem_out) {
+    if (elem_out) *elem_out = TY_VOID;
     if (native_spec) return type_atom(p, allow_void, true, allow_int32);
     /* A type predicate is a boolean return. Its narrowing target has no ABI. */
     if (allow_void && (p->lex.token.kind == TS_NAME || p->lex.token.kind == TS_THIS)) {
@@ -268,11 +297,12 @@ static uint8_t parse_type(TsParser *p, bool allow_void, bool native_spec, bool a
         bool readonly = take_word(p, CF_STR_LIT("readonly"));
         bool tuple = p->lex.token.kind == '[';
         uint8_t type = type_atom(p, allow_void, false, false);
+        uint8_t arm_elem = TY_VOID;
         if (type == TS_TYPE_HANDLE && (compound || p->lex.token.kind == '|' ||
                                        p->lex.token.kind == '&' || p->lex.token.kind == '['))
-            cf_die(p->lex.token.line, "TypeScript: NativeHandle requires a direct binding");
+            ts_die(p->lex.token.line, "NativeHandle requires a direct binding");
         if (readonly && !tuple && p->lex.token.kind != '[')
-            cf_die(p->lex.token.line, "TypeScript: expected an array type after readonly");
+            ts_die(p->lex.token.line, "expected an array type after readonly");
         while (take(p, '[')) {
             if (!take(p, ']')) {
                 enter(p);
@@ -280,20 +310,33 @@ static uint8_t parse_type(TsParser *p, bool allow_void, bool native_spec, bool a
                 expect(p, ']', "']' in indexed access type");
                 p->depth--;
             }
+            if (type == TY_F64 || type == TY_BOOL || type == TS_TYPE_STRING ||
+                type == TS_TYPE_BIGINT)
+                arm_elem = type;
+            else
+                arm_elem = TY_VOID;
             type = TS_TYPE_ANY;
         }
         /* Literal alternatives such as 8 | 16 | 32 have one native ABI. */
         result = first || result == type ? type : TS_TYPE_ANY;
+        if (elem_out) {
+            if (first) *elem_out = arm_elem;
+            else if (*elem_out != arm_elem) *elem_out = TY_VOID;
+        }
         first = false;
         compound = true;
     } while (take(p, '|') || take(p, '&'));
     return result;
 }
 
+static uint8_t parse_type(TsParser *p, bool allow_void, bool native_spec, bool allow_int32) {
+    return parse_type_elem(p, allow_void, native_spec, allow_int32, NULL);
+}
+
 static const char *type_name(uint8_t type) {
     switch (type) {
     case TY_BOOL: return "boolean";
-    case TY_F64: return "number";
+    case TY_F64: case TS_TYPE_INT: return "number";
     case TS_TYPE_STRING: case TS_TYPE_CONCAT: return "string";
     case TS_TYPE_ANY: return "any";
     case TS_TYPE_BIGINT: return "bigint";
@@ -304,7 +347,7 @@ static const char *type_name(uint8_t type) {
 
 static void require_type(int line, uint8_t expected, uint8_t actual) {
     if (expected != actual)
-        cf_die(line, "TypeScript: expected %s, got %s", type_name(expected), type_name(actual));
+        ts_die(line, "expected %s, got %s", type_name(expected), type_name(actual));
 }
 
 static bool managed_type(uint8_t type) {
@@ -377,36 +420,38 @@ static uint32_t register_expression_initializer(TsParser *p, uint32_t owner, CfS
 
 static uint8_t parse_signature(TsParser *p, TsToken name, CfStr *names, CType *params,
                                uint8_t *count_out, bool native_spec, bool allow_int32, bool *rest,
-                               uint16_t *properties) {
+                               uint16_t *properties, uint8_t *elems) {
     uint8_t count = 0;
     uint32_t first_default = default_count;
     expect(p, '(', "'(' after function name");
     if (!take(p, ')')) {
         do {
             if (count >= TS_MAX_PARAMS)
-                cf_die(name.line, "TypeScript: a function can have at most %d parameters", TS_MAX_PARAMS);
+                ts_die(name.line, "a function can have at most %d parameters", TS_MAX_PARAMS);
             bool spread = !native_spec && take(p, TS_SPREAD);
             if (properties && !spread && class_modifiers(p)) *properties |= 1u << count;
             TsToken param = name_token(p);
             for (uint8_t i = 0; i < count; i++)
                 if (cf_str_eq(names[i], param.text))
-                    cf_die(param.line, "TypeScript: duplicate parameter '%.*s'", CF_STR_FMT(param.text));
+                    ts_die(param.line, "duplicate parameter '%.*s'", CF_STR_FMT(param.text));
             names[count] = param.text;
             bool optional = !native_spec && take(p, '?');
             uint8_t type = TY_VOID;
-            if (take(p, ':')) type = parse_type(p, false, native_spec, allow_int32);
+            uint8_t elem = TY_VOID;
+            if (take(p, ':')) type = parse_type_elem(p, false, native_spec, allow_int32, &elem);
             else if (native_spec)
-                cf_die(param.line, "TypeScript: expected ':' before parameter type");
+                ts_die(param.line, "expected ':' before parameter type");
             else if (p->lex.token.kind != '=') type = TS_TYPE_ANY;
+            if (optional) elem = TY_VOID;
             if (type == TS_TYPE_HANDLE && (optional || p->lex.token.kind == '='))
-                cf_die(param.line, "TypeScript: NativeHandle requires an explicit argument");
+                ts_die(param.line, "NativeHandle requires an explicit argument");
             if (spread) {
                 if (optional || type != TS_TYPE_ANY || p->lex.token.kind != ')')
-                    cf_die(param.line, "TypeScript: rest parameter must be a final array parameter");
+                    ts_die(param.line, "rest parameter must be a final array parameter");
                 *rest = true;
             } else if (optional || (!native_spec && take(p, '='))) {
                 if (default_count == MAX_CORES)
-                    cf_die(param.line, "TypeScript: too many parameter defaults");
+                    ts_die(param.line, "too many parameter defaults");
                 uint8_t parameter = 0;
                 uint32_t initializer = 0;
                 TsToken fallback = {.kind = TS_UNDEFINED, .line = param.line};
@@ -440,8 +485,9 @@ static uint8_t parse_signature(TsParser *p, TsToken name, CfStr *names, CType *p
                 }
                 defaults[default_count++] = (TsDefault){fallback, parameter, initializer};
             } else if (default_count != first_default) {
-                cf_die(param.line, "TypeScript: required parameter after optional parameter");
+                ts_die(param.line, "required parameter after optional parameter");
             }
+            if (elems) elems[count] = type == TS_TYPE_ANY ? elem : TY_VOID;
             params[count++] = abi_type(type);
         } while (take(p, ',') && p->lex.token.kind != ')');
         expect(p, ')', "')' after parameters");

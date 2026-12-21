@@ -340,6 +340,24 @@ static void rv_mov_imm64(uint32_t rd, uint64_t val) {
     emit32(enc_i(0, rd, 3, rd, 0x03)); /* uncompressed: RFIX_POOL_LD patches poff+4 */
 }
 
+static uint32_t rv64_intern_extern(const char *name) {
+    for (uint32_t e = 0; e < g_cf.extern_count; e++)
+        if (strcmp(g_cf.externs[e].name, name) == 0) return e;
+    if (g_cf.extern_count >= MAX_EXTERNS) cf_die(0, "extern table overflow");
+    uint32_t eid = g_cf.extern_count++;
+    memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
+    snprintf(g_cf.externs[eid].name, sizeof(g_cf.externs[eid].name), "%s", name);
+    return eid;
+}
+
+/* PIC objects and shared libraries use general-dynamic TLS so a library can
+ * be dlopen()ed.  OpenBSD's ld.so has no dynamic TLS relocation support. */
+static bool rv64_elf_dynamic_tls(void) {
+    return (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0 &&
+           (g_cf.cli_flags & (CLI_SHARED | CLI_PIC)) != 0 &&
+           g_cf.target_os != CF_OS_OPENBSD;
+}
+
 static void rv_mov_extern(unsigned rd, ExternFn *symbol) {
     if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
         rv_object_addr(rd, CF_OBJ_EXTERN, (uint32_t)(symbol - g_cf.externs));
@@ -915,6 +933,11 @@ static void rv_select_br(uint32_t rd, uint32_t cond, uint32_t rt, uint32_t rf) {
 
 static void emit_one_core_rv64(IPCore *core) {
     core->jit_offset = s_off;
+    if (CF_DEBUG) cf_debug_core(core);
+    if (core->is_asm) {
+        s_off = cf_emit_asm_body(core, s_off, &s_end);
+        return;
+    }
     s_parg_cnt = 0;
 
     int int_pins = (core->num_int_flops < 11) ? core->num_int_flops : 11;
@@ -1109,6 +1132,7 @@ static void emit_one_core_rv64(IPCore *core) {
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
+        if (CF_DEBUG) cf_debug_pc(s_off, CF_DEBUG->nodes[i]);
         uint8_t op = n->op;
         bool is_fp  = (n->flags & FLAG_FLOAT) != 0;
         bool is_f32 = (n->flags & FLAG_F32)   != 0;
@@ -1627,6 +1651,68 @@ static void emit_one_core_rv64(IPCore *core) {
         case OP_STACK_ADDR: {
             uint32_t rd = dst_int_reg(n, RV_T0);
             rv_add_imm(rd, RV_SP, (int32_t)(s_local_mem_base + (uint32_t)n->imm), RV_T1);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_TLS_ADDR: {
+            uint32_t rd = dst_int_reg(n, RV_T0);
+            if ((g_cf.cli_flags & CLI_HOSTED_OBJ) && g_cf.tls_desc &&
+                g_cf.target_os != CF_OS_OPENBSD) {
+                /* RISC-V TLSDESC: a0 = descriptor entry; load its resolver
+                 * into t0, call it, then add the TP-relative result to tp. */
+                cf_object_add_ref(s_off,
+                                  n->aux ? CF_OBJ_TLSDESC_EXTERN : CF_OBJ_TLSDESC_GLOBAL,
+                                  (uint32_t)n->imm, RV_A0);
+                rv_auipc(RV_A0, 0);
+                emit32(enc_i(0, RV_A0, 3u, RV_T0, 0x03u)); /* ld t0, 0(a0) */
+                emit32(enc_i(0, RV_A0, 0u, RV_A0, 0x13u)); /* addi a0, a0, 0 */
+                /* The RISC-V TLSDESC ABI links the resolver call through t0
+                 * rather than clobbering the caller's ra. */
+                rv_jalr(RV_T0, RV_T0, 0);
+                rv_add(RV_A0, RV_A0, 4u); /* add a0, a0, tp */
+                if (rd != RV_A0) rv_mv(rd, RV_A0);
+            } else if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
+                if (rv64_elf_dynamic_tls()) {
+                    /* General-dynamic TLS: a0 = &tls_index; call
+                     * __tls_get_addr. */
+                    cf_object_add_ref(s_off,
+                                      n->aux ? CF_OBJ_TLSGD_EXTERN : CF_OBJ_TLSGD_GLOBAL,
+                                      (uint32_t)n->imm, RV_A0);
+                    rv_auipc(RV_A0, 0);
+                    emit32(enc_i(0, RV_A0, 0, RV_A0, 0x13)); /* addi a0, a0, 0 */
+                    uint32_t eid = rv64_intern_extern("__tls_get_addr");
+                    rv_mov_extern(RV_T0, &g_cf.externs[eid]);
+                    rv_jalr(RV_RA, RV_T0, 0);
+                    if (rd != RV_A0) rv_mv(rd, RV_A0);
+                } else {
+                    rv_object_addr(rd, n->aux ? CF_OBJ_TLS_EXTERN : CF_OBJ_TLS_GLOBAL, (uint32_t)n->imm);
+                    rv_add(rd, rd, 4u); /* add rd, rd, tp */
+                }
+            } else if (n->aux) {
+                if (is_bm)
+                    cf_die(0, "extern thread-local '%s' is not available in --bare-metal mode",
+                           g_cf.externs[n->imm].name);
+                ExternFn *ef = &g_cf.externs[n->imm];
+                if (ef->jit_tls_ref) {
+                    rv_mov_imm64(RV_A0, (uint64_t)(uintptr_t)cf_jit_tls_ref(ef));
+                    rv_mov_imm64(RV_T0, (uint64_t)(uintptr_t)cf_jit_tls_extern_addr);
+                    rv_jalr(RV_RA, RV_T0, 0);
+                    if (rd != RV_A0) rv_mv(rd, RV_A0);
+                } else {
+                    rv_mov_extern(rd, &g_cf.externs[n->imm]);
+                }
+            } else if (is_bm) {
+                const GlobalVar *var = &g_cf.globals[n->imm];
+                rv_mov_imm64(rd, (uint64_t)(uintptr_t)cf_jit_data_ptr() + var->data_off);
+            } else {
+                const GlobalVar *var = &g_cf.globals[n->imm];
+                rv_mov_imm64(RV_A0, (uint64_t)(uintptr_t)cf_jit_data_ptr());
+                rv_mov_imm64(RV_A1, var->data_off);
+                rv_mov_imm64(RV_A2, var->byte_size);
+                rv_mov_imm64(RV_T0, (uint64_t)(uintptr_t)cf_jit_tls_addr);
+                rv_jalr(RV_RA, RV_T0, 0);
+                if (rd != RV_A0) rv_mv(rd, RV_A0);
+            }
             store_int_dst(n, rd);
             break;
         }

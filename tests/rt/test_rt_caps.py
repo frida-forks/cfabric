@@ -334,6 +334,41 @@ int main(void) {
     return out, ("verilator" if sim is not None else "skipped")
 
 
+def case_block_memory(tmp):
+    """Shared 8-byte arena allocation plus word copy/fill on native and RTL."""
+    src = """
+#include <stdio.h>
+int main(void) {
+    unsigned pool[16] = {0};
+    unsigned long src[4] = {0};
+    unsigned long dst[4] = {0};
+    unsigned long *a = (unsigned long *)cfrt_pool8_alloc(pool, 24, 48);
+    unsigned long *b = (unsigned long *)cfrt_pool8_alloc(pool, 24, 48);
+    unsigned *c = cfrt_pool8_alloc(pool, 8, 48);
+    printf("%u %u %u %u\\n", (unsigned)(a != 0), (unsigned)(b != 0),
+           (unsigned)(c != 0), pool[0]);
+    if (a) { a[0] = 11; a[1] = 12; a[2] = 13; }
+    if (b) { b[0] = 21; b[1] = 22; b[2] = 23; }
+    printf("%lu %lu %lu\\n", a ? a[0] : 0, a ? a[2] : 0, b ? b[1] : 0);
+    src[0] = 5; src[1] = 6; src[2] = 7; src[3] = 8;
+    printf("%u\\n", cfrt_block_copy8(dst, src, 4));
+    printf("%lu %lu %lu %lu\\n", dst[0], dst[1], dst[2], dst[3]);
+    printf("%u\\n", cfrt_block_fill8(dst, 3, 99));
+    printf("%lu %lu %lu %lu\\n", dst[0], dst[1], dst[2], dst[3]);
+    return 0;
+}
+"""
+    want = ("1 1 0 48\n11 13 22\n4\n5 6 7 8\n3\n99 99 99 8")
+    rc, out = build(src, tmp, "block_native")
+    assert rc == 0 and out == want, f"block native: got {out!r}, want {want!r}"
+    v = build(src, tmp, "block_rtl", mode="--verilog")
+    sim = run_verilator(v, tmp, "block_rtl")
+    if sim is not None:
+        assert sim == [1, 1, 0, 48, 11, 13, 22, 4,
+                       5, 6, 7, 8, 3, 99, 99, 99, 8], f"block RTL: got {sim!r}"
+    return out.splitlines()[0], ("verilator" if sim is not None else "native")
+
+
 def case_unknown(tmp):
     src = """
 int main(void) {
@@ -540,6 +575,7 @@ def case_lisp_vm_rtl(tmp):
     stats = synth_main(design_v, tmp, "lisp_vm")
     how = "verilator" if shutil.which("verilator") else "skipped"
     if stats:
+        assert stats[1] > 0, "the Lisp VM's local frame should infer block RAM"
         how += f", luts={stats[0]} bram={stats[1]}"
     return f"{len(VM_SOURCES)} expressions + {len(VM_PROGRAMS)} programs", how
 
@@ -571,6 +607,47 @@ int main(void) {
     want = "4294967295\n0\n1\n2\n0\n1\n3\n1\n31"
     assert rc == 0 and out == want, f"sched: got {out!r}, want {want!r}"
     return "round-robin sequence", "compiled C"
+
+
+def case_actor(tmp):
+    """Actor mailboxes are the channel storage under actor-facing names.
+
+    Checks the full/empty edges, nonblocking send backpressure, ready polling,
+    receive order and wraparound, plus both spellings of the round-robin
+    scheduler sharing one lowered body in the same translation unit.
+    """
+    src = """
+#include <stdio.h>
+int main(void) {
+    unsigned mailbox[8];             /* 4 header words + 4 slots */
+    unsigned ok = 1;
+    mailbox[3] = 1;                 /* init must clear a stale producer lock */
+    if (cfrt_actor_init(mailbox, 4) != 4) ok = 0;
+    if (cfrt_actor_ready(mailbox) != 0) ok = 0;
+    if (cfrt_actor_send(mailbox, 10) != 1) ok = 0;
+    if (cfrt_actor_ready(mailbox) != 1) ok = 0;
+    if (cfrt_actor_send(mailbox, 20) != 1) ok = 0;
+    if (cfrt_actor_send(mailbox, 30) != 1) ok = 0;
+    if (cfrt_actor_send(mailbox, 40) != 1) ok = 0;
+    if (cfrt_actor_send(mailbox, 50) != 0) ok = 0;      /* full */
+    printf("%u\\n", cfrt_actor_recv(mailbox));
+    if (cfrt_actor_send(mailbox, 50) != 1) ok = 0;      /* wraps */
+    printf("%u %u %u %u\\n", cfrt_actor_recv(mailbox), cfrt_actor_recv(mailbox),
+           cfrt_actor_recv(mailbox), cfrt_actor_recv(mailbox));
+    if (cfrt_actor_ready(mailbox) != 0) ok = 0;
+    if (cfrt_actor_recv(mailbox) != 0) ok = 0;
+    printf("%u\\n", ok);
+    printf("%u %u %u %u\\n", cfrt_actor_next(0u, 0u), cfrt_actor_next(7u, 1u),
+           cfrt_actor_next(10u, 2u), cfrt_actor_next(0x80000000u, 0u));
+    printf("%u\\n", cfrt_sched_next(10u, 2u) + cfrt_actor_next(10u, 2u));
+    return 0;
+}
+"""
+    rc, out = build(src, tmp, "actor")
+    want = ("10\n20 30 40 50\n1\n"
+            "4294967295 1 3 31\n6")
+    assert rc == 0 and out == want, f"actor: got {out!r}, want {want!r}"
+    return "mailbox edges + actor scheduler", "native"
 
 
 def case_sched_fresh(tmp):
@@ -612,6 +689,11 @@ def case_core_native(tmp):
     synth = subprocess.run([CFABRIC, "--rt=synth", c_path], capture_output=True, text=True)
     assert synth.returncode == 0, f"core native under --rt=synth failed: {synth.stderr}"
     assert synth.stdout.strip() == want, f"--rt=synth changed the values: {synth.stdout!r}"
+    # Force an error in the nested C compilation. Wrapping it must preserve
+    # the parser's diagnostic even though cf_die writes into the same buffer.
+    bad = subprocess.run([CFABRIC, "-Dcfrt_mix32=0", c_path], capture_output=True, text=True)
+    assert bad.returncode != 0 and "CORE runtime unit" in bad.stderr, bad
+    assert "expected declaration identifier" in bad.stderr, bad.stderr
     return r.stdout.splitlines()[0], "compiled C"
 
 
@@ -652,6 +734,11 @@ def case_core_exe(tmp):
     run = subprocess.run([exe], capture_output=True, text=True)
     assert run.returncode == 0 and run.stdout.strip() == want, \
         f"core --exe: got {run.stdout!r}, want {want!r}"
+    # Hosted C uses the same source when building the second object.
+    # A stdin source cannot be reopened for this pass.
+    piped = os.path.join(tmp, "core_pipe")
+    subprocess.run([CFABRIC, "--exe", "-o", piped, "-"], input=src, text=True, check=True)
+    assert subprocess.check_output([piped], text=True).strip() == want
     return "linked", "cc"
 
 
@@ -753,11 +840,16 @@ int main(void) {
     show("(quote x)");
     show("(+ 40 2)");
     show("(quote -7)");
+    /* A 13-byte name needs three packed cells plus two for the quote. */
+    cfrt_lisp_init(heap, 5);
+    show("(quote identifier-13)");
+    cfrt_lisp_init(heap, 4);
+    show("(quote identifier-13)");
     return 0;
 }
 """
     rc, out = build(print_src, tmp, "lisp_print")
-    want_print = "(a (b c))\n(1 . 2)\nnil\nx\n42\n-7"
+    want_print = "(a (b c))\n(1 . 2)\nnil\nx\n42\n-7\nidentifier-13\nnil"
     assert rc == 0 and out == want_print, f"lisp print: got {out!r}, want {want_print!r}"
 
     # Outside the bytecode subset the compiler answers zero and the CORE
@@ -902,6 +994,283 @@ def case_prelude_fresh(tmp):
     return "matches headers", "native"
 
 
+def case_gc_fresh(tmp):
+    """The generated GC core unit/header must match their sources."""
+    tool = os.path.join(ROOT, "tools", "gen_core_unit.py")
+    checks = [
+        ("src/runtime/gc/gc_core.c", "src/ir/gc_core_unit.inc"),
+        ("src/runtime/gc/gc_core.h", "src/ir/gc_core_header.inc"),
+    ]
+    for source_rel, committed_rel in checks:
+        source = os.path.join(ROOT, source_rel)
+        out = os.path.join(tmp, os.path.basename(committed_rel))
+        r = subprocess.run([sys.executable, tool, out, source], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        generated = open(out).read()
+        committed = open(os.path.join(ROOT, committed_rel)).read()
+        assert generated == committed, (
+            f"{committed_rel} is stale: python3 tools/gen_core_unit.py "
+            f"{committed_rel} {source_rel}")
+    return "matches gc_core.c and gc_core.h", "native"
+
+
+def case_fiber_fresh(tmp):
+    """The generated fiber core unit must match src/runtime/fiber/fiber_core.c."""
+    tool = os.path.join(ROOT, "tools", "gen_core_unit.py")
+    source = os.path.join(ROOT, "src", "runtime", "fiber", "fiber_core.c")
+    out = os.path.join(tmp, "fiber_core_unit.inc")
+    r = subprocess.run([sys.executable, tool, out, source], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    generated = open(out).read()
+    committed = open(os.path.join(ROOT, "src", "ir", "fiber_core_unit.inc")).read()
+    assert generated == committed, (
+        "src/ir/fiber_core_unit.inc is stale: python3 tools/gen_core_unit.py "
+        "src/ir/fiber_core_unit.inc src/runtime/fiber/fiber_core.c")
+    return "matches fiber_core.c", "native"
+
+
+def case_fiber_core(tmp):
+    """The shared fiber CORE runtime yields, resumes and completes."""
+    src = """
+#include <stdio.h>
+static int vals[4];
+static void *entry(void *arg) {
+    int base = *(int *)arg;
+    vals[0] = base;
+    vals[1] = base + 1;
+    void *r = cfrt_fiber_yield((void *)&vals[1]);
+    vals[2] = *(int *)r;
+    return (void *)&vals[2];
+}
+int main(void) {
+    int start = 10, resume = 30;
+    void *f = cfrt_fiber_create((void *)entry, (void *)&start, 0);
+    void *y = cfrt_fiber_resume(f, (void *)&start);
+    printf("%d %u %d\\n", *(int *)y, cfrt_fiber_done(f), vals[0]);
+    void *d = cfrt_fiber_resume(f, (void *)&resume);
+    printf("%d %u %d\\n", *(int *)d, cfrt_fiber_done(f), vals[2]);
+    cfrt_fiber_free(f);
+    return 0;
+}
+"""
+    rc, out = build(src, tmp, "fiber_core")
+    want = "11 0 10\n30 1 30"
+    assert rc == 0 and out == want, f"fiber core: rc={rc} out={out!r}"
+    c_path = os.path.join(tmp, "fiber_core.c")
+    if shutil.which("cc"):
+        exe = os.path.join(tmp, "fiber_core_exe")
+        r = subprocess.run([CFABRIC, "--exe", "-o", exe, c_path],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, f"fiber core --exe failed: {r.stderr[-800:]}"
+        run = subprocess.run([exe], capture_output=True, text=True)
+        assert run.returncode == 0 and run.stdout.strip() == want, \
+            f"fiber core --exe: got {run.stdout!r}, want {want!r}"
+    link = subprocess.run([CFABRIC, "--link", c_path], capture_output=True, text=True)
+    assert link.returncode == 0 and link.stdout.strip() == want, \
+        f"fiber core --link: rc={link.returncode} out={link.stdout!r} err={link.stderr!r}"
+    return "create/yield/resume/done/free; JIT, --exe, --link", "native"
+
+
+def case_shared_cores_fresh(tmp):
+    """Generated units/header for the shared map, UTF-8 and IC cores match."""
+    tool = os.path.join(ROOT, "tools", "gen_core_unit.py")
+    checks = [
+        ("src/runtime/map/ordered_map.c", "src/ir/map_core_unit.inc"),
+        ("src/runtime/str/utf8_core.c", "src/ir/utf8_core_unit.inc"),
+        ("src/runtime/ic/ic_core.c", "src/ir/ic_core_unit.inc"),
+        ("src/runtime/ic/ic_core.h", "src/ir/ic_core_header.inc"),
+    ]
+    for source_rel, committed_rel in checks:
+        source = os.path.join(ROOT, source_rel)
+        out = os.path.join(tmp, os.path.basename(committed_rel))
+        r = subprocess.run([sys.executable, tool, out, source], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        generated = open(out).read()
+        committed = open(os.path.join(ROOT, committed_rel)).read()
+        assert generated == committed, (
+            f"{committed_rel} is stale: python3 tools/gen_core_unit.py "
+            f"{committed_rel} {source_rel}")
+    return "matches map/utf8/ic sources", "native"
+
+
+def case_map_core(tmp):
+    """The shared ordered map preserves insertion order, updates and grows."""
+    src = r"""
+#include <stdio.h>
+static unsigned long long key_hash(const void *p) {
+    return *(const unsigned long long *)p * 11400714819323198485ull;
+}
+static int key_eq(const void *a, const void *b) {
+    return *(const unsigned long long *)a == *(const unsigned long long *)b;
+}
+int main(void) {
+    void *m = cfrt_omap_create(8u, 8u, (void *)key_hash, (void *)key_eq);
+    unsigned long long k = 5, v = 50, k2 = 2, v2 = 20, missing = 99;
+    cfrt_omap_set(m, &k, &v);
+    cfrt_omap_set(m, &k2, &v2);
+    v = 55;
+    cfrt_omap_set(m, &k, &v);
+    printf("%llu %llu %llu %llu %d\n",
+           (unsigned long long)cfrt_omap_count(m),
+           *(unsigned long long *)cfrt_omap_key_at(m, 0),
+           *(unsigned long long *)cfrt_omap_get(m, &k),
+           *(unsigned long long *)cfrt_omap_get(m, &k2),
+           cfrt_omap_get(m, &missing) == 0);
+    for (unsigned long long i = 0; i < 40; i++) {
+        unsigned long long val = i * 3;
+        cfrt_omap_set(m, &i, &val);
+    }
+    printf("%llu %llu %llu\n",
+           (unsigned long long)cfrt_omap_count(m),
+           *(unsigned long long *)cfrt_omap_key_at(m, 39),
+           *(unsigned long long *)cfrt_omap_val_at(m, 39));
+    cfrt_omap_free(m);
+    return 0;
+}
+"""
+    rc, out = build(src, tmp, "map_core")
+    want = "2 5 55 20 1\n40 39 117"
+    assert rc == 0 and out == want, f"map core: rc={rc} out={out!r}"
+    return "insert/update/lookup/order/grow", "native"
+
+
+def case_utf8_core(tmp):
+    """The shared UTF-8/string core counts, hashes, searches and decodes."""
+    src = r"""
+#include <stdio.h>
+int main(void) {
+    const char *s = "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80";
+    unsigned char enc[4] = {0, 0, 0, 0};
+    unsigned long long elen = (unsigned long long)cfrt_utf8_encode(233, enc);
+    printf("%llu %llu %u %u %u\n",
+           (unsigned long long)cfrt_utf8_count("a\xc3\xa9\xe2\x82\xac", 6),
+           (unsigned long long)cfrt_str_hash("hello", 5),
+           (unsigned)cfrt_str_contains("hello", 5, "ell", 3),
+           (unsigned)cfrt_str_contains("hello", 5, "xyz", 3),
+           (unsigned)cfrt_str_contains("hello", 5, "", 0));
+    printf("%d %d %d %d %d\n",
+           (int)cfrt_utf8_decode(s, 10),
+           (int)cfrt_utf8_decode(s + 1, 9),
+           (int)cfrt_utf8_decode(s + 3, 7),
+           (int)cfrt_utf8_decode(s + 6, 4),
+           (int)cfrt_utf8_decode(s + 1, 1));
+    printf("%llu %llu %llu %llu %llu %llu\n",
+           (unsigned long long)cfrt_utf8_decode_len(0xe2),
+           (unsigned long long)cfrt_utf8_decode_len(0x80),
+           (unsigned long long)cfrt_utf8_encode_len(128512),
+           elen,
+           (unsigned long long)enc[0],
+           (unsigned long long)enc[1]);
+    printf("%llu %llu %llu %llu %llu\n",
+           (unsigned long long)cfrt_utf8_cp_to_byte(s, 10, 0),
+           (unsigned long long)cfrt_utf8_cp_to_byte(s, 10, 1),
+           (unsigned long long)cfrt_utf8_cp_to_byte(s, 10, 2),
+           (unsigned long long)cfrt_utf8_cp_to_byte(s, 10, 3),
+           (unsigned long long)cfrt_utf8_cp_to_byte(s, 10, 4));
+    printf("%llu %llu %llu %d %d\n",
+           (unsigned long long)cfrt_str_find("hello", 5, "ll", 2),
+           (unsigned long long)cfrt_str_find("hello", 5, "l", 1),
+           (unsigned long long)cfrt_str_find("hello", 5, "h", 1),
+           (int)(cfrt_str_find("hello", 5, "ell", 3) == 1),
+           (int)(cfrt_str_find("hello", 5, "", 0) == 0));
+    return 0;
+}
+"""
+    rc, out = build(src, tmp, "utf8_core")
+    want = ("3 25347132070217633 1 0 1\n"
+            "97 233 8364 128512 -1\n"
+            "3 0 4 2 195 169\n"
+            "0 1 3 6 10\n"
+            "2 2 0 1 1")
+    assert rc == 0 and out == want, f"utf8 core: rc={rc} out={out!r}"
+    return "count/hash/search/decode/encode/offset", "native"
+
+
+def case_ic_core(tmp):
+    """The shared monomorphic inline cache hits, misses and invalidates."""
+    src = r"""
+#include <stdio.h>
+typedef struct CfRtICEntry {
+    unsigned long long key1;
+    unsigned long long key2;
+    void *value;
+    unsigned int valid;
+    unsigned long long key1_b;
+    unsigned long long key2_b;
+    void *value_b;
+    unsigned int valid_b;
+} CfRtICEntry;
+static int calls;
+static int slots[4];
+static void *resolve(unsigned long long k1, unsigned long long k2) {
+    calls++;
+    slots[calls & 3] = (int)(k1 * 10 + k2);
+    return (void *)&slots[calls & 3];
+}
+int main(void) {
+    CfRtICEntry e = {0, 0, 0, 0, 0, 0, 0, 0};
+    int *a = (int *)cfrt_ic_get(&e, 1, 2, (void *)resolve);
+    int va = *a;
+    int *b = (int *)cfrt_ic_get(&e, 1, 2, (void *)resolve);
+    int *c = (int *)cfrt_ic_get(&e, 3, 4, (void *)resolve);
+    int after_two = calls;
+    int *c2 = (int *)cfrt_ic_get(&e, 1, 2, (void *)resolve);
+    cfrt_ic_clear(&e);
+    int *d = (int *)cfrt_ic_get(&e, 3, 4, (void *)resolve);
+    printf("%d %d %d %d %d %d %d\n",
+           va, *b, a == b, after_two, c2 == a, calls, c == d);
+    return 0;
+}
+"""
+    rc, out = build(src, tmp, "ic_core")
+    want = "12 12 1 2 1 3 0"
+    assert rc == 0 and out == want, f"ic core: rc={rc} out={out!r}"
+    return "hit/miss/clear", "native"
+
+
+def case_gc_core(tmp):
+    """The shared tracing GC core allocates, traces, collects and stresses."""
+    src = """
+#include <stdio.h>
+typedef struct Node { int v; struct Node *next; } Node;
+static void *heap;
+static Node *root;
+static void trace(void *ctx, void *obj, unsigned int kind) {
+    (void)ctx; (void)kind;
+    Node *n = (Node *)obj;
+    if (n->next) cfrt_gc_mark(heap, n->next);
+}
+static void roots(void *ctx) {
+    (void)ctx;
+    if (root) cfrt_gc_mark(heap, root);
+}
+int main(void) {
+    heap = cfrt_gc_init();
+    cfrt_gc_set_trace(heap, (void *)trace, 0, heap);
+    cfrt_gc_set_root(heap, (void *)roots, heap);
+    root = (Node *)cfrt_gc_alloc(heap, sizeof(Node), 1u);
+    root->v = 7; root->next = 0;
+    for (int i = 0; i < 5; i++) {
+        Node *n = (Node *)cfrt_gc_alloc(heap, sizeof(Node), 1u);
+        n->v = i; n->next = root; root = n;
+    }
+    int sum = 0;
+    for (Node *n = root; n; n = n->next) sum += n->v;
+    printf("%d\\n", sum);
+    cfrt_gc_set_stress(heap, 1u);
+    Node *keep = (Node *)cfrt_gc_alloc(heap, sizeof(Node), 1u);
+    keep->v = 99; keep->next = 0;
+    root = keep;
+    cfrt_gc_collect(heap);
+    printf("%d\\n", root->v);
+    return 0;
+}
+"""
+    rc, out = build(src, tmp, "gc_core")
+    assert rc == 0 and out == "17\n99", f"gc core: rc={rc} out={out!r}"
+    return "alloc/trace/collect/stress", "native"
+
+
 def case_deterministic(tmp):
     src = """
 int main(void) {
@@ -925,7 +1294,17 @@ int main(void) {
 def case_list(tmp):
     r = subprocess.run([CFABRIC, "--rt-list"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    for name in ("cfrt_crc32", "cfrt_sat_add_i16", "cfrt_mix32", "cfrt_sched_next"):
+    for name in ("cfrt_crc32", "cfrt_sat_add_i16", "cfrt_mix32", "cfrt_sched_next",
+                 "cfrt_actor_init", "cfrt_actor_send", "cfrt_actor_recv",
+                 "cfrt_actor_ready", "cfrt_actor_next", "cfrt_pool8_alloc",
+                 "cfrt_block_copy8", "cfrt_block_fill8", "cfrt_gc_init",
+                 "cfrt_gc_alloc", "cfrt_gc_mark", "cfrt_gc_collect",
+                 "cfrt_fiber_create", "cfrt_fiber_resume", "cfrt_fiber_yield",
+                 "cfrt_omap_create", "cfrt_omap_get", "cfrt_utf8_count",
+                 "cfrt_utf8_decode", "cfrt_utf8_decode_len",
+                 "cfrt_utf8_encode", "cfrt_utf8_encode_len",
+                 "cfrt_utf8_cp_to_byte", "cfrt_str_hash", "cfrt_str_find",
+                 "cfrt_ic_get", "cfrt_ic_clear"):
         assert name in r.stdout, f"{name} missing from --rt-list: {r.stdout}"
     assert "[native only: compiled C]" in r.stdout, f"CORE not marked in --rt-list: {r.stdout}"
     return "listed", "native"
@@ -951,8 +1330,10 @@ CASES = [
     ("ring_multi_rtl", case_ring_multi_rtl),
     ("pool_native", case_pool_native),
     ("pool_rtl", case_pool_rtl),
+    ("block_memory", case_block_memory),
     ("u32_array_rtl", case_u32_array_rtl),
     ("sched", case_sched),
+    ("actor", case_actor),
     ("sched_fresh", case_sched_fresh),
     ("core_native", case_core_native),
     ("core_targets", case_core_targets),
@@ -966,6 +1347,14 @@ CASES = [
     ("lisp_fresh", case_lisp_fresh),
     ("lisp_vm_fresh", case_lisp_vm_fresh),
     ("lisp_vm_capture_fresh", case_lisp_vm_capture_fresh),
+    ("gc_fresh", case_gc_fresh),
+    ("gc_core", case_gc_core),
+    ("fiber_fresh", case_fiber_fresh),
+    ("fiber_core", case_fiber_core),
+    ("shared_cores_fresh", case_shared_cores_fresh),
+    ("map_core", case_map_core),
+    ("utf8_core", case_utf8_core),
+    ("ic_core", case_ic_core),
     ("unknown_capability", case_unknown),
     ("deterministic", case_deterministic),
     ("rt_list", case_list),

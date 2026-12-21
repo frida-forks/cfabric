@@ -4,7 +4,7 @@
 static void expect_class_name(TsParser *p, TsToken inner) {
     TsToken name = name_token(p);
     if (!cf_str_eq(name.text, inner.text))
-        cf_die(name.line, "TypeScript: expected factory class '%.*s'", CF_STR_FMT(inner.text));
+        ts_die(name.line, "expected factory class '%.*s'", CF_STR_FMT(inner.text));
 }
 
 /* Data initializers run in source order once per class. Keep the prototype
@@ -13,15 +13,16 @@ static void expect_class_name(TsParser *p, TsToken inner) {
 static void register_prototype_data(TsParser *p, uint32_t id, TsToken key, bool read_only) {
     TsClass *info = &classes[id];
     if (initializer_count == MAX_CORES)
-        cf_die(key.line, "TypeScript: too many module initializers");
+        ts_die(key.line, "too many module initializers");
     if (info->prototype < 0) {
         info->prototype = (int)allocate_global(key.line);
         info->first_property = initializer_count;
     }
     if (class_method(id, key.text) >= 0 || class_member(id, key.text, TS_GETTER) >= 0 ||
         class_member(id, key.text, TS_SETTER) >= 0 || class_read_only(id, key.text))
-        cf_die(key.line, "TypeScript: conflicting prototype property '%.*s'", CF_STR_FMT(key.text));
-    initializers[initializer_count++] = (TsInitializer){
+        ts_die(key.line, "conflicting prototype property '%.*s'", CF_STR_FMT(key.text));
+    uint32_t init_index = initializer_count++;
+    initializers[init_index] = (TsInitializer){
         .lex = p->lex, .file = p->file, .global = info->prototype,
         .prototype_of = id, .key = key, .read_only = read_only,
     };
@@ -29,11 +30,13 @@ static void register_prototype_data(TsParser *p, uint32_t id, TsToken key, bool 
     p->syntax_only = true;
     syntax_expr(p, 1);
     p->syntax_only = false;
+    initializers[init_index].closures = initializer_range_closures(
+        initializers[init_index].lex.token.text.ptr, p->lex.token.text.ptr);
 }
 
 static void register_prototype_descriptor(TsParser *p, TsToken inner, uint32_t id) {
     if (find_binding(p->file, CF_STR_LIT("Object")))
-        cf_die(p->lex.token.line, "TypeScript: class factory requires the built-in Object");
+        ts_die(p->lex.token.line, "class factory requires the built-in Object");
     expect_word(p, "Object");
     expect(p, '.', "'.' after Object");
     expect_word(p, "defineProperty");
@@ -45,7 +48,7 @@ static void register_prototype_descriptor(TsParser *p, TsToken inner, uint32_t i
     TsToken key = p->lex.token;
     key.text = string_text(p, "a literal property name");
     if (memchr(key.text.ptr, '\\', key.text.len))
-        cf_die(key.line, "TypeScript: escaped accessor names are unsupported");
+        ts_die(key.line, "escaped accessor names are unsupported");
     expect(p, ',', "',' before property descriptor");
     expect(p, '{', "'{' before property descriptor");
     if (take_word(p, CF_STR_LIT("value"))) {
@@ -56,7 +59,7 @@ static void register_prototype_descriptor(TsParser *p, TsToken inner, uint32_t i
         enum TsMemberKind kind;
         if (take_word(p, CF_STR_LIT("get"))) kind = TS_GETTER;
         else if (take_word(p, CF_STR_LIT("set"))) kind = TS_SETTER;
-        else cf_die(p->lex.token.line, "TypeScript: expected a getter or setter descriptor");
+        else ts_die(p->lex.token.line, "expected a getter or setter descriptor");
         expect(p, ':', "':' before accessor");
         expect(p, TS_FUNCTION, "an accessor function");
         if (p->lex.token.kind == TS_NAME) name_token(p);
@@ -90,7 +93,7 @@ static bool register_class_factory(TsParser *p, TsToken name, bool exported, TsB
         } else register_prototype_descriptor(p, inner, target->id);
     }
     if (p->lex.previous_line != p->lex.token.line)
-        cf_die(p->lex.token.line, "TypeScript: expected factory result on the return line");
+        ts_die(p->lex.token.line, "expected factory result on the return line");
     expect_class_name(p, inner);
     syntax_end(p);
     end_invocation(p);

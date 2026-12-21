@@ -40,9 +40,7 @@ static VValue clone_string(VParser *p, VValue text, int at) {
     return value;
 }
 
-static VValue free_string(VParser *p, VValue text, int at) {
-    if (!p->unsafe) cf_die(at, "V: string.free requires unsafe");
-    expect(p, ')', "')' after free");
+static VValue release_string(VParser *p, VValue text, int at) {
     VValue allocation = take_string_allocation(p, text, at);
     uint32_t done = label(p);
     branch(p, OP_BRZ, allocation.wire, done);
@@ -150,11 +148,23 @@ static VValue terminated_buffer_length(VParser *p, VValue pointer) {
 
 static VValue vstring_from_pointer(VParser *p, VValue pointer, VToken method) {
     int at = method.line;
-    bool sized = cf_str_eq(method.text, CF_STR_LIT("vstring_with_len"));
+    bool literal = cf_str_eq(method.text, CF_STR_LIT("vstring_literal")) ||
+                   cf_str_eq(method.text, CF_STR_LIT("vstring_literal_with_len"));
+    bool sized = cf_str_eq(method.text, CF_STR_LIT("vstring_with_len")) ||
+                 cf_str_eq(method.text, CF_STR_LIT("vstring_literal_with_len"));
     if (!p->unsafe) cf_die(at, "V: %.*s requires unsafe", CF_STR_FMT(method.text));
     VValue length = sized ? coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false)
                           : terminated_buffer_length(p, pointer);
     expect(p, ')', "')' after vstring arguments");
+    if (literal) {
+        guard_or_panic(p, pointer.wire, "nil V string buffer");
+        guard_or_panic(p, compare(p, CC_GE, length, constant(p, VT_INT, 0)).wire, "negative V string length");
+        if (pointer.buffer_capacity) {
+            VValue capacity = {.type = VT_INT, .wire = pointer.buffer_capacity - 1};
+            guard_or_panic(p, compare(p, CC_LE, length, capacity).wire, "V string length exceeds buffer size");
+        }
+        return (VValue){.type = VT_STRING, .wire = pointer.wire, .string_size = length.wire + 1};
+    }
     /* A chained clone copies the view. Its original buffer remains caller-owned. */
     return string_from_bytes(p, pointer, length, take_string_clone(p), false, at);
 }
@@ -170,8 +180,7 @@ static VValue tos_string(VParser *p, int at) {
 static VValue raw_string_literal(VParser *p, int at) {
     expect(p, '{', "'{' after string");
     if (take(p, '}')) return string_constant(p, "");
-    if (!p->unsafe && current_module(p) != V_BUILTIN_NAMESPACE)
-        cf_die(at, "V: initializing string storage requires unsafe");
+    bool copy = !p->unsafe && current_module(p) != V_BUILTIN_NAMESPACE;
 
     VValue pointer = {0}, length = {0}, literal_flag = {0};
     do {
@@ -181,10 +190,11 @@ static VValue raw_string_literal(VParser *p, int at) {
         VType type = VT_INT;
         if (cf_str_eq(field.text, CF_STR_LIT("str"))) {
             value = &pointer;
-            type = VT_POINTER;
+            type = copy ? typed_pointer_tag(VT_BYTE, 1, at) : VT_POINTER;
         } else if (cf_str_eq(field.text, CF_STR_LIT("len"))) {
             value = &length;
         } else if (cf_str_eq(field.text, CF_STR_LIT("is_lit"))) {
+            if (copy) cf_die(at, "V: setting string storage flags requires unsafe");
             value = &literal_flag;
         } else {
             cf_die(field.line, "V: unknown string storage field '%.*s'", CF_STR_FMT(field.text));
@@ -195,6 +205,12 @@ static VValue raw_string_literal(VParser *p, int at) {
             cf_die(line(p), "V: expected ',' or '}' after string storage field");
     } while (!take(p, '}'));
     if (!pointer.type || !length.type) cf_die(at, "V: string storage requires str and len");
+    if (copy) {
+        /* A byte span need not be NUL terminated. Materialize a V string
+         * before exposing it to operations that use C string functions. */
+        take_string_clone(p);
+        return string_from_bytes(p, pointer, length, true, false, at);
+    }
 
     VValue zero = constant(p, VT_INT, 0), nil = constant(p, VT_POINTER, 0);
     uint16_t nonnegative = compare(p, CC_GE, length, zero).wire;
@@ -267,6 +283,7 @@ static VValue bytestr(VParser *p, VValue array, int at) {
     mark(p, done);
     address = op(p, OP_ADD, result.wire, length.wire);
     emit(p, OP_MEM_ST, 0, MEM_U8, address, WIRE_NONE, zero.wire, 0);
+    result.string_size = length.wire + 1;
     return result;
 }
 
@@ -890,8 +907,9 @@ static VValue trim_string(VParser *p, VValue text, VStringTrim mode, int at) {
 static VValue split_string(VParser *p, VValue text, int at) {
     VValue sep = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
     expect(p, ')', "')' after split argument");
-    VValue length = native_call(p, "strlen", VT_USIZE, &text, 1, 1);
-    VValue sep_size = native_call(p, "strlen", VT_USIZE, &sep, 1, 1);
+    VValue length = collection_length(p, text, at);
+    VValue sep_size = collection_length(p, sep, at);
+    length.type = sep_size.type = VT_USIZE;
     VValue zero = constant(p, VT_USIZE, 0), one = constant(p, VT_USIZE, 1);
     VType type = array_tag(VT_STRING, 0, at);
     uint16_t result = typed_slot(p, type), output = typed_slot(p, VT_STRING);
@@ -917,9 +935,18 @@ static VValue split_string(VParser *p, VValue text, int at) {
     jump(p, emit_part);
 
     mark(p, delimiter);
-    VValue match = find_string_match(p, part, sep);
-    branch(p, OP_BRZ, match.wire, no_match);
-    VValue match_index = {.type = VT_USIZE, .wire = op(p, OP_SUB, match.wire, text.wire)};
+    VValue match_index;
+    if (text.string_size || sep.string_size) {
+        VValue len = length, size = sep_size, index = start;
+        len.type = size.type = index.type = VT_INT;
+        match_index = find_string_after(p, text, len, sep, size, index);
+        branch(p, OP_BRNZ, compare(p, CC_LT, match_index, constant(p, VT_INT, 0)).wire, no_match);
+        match_index.type = VT_USIZE;
+    } else {
+        VValue match = find_string_match(p, part, sep);
+        branch(p, OP_BRZ, match.wire, no_match);
+        match_index = (VValue){.type = VT_USIZE, .wire = op(p, OP_SUB, match.wire, text.wire)};
+    }
     write_slot(p, part_end, match_index);
     write_slot(p, cursor, int_op(p, OP_ADD, match_index, sep_size));
     jump(p, emit_part);

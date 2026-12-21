@@ -40,6 +40,7 @@ static bool take_directive_root(CfStr *path, CfStr marker) {
 
 static void directive_path(VParser *p, CfStr input, bool source_relative, char path[PATH_MAX], int at) {
     if (!input.len) cf_die(at, "V: expected a directive path");
+    char module_root[PATH_MAX];
     const char *root = p->program->root;
     size_t root_len = strlen(root);
     bool from_source = source_relative;
@@ -49,6 +50,9 @@ static void directive_path(VParser *p, CfStr input, bool source_relative, char p
         if (!root_len) cf_die(at, "V: cannot expand @VEXEROOT");
         from_source = false;
     } else if (take_directive_root(&input, CF_STR_LIT("@VMODROOT"))) {
+        v_module_root(p->program, p->file, module_root);
+        root = module_root;
+        root_len = strlen(root);
         from_source = false;
     } else if (take_directive_root(&input, CF_STR_LIT("@DIR"))) {
         from_source = true;
@@ -101,6 +105,17 @@ static void add_link_artifact(VParser *p, CfStr input, int at) {
     for (size_t i = 0; i < link_artifacts.count; i++)
         if (!strcmp(link_artifacts.data[i], path)) return;
     add_source_flag(cf_str_cstr(path), NULL, true, at);
+    /* A #pkgconfig library may precede the #flag object which uses it.
+     * Keep object order, but introduce their references before libraries
+     * are searched by a single-pass linker. */
+    if (object || !strcmp(extension, ".c")) {
+        char **args = link_artifacts.data;
+        size_t last = link_artifacts.count - 1;
+        char *arg = args[last];
+        memmove(args + link_object_count + 1, args + link_object_count,
+                (last - link_object_count) * sizeof(*args));
+        args[link_object_count++] = arg;
+    }
 }
 
 static bool flag_starts(CfStr flag, CfStr prefix) {
@@ -211,7 +226,7 @@ static void register_c_header(VParser *p, CfStr text, int at, bool insert) {
     CfStr header = cf_str_between(text.ptr + 1, close);
     text = cf_str_between(close + 1, end);
     skip_directive_space(&text);
-    if (text.len && (text.len < 2 || memcmp(text.ptr, "//", 2)))
+    if (text.len && *text.ptr != '#' && (text.len < 2 || memcmp(text.ptr, "//", 2)))
         cf_die(at, "V: unexpected text after C header name");
     char path[PATH_MAX];
     if (system) {

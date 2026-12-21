@@ -24,7 +24,7 @@ typedef struct {
     size_t import_count, import_capacity;
     uint32_t manifest_literal;
     uint16_t module;
-    bool builtin_imports_bound, declares_module;
+    bool builtin_imports_bound, declares_module, translated;
 } VFile;
 
 typedef struct {
@@ -41,6 +41,7 @@ typedef struct {
     char *path;
     char *source;
     int file;
+    struct VBuiltinIndex *index;
 } VBuiltinEntry;
 
 typedef struct {
@@ -79,8 +80,11 @@ void v_check_output(const VProgram *program, const char *path);
 void v_free_program(VProgram *program);
 int v_find_import(const VFile *file, CfStr name, bool member);
 bool v_is_test_file(const char *path);
+bool v_is_c_file(const char *path);
 bool v_source_override(const char *common, const char *specialized);
+void v_module_root(const VProgram *program, uint16_t file, char root[PATH_MAX]);
 uint32_t v_manifest_literal(VProgram *program, uint16_t file, int line);
+uint32_t v_location_literal(const VFile *file, VToken token);
 bool v_has_define(CfStr name);
 const char *v_library_root(VProgram *program);
 int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool local,

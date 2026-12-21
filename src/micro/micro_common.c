@@ -1,6 +1,8 @@
 #include "micro_common.h"
 #include "cfabric_ir.h"
 #include "frontend/frontend.h"
+#include "ir/rt_caps.h"
+#include "rt_core.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -78,7 +80,7 @@ void mb_emit_prelude(MicroBuf *b) {
         "#include <stdbool.h>\n\n");
 }
 
-static void mb_emit_hls_fixedpoint_helpers(MicroBuf *b) {
+void mb_emit_hls_fixedpoint_helpers(MicroBuf *b) {
     mb_puts(b,
         "#include <stdint.h>\n"
         "static inline int16_t cf_q8_8_mul(int16_t a, int16_t b) {\n"
@@ -169,15 +171,37 @@ void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
     if (first) mb_puts(out, "void");
 }
 
+/* The line translators share one output buffer. Forth calls the same
+ * hook at word boundaries, Java marks its buffered method bodies itself. */
+bool micro_debug_lines;
+uint32_t g_cf_wren_core_groups;
+static MicroBuf *debug_out;
+static const char *debug_cursor;
+static unsigned debug_line;
+
+void micro_debug_at(const char *cursor) {
+    unsigned previous = debug_line;
+    if (!debug_line) debug_line = 1;
+    while (debug_cursor < cursor) debug_line += *debug_cursor++ == '\n';
+    if (debug_line != previous) mb_printf(debug_out, CF_DEBUG_MARK, 1u, debug_line);
+}
+
 void micro_compile(CfLanguage lang, const char *src, const char *path) {
+    if (lang == CF_LANG_WRENNATIVE && micro_wren_native_try_direct_ir(src, path))
+        return;
     MicroBuf out;
     mb_init(&out);
+    if (CF_DEBUG) {
+        micro_debug_lines = true;
+        debug_out = &out;
+        debug_cursor = src;
+        debug_line = 0;
+    }
     if (strstr(src, "cf_q") != NULL) {
         mb_emit_hls_fixedpoint_helpers(&out);
     }
     switch (lang) {
         case CF_LANG_PYTHON:  micro_python_to_c(src, &out); break;
-        case CF_LANG_RUST:    micro_rust_to_c(src, &out); break;
         case CF_LANG_GO:      micro_go_to_c(src, &out); break;
         case CF_LANG_JS:      micro_js_to_c(src, &out); break;
         case CF_LANG_JAVA:    micro_java_to_c(src, path, &out); break;
@@ -199,10 +223,31 @@ void micro_compile(CfLanguage lang, const char *src, const char *path) {
         case CF_LANG_D:       micro_d_to_c(src, &out); break;
         case CF_LANG_ADA:     micro_ada_to_c(src, &out); break;
         case CF_LANG_MOJO:    micro_mojo_to_c(src, &out); break;
+        case CF_LANG_WREN:    micro_wren_to_c(src, &out); break;
+        case CF_LANG_WRENNATIVE: micro_wren_native_to_c(src, path, &out); break;
         default:
             mb_free(&out);
             cf_die(0, "no legacy frontend for %s", cf_frontend_name(lang));
     }
+    if (micro_debug_lines) {
+        micro_debug_lines = false;
+        debug_out = NULL;
+        debug_cursor = NULL;
+    }
+    bool saved_growth = g_cf.allow_buffer_growth;
+    if (lang == CF_LANG_WRENNATIVE) {
+        g_cf.allow_buffer_growth = true;
+        uint32_t groups = (1u << CF_RT_GROUP_GC);
+        if (strstr(out.data, "#define WRN_CORE_FIBER 1")) groups |= (1u << CF_RT_GROUP_FIBER);
+        if (strstr(out.data, "#define WRN_CORE_MAP 1")) groups |= (1u << CF_RT_GROUP_MAP);
+        if (strstr(out.data, "#define WRN_CORE_STR 1")) groups |= (1u << CF_RT_GROUP_STR);
+        if (strstr(out.data, "#define WRN_CORE_IC 1")) groups |= (1u << CF_RT_GROUP_IC);
+        groups |= (1u << CF_RT_GROUP_WREN);
+        g_cf_wren_core_groups = groups;
+        if (!(g_cf.cli_flags & CLI_HOSTED))
+            cf_rt_core_prepare_groups(groups, "<wren runtime>");
+    }
     cf_compile_pipeline(out.data);
+    g_cf.allow_buffer_growth = saved_growth;
     mb_free(&out);
 }

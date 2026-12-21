@@ -17,11 +17,54 @@ worker per object internally, and an explicit `CF_OBJECT_JOBS` setting can
 override that. The [CPU and GPU build suite](gpu-build-benchmark.md) measures
 both warm object throughput and hosted compile-and-link time.
 
-Status: **parallel `--link` and parallel test/triage harnesses shipped**.
-Per-core parallelism inside a single translation unit was evaluated and is
-deliberately not implemented; §4 explains why.
+ARM64 hosted objects can also divide a single translation unit into worker
+batches. Section 4 describes an earlier evaluation of per-function work.
+The [compiler audit](compiler-audit.md#parallelism-review) compares
+single-object workers, balanced and uneven links, serial retries and C API
+sessions. Run `make cfabric lib` and `python3 bench/compiler_jobs.py` to
+repeat those measurements.
 
 ---
+
+## Concurrent C API sessions
+
+By default all sessions share one compiler. For concurrent builds, build
+three more private copies with `make session-workers`. Register each trusted
+absolute path once at process startup with `cf_session_add_worker(path)`.
+The example below registers one additional macOS worker. On Linux the
+filename is `libcfabric.so`.
+
+```c
+if (cf_session_add_worker("/opt/cfabric/workers/1/libcfabric.dylib") != 0)
+    return 1;
+CfSession *a = cf_session_create();
+CfSession *b = cf_session_create();
+/* Check both handles, then submit builds on separate host threads.
+ * Join the threads and finish all calls to generated code before teardown. */
+cf_session_destroy(a);
+cf_session_destroy(b);
+```
+
+Use distinct files from the same build. A symlink or hard link can resolve
+to an already-loaded workspace and is rejected. Each image supplies its own
+compiler tables and lock. The process keeps at most eight images resident.
+Workers do not spawn threads. The caller supplies concurrency. Each session
+stays on its assigned worker, including all JIT images, symbols, callbacks,
+thread-local data and links. Live session counts guide placement, so an idle
+session still occupies its slot. Serialize calls using the same session and
+keep legacy API operations separate.
+
+This approach isolates the frontend, optimizer and emitters together. It
+costs disk space, address space and resident pages per active compiler.
+Session destruction releases generated images while the compiler pools
+stay warm. Loading requires a host that permits local dynamic libraries.
+A single-file deployment can continue to use one worker.
+
+Run `make test-session-workers` for the callback overlap and isolation
+test. Compare `python3 bench/compiler_jobs.py --sessions-only --reps 15`
+with the same command plus `--session-workers 4`. The p95 timing includes
+the time waiting for the worker and compilation. RSS is the process peak
+across the entire sweep, including the Python host.
 
 ## 1. Where single-file compile time goes
 
@@ -90,8 +133,13 @@ matters: 82 TUs, ~123 ms of in-process compile.
   and plan a slab large enough for one slice per TU. (`MAP_JIT` cannot be
   combined with `MAP_SHARED`; the shared slab therefore uses the existing
   `mprotect` W^X path and is switched to RX once, after the workers exit.)
-* The parent forks `min(jobs, TUs, ceil(TUs/2))` workers. Worker *w* compiles TUs
-  `w, w+W, w+2W, …`, emitting code at `w-index * CF_LINK_CODE_SLICE` and data at
+* The parent plans up to `min(jobs, ceil(TUs/2), 32)` workers. It sorts
+  files by decreasing byte size, breaking ties by original input position,
+  then assigns each file to the worker with the smallest total estimated
+  load. A missing size counts as one byte. This estimate ignores includes
+  and macro expansion. The schedule is fixed before the fork.
+* Every worker starts a fresh symbol index per TU. The original input index
+  still selects both `index * CF_LINK_CODE_SLICE` and
   `index * CF_LINK_DATA_SLICE`. Because the mappings are shared and the base
   addresses are inherited, every absolute address baked into the code (slab
   base + core offset, arena base + data offset) is already valid in the parent.

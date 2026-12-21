@@ -27,6 +27,26 @@ static VValue static_error(VParser *p, VType tag, int32_t code, const char *text
                                                   WIRE_NONE, WIRE_NONE, WIRE_NONE, offset)};
 }
 
+static VValue cached_error(VParser *p, uint32_t *offset, VType tag, const char *text) {
+    if (!*offset) {
+        VValue value = static_error(p, tag, 0, text, (uint32_t)strlen(text) + 1, line(p));
+        *offset = g_cf.nodes[value.wire].imm + 1;
+        return value;
+    }
+    return (VValue){.type = VT_ERROR, .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
+                    WIRE_NONE, WIRE_NONE, WIRE_NONE, *offset - 1)};
+}
+
+static VValue error_sentinel(VParser *p) {
+    return cached_error(p, &p->sentinel_offset, VT_ERROR, "error");
+}
+
+/* A zero tag compares equal to a nil interface while preserving the explicit
+ * none value for stringification. */
+static VValue none_error(VParser *p) {
+    return cached_error(p, &p->none_error_offset, 0, "");
+}
+
 static VValue new_error(VParser *p, VType tag, VValue data, VValue message, VValue code,
                         VValue msg_fn, VValue code_fn, int at) {
     VValue error = allocate_application(p, constant(p, VT_USIZE, V_ERROR_HEADER), 8, "error values", at);

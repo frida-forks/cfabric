@@ -3,13 +3,23 @@
 #endif
 #include "frontend/frontend.h"
 #include "cfabric_ir.h"
+#include "frontend/diag.h"
 #include "ts_value.h"
 #include "ts_number.h"
 
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdlib.h>
+
+static void ts_die(int line, const char *fmt, ...) __attribute__((noreturn));
+static void ts_die(int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    cf_micro_diag_v_error_at(line, 0, fmt, ap);
+    va_end(ap);
+}
 
 /* Bound the work of constant folding. Reserve room for intermediate
  * products of repeated squaring, then copy only the normalized result. */
@@ -21,7 +31,7 @@ static CfTsBigInt *bi_new(size_t words) {
     size_t size = sizeof(CfTsBigInt) + words * sizeof(uint32_t);
     CfTsBigInt *b = (CfTsBigInt *)(fold_storage + fold_used);
     fold_used += (size + 7) / 8;
-    if (fold_used > sizeof(fold_storage) / 8) cf_die(0, "TypeScript: BigInt folder overflow");
+    if (fold_used > sizeof(fold_storage) / 8) ts_die(0, "BigInt folder overflow");
     memset(b, 0, size);
     b->box.tag = CF_TS_BIGINT;
     return b;
@@ -38,7 +48,7 @@ enum {
     TS_FOR, TS_BREAK, TS_CONTINUE, TS_INC, TS_DEC, TS_COMPOUND,
     TS_TYPEOF, TS_OPTIONAL, TS_NULLISH, TS_THROW, TS_NEW, TS_ENUM,
     TS_SWITCH, TS_CASE, TS_VAR, TS_CLASS, TS_THIS, TS_SUPER, TS_TRY, TS_CATCH, TS_FINALLY, TS_DO,
-    TS_AWAIT, TS_DELETE, TS_INSTANCEOF, TS_IN, TS_ARROW, TS_SPREAD, TS_LOGICAL_ASSIGN,
+    TS_AWAIT, TS_YIELD, TS_DELETE, TS_INSTANCEOF, TS_IN, TS_ARROW, TS_SPREAD, TS_LOGICAL_ASSIGN,
     TS_TEMPLATE_HEAD, TS_TEMPLATE_MIDDLE, TS_TEMPLATE_END, TS_BIGINT,
     TS_EQ, TS_NE, TS_LOOSE_EQ, TS_LOOSE_NE, TS_LE, TS_GE, TS_AND, TS_OR, TS_UNSUPPORTED,
     TS_SHL, TS_SHR, TS_USHR, TS_POWER,
@@ -48,7 +58,8 @@ enum {
  * compact stack slots for small C parameters once those registers fill up. */
 enum { TS_MAX_PARAMS = 16 };
 enum { TS_TYPE_STRING = TY_U16, TS_TYPE_ANY = TY_U64, TS_TYPE_BIGINT = TY_U32,
-       TS_TYPE_PARTS = TY_I8, TS_TYPE_HANDLE = TY_U8, TS_TYPE_CONCAT = 255 };
+       TS_TYPE_PARTS = TY_I8, TS_TYPE_HANDLE = TY_U8, TS_TYPE_CONCAT = 255,
+       TS_TYPE_NUM_RHS = 254, TS_TYPE_BIGINT_U64 = 253, TS_TYPE_INT = 252 };
 
 typedef struct {
     CfStr text;
@@ -75,9 +86,12 @@ typedef struct {
     uint32_t receiver_class, next_variant, result_class;
     uint8_t required;
     uint16_t parameter_properties;
-    bool rest, async, contains_await, has_closures, dynamic, arguments;
+    bool rest, async, generator, contains_await, has_closures, dynamic, arguments, borrow_params;
+    uint64_t capture_names;
+    uint64_t write_names;
     uint32_t original_params, original_names;
     uint8_t original_count;
+    uint8_t param_elems[TS_MAX_PARAMS];
     uint32_t wrapper, mutable_slot;
 } TsFunction;
 
@@ -94,7 +108,9 @@ typedef struct {
 
 typedef struct {
     uint8_t type;
+    uint8_t elem_type; /* Known array element type, TY_VOID when unknown. */
     uint16_t wire;
+    uint16_t dense_local; /* 1-based local index when dense_base/len are hoisted, else 0. */
     uint32_t class_id; /* Known instance type, zero for other boxed values. */
 } TsValue;
 
@@ -111,9 +127,15 @@ typedef struct {
     CfStr name;
     uint16_t slot;
     uint8_t type;
+    uint8_t elem_type;
     bool read_only;
     uint32_t class_id;
     bool cell;
+    bool borrowed;
+    uint16_t dense_base_slot, dense_len_slot;
+    uint8_t dense_kind_cached;
+    bool dense_readonly;
+    uint32_t const_bi_off; /* 1-based str_pool offset for const folded BigInt, else 0. */
 } TsLocal;
 
 typedef struct TsControl {
@@ -134,19 +156,27 @@ typedef struct {
     struct TsFinally *cleanup;
     unsigned depth;
     bool syntax_only, has_handlers, needs_super, registering;
+    bool generator_body;
+    uint32_t resume_label, resume_index;
     bool async_body, saw_await, saw_closure, saw_receiver, saw_arguments, has_closures, in_closure;
+    bool saw_write;
+    unsigned borrowed_params;
+    uint64_t capture_names;
+    uint64_t write_names;
     unsigned await_depth;
     uint32_t method_class; /* lexical owner used by super */
     uint32_t type_params, forward_count;
     uint32_t result_class; /* UINT32_MAX until the first return */
     uint32_t concat_count;
+    unsigned u64_mod_depth;
+    unsigned version_depth;
 } TsParser;
 
 /* Source slices, including parameter names, must survive both passes. */
 enum { TS_MAX_FILES = 512, TS_IMPORT_BYTES = 4 * SRC_BUF_INITIAL_SIZE };
 typedef struct {
     const char *path;
-    bool loading, declaration, commonjs, wrapped;
+    bool loading, declaration, commonjs, wrapped, namespace_object;
     uint32_t exports_slot;
 } TsFile;
 
@@ -174,6 +204,7 @@ typedef struct {
     uint32_t prototype_of; /* nonzero for shared class data */
     TsToken key;
     bool read_only;
+    bool closures; /* source range contains an arrow or function expression */
 } TsInitializer;
 
 static TsFile files[TS_MAX_FILES];
@@ -194,6 +225,8 @@ typedef struct {
 } TsExport;
 static TsExport exports[MAX_CORES * 2];
 static uint32_t export_count;
+static TsBinding namespace_exports[TS_MAX_FILES];
+static uint32_t star_sources[MAX_CORES], star_count;
 static TsInitializer initializers[MAX_CORES];
 static uint32_t file_count, import_used, binding_count, initializer_count;
 static bool uses_import_call;
@@ -203,6 +236,7 @@ static bool uses_import_call;
 static TsFunction functions[MAX_CORES];
 static uint32_t class_count, field_count;
 static uint32_t global_classes[MAX_GLOBALS];
+static TsToken global_const_str[MAX_GLOBALS];
 typedef struct {
     TsToken token;
     uint8_t parameter; /* index among the preceding explicit parameters */
@@ -234,6 +268,8 @@ static int peek_kind(TsParser *p);
 static void initialize_fields(TsParser *p, TsValue instance, uint32_t id);
 static TsValue dynamic_constructor(TsParser *p, uint32_t id);
 static TsValue materialize(TsParser *p, TsValue value);
+static TsValue concatenate(TsParser *p, TsValue lhs, TsValue rhs, int line);
+static TsValue throwing_builtin(TsParser *p, CfStr helper, uint8_t type, TsValue *args, uint8_t count);
 
 static void record_reference(TsParser *p);
 static TsValue require_value(TsParser *p);
@@ -242,14 +278,14 @@ static TsValue namespace_value(TsParser *p, uint32_t file);
 #include "bindings.inc"
 #include "types.inc"
 #include "values.inc"
-#include "literals.inc"
-#include "native.inc"
 static void begin_throwing_call(TsParser *p);
 static void end_throwing_call(TsParser *p);
+#include "literals.inc"
+#include "native.inc"
 static bool arrow_head(TsLexer lex);
 static void syntax_function(TsParser *p, bool optional_name);
+static uint32_t allocate_global(int line);
 #include "closures.inc"
-static TsValue throwing_builtin(TsParser *p, CfStr helper, uint8_t type, TsValue *args, uint8_t count);
 #include "stdlib.inc"
 static bool has_field(uint32_t id, CfStr name);
 static bool is_collection_class(uint32_t id);
@@ -268,6 +304,7 @@ static bool is_update(TsToken token, int line, bool assign);
 static TsValue update_property(TsParser *p, TsValue object, TsToken name, TsValue key, int prefix);
 static TsValue update_local(TsParser *p, TsToken name, int prefix);
 static void assign_local(TsParser *p, TsToken name, TsValue value);
+static bool try_emit_ts_parallel_loop(TsParser *p, unsigned first);
 #include "patterns.inc"
 #include "promises.inc"
 #include "calls.inc"
@@ -275,6 +312,7 @@ static void assign_local(TsParser *p, TsToken name, TsValue value);
 #include "exceptions.inc"
 #include "updates.inc"
 #include "statements.inc"
+#include "parallel.inc"
 #include "callbacks.inc"
 #include "closure_bodies.inc"
 #include "modules.inc"
@@ -285,6 +323,7 @@ static void assign_local(TsParser *p, TsToken name, TsValue value);
 void ts_compile_pipeline(const char *source, const char *path) {
     int64_t start = cf_now_ns();
     reset_batches();
+    ts_reset_parallel();
     cf_reset_ir();
     g_cf.str_used = 0;
     dirent_class = emitter_class = capture_count = 0;
@@ -293,13 +332,20 @@ void ts_compile_pipeline(const char *source, const char *path) {
     field_count = class_count = module_count = method_count = default_count = type_param_count = 0;
     file_count = 1;
     memset(namespace_parent, 0, sizeof(namespace_parent));
-    import_used = binding_count = export_count = initializer_count = file_order_count = 0;
+    import_used = binding_count = export_count = star_count = initializer_count = file_order_count = 0;
     g_cf.diagnostic_file = path;
-    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||
-        (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)))
-        cf_die(0, "TypeScript: the experimental frontend requires an ARM64 or x86-64 native target");
+    cf_micro_diag_set_source("TypeScript", path, source);
+    bool native = (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
+                   g_cf.target_arch == ARCH_WASM) &&
+                  !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    g_cf.console_only = cf_target_8086() || cf_target_cpm();
+    bool freestanding = (cf_target_dos32() || g_cf.console_only) && (g_cf.cli_flags & CLI_BARE_METAL) &&
+                 !(g_cf.cli_flags & (CLI_VERILOG | CLI_HOSTED));
+    if (!native && !freestanding)
+        ts_die(0, "the experimental frontend requires an ARM64 or x86-64 native target "
+                  "or the freestanding DOS or CP/M subset");
 
-    char canonical[PATH_MAX];
+    static char canonical[PATH_MAX]; /* --size-report reads it after lowering */
     files[0].path = path && realpath(path, canonical) ? canonical : path;
     TsParser p = {.registering = true};
     nested_count = 0;
@@ -311,9 +357,9 @@ void ts_compile_pipeline(const char *source, const char *path) {
     for (uint32_t i = 1; i <= class_count; i++)
         if (classes[i].prototype < 0) classes[i].prototype = (int)allocate_global(0);
     if (!g_cf.core_count && !initializer_count && !binding_count && !files[0].declaration)
-        cf_die(1, "TypeScript: expected a declaration or console.log statement");
+        ts_die(1, "expected a declaration or console.log statement");
     int entry = files[0].wrapped ? -1 : find_function(0, CF_STR_LIT("main"));
-    if (entry >= 0 && (functions[entry].file || functions[entry].async)) entry = -1;
+    if (entry >= 0 && (functions[entry].file || functions[entry].async || functions[entry].generator)) entry = -1;
     int64_t parsed = cf_now_ns();
     uint32_t next = 0;
     while (next < g_cf.core_count) {

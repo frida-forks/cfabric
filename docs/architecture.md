@@ -33,10 +33,10 @@ flowchart LR
 | `src/frontend/c/c_virtual_headers.c` | Virtual standard and system headers with declarations derived from the host ABI. |
 | `src/frontend/c/c_decl.c` | C declarations, typedefs, enums, and aggregate layout. |
 | `src/frontend/c/c_synth.c` | Translation-unit orchestration, symbol resolution, escape analysis, and expression and statement lowering into IR. |
-| `src/frontend/frontend.c` | Selects C, Fab, Vala, or a legacy micro-language by path or explicit option. |
+| `src/frontend/frontend.c` | Selects a first-class or micro frontend by path or explicit option, and exposes the tier/kind manifest. |
 | `src/frontend/vala/` | Tokenizes Vala and lowers typed statements, method receivers, and native calls to netlist IR. |
 | `src/ir/builder.c` `src/ir/types.c`, and `src/ir/codegen.c` | Shared IR state, pools, ABI type layout, optimization, and target dispatch. |
-| `src/ir/opt.c` | Multi-round optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) SR, `num_locals`-bounded known-bits width-extension elimination, LVN & dominating Load-CSE, object/static non-aliasing Store-to-Load Forwarding, static BSS grouping & `addr_taken` analysis, SROA (`OP_STACK_ADDR` -> `FlopSlot`), LICM, DSP FMA/LEA fusion, selective multi-round inlining with integer + FP register-pressure guards + dead static core pruning, sibling TCO, sliding-window global-addr hoisting (JIT/static-BSS), cold-exit outlining, CFG peepholes, and backwards worklist DCE. |
+| `src/ir/opt.c` | Multi-round optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) SR, `num_locals`-bounded known-bits width-extension elimination, LVN & dominating Load-CSE, object/static non-aliasing Store-to-Load Forwarding, static BSS grouping & `addr_taken` analysis, SROA (`OP_STACK_ADDR` -> `FlopSlot`), LICM, DSP FMA/LEA fusion, selective multi-round inlining with integer + FP register-pressure guards + reachability-based dead static core pruning, sibling TCO, sliding-window global-addr hoisting (JIT/static-BSS), cold-exit outlining, CFG peepholes, and backwards worklist DCE. |
 | `src/pnr.c` | ISA-parameterized Dual-Bank Linear-Scan allocator: exact-CFG liveness, caller-saved leaf Flip-Flop pools (`x1..x5`/`d3..d7`), zero-copy ABI coalescing (`4b-abi`), 3-address `FLAG_PINNED` non-last `OP_FFLOP_RD` pinning on ARM64/RV64, cross-call callee-saved pinning (`x19..x28`, `d8..d15`), linear-scan spill-slot recycling (`spill_free_at`), and spill placement. |
 | `src/bitstream_arm64.c` | Direct 32-bit AArch64 encoder with native `d8..d31`/`s8..s31` FP ops, exact-width loads/stores & adjacent `ldp`/`ldpsw`/`stp` pairing, `madd`/`fmadd`/`csel`/`fcsel`/`csinc`/`ccmp`, `tbz`/`tbnz`/`tst` fusion, entry shrink-wrapping, frameless direct `ret`, sibling tail jumps, `adrp+add` (`a_jit_addr`), `a_jit_fold_addr` (`adrp`+scaled `ldr`/`str`) and `bl rel26` (`arm64_emit_link_call`) for JIT/`--link` builds, cross-core shared epilogue stubs (`b <shared_epilogue>`), `RELOC_GLOBAL_LDST` & `lcf_static_bss` BSS grouping, per-core inline FP pools, and Darwin stack-varargs / Linux AAPCS64 FFI. |
 | `src/bitstream_x64.c` | Direct SysV AMD64 encoder with `rbx, r12..r15` int Flip-Flops, `xmm4..xmm11` leaf FP Flip-Flops, `movapd` full-reg FP moves, `lea` shifted-adds, `cmovcc` MUX, direct frameless `ret`, sibling tail jumps with epilogue restore, conflict-free call staging, and `al = #xmm` varargs. A Win64 mode (`--target=x86_64-windows`) uses the Microsoft positional argument slots, 32-byte shadow space, varargs GPR duplicates, guard-page stack probes and 16-byte vector spill slots. |
@@ -70,6 +70,18 @@ The front end has three lowering rules worth calling out:
   register loop (`ldp/stp` on ARM64, `rep movsq`/`stosq` on x86-64, `ld/sd` on
   RV64). This keeps big local aggregates inside the 64K-node ceiling; small
   copies stay unrolled so load-CSE and store-to-load forwarding still work.
+- **Shared bounded block memory** (`src/ir/rt_caps.c`): direct-IR frontends
+  can use `cfrt_pool8_alloc` for eight-byte-aligned word arenas and
+  `cfrt_block_copy8`/`cfrt_block_fill8` for bounded dynamic word copies/fills.
+  The block helpers are marked `keep_call` so one compact helper core is shared
+  by every call site instead of re-expanding a copy loop per use, and they
+  lower through the same netlist nodes on native, Wasm and RTL.
+- **Micro diagnostics** (`src/frontend/diag.c`): micro frontends share one
+  diagnostic path that preserves `path:line: language: message` and appends a
+  source excerpt (and optional column caret). The Swift frontend is split into
+  lexer/types/generics/lowering/expressions/aggregates/statements/definitions/
+  diagnostics modules under `src/frontend/swift/`; its limits live in one header
+  and malformed/mutation fuzzing lives in `tests/fuzz/fuzz_micro.py`.
 - **Declaration semantics** (`c_synth.c`, `c_decl.c`): file-scope tentative
   definitions (`int g; int g = 3;`, file-scope `static`, incomplete arrays
   completed later) are linked through a replacement chain in every output

@@ -150,3 +150,62 @@ fn test_option_member_after_early_return() {
 	assert checked_counter(OptionalCounter{}) == -1
 	assert checked_counter(OptionalCounter{counter: &Counter{value: 7}}) == 7
 }
+
+struct Count {
+mut:
+	n int
+}
+
+struct Holder {
+mut:
+	count ?&Count
+}
+
+fn add_to_count(mut h Holder) ? {
+	h.count?.n += 3
+}
+
+fn test_assign_through_option_payload() {
+	mut h := Holder{count: &Count{n: 2}}
+	add_to_count(mut h)?
+	assert h.count?.n == 5
+	mut empty := Holder{}
+	mut missing := false
+	add_to_count(mut empty) or { missing = true }
+	assert missing && empty.count == none
+	mut m := ?map[string]int({'a': 4})
+	m?['a'] += 2
+	assert m?['a'] == 6
+	mut a := ?[]int([3, 4])
+	a?[1] = 9
+	assert a? == [3, 9]
+}
+
+struct OptionalLink {
+	next ?&OptionalLink
+}
+
+fn missing_pointer[T](value T) bool {
+	$if T.indirections != 0 {
+		return value == unsafe { nil }
+	}
+	return false
+}
+
+fn test_optional_pointer_presence() {
+	absent := OptionalLink{}
+	zero := OptionalLink{next: 0}
+	assert missing_pointer(absent.next)
+	assert !missing_pointer(zero.next)
+	assert zero.next != none
+	assert unsafe { nil } != zero.next
+	assert typeof(zero.next).indirections == 1
+}
+
+fn has_error(e IError) bool {
+	return e !is none
+}
+
+fn test_error_presence() {
+	assert has_error(error('failed'))
+}

@@ -33,7 +33,7 @@ static void record_reference(TsParser *p) {
     for (uint32_t i = 0; i < nested_count; i++)
         if (nested_modules[i].importer == p->file && nested_modules[i].dynamic == dynamic &&
             cf_str_eq(nested_modules[i].spec, spec)) return;
-    if (nested_count == MAX_CORES) cf_die(lex.token.line, "TypeScript: too many literal imports");
+    if (nested_count == MAX_CORES) ts_die(lex.token.line, "too many literal imports");
     nested_modules[nested_count++] = (TsNestedModule){spec, p->file, 0, lex.token.line, dynamic};
 }
 
@@ -68,7 +68,7 @@ static TsValue runtime_binding(TsParser *p, const TsBinding *item) {
     if (item->kind == TS_FUNC) return function_value(p, item->id);
     if (item->kind == TS_CLASS_DECL) return class_value(p, item->id);
     if (item->kind == TS_NAMESPACE) return namespace_value(p, item->id);
-    cf_die(p->lex.token.line, "TypeScript: unavailable module value '%.*s'", CF_STR_FMT(item->name));
+    ts_die(p->lex.token.line, "unavailable module value '%.*s'", CF_STR_FMT(item->name));
 }
 
 static TsValue namespace_value(TsParser *p, uint32_t file) {
@@ -89,21 +89,24 @@ static TsValue namespace_value(TsParser *p, uint32_t file) {
 
 static void publish_namespace(TsParser *p, uint32_t file) {
     TsValue object = global_value(p, files[file].exports_slot-1);
+    bool full = uses_import_call || files[file].namespace_object;
     for (uint32_t i = 0; i < export_count; i++) {
         TsExport *item = &exports[i];
-        if (item->file != file || (!uses_import_call && item->name.kind == TS_DEFAULT) || !item->binding ||
-            item->binding->kind == TS_TYPE || item->binding->kind == TS_NAMESPACE ||
+        if (item->file != file || (!full && item->name.kind == TS_DEFAULT) || !item->binding ||
+            item->binding->kind == TS_TYPE ||
+            (item->binding->kind == TS_NAMESPACE && !files[item->binding->id].namespace_object) ||
             item->binding->kind == TS_BUILTIN) continue;
         TsValue value = runtime_binding(p, item->binding);
         set_property(p, object, ascii_literal(p, item->name.text), value, item->name.line);
     }
-    if (!uses_import_call) return;
+    if (!full) return;
     for (uint32_t i = 0; i < binding_count; i++) {
         const TsBinding *item = &bindings[i];
         if (item->file != file || !item->exported || item->kind == TS_TYPE ||
             item->kind == TS_NAMESPACE || item->kind == TS_BUILTIN) continue;
         set_property(p, object, ascii_literal(p, item->name), runtime_binding(p, item), 0);
     }
+    if (!uses_import_call) return;
     if (files[file].path) {
         TsValue args[] = {ascii_literal(p, cf_str_cstr(files[file].path)), object};
         runtime_call(p, CF_STR_LIT("__cf_ts_publish_module"), TY_VOID, args, 2);
@@ -125,7 +128,7 @@ static TsValue require_value(TsParser *p) {
         const TsBinding *item = find_export(edge->module, CF_STR_LIT("default"));
         return item ? runtime_binding(p, item) : namespace_value(p, edge->module);
     }
-    cf_die(line, "TypeScript: unresolved literal require '%.*s'", CF_STR_FMT(spec));
+    ts_die(line, "unresolved literal require '%.*s'", CF_STR_FMT(spec));
 }
 
 /* TypeScript's CommonJS export-star helper publishes all named exports. */

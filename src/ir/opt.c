@@ -9,6 +9,7 @@
 #include "cfabric_ir.h"
 
 #include <math.h>
+#include "memory_effects.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +83,7 @@ static void cf_opt_validate_parallel(void) {
                 const Node *n = &g_cf.nodes[i];
                 if (n->flags & FLAG_DEAD) continue;
                 bool bad = cf_op_is_inline_asm(n->op) || cf_mem_is_volatile(n);
-                if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) {
+                if ((cf_memory_access(n).effects & CF_MEM_WRITE) && cf_par_addr_shared(n->in0, 0)) {
                     bad = true;
                 } else if (n->op == OP_ARG && cf_par_addr_shared(n->in0, 0)) {
                     /* passing a global to a callee: it may write through it */
@@ -114,7 +115,7 @@ static void cf_opt_validate_parallel(void) {
                 cf_die(0, "--parallel: loop '%s' contains inline assembly", core->name);
             if (cf_mem_is_volatile(n))
                 cf_die(0, "--parallel: loop '%s' accesses volatile memory", core->name);
-            if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) {
+            if ((cf_memory_access(n).effects & CF_MEM_WRITE) && cf_par_addr_shared(n->in0, 0)) {
                 cf_die(0, "--parallel: loop '%s' stores to global memory; it cannot be "
                           "parallelized safely (use a per-iteration index into a buffer "
                           "or remove --parallel)", core->name);
@@ -173,8 +174,40 @@ static uint8_t invert_cc(uint8_t cc) {
     case CC_HS: return CC_LO;
     case CC_LS: return CC_HI;
     case CC_HI: return CC_LS;
+    case CC_NGT: return CC_GT;
+    case CC_NGE: return CC_GE;
+    case CC_NLT: return CC_LT;
+    case CC_NLE: return CC_LE;
     default:    return CC_NE;
     }
+}
+
+/* Return whether OP_FCMP(fcmp_cc) fused with BRZ/BRNZ can be represented as
+ * OP_BR_FCMP on the current target, writing the resulting condition to *out_cc.
+ * Inverting an ordered FP comparison must also match NaNs (CC_N*), which is
+ * only lowered on backends that implement those condition codes. */
+static bool can_fuse_br_fcmp(uint8_t br_op, uint8_t fcmp_cc, uint8_t *out_cc) {
+    if (br_op == OP_BRNZ) {
+        *out_cc = fcmp_cc;
+        return true;
+    }
+    if (fcmp_cc == CC_EQ) { *out_cc = CC_NE; return true; }
+    if (fcmp_cc == CC_NE) { *out_cc = CC_EQ; return true; }
+    if (fcmp_cc == CC_NGT || fcmp_cc == CC_NGE ||
+        fcmp_cc == CC_NLT || fcmp_cc == CC_NLE) {
+        *out_cc = invert_cc(fcmp_cc);
+        return true;
+    }
+    if (g_cf.target_arch == ARCH_ARM64) {
+        switch (fcmp_cc) {
+        case CC_LT: *out_cc = CC_NLT; return true;
+        case CC_LE: *out_cc = CC_NLE; return true;
+        case CC_GT: *out_cc = CC_NGT; return true;
+        case CC_GE: *out_cc = CC_NGE; return true;
+        default:    return false;
+        }
+    }
+    return false;
 }
 
 static int eval_cmp(uint8_t cc, int64_t a, int64_t b) {
@@ -320,27 +353,6 @@ static void fold_to_fp_const(Node *n, uint64_t bits, bool is_f32) {
     n->in2   = WIRE_NONE;
     n->imm   = (int32_t)cf_add_const((int64_t)bits);
     g_cf.stat_const_fold++;
-}
-
-static bool same_fp_val(uint16_t u, uint16_t v, uint32_t bb_start) {
-    if (u == v) return true;
-    if (u == WIRE_NONE || v == WIRE_NONE) return false;
-    const Node *nu = &g_cf.nodes[u], *nv = &g_cf.nodes[v];
-    if (nu->op == OP_CONST && nv->op == OP_CONST &&
-        (nu->flags & (FLAG_FLOAT | FLAG_F32)) == (nv->flags & (FLAG_FLOAT | FLAG_F32)) &&
-        g_cf.consts[nu->imm] == g_cf.consts[nv->imm]) {
-        return true;
-    }
-    if (nu->op == OP_FFLOP_RD && nv->op == OP_FFLOP_RD && nu->imm == nv->imm &&
-        u >= bb_start && v >= bb_start) {
-        uint32_t lo = u < v ? u : v, hi = u < v ? v : u;
-        for (uint32_t k = lo + 1; k < hi; k++) {
-            const Node *kn = &g_cf.nodes[k];
-            if (!(kn->flags & FLAG_DEAD) && kn->op == OP_FFLOP_WR && kn->imm == nu->imm) return false;
-        }
-        return true;
-    }
-    return false;
 }
 
 static bool is_barrier_op(uint8_t op) {
@@ -1420,7 +1432,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params, 
             n->op = OP_LSR_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; goto node_done;
         } else if (op == OP_AND) {
             if (k0 && !k1) { uint16_t t = n->in0; n->in0 = n->in1; n->in1 = t; c1 = c0; k1 = true; }
-            if (k1 && (is_pow2(c1 + 1) >= 1 ||
+            if (k1 && ((c1 < INT64_MAX && is_pow2(c1 + 1) >= 1) ||
                        (g_cf.target_arch == ARCH_ARM64 &&
                         cf_arm64_encode_logical_imm((uint64_t)c1, true, NULL, NULL, NULL)))) {
                 n->op = OP_AND_IMM; n->in1 = WIRE_NONE; n->imm = (int32_t)cf_add_const(c1);
@@ -1507,9 +1519,21 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params, 
                 flop_epoch[rd->imm] == cur_epoch &&
                 flop_val[rd->imm] != WIRE_NONE && flop_val_pos[rd->imm] < cw)
                 cw = flop_val[rd->imm];
-            /* Strip boolean normalisation: (x != 0) is x, (x == 0) inverts. */
+            /* Strip boolean normalisation: (x != 0) is x, (x == 0) inverts.
+             * Also look through the &1 applied to a comparison result: only
+             * nodes known to produce 0/1 are stripped so a real bit test such
+             * as `if (x & 1)` keeps its meaning. */
             for (;;) {
                 const Node *bn = &g_cf.nodes[cw];
+                if (bn->op == OP_AND_IMM && bn->in0 != WIRE_NONE &&
+                    (uint64_t)g_cf.consts[bn->imm] == 1) {
+                    uint8_t iop = g_cf.nodes[bn->in0].op;
+                    if (iop == OP_FCMP || iop == OP_CMP || iop == OP_CMP_IMM ||
+                        iop == OP_LNOT) {
+                        cw = bn->in0;
+                        continue;
+                    }
+                }
                 if (bn->op != OP_CMP_IMM || bn->imm != 0 ||
                     (bn->aux != CC_NE && bn->aux != CC_EQ)) break;
                 if (bn->aux == CC_EQ) invert = !invert;
@@ -1535,15 +1559,17 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params, 
                     n->in1  = WIRE_NONE;
                     n->next = (uint16_t)cn->imm;
                     op = n->op;
-                } else if (cn->op == OP_FCMP &&
-                           (op == OP_BRNZ || cn->aux == CC_EQ || cn->aux == CC_NE)) {
-                    /* Inverting an ordered comparison must also match NaNs. */
-                    n->op    = OP_BR_FCMP;
-                    n->aux   = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-                    n->flags = (cn->flags & FLAG_F32);
-                    n->in0   = cn->in0;
-                    n->in1   = cn->in1;
-                    op = n->op;
+                } else if (cn->op == OP_FCMP) {
+                    uint8_t fcc = 0;
+                    if (can_fuse_br_fcmp(op, cn->aux, &fcc)) {
+                        /* Inverting an ordered comparison must also match NaNs. */
+                        n->op    = OP_BR_FCMP;
+                        n->aux   = fcc;
+                        n->flags = (cn->flags & FLAG_F32);
+                        n->in0   = cn->in0;
+                        n->in1   = cn->in1;
+                        op = n->op;
+                    }
                 }
             }
         }
@@ -1583,45 +1609,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params, 
                 goto node_done;
             }
             Node *cn = &g_cf.nodes[n->in2];
-            if (cn->op == OP_FCMP && (n->flags & FLAG_FLOAT) &&
-                !(g_cf.cli_flags & CLI_VERILOG)) {
-                uint16_t a = cn->in0, b = cn->in1, t = n->in0, f = n->in1;
-                uint8_t cc = cn->aux;
-                if (cc == CC_LT || cc == CC_LE) {
-                    if (same_fp_val(t, a, bb_start) && same_fp_val(f, b, bb_start)) {
-                        n->op = OP_FMIN; n->in0 = a; n->in1 = b; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; goto node_done;
-                    }
-                    if (same_fp_val(t, b, bb_start) && same_fp_val(f, a, bb_start)) {
-                        n->op = OP_FMAX; n->in0 = b; n->in1 = a; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; goto node_done;
-                    }
-                    /* Chained clamp: (v < lo) ? lo : fmin(hi, v) -> fmax(lo, fmin(hi, v)) when lo <= hi */
-                    double lo = 0.0, hi = 0.0;
-                    if (same_fp_val(t, b, bb_start) && f >= bb_start &&
-                        g_cf.nodes[f].op == OP_FMIN && same_fp_val(g_cf.nodes[f].in1, a, bb_start) &&
-                        is_fp_const_val(b, &lo) && is_fp_const_val(g_cf.nodes[f].in0, &hi) && lo <= hi) {
-                        n->op = OP_FMAX; n->in0 = t; n->in1 = f; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; goto node_done;
-                    }
-                } else if (cc == CC_GT || cc == CC_GE) {
-                    if (same_fp_val(t, a, bb_start) && same_fp_val(f, b, bb_start)) {
-                        n->op = OP_FMAX; n->in0 = a; n->in1 = b; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; goto node_done;
-                    }
-                    if (same_fp_val(t, b, bb_start) && same_fp_val(f, a, bb_start)) {
-                        n->op = OP_FMIN; n->in0 = b; n->in1 = a; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; goto node_done;
-                    }
-                    double lo = 0.0, hi = 0.0;
-                    if (same_fp_val(t, b, bb_start) && f >= bb_start &&
-                        g_cf.nodes[f].op == OP_FMAX && same_fp_val(g_cf.nodes[f].in1, a, bb_start) &&
-                        is_fp_const_val(b, &hi) && is_fp_const_val(g_cf.nodes[f].in0, &lo) && lo <= hi) {
-                        n->op = OP_FMIN; n->in0 = t; n->in1 = f; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; goto node_done;
-                    }
-                }
-            }
+            /* Do not fold ordered ternary selects into hardware FMIN/FMAX:
+             * hardware min/max disagree on NaN and signed-zero ties. */
             if (cn->op == OP_CMP_IMM && !(n->flags & FLAG_FLOAT) && cn->imm >= 0 && cn->imm <= 4095) {
                 /* Special bit-0 test MUX fusion: ((x & 1) == 0) ? a : b  (or != 0) */
                 if (cn->imm == 0 && (cn->aux == CC_EQ || cn->aux == CC_NE) &&
@@ -1985,7 +1974,37 @@ static uint32_t s_dce_wr_head[MAX_LOCALS];
 static CF_SCRATCH(uint32_t, s_dce_wr_next, MAX_NODES);
 static CF_SCRATCH(uint32_t, s_dce_stack, MAX_NODES);
 
+static bool is_opt_branch(uint8_t op);
 static void pass_dce(uint32_t start, uint32_t end) {
+    /* Local dead-store elimination for Flip-Flop slots: within a single basic
+     * block, an OP_FFLOP_WR(s) overwritten by a later OP_FFLOP_WR(s) with no
+     * intervening OP_FFLOP_RD(s) is unconditionally dead. */
+    uint32_t last_wr[MAX_LOCALS];
+    for (int k = 0; k < MAX_LOCALS; k++) last_wr[k] = WIRE_NONE;
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        uint8_t op = n->op;
+        if (op == OP_LABEL || is_opt_branch(op) || op == OP_JMP_IND ||
+            op == OP_RET || op == OP_CORE_TAIL ||
+            op == OP_CORE_CALL || op == OP_EXTERN_CALL || op == OP_CALL_IND) {
+            for (int k = 0; k < MAX_LOCALS; k++) last_wr[k] = WIRE_NONE;
+            continue;
+        }
+        if (op == OP_FFLOP_RD && n->imm >= 0 && n->imm < MAX_LOCALS) {
+            last_wr[n->imm] = WIRE_NONE;
+        } else if (op == OP_FFLOP_WR && n->imm >= 0 && n->imm < MAX_LOCALS) {
+            uint32_t prev = last_wr[n->imm];
+            if (prev != WIRE_NONE) {
+                Node *pn = &g_cf.nodes[prev];
+                pn->op = OP_NOP;
+                pn->in0 = pn->in1 = pn->in2 = WIRE_NONE;
+                pn->flags |= FLAG_DEAD;
+            }
+            last_wr[n->imm] = i;
+        }
+    }
+
     /* Exact fixed-point DCE including dead Flip-Flop store elimination:
      * OP_FFLOP_WR(slot) is only live if at least one live OP_FFLOP_RD(slot) exists! */
     uint8_t flop_live[MAX_LOCALS];
@@ -2034,14 +2053,17 @@ static void pass_dce(uint32_t start, uint32_t end) {
         }
     }
 
+    uint32_t dead = 0;
     for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_LIVE)) {
             n->flags |= FLAG_DEAD;
-            g_cf.stat_dead_pruned++;
-        } else {
-            g_cf.stat_nodes_live++;
+            dead++;
         }
+    }
+    if (g_cf.cli_flags & CLI_DUMP_STATS) {
+        g_cf.stat_dead_pruned += dead;
+        g_cf.stat_nodes_live += end - start - dead;
     }
 }
 
@@ -2188,7 +2210,7 @@ void cf_opt_netlist(void) {
     static const char *pass_names[P_COUNT];
     static int trace = -1;
     if (trace < 0) trace = getenv("CF_OPT_TRACE") != NULL;
-    memset(pass_ns, 0, sizeof(pass_ns));
+    if (trace) memset(pass_ns, 0, sizeof(pass_ns));
 
     /* Debug aid: CF_SKIP_PASS=name[,name] runs the pipeline with the named
      * passes disabled, so a miscompile can be bisected to one pass. */
@@ -2272,9 +2294,10 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_NULL, pass_null_checks(core, has_result_contracts));
         RUN_CAS_IF_DIRTY(core);
         if (!core->label_addresses) {
-            bool sroa_ch = false;
-            OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
-            if (sroa_ch) {
+            for (int si = 0; si < 4; si++) {
+                bool sroa_ch = false;
+                OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
+                if (!sroa_ch) break;
                 cf_core_mark_dirty(core);
                 RUN_CAS_IF_DIRTY(core);
             }
@@ -2338,9 +2361,10 @@ void cf_opt_netlist(void) {
                     continue;
                 }
                 RUN_CAS_IF_DIRTY(core);
-                bool sroa_ch = false;
-                OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
-                if (sroa_ch) {
+                for (int si = 0; si < 4; si++) {
+                    bool sroa_ch = false;
+                    OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
+                    if (!sroa_ch) break;
                     cf_core_mark_dirty(core);
                     RUN_CAS_IF_DIRTY(core);
                 }
@@ -2375,23 +2399,85 @@ void cf_opt_netlist(void) {
         if (!any_inlined) break;
     }
 
-    /* Prune dead static cores whose callsites were all inlined (non-batched native targets only) */
+    /* Prune statically-linked helpers unreachable from any root. A single
+     * callsite-count pass keeps a helper that is called only by another dead
+     * helper; that survivor still emits external references (for example a
+     * prelude formatter pulled in by a reduced CORE unit), which then become
+     * undefined imports in the final image. Walk the call graph from every
+     * root instead, so whole dead chains disappear together. */
     if (!g_cf.object_ir_batched && !cf_target_gpu() &&
         !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL | CLI_GPU_RUN | CLI_GPU_DUMP)) &&
         g_cf.target_arch != ARCH_WASM) {
-        invalidate_callsite_counts();
-        OPT_PASS(P_CSCAN, rebuild_callsite_counts());
-        for (uint32_t c = 0; c < g_cf.core_count; c++) {
-            IPCore *core = &g_cf.cores[c];
-            if (!cf_core_has_body(core) || !core->is_static || s_core_addr_taken[c]) continue;
-            if ((int32_t)c == g_cf.main_core_id || (int32_t)c == g_cf.init_core_id) continue;
-            if (strncmp(core->name, "__cf_par_", 9) == 0) continue;
-            if (s_callsite_cnt[c] == 0 && !cf_function_gc_is_explicit_root(core->name)) {
-                core->start_node = core->end_node = 0;
-                core->is_defined = 0;
-                core->state = CF_CORE_PRUNED;
+        uint32_t ncores = g_cf.core_count;
+        uint8_t *live = calloc(ncores ? ncores : 1, sizeof(*live));
+        uint32_t *work = malloc((ncores ? ncores : 1) * sizeof(*work));
+        if (!live || !work) cf_die(0, "out of memory pruning static functions");
+        uint32_t tail = 0;
+        for (uint32_t c = 0; c < ncores; c++) {
+            const IPCore *core = &g_cf.cores[c];
+            bool root = !core->is_defined || !cf_core_has_body(core) ||
+                        !core->is_static ||
+                        (int32_t)c == g_cf.main_core_id ||
+                        (int32_t)c == g_cf.init_core_id ||
+                        strncmp(core->name, "__cf_par_", 9) == 0 ||
+                        cf_function_gc_is_explicit_root(core->name) ||
+                        ((g_cf.cli_flags & CLI_HOSTED_OBJ) && core->label_addresses);
+            if (root) {
+                live[c] = 1;
+                work[tail++] = c;
             }
         }
+        /* Address-taken cores are reachable through pointers and initializers. */
+        for (uint32_t c = 0; c < ncores; c++) {
+            const IPCore *core = &g_cf.cores[c];
+            if (!core->is_defined) continue;
+            for (uint32_t i = core->start_node; i < core->end_node; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) || n->op != OP_CORE_ADDR || n->aux != 0)
+                    continue;
+                uint32_t target = (uint32_t)n->imm;
+                if (target < ncores && !live[target]) {
+                    live[target] = 1;
+                    work[tail++] = target;
+                }
+            }
+        }
+        uint32_t icnt = 0;
+        const GlobalInit *inits = cf_global_initializers(&icnt);
+        for (uint32_t i = 0; i < icnt; i++) {
+            if (inits[i].sym_kind != INIT_CORE || inits[i].sym_id >= ncores) continue;
+            uint32_t target = inits[i].sym_id;
+            if (!live[target]) {
+                live[target] = 1;
+                work[tail++] = target;
+            }
+        }
+        for (uint32_t head = 0; head < tail; head++) {
+            const IPCore *core = &g_cf.cores[work[head]];
+            if (!cf_core_has_body(core)) continue;
+            for (uint32_t i = core->start_node; i < core->end_node; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) ||
+                    (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL))
+                    continue;
+                uint32_t target = (uint32_t)n->imm;
+                if (target < ncores && !live[target]) {
+                    live[target] = 1;
+                    work[tail++] = target;
+                }
+            }
+        }
+        for (uint32_t c = 0; c < ncores; c++) {
+            IPCore *core = &g_cf.cores[c];
+            if (live[c] || !cf_core_has_body(core) || !core->is_static ||
+                core->state == CF_CORE_PRUNED) continue;
+            core->start_node = core->end_node = 0;
+            core->is_defined = 0;
+            core->state = CF_CORE_PRUNED;
+        }
+        invalidate_callsite_counts();
+        free(live);
+        free(work);
     }
 
     /* Round 3: General LICM, global base hoisting & cold loop-exit outlining */

@@ -18,6 +18,24 @@ HELLO = EXAMPLES / "hello.v"
 
 # Paths are relative to vlib/v/tests in the reference V checkout.
 UPSTREAM = {
+    "assign/complex_assign_test.v": "",
+    "builtin_maps/map_guard_error_test.v": "",
+    "error_sentinel_test.v": "",
+    "return_if_expr_with_custom_error_test.v": "",
+    "return_match_expr_with_custom_error_test.v": "",
+    "return_or_block_with_custom_error_test.v": "",
+    "fns/indexed_function_pointer_call_test.v": "",
+    "fns/multi_return_mixed_args_test.v": "",
+    "multi_return_test.v": "",
+    "generics/generic_fn_type_value_explicit_call_issue_28945_test.v": "",
+    "pointers/translated_pointer_borrow_test.v": "",
+    "translated_test.v": "",
+    "translated_fixed_array_pointer_compare_ordering_test.c.v": "",
+    "string_literal_str_field_test.v": "",
+    "structs/struct_address_of_field_comparison_test.v": "",
+    "interfaces/nested_empty_interface_str_test.v": "",
+    "infix_negated_right_operand_test.v": "",
+    "comptime/comptime_anonymous_return/main_test.v": "",
     "alias_cast_to_fixed_array_test.v": (
         "Option(none)\nOption(none)\nOption(Bytes([1, 2, 3]))\nOption(Strs(['a', 'b', 'c']))\n"
     ),
@@ -45,9 +63,11 @@ UPSTREAM = {
     "assert_alias_array_test.v": "",
     "block_local_named_like_imported_const_test.v": "",
     "builtin_arrays/array_equality_test.v": "Literals(['hello', 'World'])\n",
+    "builtin_arrays/array_cast_test.v": "",
     "builtin_arrays/array_fixed_empty_struct_test.v": "",
     "builtin_arrays/array_of_ptrs_test.v": "",
     "builtin_arrays/array_to_string_test.v": "",
+    "builtin_arrays/fixed_array_conditional_copy_test.v": "",
     "builtin_arrays/fixed_array_with_map_test.v": "",
     "builtin_arrays/generic_direct_array_access_compound_assign_test.v": "",
     "builtin_maps/map_builtin_call_test.v": "",
@@ -58,15 +78,21 @@ UPSTREAM = {
     "builtin_maps/map_reference_enum_comparison_test.v": "",
     "builtin_maps/map_selector_assign_test.v": "1\n",
     "builtin_maps/map_value_field_postfix_test.v": "",
+    "builtin_strings_and_interpolation/string_interpolation_function_test.v": (
+        "fn () (string, bool)\nfn (string) string\nInfo{\n    aa: fn () string\n    bb: 22\n}\n"
+        "[fn () string, fn () string]\n{'aaa': fn () string, 'bbb': fn () string}\n"
+    ),
     "builtin_strings_and_interpolation/string_interpolation_multi_return_test.v": "",
     "byte_as_sizeof_operand_test.v": "",
     "casts/cast_in_index_of_ref_fixed_array_test.v": "0\n",
     "casts/cast_to_array_test.v": "",
     "closure_capture_of_imported_field_type/closure_capture_of_imported_field_type_test.v": "",
+    "closures/closure_returned_by_local_closure_var_test.v": "",
     "comptime/comptime_const_def_test.v": "",
     "comptime/comptime_if_sizeof_test.v": "",
     "comptime/comptime_infix_assign_test.v": "",
     "comptime/comptime_println_test.v": "",
+    "concurrency/fixed_array_select_copy_test.v": "",
     "concurrency/spawn_with_cond_fncall_test.v": "",
     "conditions/ifs/if_enum_comparison_test.v": "",
     "conditions/ifs/if_expr_with_compound_conds_1_test.v": "works\n",
@@ -101,6 +127,10 @@ UPSTREAM = {
     "enums/enum_flag_from_test.v": "",
     "enums/enum_flag_test.v": "",
     "enums/enum_keyword_field_after_value_test.v": "",
+    "f32_named_float_const_operand_test.v": "",
+    "f32_untyped_float_constant_operand_test.v": "",
+    "f32_untyped_float_infix_type_test.v": "",
+    "fixed_array_expr_field_assign_test.v": "",
     "enums/enum_method_homonyms/main_test.v": "",
     "enums/enum_named_like_c_typedef_test.c.v": "",
     "enums/enum_short_in_test.v": "",
@@ -143,10 +173,13 @@ UPSTREAM = {
     "interfaces/smartcast_interface_field_method_test.v": "",
     "keyword_as_params_field_test.v": "",
     "keyword_field_after_struct_default_test.v": "",
+    "left_padding_test.v": "",
     "loops/for_c_init_with_var_assign_test.v": "2\n",
     "loops/for_c_multiple_expressions_in_increment_test.v": "",
+    "loops/for_c_unsigned_boundaries_test.v": "",
     "maps/map_pointer_len_test.v": "",
     "match_array_fixed_test.v": "",
+    "native_struct_primitive_layout_test.v": "",
     "nested_map_of_fn_call_test.v": "0\n",
     "nested_map_test.v": "{'x': 3}\n",
     "operators/alias_derived_comparison_operators_test.v": "",
@@ -180,9 +213,17 @@ UPSTREAM = {
     "storage_borrow_lifetime_test.v": "",
     "structs/embed_struct_with_sumtype_field_test.v": "",
     "structs/empty_struct_test.v": "",
+    "structs/explicit_layout_test.v": "",
+    "structs/operator_overloading_index_test.v": "",
     "structs/struct_field_fixed_array_init_with_default_value_test.v": (
         "GameObject{\n    transform: Mat4([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])\n}\n"
     ),
+    "shift_test.v": "",
+    "options/option_field_assignment_and_propagation_test.v": "",
+    "options/result_or_payload_shape_test.v": "",
+    "sumtypes/sumtype_map_set_test.v": "",
+    "pointers/autogen_free_test.v": "",
+    "structs/free_method_test.v": "",
     "structs/struct_field_named_as_c_keyword_test.v": "cool\n",
     "sub/global_fixed_array_test.v": "",
     "sumtype_cast_reserved_common_field_test.v": "",
@@ -193,6 +234,13 @@ UPSTREAM = {
     "sumtypes/sumtype_equality_test.v": "",
     "sumtypes/sum_type_reference_alias_variant_test.v": "",
     "sumtypes/sumtype_with_alias_fntype_fn_call_test.v": "1\nNone fn\nyes fn: fn (int) int\n",
+    "tmpl_html_alias_test.v": "",
+    "tmpl_html_directive_test.v": "",
+    "tmpl_html_directive_typed_test.v": "",
+    "tmpl_html_params_test.v": "",
+    "tmpl_html_params_struct_test.v": "",
+    "tmpl_literal_dollar_test.v": "",
+    "value_branch_negative_float_operand_test.v": "",
 }
 
 
@@ -274,6 +322,9 @@ second')
     run(CFABRIC, "--lang=v", "-e", r"""
 fn main() {
     assert `'` == 39 && `"` == 34 && `\t` == 9
+    assert '\a\b\f\v\044' == '\x07\x08\x0c\x0b$'
+    assert '\44x' == r'\44x'
+    assert '\0x'.len == 2
     assert `🚀` == `\U0001f680` && `★` == `\u2605`
     assert `★` == `\xe2\x98\x85` && `★` == `\342\230\205`
 }
@@ -305,16 +356,23 @@ fn main() {
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
         for fixture in ("c_intrinsics_test.v", "channels_test.v", "closures_test.v",
-                        "collection_methods_test.v", "constant_aliases_test.v",
+                        "collection_methods_test.v", "comptime_types_test.v", "constant_aliases_test.v",
                         "constant_maps_test.v",
                         "enums_test.v", "generics_test.v", "if_guards_test.v", "interfaces_test.v",
-                        "multiple_returns_test.v", "nested_records_test.v",
+                        "multiple_returns_test.v", "nested_records_test.v", "operator_aliases_test.v",
                         "options_test.v", "option_pointers_test.v", "owned_arrays_test.v", "packed_records_test.v",
                         "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v", "runtime_collection_constants_test.v",
                         "static_locals_test.v", "static_methods_test.v", "string_escapes_test.v", "string_references_test.v",
                         "sum_types_test.v", "unions_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
+        run(CFABRIC, "--lang=v", "-e", """
+const backend = @BACKEND
+fn main() {
+    $if @BACKEND == 'c' { assert false }
+    $if @BACKEND != 'c' { assert backend == 'native' && @BACKEND == backend }
+}
+""")
         compile_time = EXAMPLES / "compile_time.v"
         assert run(CFABRIC, compile_time, env=env).stdout == "Hello from V\n"
         traced = "greet called\nHello from V\ngreet called\nTracing is enabled\n"
@@ -420,6 +478,44 @@ fn main() {
     print("PASS: native V control flow, tests, objects, executables, C linking and diagnostics")
 
 
+def test_optimization_flags():
+    env = {**os.environ, "CF_OPT_TRACE": "1"}
+    env.pop("CF_NO_OPT", None)
+    source = EXAMPLES / "control_flow.v"
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "app"
+        for flags, optimized in (([], True), (["-O0"], False),
+                                 (["-O0", "-O2"], True), (["-O2", "-O0", "-lm"], False)):
+            result = run(CFABRIC, *flags, "-o", exe, source, env=env)
+            assert ("[opt]" in result.stderr) == optimized, result
+            assert run(exe).stdout == "45\nwithin range\n"
+        result = run(CFABRIC, "-O0", "--link", source, env=env)
+        assert "[opt]" not in result.stderr and result.stdout == "45\nwithin range\n", result
+
+
+def test_macho_executable():
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        exe = root / "app"
+        env = {**os.environ, "PATH": tmp}
+        run(CFABRIC, "-o", exe, HELLO, env=env)
+        assert run(exe).stdout == "Hello, world!\n"
+        source = root / "probe.v"
+        source.write_text("#flag -lm\nfn C.sqrt(x f64) f64\nfn C.missing_v_symbol()\n"
+                          "fn main() { assert C.sqrt(81) == 9 }\n")
+        run(CFABRIC, "-o", exe, source, env=env)
+        run(exe)
+        for flag in ("--linker=system", "-g"):
+            result = run(CFABRIC, flag, "-o", exe, HELLO, env=env, check=False)
+            assert result.returncode and "cannot run cc" in result.stderr, result
+        source.write_text("fn C.missing_v_symbol()\nfn main() { C.missing_v_symbol() }\n")
+        failed = run(CFABRIC, "-o", exe, source, check=False)
+        assert failed.returncode and "missing_v_symbol" in failed.stderr, failed
+        run(exe)  # A failed link preserves the previous executable.
+
+
 def test_modules():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
@@ -486,6 +582,8 @@ def test_modules():
             path.write_text(source)
         assert run(CFABRIC, project / "app").stdout == "50\n"
         assert run(CFABRIC, "-Dfeature", project / "app").stdout == "57\n"
+        assert run(CFABRIC, project / "app/main.v").stdout == "50\n"
+        assert run(CFABRIC, "-Dfeature", project / "app/main.v").stdout == "57\n"
         assert run(CFABRIC, "--link", project / "app").stdout == "50\n"
         exe = project / "probe"
         run(CFABRIC, "-o", exe, project / "app")
@@ -504,6 +602,39 @@ def test_modules():
         (project / "lib/geom/scalar/value.v").write_text("module scalar\nfn value() int { return 43 }\n")
         failed = run(CFABRIC, project / "app", check=False)
         assert failed.returncode and "function 'value' is private" in failed.stderr, failed
+
+
+def test_main_file():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "v.mod").write_text("Module { name: 'probe' }\n")
+        src = root / "src"
+        src.mkdir()
+        main = src / "main.v"
+        main.write_text("""
+module main
+const version = '0.1.0'
+fn main() {
+    cli() or { panic(err) }
+}
+""")
+        cli = src / "cli.v"
+        cli.write_text("module main\nfn cli() ! { println('version ${version}') }\n")
+        (src / "cli_test.v").write_text("module main\nfn cli() ! { assert false }\n")
+        (src / "other.v").write_text("module other\nimport missing\n")
+        (src / "alias_main.v").symlink_to(main)
+        assert run(CFABRIC, main).stdout == "version 0.1.0\n"
+        exe = root / "app"
+        run(CFABRIC, "-o", exe, main)
+        assert run(exe).stdout == "version 0.1.0\n"
+        failed = run(CFABRIC, "-o", cli, main, check=False)
+        assert failed.returncode and "is an input file" in failed.stderr, failed
+
+        standalone = src / "standalone.v"
+        standalone.write_text("module main\nfn main() { println('standalone') }\n")
+        assert run(CFABRIC, standalone).stdout == "standalone\n"
+        main.write_text("fn main() { println('script') }\n")
+        assert run(CFABRIC, main).stdout == "script\n"
 
 
 def test_import_resolution():
@@ -556,7 +687,8 @@ def test_tender_language_cases():
         (project / "v.mod").write_text("Module { name: 'probe' }")
         (project / "choice").mkdir()
         (project / "choice" / "value.v").write_text(
-            "module choice\npub fn value() int { return 7 }\n"
+            "module choice\npub fn value() int { return 7 }\npub struct Ticket { pub: id int }\n"
+            "pub fn echo[T](v T) T { return v }\n"
         )
         main = project / "main.v"
         main.write_text("""
@@ -614,12 +746,23 @@ fn get(points []Point, i int) ?Point {
 fn main() {
     assert operations[0] == .union
     assert selected.value() == 7
+    echo := selected.echo[int]
+    assert echo(7) == 7
+    ticket := selected.Ticket{id: 7}
+    assert ticket.str() == 'choice.Ticket{\\n    id: 7\\n}'
+    maybe := ?int(3)
+    assert identity(maybe or { 0 }) == 3
+    path := 'a/b'
+    assert identity(path.all_before('/')) == 'a'
+    assert identity(path.all_after('/')) == 'b'
     point := identity(Point{3})
     assert count(&point) == 5
     read := captured_value()
     assert read() == 42
     points := [point]
     assert point in points && Point{4} !in points
+    rows := identity(points.filter(it.x > 0).map({'x': it.x}))
+    assert rows[0]['x'] == 3
     assert get(points, 0) != none && get(points, 1) == none
     mut values := map[int][]int{}
     for i in 0 .. 10 { values[i % 3] << i }
@@ -814,6 +957,66 @@ pub fn selected() string { return 'c-choice' }
         )
 
 
+def test_source_location_literals():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root / "v.mod").write_text("Module { name: 'probe' }\n")
+        dependency = root / "dependency"
+        dependency.mkdir()
+        (dependency / "dep.v").write_text("""module dependency
+pub const location = @DIR
+pub fn source() string { return @FILE }
+""")
+        main = root / "main.v"
+        main.write_text("""import dependency
+const source = @FILE
+const line = @LINE
+fn main() {
+    assert line == '3'
+    assert @LINE == '6'
+    assert @FILE == @DIR + '/main.v'
+    println(source)
+    println(dependency.location)
+    println(dependency.source())
+    assert after_body() == '16'
+}
+/* A comment with } and a newline
+   between two declarations. */
+fn after_body() string {
+    return @LINE
+}
+""")
+        assert run(CFABRIC, main).stdout.splitlines() == [str(main), str(dependency), str(dependency / "dep.v")]
+
+
+def test_template_and_embedded_file():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "main.txt").write_text("@if visible\n@for item in items\n@include 'item.txt'\n@end\n@end\n")
+        (root / "item.txt").write_text("@@name @item: ${item * 2}")
+        (root / "prompt.txt").write_text("  hello\n")
+        (root / "data.bin").write_bytes(b"a\0b")
+        main = root / "main.v"
+        main.write_text(r"""fn main() {
+    visible := true
+    items := [1, 3]
+    path := 'main.txt'
+    assert $tmpl(path) == '@name 1: 2\n@name 3: 6\n'
+    data := $embed_file('data.bin').to_string()
+    assert data.len == 3 && data[1] == 0 && data[2] == 98
+    assert @FILE_LINE == 'main.v:8'
+    assert @LOCATION.ends_with('main.v:9, main.main')
+    assert @CCOMPILER.len > 0
+    assert prompt == '  hello'
+    assert version == 'hello'
+}
+
+const prompt = $embed_file('prompt.txt').to_string().trim_right('\n')
+const version = $embed_file('prompt.txt').to_string().trim_space()
+""")
+        run(CFABRIC, main)
+
+
 def test_manifest_literal():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -825,7 +1028,15 @@ def test_manifest_literal():
         nested = "Module { name: 'dependency' version: '9.8.7' }\n"
         (root / "v.mod").write_text(project)
         (dependency / "v.mod").write_text(nested)
-        (dependency / "dep.v").write_text("module dependency\npub fn manifest() string { return @VMOD_FILE }\n")
+        (dependency / "marker.h").write_text("/* dependency marker */\n")
+        (dependency / "dep.v").write_text("""
+module dependency
+#include "@VMODROOT/marker.h"
+pub fn manifest() string {
+    assert @VMODROOT == @DIR
+    return @VMOD_FILE
+}
+""")
         main.write_text("""
 import dependency
 const manifest = @VMOD_FILE
@@ -895,6 +1106,9 @@ fn main() {
         test = Path(tmp) / "fallible_test.v"
         test.write_text("fn test_success() ! { assert true }\n")
         run(CFABRIC, test)
+        test.write_text("fn test_absent() ? { return none }\n")
+        failed = run(CFABRIC, test, check=False)
+        assert failed.returncode and "option not set" in failed.stderr, failed
         test.write_text("fn test_failure() ! { return error('failure') }\n")
         failed = run(CFABRIC, test, check=False)
         assert failed.returncode == 1 and failed.stderr == "V test failed: failure\n", failed
@@ -943,8 +1157,21 @@ struct Item {
 }
 
 fn main() {
+    guarded := ?int(3)
+    assert guarded == none || 4 > guarded
+    if guarded != none {
+        read := fn [guarded] () int { return guarded + 1 }
+        assert read() == 4
+    }
     absent := ?Item{}
     assert absent == none
+    for i in 0 .. 2 {
+        inferred := if i == 0 { none } else { Item{count: i} }
+        assert (inferred == none) == (i == 0)
+        if found := inferred { assert found.count == 1 }
+        text := match i { 0 { 'ok' } else { none } }
+        assert (text or { 'missing' }) == ['ok', 'missing'][i]
+    }
     item := ?Item{count: 0}
     assert item != none
     assert item?.count == 0
@@ -1151,6 +1378,7 @@ const sign = i64(-1) >> 63
 const select_state_scanning = u32(4_294_967_295)
 const int_bits = int(sizeof(int)) * 8
 const upper_score = max_i64
+fn accept_word(value u32) u32 { return value }
 const unsigned_limit = max_u64 - 1
 
 struct TileNeighbor {
@@ -1164,6 +1392,10 @@ fn wrap_add(left u64, right u64) u64 {
 }
 
 fn main() {
+    assert i8(-2) < u16(1)
+    assert accept_word(72 + 80 * 2) == 232
+    assert int(-1) != u32(0xffffffff)
+    assert i64(-2) < u64(0xfffffffffffffffe)
     assert duration_parse_limit > u64(9_223_372_036_854_775_807)
     assert half == u64(4_611_686_018_427_387_904)
     assert sign == -1
@@ -1243,6 +1475,7 @@ def test_vroot():
                 "pub fn (value int) test_scale(extra int) int { return twice(value) + extra }\n"
                 "pub fn (value int) test_import() int { return value + details.number() }\n"
                 "pub fn eprintln(value string) { assert value == 'failure' }\n"
+                "pub fn eprint(value string) { assert value == '[1, 2]' }\n"
                 "pub fn short_buffer() []u8 { mut data := [u8(65), 66]; data.len = 1; return data }\n"
                 "pub fn (values []u8) test_value() int { return int(values[0]) }\n"
                 "pub fn (values []int) test_value() int { return values[0] + 1 }\n"
@@ -1259,7 +1492,7 @@ def test_vroot():
             ),
             "vcheckout/vlib/builtin/cfns.c.v": (
                 "module builtin\nfn C.getcwd(buf &char, size uint) &char\n"
-                "@[markused; noalloc]\nfn C.free(voidptr)\n"
+                "@[markused; noalloc; nosuspend]\nfn C.free(voidptr)\n"
             ),
         }
         for name, source in files.items():
@@ -1289,6 +1522,18 @@ def test_vroot():
             CFABRIC_TEST_VROOT_LOG=str(log),
             CFABRIC_TEST_DISCOVERED_VROOT=str(scratch / "vcheckout"),
         )
+        # A symlink to a checkout needs no subprocess. This stand-in cannot
+        # answer 'env VROOT', so the import only works via direct discovery.
+        checkout = scratch / "vcheckout"
+        shutil.copy2(CFABRIC, checkout / "v")
+        (checkout / "vlib/builtin/builtin.v").write_text("module builtin\n")
+        bin_dir = scratch / "linked bin"
+        bin_dir.mkdir()
+        (bin_dir / "v").symlink_to(checkout / "v")
+        linked_env = {**env, "PATH": str(bin_dir) + os.pathsep + env["PATH"]}
+        assert run(CFABRIC, main, env=linked_env).stdout == "parts os 42\n"
+        # The first executable wins even when a later checkout is detectable.
+        env["PATH"] = str(v.parent) + os.pathsep + linked_env["PATH"]
         assert run(CFABRIC, main, env=env).stdout == "parts os 42\n"
         assert log.read_text() == "env VROOT\n"
 
@@ -1332,6 +1577,7 @@ const total = int_max(12, 30)
 
 fn main() {
     eprintln(error('failure'))
+    eprint([1, 2])
     assert short_buffer() == [u8(65)]
     assert short_buffer().test_value() == 65 && [3].test_value() == 4
     assert wide_string_buffer(u64(2)) == 'A'
@@ -1357,8 +1603,35 @@ fn main() {
         failed = run(CFABRIC, builtin_calls, env=env, check=False)
         assert failed.returncode == 1 and failed.stderr == "malloc(-1)\nV panic: memory allocation failure\n", failed
 
+        # A late lookup indexes earlier declarations. Keep overloads, private
+        # helpers, attributes and source precedence when revisiting them.
+        builtin = checkout / "vlib/builtin"
+        (builtin / "probe.v").write_text("module builtin\npub fn test_late() int { return -1 }\n")
+        (builtin / "probe.c.v").write_text("""
+module builtin
+fn test_private() int { return 7 }
+@[inline]
+pub fn (v int) probe_number() int { return v + test_private() }
+pub fn (v u8) probe_number() int { return int(v) * 2 }
+pub const probe_answer = 42
+pub fn test_late() int { return 35 }
+""")
+        builtin_calls.write_text("""
+fn main() {
+    value := test_late()
+    assert value.probe_number() == probe_answer
+    assert u8(21).probe_number() == probe_answer
+}
+""")
+        run(CFABRIC, builtin_calls, env=env)
+        builtin_calls.write_text("fn main() { test_late(); test_private() }\n")
+        failed = run(CFABRIC, builtin_calls, env=env, check=False)
+        assert failed.returncode and "test_private" in failed.stderr, failed
+
 
 def test_floats():
+    failed = run(CFABRIC, "--lang=v", "-e", "fn main() { println(+true) }", check=False)
+    assert failed.returncode and "unary + requires a numeric operand" in failed.stderr, failed
     source = """
 module main
 import math as m
@@ -1366,6 +1639,8 @@ import math as m
 const powers_of_10 = [u64(1e0), u64(1e1), u64(1e17), u64(1e19)]!
 const wide_words = [u64(1), 0x45f306dc9c882a53, 0xf84eafa3ea69bb81]!
 const rounded = int(-4.875)
+const untyped_sum = 1.2 + 0.1
+const typed_double = f64(1.3)
 
 @[noinline]
 fn to_unsigned(value f64) u64 {
@@ -1387,6 +1662,9 @@ fn square_root(value f32) f32 {
 }
 
 fn main() {
+    two := 2
+    assert +two == 2 && +(two - 1) == 1
+    assert +f32(-1.5) == -1.5 && +powers_of_10[1] == 10
     assert powers_of_10[0] == u64(1) && powers_of_10[1] == u64(10)
     assert wide_words[1] == u64(0x45f306dc9c882a53) && wide_words[2] == u64(0xf84eafa3ea69bb81)
     assert powers_of_10[2] == u64(100_000_000_000_000_000)
@@ -1398,6 +1676,11 @@ fn main() {
     assert m.min(f32(0.25), f32(0.5)) == 0.25
     assert f64(f32(1.5)) == 1.5 && int(4.875) == 4
     assert .5 == 5e-1
+    narrow := f32(1.3)
+    assert narrow == untyped_sum && narrow == 1.2 + 0.1 && -narrow == -(0.6 + 0.7)
+    assert typeof(narrow + untyped_sum).name == 'f32'
+    assert typeof(narrow + typed_double).name == 'f64'
+    assert narrow != typed_double && narrow != f64(1.3)
     nan := m.sqrt(-1.0)
     assert nan != nan && !(nan < 2) && !(nan == nan)
     assert !m.is_finite(nan)
@@ -1417,6 +1700,102 @@ fn main() {
 
 
 def test_records():
+    run(CFABRIC, "--lang=v", "-e", """
+struct Count {
+mut:
+    value int
+}
+fn bump(mut c Count) { c.value++ }
+const counts = {0: &Count{value: 1}}
+struct Reader {
+mut:
+    done bool
+}
+fn (mut r Reader) next() ?&Count {
+    if r.done { return none }
+    r.done = true
+    return counts[0]
+}
+fn main() {
+    mut values := [&Count{value: 2}]
+    for mut c in values { bump(mut *c) }
+    assert values[0].value == 3
+    assert voidptr(42).hex_full() == '000000000000002a'
+    reader := Reader{}
+    for mut c in reader { assert c.value == 1 }
+}
+""")
+
+    run(CFABRIC, "--lang=v", "-e", """
+fn number() int {
+    struct Entry { value int }
+    entries := [Entry{42}]
+    return entries[0].value
+}
+fn main() {
+    struct Entry { text string }
+    entry := Entry{'ok'}
+    assert number() == 42
+    assert entry.text == 'ok'
+}
+""")
+    failed = run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    if true {
+        struct Private { x int }
+        _ = Private{1}
+    }
+    _ = Private{2}
+}
+""", check=False)
+    assert failed.returncode and "Private" in failed.stderr, failed
+
+    run(CFABRIC, "--lang=v", "-e", """
+struct Cell {
+mut:
+    n int
+}
+type Middle = Cell
+type Outer = Middle
+type Handle = &Cell
+fn (x Cell) score() int { return 1 }
+fn (x Middle) score() int { return 2 }
+fn (x Handle) plus(v int) int { return x.n + v }
+fn (x Handle) cell() &Cell { return x }
+type Buffer = []u8
+fn (b Buffer) first_byte() u8 { return b[0] }
+fn main() {
+    x := Outer{}
+    assert x.score() == 2
+    p := &x
+    pp := &p
+    assert pp.score() == 2
+    h := Handle(&Cell{})
+    h.cell().n = 40
+    assert h.plus(if true { 2 } else { 0 }) == 42
+    bytes := Buffer([u8(1), 2])
+    assert bytes[1..].first_byte() == 2
+}
+""")
+    defaults = """
+struct Node {
+    next &Node = nil
+    data voidptr = nil
+}
+fn main() {
+    node := Node{}
+    assert node.next == unsafe { nil }
+    assert node.data == unsafe { nil }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "node.c.v"
+        path.write_text(defaults)
+        run(CFABRIC, path)
+    failed = run(CFABRIC, "--lang=v", "-e", defaults, check=False)
+    assert failed.returncode and "nil requires unsafe" in failed.stderr, failed
+    run(CFABRIC, "--lang=v", "-e", defaults.replace("&Node = nil", "&Node = unsafe { nil }"))
+
     source = """
 module main
 
@@ -1562,6 +1941,112 @@ fn main() { assert make_outer().inner.values[0] == 42 }
 """)
 
 
+def test_wide_integer_fields():
+    run(CFABRIC, "--lang=v", "-e", """
+struct Wide {
+    tag u8
+mut:
+    first i128
+    second u128
+}
+fn main() {
+    assert sizeof(Wide) == 48
+    assert __offsetof(Wide, first) == 16
+    assert __offsetof(Wide, second) == 32
+    mut item := Wide{first: i128(-3)}
+    assert item.second == u128(0)
+    item.second = u128(42)
+    saved := item
+    item.first = i128(0)
+    assert saved.first == i128(-3) && saved.second == u128(42)
+    assert saved != item
+    assert u128(-1) != u128(u64(0xffffffffffffffff))
+}
+""")
+
+
+def test_explicit_layout():
+    source = """
+@[aligned: 16; size: 32]
+struct Frame {
+    kind u8 = 3 @[offset: 0]
+mut:
+    code u32 @[offset: 12]
+    flag bool
+}
+@[packed; size: 7]
+struct Wire {
+    tag u8
+    word u32 @[offset: 3]
+}
+struct Native {
+    index int
+    flag bool @[offset: 9]
+}
+struct Gap {
+    tag u8 @[offset: 3]
+    scale f64
+}
+@[size: 12]
+struct Sized {
+    value i32
+}
+fn main() {
+    assert sizeof(Frame) == 32
+    assert __offsetof(Frame, code) == 12 && __offsetof(Frame, flag) == 16
+    mut frames := [2]Frame{}
+    frames[0].code = 9
+    frames[1] = Frame{7, 42, true}
+    assert frames[0].kind == 3 && frames[0].code == 9
+    assert frames[1].flag && frames[1].code == 42
+    assert unsafe { uint(&frames[1].code) - uint(&frames[0]) } == 44
+    mut names := []string{}
+    $for field in Frame.fields {
+        names << field.name
+    }
+    assert names == ['kind', 'code', 'flag']
+    assert sizeof(Wire) == 7 && __offsetof(Wire, word) == 3
+    assert Wire{1, 0x1234}.word == 0x1234
+    assert sizeof(Native) == 16 && __offsetof(Native, flag) == 9
+    assert sizeof(Gap) == 16 && __offsetof(Gap, scale) == 8
+    assert sizeof(Sized) == 12
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "layout.v"
+        path.write_text(source)
+        run(CFABRIC, path)
+        run(CFABRIC, path, env={**os.environ, "CF_NO_OPT": "1"})
+        exe = Path(tmp) / "layout"
+        run(CFABRIC, "-o", exe, path)
+        run(exe)
+
+    for declaration, message in (
+        ("@[size: 3] struct Item { x i32 }", "at least 4"),
+        ("@[aligned: 16; size: 24] struct Item { x u8 }", "multiple of 16"),
+        ("@[size: 0] struct Item { x u8 }", "must be positive"),
+        ("@[size: 8] struct Item {}", "non-empty"),
+        ("@[size: 8] union Item { x i32 }", "non-generic V struct"),
+        ("struct Item[T] { x T @[offset: 0] }", "non-generic V struct"),
+        ("struct C.Item { x i32 @[offset: 0] }", "requires a V struct"),
+        ("struct Item { x string; y u8 @[offset: 16] }", "primitive fields"),
+        ("struct Item { x u32; y u8 @[offset: 3] }", "overlaps"),
+        ("struct Item { x u32 @[offset: 1] }", "multiple of 4"),
+        ("struct Item { x u8 @[offset: 2147483647] }", "layout is too large"),
+        ("struct Item { x u8 @[offset] }", "non-negative decimal"),
+        ("struct Item { x u8 @[offset: 0x10] }", "non-negative decimal"),
+        ("struct Item { x u8 @[offset: '1'] }", "non-negative decimal"),
+        ("@[size: 2147483648] struct Item { x u8 }", "non-negative decimal"),
+        ("@[size: 8; size: 8] struct Item { x u8 }", "duplicate size"),
+        ("struct Item { x u8 @[offset: 0; offset: 1] }", "duplicate offset"),
+        ("struct Item { x u8 @[size: 8] }", "size applies to structs"),
+        ("@[offset: 8] struct Item { x u8 }", "offset applies to struct fields"),
+        ("@[_pack: '1'] struct Item { x u8 @[offset: 0] }", "cannot be combined"),
+    ):
+        failed = run(CFABRIC, "--lang=v", "-e", declaration + "\nfn main() {}", check=False)
+        assert failed.returncode == 1 and message in failed.stderr, (declaration, failed)
+
+
 def test_aligned_records():
     source = """
 module main
@@ -1613,6 +2098,11 @@ fn main() {
         assert address(&items[0]) % 512 == 0
         assert address(&items[1]) - address(&items[0]) == 512
     }
+    // A trailing byte array must not misalign earlier stack locals.
+    values := [u64(42), 43]!
+    tail := [u8(1), 2, 3]!
+    assert unsafe { u64(voidptr(&values[0])) } % 8 == 0
+    assert values[0] == 42 && tail[0] == 1
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
@@ -1627,6 +2117,67 @@ fn main() {
         source = f"@[aligned: {alignment}]\nstruct Slot {{ value u64 }}\nfn main() {{}}"
         failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
         assert failed.returncode and "alignment must be a power of two" in failed.stderr, failed
+
+
+def test_mutable_slice_iteration():
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    draft := 'outer'
+    if draft.len > 0 {
+        for i, draft in [4, 5] { assert draft == i + 4 }
+    }
+    assert draft == 'outer'
+}
+""")
+    duplicate = run(CFABRIC, "--lang=v", "-e",
+                    "fn main() { x := 1 for _, x in [2] { println(x) } }", check=False)
+    assert duplicate.returncode and "redefinition of 'x'" in duplicate.stderr
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    fixed := [1, 2, 3]!
+    mut seen := []int{}
+    for mut item in (fixed[1..])[..1] {
+        item = 8
+        seen << item
+    }
+    assert seen == [8] && fixed[1] == 2
+    mut values := [1, 2, 3]!
+    snapshot := values[..][..]
+    for mut item in values[1..] { item += 10 }
+    assert values[1] == 12 && snapshot == [1, 2, 3]
+}
+""")
+    for declarations, iterable in (
+        ("values := [1, 2, 3]", "(values[1..])[..1]"),
+        ("values := [1, 2, 3]!", "values[1..]"),
+        ("rows := [[1, 2], [3, 4]]", "rows[0][1..]"),
+        ("rows := [[1, 2], [3, 4]]!", "rows[..][0][1..]"),
+        ("rows := {'key': [1, 2]}", "rows['key'][1..]"),
+    ):
+        source = f"fn main() {{ {declarations}\nfor mut item in {iterable} {{ item = 8 }} }}"
+        failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
+        assert failed.returncode and "mutable iteration requires a mutable array or map" in failed.stderr, failed
+
+
+def test_interface_fields():
+    for required, expected in (("Readable", "does not implement 'Readable'"),
+                               ("int", "implements requires an interface type")):
+        source = f"""struct Empty implements {required} {{}}
+interface Readable {{ read() int }}
+fn main() {{}}
+"""
+        failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
+        assert failed.returncode and expected in failed.stderr, failed
+    cases = (
+        ("interface Has { id int }", "struct Item { id string }", "_ = Has(Item{})", "does not implement field"),
+        ("interface Has { mut: id int }", "struct Item { id int }", "_ = Has(Item{})", "does not implement field"),
+        ("interface Has { id int }", "struct Item { mut: id int }",
+         "mut item := Has(Item{})\nitem.id = 1", "field 'id' is immutable"),
+    )
+    for interface, record, body, diagnostic in cases:
+        source = f"{interface}\n{record}\nfn main() {{ {body} }}"
+        result = run(CFABRIC, "--lang=v", "-e", source, check=False)
+        assert result.returncode and diagnostic in result.stderr, result
 
 
 def test_unsafe_interface_methods():
@@ -1645,16 +2196,28 @@ interface EmbeddedReader {
 }
 
 struct Device {}
+struct UnsafeDevice {}
 
 fn (device &Device) read() int {
     return 7
 }
 
+@[unsafe]
+fn (device &UnsafeDevice) read() int {
+    return 8
+}
+
+fn consume(value Reader) int {
+    return value.read()
+}
+
 fn main() {
     device := &Device{}
+    unsafe_device := &UnsafeDevice{}
     declared := UnsafeReader(device)
     inherited := EmbeddedReader(device)
-    projected := Reader(declared)
+    projected := UnsafeReader(inherited)
+    unsafe_reader := UnsafeReader(unsafe_device)
     BODY
 }
 """
@@ -1662,15 +2225,75 @@ fn main() {
     assert unsafe { declared.read() } == 7
     assert unsafe { inherited.read() } == 7
     assert unsafe { projected.read() } == 7
+    assert unsafe { unsafe_reader.read() } == 8
+    assert consume(device) == 7
 """
     run(CFABRIC, "--lang=v", "-e", source.replace("BODY", body))
-    for name in ("declared", "inherited", "projected"):
+    for name in ("declared", "inherited", "projected", "unsafe_reader"):
         failed = run(CFABRIC, "--lang=v", "-e", source.replace("BODY", f"println({name}.read())"), check=False)
         assert failed.returncode and "requires unsafe" in failed.stderr, failed
+    for body in ("_ = Reader(unsafe_device)", "_ = unsafe { Reader(unsafe_device) }",
+                 "_ = Reader(declared)", "_ = consume(unsafe_device)", "_ = consume(inherited)"):
+        failed = run(CFABRIC, "--lang=v", "-e", source.replace("BODY", body), check=False)
+        assert failed.returncode and "does not implement Reader.read" in failed.stderr, failed
 
 
 def test_sum_types():
+    run(CFABRIC, "--lang=v", "-e", """
+struct Wide {
+    pad string
+mut:
+    value int
+}
+struct Small {
+mut:
+    value int
+}
+type Mixed = Small | Wide | bool
+type Recursive = int | &Recursive
+type Data = []int | int
+fn extend(data Data) Data {
+    if data is []int {
+        mut values := &data
+        values << 9
+        return Data(values)
+    }
+    return data
+}
+fn is_small(item Mixed) bool {
+    return match item {
+        Small, Wide { item is Small }
+        bool { false }
+    }
+}
+fn bump(mut item Mixed) int {
+    match mut item {
+        Small, Wide { item.value += 1 }
+        bool { return 0 }
+    }
+    return match item {
+        Small, Wide { item.value }
+        bool { 0 }
+    }
+}
+fn main() {
+    updated := extend(Data([3]))
+    assert (updated as []int) == [3, 9]
+    original := Recursive(7)
+    ref := Recursive(&original)
+    assert ref is &Recursive
+    assert *(ref as &Recursive) == original
+    mut first := Mixed(Small{1})
+    mut second := Mixed(Wide{'pad', 3})
+    assert is_small(first) && !is_small(second)
+    assert bump(mut first) == 2
+    assert bump(mut second) == 4
+    assert (second as Wide).pad == 'pad'
+}
+""")
     cases = (
+        ("type Choice[T] = T | string\nfn main() { _ := Choice[int](false) }",
+         "'bool' is not a variant of 'Choice[int]'"),
         ("fn main() { value := Answer(false) }", "'bool' is not a variant of 'Answer'"),
         ("const value = Answer(false)\nfn main() {}", "'bool' is not a variant of 'Answer'"),
         ("fn main() { value := Answer(1); match value { int {} } }", "match must cover every variant"),
@@ -1691,6 +2314,24 @@ def test_sum_types():
 
 
 def test_interpolation():
+    run(CFABRIC, "--lang=v", "-e", """
+struct RefItem { n int }
+type RefChoice = RefItem | int
+fn ref_of[T](a &T) &T { return a }
+fn main() {
+    item := RefItem{3}
+    choice := RefChoice(0)
+    assert '${&choice}' == '&RefChoice(0)'
+    assert '${ref_of(&item)}'.starts_with('&RefItem{')
+    a := 65
+    assert '${&a:p}'.len > 0
+    mut letter := rune(0)
+    letter = a
+    assert letter == `A`
+    b := 233
+    assert '[${a:1c}][${a:4c}][${b:-4c}][${b:04c}]' == '[A][   A][é   ][   é]'
+}
+""")
     source = EXAMPLES / "interpolation_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         run(CFABRIC, source, env=env)
@@ -1741,6 +2382,10 @@ type PairAlias = (int, string)
 fn pair() (int, string) { return 7, 'text' }
 
 fn main() {
+    mut n, text := pair()
+    n++
+    text += '!'
+    assert n == 8 && text == 'text!'
     leaf := Leaf{n: 2}
     value := Pair{right: &leaf}
     println(Node{child: value})
@@ -1984,6 +2629,8 @@ fn main() {
         ("_ = unsafe { tos(nil, 0) }", "nil V string buffer"),
         ("mut bytes := [u8(65)]!\n_ = unsafe { tos(&bytes[0], 2) }", "V string length exceeds buffer size"),
         ("_ = unsafe { memdup_noscan(nil, 1) }", "nil memory copy source"),
+        ("_ = unsafe { memdup(nil, 1) }", "nil memory copy source"),
+        ("_ = memdup(voidptr(0), 0)", "memdup requires unsafe"),
         ("bytes := [u8(65)]\n_ = unsafe { memdup_noscan(bytes.data, 2) }", "memory copy length exceeds buffer size"),
         ("bytes := [u8(65)]\n_ = vmemset(bytes.data, 0, 1)", "vmemset requires unsafe"),
         ("bytes := [u8(65)]\n_ = unsafe { vmemset(bytes.data, 0, 2) }", "memory fill length exceeds buffer size"),
@@ -2035,6 +2682,84 @@ fn main() {
 
 
 def test_array_fields():
+    run(CFABRIC, "--lang=v", "-e", """
+@[heap]
+struct Large {
+    data [1048576]int
+    marker int = 42
+}
+fn make_large() &Large {
+    item := Large{}
+    return &item
+}
+fn main() {
+    a := make_large()
+    b := Large{marker: 7}
+    assert a.data[1048575] == 0 && b.data[0] == 0
+    assert a.marker == 42 && b.marker == 7
+}
+""")
+    run(CFABRIC, "--lang=v", "-e", """
+type NumbersRef = &[]int
+struct NumberList {
+mut:
+    values NumbersRef
+}
+fn add_number(mut list NumberList) { list.values << 31 }
+fn slice_prefix(n int) ![]int {
+    a := [1, 2]!
+    return a[..n]!
+}
+fn main() {
+    mut shared_numbers := []int{}
+    mut list := NumberList{values: &shared_numbers}
+    add_number(mut list)
+    assert shared_numbers == [31]
+    mut source := [1, 2, 3]!
+    middle := source[1..3]!
+    source[1] = 9
+    assert middle == [2, 3]
+    snapshot := source[1..]
+    source[1..][0] += 1
+    (source[..2])[0] = 4
+    assert source == [4, 10, 3]!
+    assert snapshot == [9, 3]
+    matrix := [[1, 2], [3, 4]]
+    mut rows := matrix[1..]
+    rows[0][0] = 7
+    assert matrix[1][0] == 3
+    assert (slice_prefix(4) or { [-1] }) == [-1]
+    assert (source[1..3] or { panic(err) }) == [10, 3]
+    assert (source[2..1] or { [-1] }) == [-1]
+    assert ('abc'[..4] or { 'missing' }) == 'missing'
+    mut numbers := [1, 2]
+    for i in 0 .. 3 {
+        numbers[i] or { break }
+        assert i < 2
+    }
+    first := &numbers[0] or { panic(err) }
+    other := &numbers[3] or { first }
+    assert *other == 1
+    addresses := numbers.map(&it)
+    numbers[0] = 9
+    assert *addresses[0] == 9 && *addresses[1] == 2
+    entries := [['a']]
+    selected := 0
+    text := if selected >= 0 {
+        entry := entries[selected]
+        [if selected == 0 { entry[0] } else { '' }, entry[0]].join(' | ')
+    } else { '' }
+    assert text == 'a | a'
+    nested := if selected == 0 {
+        if true { text } else { '' }.all_after(' | ')
+    } else { '' }
+    assert nested == 'a'
+    assert [0, -3, 2, 1]!.count(it % 2) == 2
+    assert [0.0, -0.5, 2.0].count(it) == 2
+    count := if true { if false { 2 } else { 3 } + 4 } else { 0 }
+    assert count == 7
+}
+""")
     source = EXAMPLES / "array_fields_test.v"
     fixed = EXAMPLES / "fixed_arrays_test.v"
     buffers = EXAMPLES / "mutable_arrays_test.v"
@@ -2045,6 +2770,135 @@ def test_array_fields():
         run(CFABRIC, EXAMPLES / "callbacks_test.v", env=env)
         run(CFABRIC, buffers, env=env)
         run(CFABRIC, initializers, env=env)
+        run(CFABRIC, "--lang=v", "-e", """
+interface Named {
+    name() string
+}
+struct Item {
+mut:
+    n int
+}
+fn (i Item) name() string { return 'item${i.n}' }
+type Choice = Item | string
+fn optional_choice() ?Choice { return Choice(Item{12}) }
+fn update_choice(mut choice Choice) &Item {
+    if choice is Item {
+        choice.n = 11
+        return &choice
+    }
+    panic("missing item")
+}
+fn maybe(items ?[]Item) ?[]Named { return items }
+fn change(mut needle Item, items []Named) []Named {
+    needle.n = 9
+    return items
+}
+struct Mapper {
+    callback fn (int) int
+}
+fn twice(n int) int { return n * 2 }
+fn (mut i Item) identity() &Item { return unsafe { i } }
+fn base(mut a []i64) &[]i64 { return &a }
+fn grow(mut a []i64) i64 {
+    for i in 0 .. 64 { a << i64(i) }
+    return 42
+}
+fn main() {
+    mut selected := Choice(Item{3})
+    current := update_choice(mut selected)
+    assert (optional_choice() as Item).n == 12
+    assert current.n == 11 && (selected as Item).n == 11
+    projected := &(selected as Item)
+    if mut selected is Item { selected.n = 13 }
+    assert projected.n == 13
+    mut a := []i64{cap: 1}
+    mut receiver := Item{1}
+    alias := receiver.identity()
+    receiver.n = 5
+    assert alias.n == 5
+    a << 1
+    (*base(mut a))[0] = grow(mut a)
+    assert a.len == 65 && a[0] == 42
+    (*base(mut a)) << 43
+    assert a.last() == 43
+    items := [Item{1}, Item{2}]
+    rows := [][]Named([items, []Item{}])
+    assert rows[0].map(it.name()) == ['item1', 'item2']
+    assert rows[1].len == 0
+    named := maybe(items) or { panic('missing items') }
+    assert maybe(none) == none
+    mut needle := Item{1}
+    assert needle in change(mut needle, named)
+    _ = change(mut &receiver, named)
+    assert alias.n == 9
+    assert needle !in named
+    mut choices := []Choice(items)
+    choices << 'extra'
+    assert items.len == 2 && choices.len == 3
+    callbacks := [Mapper{callback: twice}].map(it.callback)
+    assert callbacks[0](21) == 42
+    words := ['one', 'two']
+    word := 'two'
+    ref := &word
+    assert ref in words
+    mut item := Item{4}
+    unsafe {
+        ptr := &(&item.n)[0]
+        *ptr += 3
+    }
+    assert item.n == 7
+}
+""", env=env)
+        run(CFABRIC, "--lang=v", "-e", """
+fn row(n int) [2]int { return [n, n + 1] }
+fn pair() (int, ?[2]int) { return 7, row(1) }
+fn converted() (int, ?[]int) { return pair() }
+fn set_first(mut values []int) { values[0] = 9 }
+fn main() {
+    mut fixed := row(3)
+    mut dynamic := []int{}
+    dynamic = fixed
+    set_first(mut fixed)
+    assert fixed == [9, 4]!
+    mut captured := [4, 5]!
+    change := fn [mut captured] () { captured[1] = 8 }
+    change()
+    mut inserted := [6]
+    inserted.insert(1, captured)
+    inserted.prepend(fixed)
+    assert inserted == [9, 4, 6, 4, 8]
+    assert dynamic == [3, 4]
+    dynamic << 5
+    assert [2]int(dynamic) == [3, 4]!
+    assert [3, 4].to_fixed_size() == [3, 4]!
+    assert (dynamic.get(1) or { -1 }) == 4
+    assert (dynamic.get(-1) or { -1 }) == -1
+    n, values := converted()
+    assert n == 7
+    assert (values or { []int{} }) == [1, 2]
+}
+""", env=env)
+        run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    mut entries := {'row': [1, 2]!}
+    mut retained := voidptr(0)
+    for _, mut row in &entries {
+        retained = voidptr(row)
+    }
+    unsafe { (&int(retained))[1] = 9 }
+    assert entries['row'][1] == 9
+    entries['row'] = [3, 4]!
+    unsafe { assert (&int(retained))[0] == 3 }
+    mut values := [5, 6]
+    groups := [&values]
+    mut refs := []&int{}
+    for group in &groups {
+        for item in group { refs << item }
+    }
+    unsafe { *refs[0] = 7 }
+    assert values[0] == 7
+}
+""", env=env)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "array-fields"
         run(CFABRIC, "-o", exe, source)
@@ -2102,6 +2956,78 @@ fn main() {
     assert first.len == 2 && first[1] == 3
 }
 """)
+    run(CFABRIC, "--lang=v", "-e", """
+@[has_globals; translated]
+module main
+type RowLabel = string
+fn row_label(text string) &RowLabel { return &RowLabel(text) }
+struct TranslatedRow {
+    Data [2]u8
+}
+
+__global empty_row &TranslatedRow = 0
+
+fn main() {
+    row := TranslatedRow{Data: [u8(4), 5]!}
+    assert row.Data[1] == 5
+    label := row_label('abc')
+    assert *label == 'abc' && label.len == 3
+    assert bool(0.5) && bool(f32(-0.5)) && !bool(-0.0)
+    b := u8(200)
+    assert b + b > 300
+    assert isnil(empty_row)
+    p := &u8(c'abc')
+    assert p[1] == 98
+}
+""")
+    run(CFABRIC, "--lang=v", "-e", """
+struct Seed {
+    rng u64 = 0x9e3779b97f4a7c15
+    max u64 = 18446744073709551615
+}
+
+fn main() {
+    seed := Seed{}
+    assert seed.rng == u64(0x9e3779b97f4a7c15)
+    assert seed.max == u64(0xffffffffffffffff)
+}
+""")
+    run(CFABRIC, "--lang=v", "-e", """
+struct LambdaCounter {
+mut:
+    value int
+}
+
+struct LambdaHooks {
+    add fn (int, int) int
+    increment fn (mut LambdaCounter)
+}
+
+fn apply_pair(f fn (int, int) int, n int) int {
+    return f(n, 3)
+}
+
+fn main() {
+    x := 'outside'
+    data := [1, 2, 3]
+    assert data.map(|x| [3, 4].map(|y| x + y)).str() == '[[4, 5], [5, 6], [6, 7]]'
+    assert data.filter(|x| [2, 4].any(|y| x == y)) == [2]
+    assert data.count(|x| x > 1) == 2
+    assert '123'.bytes().all(|x| x.is_digit())
+    assert [4, 5]!.map(|x| x + 1) == [5, 6]!
+    assert data.map(|x| apply_pair(|x, y| x + y, x)) == [4, 5, 6]
+    assert x == 'outside'
+    assert apply_pair(|| 7, 9) == 7
+    assert apply_pair(|n| if n > 0 { n } else { 0 }, 5) == 5
+    hooks := LambdaHooks{
+        add: |a, b| a + b
+        increment: |mut c| unsafe { c.value++ }
+    }
+    mut counter := LambdaCounter{}
+    hooks.increment(mut counter)
+    assert hooks.add(counter.value, 5) == 6
+}
+""")
     for source, diagnostic in (
         ("fn main() { values := [1]\nvalues << 2 }", "cannot append to immutable"),
         ("fn main() { mut values := [1]!\nvalues << 2 }", "cannot append to a fixed array"),
@@ -2121,6 +3047,9 @@ fn main() {
         ),
         ("fn main() { values := [1]\nvalues.ensure_cap(8) }", "ensure_cap requires a mutable dynamic array"),
         ("fn main() { _ = [1].filter(it + 1) }", "expected bool, got int"),
+        ("fn main() { _ = [1].filter(|x| x + 1) }", "expected bool, got int"),
+        ("fn apply(f fn (int) int) {}\nfn main() { apply(|x, y| x + y) }", "too many lambda parameters"),
+        ("struct Seed { rng u64 = -1 }\nfn main() {}", "negative usize default"),
         (
             "fn take_number(value u8) {}\nfn main() { value := 256\ntake_number(value) }",
             "expected u8, got int",
@@ -2167,12 +3096,14 @@ fn main() {
     assert failed.returncode and "negative array length or capacity" in failed.stderr, failed
     failed = run(CFABRIC, "--lang=v", "-e", "fn main() { a := []int{cap: 2, init: 1} }", check=False)
     assert failed.returncode and "array init requires len" in failed.stderr, failed
+    read = "fn read(bytes &[]u8) u8 { return bytes[0] }\n"
+    run(CFABRIC, "--lang=v", "-e", read + "fn main() { bytes := [u8(42)]!\nassert read(&bytes) == 42 }")
     failed = run(
         CFABRIC, "--lang=v", "-e",
-        "fn read(bytes &[]u8) u8 { return bytes[0] }\nfn main() {}",
+        read + "fn main() { ptr := unsafe { &[]u8(voidptr(0)) }\nprintln(read(ptr)) }",
         check=False,
     )
-    assert failed.returncode and "indexing an array pointer requires unsafe" in failed.stderr, failed
+    assert failed.returncode and "nil array reference" in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e",
         "fn main() { mut bytes := [u8(1)]\n_ = *bytes }",
@@ -2392,7 +3323,242 @@ fn main() {{
     assert failed.returncode and "too many parameters with implicit return storage" in failed.stderr, failed
 
 
+def test_unbuffered_select():
+    run(CFABRIC, "--lang=v", "-e", """
+type Number = int
+fn as_numbers(ch chan Number) chan int { return ch }
+fn send_number(out chan int) { out <- 42 }
+fn main() {
+    drained := chan int{cap: 2}
+    drained <- 42
+    drained.close()
+    mut events := 0
+    for select {
+        value := <-drained { assert value == 42 }
+    } {
+        events++
+        assert events <= 1
+    }
+    assert events == 1
+    for select {
+        _ := <-drained { panic('unexpected value') }
+        else { panic('closed channel') }
+    } {}
+    aliases := chan Number{cap: 1}
+    send_number(as_numbers(aliases))
+    assert <-aliases == 42
+    a := chan int{}
+    b := chan int{}
+    worker := spawn send_number(b)
+    select {
+        x := <-a { panic('wrong arm') }
+        y := <-b { assert y == 42 }
+        2000000000 { panic('timed out') }
+    }
+    worker.wait()
+    ready := chan int{cap: 1}
+    ready <- 17
+    mut values := [0]
+    select {
+        values[99] = <-a { panic('wrong arm') }
+        values[0] = <-ready {}
+        else { panic('not ready') }
+    }
+    assert values == [17]
+    a.close()
+    select {
+        x := <-a { assert x == 0 }
+        y := <-b { panic('unexpected value') }
+    }
+}
+""")
+
+
+def test_index_operators():
+    run(CFABRIC, "--lang=v", "-e", """
+struct Indexed[T] {
+mut:
+    values []T
+}
+fn (b Indexed[T]) [] (i int) T { return b.values[i] }
+fn (mut b Indexed[T]) []= (i int, value T) { b.values[i] = value }
+fn next(mut calls []int) int {
+    calls[0]++
+    return 0
+}
+fn main() {
+    mut calls := [0]
+    mut b := Indexed[string]{values: ['first']}
+    b[0] = 'updated'
+    b[next(mut calls)] += '!'
+    assert calls == [1]
+    assert b[0] == 'updated!'
+}
+""")
+
+
+def test_unsafe_field_defaults():
+    run(CFABRIC, "--lang=v", "-e", """
+struct Defaults {
+    value int = unsafe { answer() }
+    maybe ?int = unsafe { none }
+    label &char = c'abc'
+}
+fn answer() int { return 42 }
+fn as_chars(s string) &char { return s.str }
+fn main() {
+    d := Defaults{}
+    assert unsafe { as_chars('abc')[1] } == 98
+    assert d.value == 42
+    assert d.maybe == none
+    assert unsafe { *d.label } == 97
+    assert unsafe { d.label[1] } == 98
+    mut storage := [4]u8{}
+    unsafe {
+        mut chars := &char(&storage[0])
+        chars[2] = 65
+        assert storage[2] == 65
+    }
+}
+""")
+
+
+def test_callback_parameter_compatibility():
+    run(CFABRIC, "--lang=v", "-e", """
+type Transform = fn (string) string
+type MaybeTransform = Transform | int
+type Dispatch = map[string]fn (Dispatch) int
+fn wrap(cb fn (Transform) string) string { return cb(identity) }
+fn identity(x string) string { return x }
+fn apply(cb fn (string) string) string { return cb('ok') }
+struct Holder {
+    cb ?fn (voidptr) bool
+    numbers ?[]int
+}
+fn ready(h &Holder) bool { return h.cb != none }
+fn main() {
+    mut handlers := Dispatch(map[string]fn (Dispatch) int{})
+    handlers['size'] = fn (all Dispatch) int { return all.len }
+    assert unsafe { handlers['size'](handlers) } == 1
+    assert wrap(apply) == 'ok'
+    label := 'done'
+    assert apply(fn [label] () string { return label }) == 'done'
+    assert wrap(fn () string { return 'unused' }) == 'unused'
+    variant := MaybeTransform(Transform(identity))
+    if variant is Transform {
+        assert variant('ok') == 'ok'
+    } else { panic('missing callback') }
+    maybe := ?Transform(identity)
+    if maybe != none { assert maybe('ok') == 'ok' }
+    h := Holder{cb: ready, numbers: [42]}
+    if h.cb != none && h.numbers != none {
+        assert h.cb(&h)
+        assert h.numbers[0] == 42
+    } else { panic('missing fields') }
+    check := h.cb or { panic('missing') }
+    assert check(&h)
+    assert ready == check && check == ready
+    callbacks := [identity]
+    named := {'identity': identity}
+    assert typeof(callbacks).name == '[]fn (string) string'
+    assert typeof(named).name == 'map[string]fn (string) string'
+}
+""")
+    bad = run(CFABRIC, "--lang=v", "-e", """
+fn accept(cb fn (int) int) int { return cb(1) }
+fn size(x string) int { return x.len }
+fn main() { accept(size) }
+""", check=False)
+    assert bad.returncode and 'expected function' in bad.stderr, bad
+
+
+def test_optional_interface_method():
+    run(CFABRIC, "--lang=v", "-e", """
+interface Runner {
+    run() ?
+    count() int
+}
+struct Task {
+__global:
+    value int
+}
+fn (t Task) run() ? { return }
+fn (t Task) count() int { return t.value }
+fn main() {
+    mut task := Task{}
+    task.value = 42
+    runner := Runner(task)
+    runner.run() or { panic('failed') }
+    assert runner.count() == 42
+}
+""")
+
+
 def test_generic_struct_literals():
+    run(CFABRIC, "--lang=v", "-e", """
+struct Pair[A, B] {
+    left A
+    right B
+}
+struct Batch[T] {
+    items []T
+}
+fn retained[T](group &Batch[T]) &Batch[T] { return group }
+fn from_pair[A, B](pair Pair[B, A], right A) B { return pair.left }
+fn batch_first[T](group Batch[T]) T { return group.items[0] }
+fn field_pair[T](args T) string { return '${args.left} ${args.right}' }
+type Selection[T] = T | int | string
+type Group[T] = int | Batch[T]
+fn group_first[T](group Group[T]) T {
+    return match group {
+        int { 0 }
+        Batch[T] { group.items[0] }
+    }
+}
+fn select_value[T](v Selection[T]) Selection[T] { return v }
+fn option_names[T](mut x ?T) string {
+    before := typeof(x).name
+    if x != none { return before + ' ' + typeof(x).name }
+    return before
+}
+fn initial[T](items []T) T { return items[0] }
+fn option_item[T](items []?T) T { return items[0] or { panic("missing") } }
+fn format_default[T](x T) string { return '${x:_}' }
+fn wrap[T](x T) string {
+    pair := Pair{right: 2, left: x}
+    return '${pair.left} ${pair.right}'
+}
+fn main() {
+    values := [1, 2]
+    assert batch_first(items: [2, 1]) == 2
+    saved := retained(items: [3])
+    assert saved.items[0] == 3
+    assert from_pair(left: 7, 'tag') == 7
+    assert field_pair(left: 5, right: 'items') == '5 items'
+    assert group_first(Batch{[0.5]}) == 0.5
+    assert select_value(4) == Selection[int](4)
+    assert select_value(true) == Selection[bool](true)
+    assert initial(values.reverse()) == 2
+    assert wrap([1, 2]!.map(it * 2)) == '[2, 4] 2'
+    assert initial(values.repeat(2)) == 1
+    assert initial(if values.len > 0 { values.reverse() } else { []int{} }) == 2
+    assert initial(match values.len { 2 { values.clone() } else { []int{} } }) == 1
+    assert option_item([?int(3)]) == 3
+    assert wrap('ok') == 'ok 2'
+    assert typeof[[]Pair[int, Pair[string, int]]]().name == '[]Pair[int, Pair[string, int]]'
+    assert typeof[?fn (int) int]().name == '?fn (int) int'
+    assert format_default('ok') == 'ok'
+    mut item := ?int(1)
+    assert option_names(mut item) == '?&int &int'
+    n := -42
+    assert '${n:o} ${n:08o} ${n:5o}' == '-52 -0000052   -52'
+    assert '${u64(42):o}' == '52'
+    assert wrap(1) == '1 2'
+    batch := Batch{[1, 2]}
+    assert typeof(batch).name == 'Batch[int]'
+    assert batch.items[1] == 2
+}
+""")
     declarations = """
 struct Config {
     name string @[required]
@@ -2433,6 +3599,12 @@ fn main() {
     _ = make[Pointers]()
     _ = wrap[&int]()
     _ = $zero(Reference)
+    ptr := $new(int)
+    assert *ptr == 0
+    assert $zero(typeof(ptr).pointee_type) == 0
+    opt := ?int(42)
+    assert *$new(typeof(opt).payload_type) == 0
+    assert $zero(typeof[[]int]()).len == 0
 }
 """)
 
@@ -2453,6 +3625,24 @@ fn main() {{ _ = update(Config{{name: 'ok'}}) }}
 
 
 def test_generic_constraints():
+    constrained = """
+interface Named { name string }
+struct User { name string }
+struct Missing { age int }
+fn label[T Named](x T) string { return x.name }
+"""
+    run(CFABRIC, "--lang=v", "-e", constrained + "fn main() { assert label(User{'a'}) == 'a' }")
+    failed = run(CFABRIC, "--lang=v", "-e", constrained + "fn main() { _ = label(Missing{1}) }", check=False)
+    assert failed.returncode and "does not satisfy constraint 'Named'" in failed.stderr, failed
+    cyclic = "type Loop[T] = Loop[T]\nfn main() { _ := Loop[int]{} }"
+    failed = run(CFABRIC, "--lang=v", "-e", cyclic, check=False)
+    assert failed.returncode and "circular type alias 'Loop[int]'" in failed.stderr, failed
+    mismatch = """type Mapper[T] = fn (T) T
+fn call(f Mapper[int]) int { return f[string](1) }
+fn main() { _ = call(fn (x int) int { return x }) }
+"""
+    failed = run(CFABRIC, "--lang=v", "-e", mismatch, check=False)
+    assert failed.returncode and "type arguments do not match callback" in failed.stderr, failed
     declarations = """
 type Number = int | f64
 type Count = int
@@ -2470,6 +3660,17 @@ fn identity[T Number](value T) T { return value }
 
 
 def test_comparison_methods():
+    escaping = """
+struct Counter { mut: n int }
+fn (mut c Counter) bump() int { c.n++ return c.n }
+fn get() fn () int {
+    mut c := Counter{2}
+    return c.bump
+}
+fn main() { _ = get() }
+"""
+    failed = run(CFABRIC, "--lang=v", "-e", escaping, check=False)
+    assert failed.returncode and "mutable local receiver cannot escape" in failed.stderr, failed
     source = EXAMPLES / "comparison_methods_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         run(CFABRIC, source, env=env)
@@ -2593,6 +3794,9 @@ fn main() {
 def test_map_references():
     source = """
 type TableRef = &map[string]int
+const fixed_ref = &map[string]int{'a': 12}
+const inferred_ref = &{'b': 13}
+__global initial_ref = &{'c': 14}
 
 fn new_table() TableRef {
     mut table := map[string]int{'first': 3}
@@ -2600,6 +3804,9 @@ fn new_table() TableRef {
 }
 
 fn main() {
+    assert (*fixed_ref)['a'] == 12
+    assert (*inferred_ref)['b'] == 13
+    assert (*initial_ref)['c'] == 14
     reference := new_table()
     assert 'first' in reference
     (*reference)['first'] += 2
@@ -2713,6 +3920,12 @@ fn main() {{
 
 
 def test_large_record_fields():
+    steps = "\n".join("total += if total >= 0 { 1 } else { 0 }" for _ in range(540))
+    run(CFABRIC, "--lang=v", "-e",
+        f"fn main() {{ mut total := 0\n{steps}\nassert total == 540 }}")
+    blocks = "\n".join(f"if total >= 0 {{ x := {i} total += x }}" for i in range(540))
+    run(CFABRIC, "--lang=v", "-e",
+        f"fn main() {{ mut total := 0\n{blocks}\nassert total == {sum(range(540))} }}")
     fields = "\n".join(f"    field_{i} int = {i}" for i in range(300))
     positional = ", ".join(str(i + 1) for i in range(300))
     source = f"""
@@ -2815,15 +4028,489 @@ fn main() {
         run(exe)
 
 
+def test_module_initializers():
+    source = r"""
+@[has_globals]
+module main
+
+const alphabet = '09a'.bytes()
+const binary = '\x00é\xff'.bytes()
+const raw = r'\n'.bytes()
+const empty = ''.bytes()
+const options = ['run', 'version']
+const usage = "Usage [${options.join('|')}]"
+const preface = 'PRI * HTTP/2.0'
+const prefix = preface[..4]
+const absent = &Config(unsafe { nil })
+
+struct Config { value int }
+type Handler = fn (int) int
+__global handlers = map[string]Handler{}
+
+fn twice(n int) int { return n * 2 }
+fn init() { handlers['twice'] = twice }
+fn main() {
+    assert alphabet.len == 3 && alphabet[2] == 97
+    assert binary == [u8(0), 195, 169, 255]
+    assert raw == [u8(92), 110] && empty.len == 0
+    assert prefix == 'PRI ' && absent == nil
+    handle := handlers['twice'] or { panic('missing callback') }
+    assert handle(21) == 42
+    handlers.delete('twice')
+    assert handlers.len == 0
+    println(usage)
+}
+"""
+    expected = "Usage [run|version]\n"
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == expected
+    with tempfile.TemporaryDirectory() as tmp:
+        main = Path(tmp) / "main.v"
+        exe = Path(tmp) / "app"
+        main.write_text(source)
+        run(CFABRIC, "-o", exe, main)
+        assert run(exe).stdout == expected
+
+
+def test_v_binary_strings_and_defaults():
+    source = r"""
+@[has_globals]
+module main
+
+const packed = '\x00é' + 'a\x00z'
+const names = ['one', 'two']
+const count = names.len
+const states = {'on': State.on, 'off': .off}
+enum State { off on }
+@[flag]
+enum Modes { read write }
+type Handler = fn (int) int
+
+struct Packet {
+    data string
+}
+
+struct Defaults {
+    name string = 'num${count}'
+    process Handler = twice
+    missing Handler = nil
+    flags Modes = ~Modes.zero()
+}
+
+__global message string
+fn twice(x int) int { return x * 2 }
+fn identity(text string) string { return text }
+fn binary_text() string { return [u8(97), 0, 98].bytestr() }
+fn binary_result() !string { return binary_text() }
+@[direct_array_access]
+fn sum_bytes(text string) int {
+    mut total := 0
+    for i in 0 .. text.len { total += int(text[i]) }
+    return total
+}
+fn last(text string) u8 { return text[text.len - 1] }
+fn lengths(a string, b string) int { return a.len + b.len }
+fn copy_char(p &char) string { return string{str: &u8(p), len: 1}.clone() }
+fn set_message() { message = 'joined' }
+fn main() {
+    labels := {
+        State.on: 'yes'
+        .off: 'no'
+    }
+    assert labels[.off] == 'no'
+    assert [State.off .on] == [State.off, State.on]
+    assert packed.len == 6 && last(packed) == 122
+    assert identity(packed).len == 6
+    assert binary_text() == 'a\x00b'
+    assert (binary_result() or { '' }).len == 3
+    assert sum_bytes('ab') == 195
+    assert sum_bytes(binary_text()) == 195
+    packet := Packet{binary_text()}
+    snapshot := packet
+    assert snapshot.data.len == 3 && snapshot.data[2] == 98
+    mut found := map[string]int{}
+    key := unsafe { 'token:123'.str.vstring_literal_with_len(5) }
+    found[key] = 42
+    assert found['token'] == 42 && 'token:123' !in found
+    assert last('ab') == 98 && lengths('abc', '\x00') == 4
+    assert lengths('\x00', packed) == 7
+    status := 200
+    frame := ':status\x00${status}\x00'
+    assert frame == ':status\x00200\x00' && frame.len == 12
+    assert frame.split('\x00') == [':status', '200', '']
+    assert binary_text().split('\x00') == ['a', 'b']
+    assert 'a\x00:b\x00:c'.split('\x00:') == ['a', 'b', 'c']
+    assert 'x${packed}~'.len == 8
+    words := ['one', 'a\x00z']
+    assert last(words[1]) == 122 && words[1] != 'a'
+    assert states['off'] == .off
+    opts := Defaults{}
+    assert opts.name == 'num2' && opts.process(21) == 42
+    assert opts.missing == nil && nil != opts.process
+    assert opts.flags.has(.read) && opts.flags.has(.write)
+    mut buf := [8]char{}
+    buf[0] = 90
+    assert copy_char(&buf[0]) == 'Z'
+    assert message == ''
+    mut workers := []thread{}
+    workers << spawn set_message()
+    workers.wait()
+    assert message == 'joined'
+    message = ''
+    t := spawn set_message()
+    t.wait()
+    assert message == 'joined'
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        main = Path(tmp) / "main.v"
+        exe = Path(tmp) / "app"
+        main.write_text(source)
+        for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+            run(CFABRIC, main, env=env)
+        run(CFABRIC, "-o", exe, main)
+        run(exe)
+
+
+def test_v_recursive_collections_and_spawn():
+    run(CFABRIC, "--lang=v", "-e", """
+type Message = int | string
+fn read_message(msg Message) int {
+    return match msg {
+        int { msg }
+        string { msg.len }
+    }
+}
+fn main() {
+    a := spawn read_message(Message(37))
+    b := spawn read_message(Message('hello'))
+    assert a.wait() == 37
+    assert b.wait() == 5
+}
+""")
+    source = """
+struct Tree {
+    label string
+    children []Tree
+}
+
+fn make_tree() Tree {
+    return Tree{label: 'parent', children: [Tree{label: 'child'}]}
+}
+
+fn read_tree(tree Tree) string { return tree.children[0].label }
+fn populate[T](field &T) { unsafe { replace_children(mut *field) } }
+fn replace_children[T](mut children T) {
+    children.clear()
+    children << Tree{label: 'child'}
+}
+struct Cache {
+mut:
+    values []int
+}
+fn init_cache() &Cache {
+    mut cache := unsafe { &Cache(vcalloc_heap(int(sizeof(Cache)))) }
+    cache.values = [1, 2]
+    return cache
+}
+fn lookup(values map[string]int, key string) !int { return values[key]! }
+fn wrapped(values map[string]int, key string) !int {
+    return lookup(values, key) or { error('missing') }
+}
+fn at(values []int, index int) !int { return values[index]! }
+fn milliseconds(nanos u64) i64 { return nanos / 1000000 }
+
+fn gather(items ...Tree) string {
+    mut result := ''
+    for item in &items { result += item.label }
+    return result
+}
+
+@[heap]
+struct Worker {
+mut:
+    name string
+}
+
+struct PlainWorker {
+mut:
+    value int
+}
+fn worker_append(mut items []int) {
+    items[0]++
+    items << 7
+}
+fn update_plain(mut worker PlainWorker) { worker.value = 42 }
+interface Updatable {
+mut:
+    increment()
+}
+fn (mut worker PlainWorker) increment() { worker.value++ }
+fn update_box(mut worker Updatable) { worker.increment() }
+fn rename(mut worker Worker) { worker.name = 'changed' }
+fn (mut w Worker) dispatch() {
+    task := spawn w.task('dispatch')
+    assert task.wait() == 'dispatch!'
+    next := spawn rename(mut w)
+    next.wait()
+}
+
+fn (mut w Worker) task(arg string) string {
+    w.name = arg
+    return w.name + '!'
+}
+
+fn twice[T](x T) T { return x + x }
+
+fn main() {
+    base := 40
+    add := fn [base] (n int) int { return base + n }
+    first := spawn add(2)
+    second := spawn fn [base] () int { return base + 3 }()
+    third := spawn twice[int](22)
+    assert first.wait() == 42
+    assert second.wait() == 43
+    assert third.wait() == 44
+    ops := {'add': add}
+    indexed := unsafe { spawn ops['add'](5) }
+    assert indexed.wait() == 45
+    mut handles := []thread int{len: 2}
+    handles << go add(6)
+    assert handles.wait() == [0, 0, 46]
+    mut fixed := [2]thread int{}
+    fixed[1] = spawn add(7)
+    assert fixed.wait() == [0, 47]
+    ch := chan int{cap: 1}
+    ch <- 42
+    ch.close()
+    if got := <-ch {
+        assert got == 42
+    } else {
+        assert false
+    }
+    if _ := <-ch { assert false }
+    fallback := <-ch or {
+        assert err.msg() == 'channel closed'
+        assert err !is none
+        -1
+    }
+    assert fallback == -1
+    continued := 4
+        - 1
+    assert continued == 3
+    channels := [2]chan int{}
+    channels[0].close()
+    assert channels[0].closed && !channels[1].closed
+    channels[1].close()
+    mut trees := {'root': make_tree()}
+    mut tree := Tree{}
+    populate(&tree.children)
+    assert read_tree(tree) == 'child'
+    mut cache := init_cache()
+    cache.values << 3
+    assert cache.values == [1, 2, 3]
+    saved := trees.move()
+    assert trees.len == 0
+    trees['other'] = make_tree()
+    assert saved.len == 1 && 'other' !in saved
+    assert saved['root'] == make_tree()
+    assert saved['root'] != Tree{label: 'parent'}
+    assert gather(...saved['root'].children) == 'child'
+    assert gather(label: 'only') == 'only'
+    task := spawn read_tree(make_tree())
+    assert task.wait() == 'child'
+    type := 'text/plain'
+    assert type.starts_with('text/')
+    assert milliseconds(2000000) == 2
+    mut list := ['a', 'b', 'c']
+    assert list.repeat(2) == ['a', 'b', 'c', 'a', 'b', 'c']
+    assert list.repeat(0).len == 0
+    assert list[u64(1)..i64(3)] == ['b', 'c']
+    list#[i64(-1)] = 'last'
+    assert list#[i64(-1)] == 'last'
+    assert (list#[u64(1) << 63] or { 'missing' }) == 'missing'
+    assert list#[..u64(1) << 63].len == 3
+    list[2] = 'c'
+    assert []int{}.repeat(3).len == 0
+    assert list.reverse() == ['c', 'b', 'a']
+    list.reverse_in_place()
+    assert list == ['c', 'b', 'a']
+    assert (lookup({'a': 42}, 'a') or { 0 }) == 42
+    assert (lookup({'a': 42}, 'b') or { -1 }) == -1
+    assert (wrapped({'a': 42}, 'b') or { assert err.msg() == 'missing'; -1 }) == -1
+    assert (at([42], 1) or { -1 }) == -1
+    mut worker := &Worker{}
+    mut pending := [2]
+    append_task := spawn worker_append(mut pending)
+    append_task.wait()
+    assert pending == [3, 7]
+    mut plain := &PlainWorker{}
+    update := spawn update_plain(mut plain)
+    update.wait()
+    assert plain.value == 42
+    boxed := spawn update_box(mut plain)
+    boxed.wait()
+    assert plain.value == 43
+    direct := spawn rename(mut worker)
+    direct.wait()
+    assert worker.name == 'changed'
+    t := spawn worker.task('hello')
+    assert t.wait() == 'hello!'
+    assert worker.name == 'hello'
+    worker.dispatch()
+    assert worker.name == 'changed'
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        main = Path(tmp) / "main.v"
+        exe = Path(tmp) / "app"
+        main.write_text(source)
+        for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+            run(CFABRIC, main, env=env)
+        run(CFABRIC, "-o", exe, main)
+        run(exe)
+
+
+def test_v_reflected_arguments():
+    source = """
+struct Options {
+mut:
+    limit int
+    name string
+}
+
+type WordAlias = string
+type BothWords = WordAlias | string
+type NestedValues = int | []NestedValues
+type NullableName = string | charptr
+type DepthChoice = Options | &Options | &&Options
+type Choice = string | int | i32
+type Sequence = int | []int
+fn fill(mut seq Sequence) {
+    if mut seq is []int {
+        seq.clear()
+        seq << 42
+    }
+}
+type Buffer = []u8
+type Alias = Options
+interface Named { title() string }
+fn (o Options) title() string { return o.name }
+fn get_name(o Named) string { return o.title() }
+fn generic_name[T](x T) string { return T.name }
+fn increment[T](mut x T) { x++ }
+fn set_float[T](mut x T) { x = T(1.5) }
+fn change[T](mut value T) {
+    idx := value.type_idx()
+    $for v in T.variants {
+        if mut value is v {
+            assert idx == v.typ
+            $if v.typ is int { increment(mut value) }
+        }
+    }
+}
+fn reset[T](value T) T {
+    $for v in T.variants {
+        if value is v { return T(v) }
+    }
+    return value
+}
+fn copy_bytes(b Buffer) []u8 { return b }
+fn assign[T](mut target T) {
+    $if T is string { target = 'name' }
+    $else $if T is int { target = 42 }
+}
+
+fn inspect[T](mut opts T) map[string]string {
+    mut result := map[string]string{}
+    $for field in T.fields {
+        assign(mut opts.$(field.name))
+        result[field.name] = typeof(field).name
+        assert result[field.name] == typeof(field).name
+    }
+    return result
+}
+
+fn classify[T](value T) string {
+    $for variant in T.variants {
+        if value is variant { return variant.name }
+    }
+    return 'unknown'
+}
+
+fn main() {
+    assert Choice{} == Choice('')
+    assert Choice(WordAlias('x')) is WordAlias
+    assert BothWords('x') !is WordAlias
+    assert BothWords(WordAlias('x')) !is string
+    assert NullableName(unsafe { nil }) is charptr
+    original := Options{}
+    ptr := &original
+    assert DepthChoice(ptr) is &Options
+    assert DepthChoice(&ptr) is &&Options
+    number := 23
+    assert Choice(&number) == Choice(23)
+    nested := NestedValues([1, 2])
+    assert (nested as []NestedValues)[1] == NestedValues(2)
+    assert Sequence{} == Sequence(0)
+    assert *$new(Sequence) == Sequence(0)
+    assert typeof[Sequence]().variant_types == [typeof[int]().idx, typeof[[]int]().idx]
+    items := &[10, 20]
+    assert (Sequence(items) as []int)[1] == 20
+    fixed_items := &[10, 20]!
+    assert (*fixed_items)[0] == 10
+    mut opts := Options{}
+    types := inspect(mut opts)
+    assert types['limit'] == 'int' && types['name'] == 'string'
+    assert opts.limit == 42 && opts.name.str() == 'name'
+    assert classify(Choice(1)) == 'int'
+    assert classify(Choice(i32(4))) == 'i32'
+    mut seq := Sequence([]int{})
+    fill(mut seq)
+    assert seq as []int == [42]
+    assert classify(reset(Choice(i32(9)))) == 'i32'
+    mut choice := Choice(1)
+    mut num := 0.0
+    set_float(mut num)
+    assert num == 1.5
+    change(mut choice)
+    if choice is int { assert choice == 2 }
+    s := Choice('abc')
+    if s is string { assert generic_name(s) == 'string' }
+    assert generic_name(Alias(opts).title()) == 'string'
+    assert get_name(Alias(opts)) == 'name'
+    assert classify(Choice('abc')) == 'string'
+    assert copy_bytes(Buffer([u8(1), 2])) == [u8(1), 2]
+}
+"""
+    run(CFABRIC, "--lang=v", "-e", source)
+
+
 def test_constant_initialization():
     source = """
+struct Config {
+    name string
+    width int
+    height int
+}
+
+type Validator = fn (u8) bool
+struct Rule {
+    ch rune
+    check Validator = unsafe { nil }
+}
+fn valid(c u8) bool { return c == 42 }
+const rules = [Rule{`w`, valid}]
+
+const config = Config{...defaults, name: 'updated', height: 30}
+const defaults = Config{name: 'original', width: 70, height: 20}
 const saved = capture()
 const copy = saved
 const dependency = prepare()
 const chunk = (128 * (1024 + 1)) - (1 << 7)
 const words = [['desktop', 'help'], []string{}, ['version']]
+const selections = [Config{words[0][1], time_units[1][0], 10}]
 const magic = u32(0xf000)
-const missing = $if freestanding || syscalls { 2 } $else $if windows { 2 } $else { int(C.ENOENT) }
+const missing = $if autofree || freestanding || syscalls { 2 } $else $if windows { 2 } $else { int(C.ENOENT) }
 const seconds_per_hour = 60 * seconds_per_minute
 const hour = seconds_per_hour
 const seconds_per_minute = 60
@@ -2857,10 +4544,18 @@ fn init() {
 }
 
 fn main() {
+    assert config.name == 'updated' && config.width == 70 && config.height == 30
+    assert defaults.name == 'original' && defaults.height == 20
     assert copy == 42 && saved == 42 && dependency == 40 && chunk == 131072
+    assert rules[0].check(42) && !rules[0].check(1)
     assert words[0][1] == 'help' && words[1].len == 0 && words[2][0] == 'version'
+    assert selections[0].name == 'help' && selections[0].width == 86400
     assert int(magic) == 61440
     assert missing == 2 && C.O_RDONLY == 0
+    assert C.SIG_ERR != C.SIG_DFL && C.SIG_IGN != C.SIG_ERR
+    assert C.ETIMEDOUT > 0
+    assert f64(C.FLT_EPSILON) == reciprocal_2_23rd
+    assert C.DBL_EPSILON == reciprocal_2_52nd
     assert (C.LOCK_EX | C.LOCK_NB) != C.LOCK_SH && C.LOCK_UN != C.LOCK_EX
     assert time_units[0][0] == 60 && time_units[0][1] == 3600 && time_units[1][0] == 86400
     assert comma_free_units[0] == 60 && comma_free_units[1] == 3600
@@ -2957,6 +4652,13 @@ fn main() {}
 
 
 def test_instrumentation_attributes():
+    run(CFABRIC, "--lang=v", "-e", """
+@[noalloc; nosuspend]
+fn C.strlen(&char) usize
+fn main() { assert C.strlen(c'hello') == 5 }
+""")
+    failed = run(CFABRIC, "--lang=v", "-e", "@[nosuspend]\nfn main() {}", check=False)
+    assert failed.returncode and "nosuspend is currently supported on C declarations" in failed.stderr, failed
     source = """
 @[no_profile; no_trace]
 fn quiet(value int) int {
@@ -3081,6 +4783,94 @@ fn main() {
         assert result.returncode and diagnostic in result.stderr, result
 
 
+def test_native_object_cache():
+    with tempfile.TemporaryDirectory(prefix="cf v ") as tmp:
+        root = Path(tmp)
+        source = root / "probe.v"
+        helper = root / "value.c"
+        header = root / "my value.h"
+        cache = root / "cache"
+        exe = root / "app"
+        env = {**os.environ, "CF_V_CACHE": str(cache), "CF_LINK_TRACE": "1"}
+        helper.write_text('#include "my value.h"\nint read_value(void) { return VALUE + ADD; }\n')
+        header.write_text("#define VALUE 40\n")
+        source.write_text("""#flag -DADD=2
+#flag -I "@DIR/optional"
+#flag "@DIR/value.c"
+fn C.read_value() int
+fn main() { println(C.read_value()) }
+""")
+
+        def build(answer, event):
+            result = run(CFABRIC, "-o", exe, source, env=env)
+            assert f"[v cache] {event}" in result.stderr, result
+            assert run(exe).stdout == f"{answer}\n"
+
+        build(42, "miss")
+        build(42, "hit")
+        assert "[v cache] hit" in run(CFABRIC, source, env=env).stderr
+        entry, = cache.iterdir()
+        entry.write_bytes(entry.read_bytes()[:-1])
+        build(42, "miss")
+        header.write_text("#define VALUE 44\n")
+        build(46, "miss")
+        source.write_text(source.read_text().replace("ADD=2", "ADD=3"))
+        build(47, "miss")
+        helper.write_text(helper.read_text().replace("VALUE +", "VALUE -"))
+        build(41, "miss")
+        build(41, "hit")
+        for setting in ("0", str(helper)):
+            result = run(CFABRIC, "-o", exe, source, env={**env, "CF_V_CACHE": setting})
+            assert "[v cache]" not in result.stderr, result
+            assert run(exe).stdout == "41\n"
+        header.unlink()
+        failed = run(CFABRIC, "-o", exe, source, check=False, env=env)
+        assert failed.returncode and "my value.h" in failed.stderr, failed
+        assert run(exe).stdout == "41\n"
+
+
+def test_header_bridge_cache():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "probe.c.v"
+        header = root / "my header.h"
+        exe = root / "app"
+        env = {**os.environ, "CF_V_CACHE": str(root / "cache"), "CF_LINK_TRACE": "1"}
+        log = root / "cc.log"
+        cc = root / "cc"
+        cc.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CC_LOG"\nexec "$REAL_CC" "$@"\n')
+        cc.chmod(0o755)
+        env.update(CC_LOG=str(log), REAL_CC=shutil.which("cc"),
+                   PATH=str(root) + os.pathsep + os.environ["PATH"])
+        header.write_text("#define BASE 40\n")
+        source.write_text("""#include "@DIR/my header.h"
+#define VALUE() (BASE + EXTRA)
+fn C.VALUE() int
+fn main() { println(C.VALUE()) }
+""")
+
+        def build(answer, event, extra=2):
+            result = run(CFABRIC, f"-DEXTRA={extra}", "-o", exe, source, env=env)
+            assert any(f"[v cache] {event}" in line and "headers_0.c" in line
+                       for line in result.stderr.splitlines()), result
+            assert run(exe).stdout == f"{answer}\n"
+
+        build(42, "miss")
+        build(42, "hit")
+        header.write_text("#define BASE 41\n")
+        build(43, "miss")
+        build(44, "miss", extra=3)
+        source.write_text(source.read_text().replace("BASE +", "BASE -"))
+        build(39, "miss")
+        build(39, "hit")
+        assert "-Wl,-r" not in log.read_text()
+        obj = root / "probe.o"
+        run(CFABRIC, "-DEXTRA=2", "-c", "-o", obj, source, env=env)
+        assert "-Wl,-r" in log.read_text()
+        run("cc", obj, "-o", exe, "-lm")
+        assert run(exe).stdout == "39\n"
+
+
 def test_source_linker_inputs():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -3090,6 +4880,7 @@ def test_source_linker_inputs():
 #flag windows @VMODROOT/missing.o
 #flag -DANSWER=42
 #flag "@VMODROOT/c helper.o"
+#flag -lm
 fn C.answer() int
 
 fn main() {
@@ -3101,7 +4892,8 @@ fn main() {
         exe = root / "app"
         direct = run(CFABRIC, main, "argument", check=False)
         assert direct.returncode == 7 and direct.stdout == "42\n", direct
-        run(CFABRIC, "-o", exe, main)
+        linked = run(CFABRIC, "-o", exe, main)
+        assert "duplicate libraries: '-lm'" not in linked.stderr, linked
         hosted = run(exe, "argument", check=False)
         assert hosted.returncode == 7 and hosted.stdout == "42\n", hosted
 
@@ -3160,6 +4952,17 @@ $if $pkgconfig('cfabric_v_flag_probe >= 3.0') {
         env = {**os.environ, "PKG_CONFIG_PATH": str(root), "PKG_CONFIG_LIBDIR": str(root)}
         main.write_text(pkg_binding + "\nfn main() { assert answer() == 42 }\n")
         run(CFABRIC, main, env=env)
+        # A library specified first must also satisfy a later object's references.
+        helper = root / "caller.c"
+        helper.write_text("int source_dep(void); int caller(void) { return source_dep(); }\n")
+        run("cc", "-fPIC", "-c", "-o", root / "caller.o", helper)
+        main.write_text(packages + """
+#flag @DIR/caller.o
+fn C.caller() int
+fn main() { assert C.caller() == 38 }
+""")
+        run(CFABRIC, "-o", exe, main, env=env)
+        run(exe)
         main.write_text(pkg_binding)
         run(CFABRIC, "-shared", "-o", shared, main, env=env)
         run("cc", "-o", exe, consumer, shared)
@@ -3175,6 +4978,23 @@ fn C.memset(dest voidptr, value int, length usize) voidptr
 __global buffer = [16]u64{}
 __global inline_rows = [[1, 2], [3, 4]]!
 __global initialized = []int{len: 3, init: index + 10}
+__global empty_numbers = []int{}
+fn append_number(mut numbers []int) { numbers << 23 }
+fn write_buffer(mut numbers [16]u64) { numbers[4] = 33 }
+fn global_buffer() &[16]u64 { return &buffer }
+fn pick(numbers ...&[]int) &[]int { return numbers[1] }
+fn picked() &[]int {
+    a := [1, 2]!
+    b := [3, 4]!
+    return pick(a, b)
+}
+struct State {
+mut:
+    nums []int
+    names map[int]string
+}
+__global state = State{}
+
 
 fn buffer_ptr() voidptr {
     return unsafe { voidptr(&buffer[0]) }
@@ -3188,6 +5008,29 @@ fn main() {
     assert buffer[1..3].len == 2
     assert inline_rows[1] == [3, 4]
     assert initialized == [10, 11, 12]
+    initialized[1] += 5
+    buffer[2] = 17
+    assert initialized[1] == 16 && buffer[2] == 17
+    append_number(mut empty_numbers)
+    assert empty_numbers == [23]
+    empty_numbers = [42]
+    append_number(mut empty_numbers)
+    assert empty_numbers == [42, 23]
+    kept := picked()
+    ptr := global_buffer()
+    write_buffer(mut buffer)
+    assert buffer[4] == 33
+    assert ptr[4] == 33
+    assert *kept == [3, 4]
+    buffer = [16]u64{}
+    assert buffer[4] == 0
+    mut pairs := {'one': 1, 'two': 2}
+    pairs['one'], pairs['two'] = pairs['two'], pairs['one']
+    assert pairs['one'] == 2 && pairs['two'] == 1
+    state.nums << 4
+    state.names[4] = 'four'
+    assert state.nums[0] == 4
+    assert state.names[4] == 'four'
 }
 """
     run(CFABRIC, "--lang=v", "-e", source)
@@ -3223,6 +5066,7 @@ __global (
 
 fn make_anchor() int { return 1 }
 fn current_thread() u64 { return u64(C.pthread_self()) }
+fn read_id(value &u64) u64 { return *value }
 fn init() {
     assert thread_id == current_thread()
     count += anchor
@@ -3231,8 +5075,10 @@ fn init() {
 
 fn main() {
     assert ready && count == 41
+    before := &count
+    assert *before == 41 && read_id(&thread_id) == current_thread()
     count++
-    assert count == 42
+    assert count == 42 && *before == 42
     println(count)
 }
 """
@@ -3334,7 +5180,10 @@ fn main() {
             "    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i + 10*j + 11*k;\n"
             "}\n"
         )
-        (root / "typed.h").write_text("#define sum11(...) (-1)\n#define header_only(x) ((x) + 1)\n")
+        (root / "typed.h").write_text(
+            "#define sum11(...) (-1)\n#define header_only(x) ((x) + 1)\n"
+            "typedef struct { int value; } Box;\n#define BOX_VALUE(box) ((box)->value)\n"
+        )
         main = root / "typed.v"
         main.write_text("""
 fn C.borrow_word() &u16
@@ -3352,12 +5201,14 @@ fn C.sum11(int, int, int, int, int, int, int, int, int, int, int) int
 @[c_extern]
 fn C.sum11(int, int, int, int, int, int, int, int, int, int, int) int
 fn C.header_only(int) int
+fn C.BOX_VALUE(&C.Box) int
 
 const big_negative = i64(-9_000_000_000)
 
 fn main() {
     assert C.read_word(C.borrow_word()) == 42
     assert C.read_box(C.borrow_box()) == 42
+    assert C.BOX_VALUE(C.borrow_box()) == 42
     wide := C.wide_delta(C.WideWord(big_negative))
     assert wide == i64(-8_999_999_975)
     assert wide < -1 && wide - 25 == big_negative
@@ -3406,6 +5257,25 @@ fn main() {
 
 
 def test_c_headers():
+    if hasattr(os, "O_NOFOLLOW"):
+        run(CFABRIC, "--lang=v", "-e", f"fn main() {{ assert C.O_NOFOLLOW == {os.O_NOFOLLOW} }}")
+    if sys.platform == "darwin":
+        run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    info := C.stat{st_flags: u32(0x40000000), st_gen: u32(7)}
+    assert info.st_flags & u32(0x40000000) != 0 && info.st_gen == 7
+}
+""")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "helper.h").write_text("static int shared_value(void) { return 42; }\n")
+        (root / "helper.c.v").write_text('module main\n#include "@DIR/helper.h"\n')
+        (root / "bindings.c.v").write_text(
+            "module main\n#include <stdint.h>\nfn C.shared_value() int\n"
+        )
+        (root / "main.v").write_text("module main\nfn main() { assert C.shared_value() == 42 }\n")
+        run(CFABRIC, root / "main.v")
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         bindings = root / "binding.c.v"
@@ -3500,6 +5370,9 @@ fn main() {
     assert C.header_ticks() == u64(2) && initial_tick == u64(1)
     assert C.header_ticks() == u64(3) && initial_tick == u64(1)
     assert poll_probe(i16(-11)) == -18
+    assert poll_probe(i8(-128)) == -135
+    assert poll_probe(u8(255)) == 248
+    assert mode_probe(u8(255)) == 33023
     assert mode_probe(u16(511)) == 33279
     assert mode_probe(u16(u32(0x10200))) == 33280
     assert u16(-1) == 65535
@@ -3583,6 +5456,30 @@ fn main() {
         exe = root / "cinit"
         run(CFABRIC, "-o", exe, source)
         run(exe)
+
+
+def test_darwin_x64_filesystem_abi():
+    if sys.platform != "darwin":
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "files.v"
+        obj = Path(tmp) / "files.o"
+        src.write_text("""
+fn C.stat(&char, voidptr) int
+fn C.opendir(&char) voidptr
+fn C.readdir(voidptr) voidptr
+fn C.closedir(voidptr) int
+fn main() {
+    mut buf := [256]u8{}
+    assert C.stat(c'.', &buf[0]) == 0
+    d := C.opendir(c'.')
+    assert C.readdir(d) != unsafe { nil }
+    assert C.closedir(d) == 0
+}
+""")
+        run(CFABRIC, "--arch=x64", "-c", "-o", obj, src)
+        imports = set(run("nm", "-u", obj).stdout.split())
+        assert {"_stat$INODE64", "_opendir$INODE64", "_readdir$INODE64", "_closedir"} <= imports, imports
 
 
 def test_c_record_storage():
@@ -3671,6 +5568,7 @@ fn main() {
 #pragma once
 #include <stdint.h>
 typedef struct { uint64_t hidden; uint32_t count; } CFTestRecord;
+struct CFLink { struct CFLink *next; int value; };
 static CFTestRecord *touch_record(CFTestRecord *record) {
     if (record->hidden != 0) return 0;
     record->count = 431;
@@ -3698,10 +5596,17 @@ struct C.CFTestRecord {
     count u32
 }
 fn C.touch_record(&C.CFTestRecord) &C.CFTestRecord
+type Link = C.CFLink
+struct C.CFLink {
+    next &Link
+    value int
+}
 struct Envelope {
     payload C.CFTestRecord
 }
 fn main() {
+    link := Link{next: unsafe { nil }, value: 9}
+    assert link.value == 9 && link.next == unsafe { nil }
     mut envelope := Envelope{}
     assert sizeof(C.CFTestRecord) == 16 && opaque.record_size() == 16
     address := unsafe { C.touch_record(&envelope.payload) }
@@ -3871,12 +5776,70 @@ fn main() {}
     assert failed.returncode and "unsupported C ABI type" in failed.stderr, failed
 
 
+def test_shared_library_runtime():
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        provider = directory / "runtime.v"
+        provider.write_text("""
+module runtime_api
+
+const label = make_label()
+fn make_label() string {
+    print('const ')
+    return 'value ' + 'is'
+}
+fn finish() { println('done') }
+fn init() {
+    print('init ')
+    at_exit(finish) or { panic(err.msg()) }
+}
+@[export: 'show_number']
+fn show_number(n int) {
+    text := '${label} ${n} '
+    print(text)
+    unsafe { text.free() }
+}
+""")
+        shared = directory / ("libruntime.dylib" if sys.platform == "darwin" else "libruntime.so")
+        run(CFABRIC, "-shared", "-o", shared, provider)
+        client = directory / "client.c"
+        client.write_text("""
+void show_number(int);
+int main(void) {
+    show_number(1);
+    show_number(2);
+    return 0;
+}
+""")
+        exe = directory / "client"
+        run("cc", "-o", exe, client, shared, f"-Wl,-rpath,{directory}")
+        assert run(exe).stdout == "const init value is 1 value is 2 done\n"
+
+
 def test_c_exports():
+    run(CFABRIC, "--lang=v", "-e", """
+struct ManagedValue { number int }
+fn dispose(value voidptr) { unsafe { free(value) } }
+fn main() {
+    first := &ManagedValue{1}
+    second := &ManagedValue{2}
+    assert first.number + second.number == 3
+    dispose(first)
+    dispose(second)
+}
+""")
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         provider = directory / "api.v"
         provider.write_text("""
 module native_api
+
+const limit = 4096
+
+@[export: 'cf_v_limit']
+fn limit_message() &char {
+    return &char('limit: ${limit} pixels'.str)
+}
 
 @[export: 'cf_v_add']
 pub fn add(a int, b int) int { return a + b }
@@ -3924,6 +5887,7 @@ fn alloc_bytes(size int) &u8 {
 #include <stdlib.h>
 #include <string.h>
 
+const char *cf_v_limit(void);
 int cf_v_add(int a, int b);
 bool cf_v_toggle(bool value);
 double cf_v_affine(float gain, int delta, double base);
@@ -3934,6 +5898,7 @@ unsigned char *cf_v_alloc_bytes(int size);
 
 int main(void) {
     int payload = 42;
+    assert(strcmp(cf_v_limit(), "limit: 4096 pixels") == 0);
     assert(cf_v_add(-8, 50) == 42);
     assert(cf_v_toggle(false) && !cf_v_toggle(true));
     assert(cf_v_affine(1.25f, 4, 0.5) == 5.5);
@@ -4053,17 +6018,23 @@ fn main() {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vroot", type=Path, help="run selected upstream tests from this V checkout")
+    parser.add_argument("--vroot", type=Path, action="append",
+                        help="search this V checkout for curated test sources (repeat in priority order)")
     parser.add_argument("--v3d", type=Path, help="run the Vec3 probe using this v3d checkout")
     args = parser.parse_args()
     test_examples()
+    test_optimization_flags()
+    test_macho_executable()
     test_modules()
+    test_main_file()
     test_import_resolution()
     test_tender_language_cases()
     test_c_source_overrides()
     test_arch_source_overrides()
     test_reachable_imports()
     test_platform_conditions()
+    test_source_location_literals()
+    test_template_and_embedded_file()
     test_manifest_literal()
     test_results()
     test_option_literals()
@@ -4075,7 +6046,11 @@ def main():
     test_vroot()
     test_floats()
     test_records()
+    test_wide_integer_fields()
+    test_explicit_layout()
     test_aligned_records()
+    test_mutable_slice_iteration()
+    test_interface_fields()
     test_unsafe_interface_methods()
     test_sum_types()
     test_interpolation()
@@ -4088,6 +6063,11 @@ def main():
     test_variadic_functions()
     test_option_pointers()
     test_wide_calls()
+    test_unbuffered_select()
+    test_index_operators()
+    test_unsafe_field_defaults()
+    test_callback_parameter_compatibility()
+    test_optional_interface_method()
     test_generic_struct_literals()
     test_generic_constraints()
     test_comparison_methods()
@@ -4101,33 +6081,44 @@ def main():
     test_large_record_fields()
     test_native_batches()
     test_named_initializers()
+    test_module_initializers()
+    test_v_binary_strings_and_defaults()
+    test_v_recursive_collections_and_spawn()
+    test_v_reflected_arguments()
     test_constant_initialization()
     test_program_arguments()
     test_instrumentation_attributes()
     test_conditional_functions()
     test_noreturn_functions()
     test_source_linker_inputs()
+    test_native_object_cache()
+    test_header_bridge_cache()
     test_global_array_storage()
     test_scalar_global_storage()
     test_runtime_struct_global_storage()
     test_c_imports()
     test_c_headers()
     test_c_global_initializers()
+    test_darwin_x64_filesystem_abi()
     test_c_record_storage()
     test_channel_handoff()
     test_c_callbacks()
     test_c_exports()
+    test_shared_library_runtime()
     if args.v3d:
         test_v3d(args.v3d)
     if args.vroot:
-        tests = args.vroot / "vlib/v/tests"
+        suites = [root / "vlib/v/tests" for root in args.vroot]
+        for suite in suites:
+            if not suite.is_dir():
+                parser.error(f"upstream test directory not found: {suite}")
         for name, expected in UPSTREAM.items():
-            fixture = tests / name
-            if not fixture.is_file():
-                parser.error(f"upstream fixture is missing: {fixture}")
+            fixture = next((suite / name for suite in suites if (suite / name).is_file()), None)
+            if fixture is None:
+                parser.error(f"upstream fixture is missing: {name} (searched {', '.join(map(str, suites))})")
             result = run(CFABRIC, fixture)
             assert result.stdout == expected, f"{fixture}: unexpected stdout {result.stdout!r}"
-            print(f"PASS: upstream {name}")
+            print(f"PASS: upstream {fixture}")
 
 
 if __name__ == "__main__":

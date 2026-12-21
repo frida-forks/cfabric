@@ -588,14 +588,41 @@ def test_macho_tls_extern(td):
                 return False
     print("  [PASS] cross-object TLS is isolated per pthread at -O0 and -O2")
 
+    import struct
     for source in ("tls_definition.c", "tls_access.c"):
         output = "tls_elf.o"
+        path = os.path.join(td, output)
+        if os.path.exists(path):
+            os.unlink(path)
         result = run([CF, "--os=linux", "-std=c23", "-c", "-o", output, source], cwd=td)
-        if (result.returncode == 0 or "ELF output does not support thread-local storage" not in result.stderr or
-                os.path.exists(os.path.join(td, output))):
-            print(f"  [FAIL] ELF TLS rejection for {source}: {result.returncode} {result.stderr}")
+        if result.returncode != 0 or not os.path.exists(path):
+            print(f"  [FAIL] ELF TLS object for {source}: {result.returncode} {result.stderr}")
             return False
-    print("  [PASS] ELF output rejects both defined and imported TLS")
+        data = open(path, "rb").read()
+        assert data[:5] == b"\x7fELF\x02" and struct.unpack_from("<H", data, 16)[0] == 1
+        shoff = struct.unpack_from("<Q", data, 40)[0]
+        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 58)
+        headers = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize)
+                   for i in range(shnum)]
+        shstr = headers[shstrndx]
+        strtab = data[shstr[4]:shstr[4] + shstr[5]]
+        names = {}
+        for i, sh in enumerate(headers):
+            end = strtab.index(b"\0", sh[0])
+            names[strtab[sh[0]:end].decode()] = (i, sh)
+        assert ".tdata" in names and ".tbss" in names, names
+        if source == "tls_definition.c":
+            tdsec = names[".tdata"][1]
+            assert data[tdsec[4]:tdsec[4] + 4] == b"\x06\0\0\0"
+        else:
+            rela, sh = names[".rela.text"]
+            assert sh[5] > 0 and sh[9] == 24
+            # AArch64 ELF objects use initial-exec GOTTPREL relocations.
+            relocs = [struct.unpack_from("<QQq", data, sh[4] + off)
+                      for off in range(0, sh[5], 24)]
+            types = {info & 0xffffffff for _, info, _ in relocs}
+            assert types & {541, 542}, types
+    print("  [PASS] ELF object output emits TLS sections, symbols and initial-exec relocations")
     return True
 
 
@@ -1034,11 +1061,10 @@ def test_static_assert(td):
 
     vla = os.path.join(td, "vla.c")
     with open(vla, "w") as f:
-        f.write("int main(void) { int n = 3; int a[n]; a[0] = 1; return a[0]; }\n")
+        f.write("int main(void) { int n = 3; int a[n] = {1}; return 0; }\n")
     r = run([CF, vla])
-    ok = (r.returncode != 0 and
-          "variable-length arrays are not supported" in r.stderr)
-    print(f"  [{'PASS' if ok else 'FAIL'}] VLA bound has a specific diagnostic")
+    ok = r.returncode != 0 and "variable-length array cannot be initialized" in r.stderr
+    print(f"  [{'PASS' if ok else 'FAIL'}] VLA initializer has a specific diagnostic")
     if not ok:
         print(f"         rc={r.returncode} err={r.stderr.strip()[:200]}")
         return False
@@ -1285,6 +1311,37 @@ def test_frame_padding_regression(td):
     return ok
 
 
+def test_arm64_frame_restore(td):
+    """Check both sides of the aligned post-index LDP limit."""
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        print("  [SKIP] frame restore boundary is ARM64-only")
+        return True
+    # Keeping fourteen arguments live across a call without optimization
+    # yields one spilled slot and five spilled wires. Each area needs padding.
+    src = os.path.join(td, "frame_restore.c")
+    for size in (336, 352):
+        with open(src, "w") as f:
+            f.write(f"""
+static int identity(int x) {{ return x; }}
+static int frame(int a, int b, int c, int d, int e, int f, int g, int h,
+                 int i, int j, int k, int l, int m, int n, int o) {{
+    volatile unsigned char pad[{size}];
+    pad[0] = 1;
+    return identity(a + 1) + b + c + d + e + f + g + h + i + j + k + l + m + n + o + pad[0];
+}}
+int main(void) {{
+    return frame(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) != 107;
+}}
+""")
+        r = subprocess.run([CF, src], capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, CF_NO_OPT="1"))
+        if r.returncode:
+            print(f"  [FAIL] ARM64 frame restore with pad[{size}]: rc={r.returncode} {r.stderr[:160]}")
+            return False
+    print("  [PASS] ARM64 frame restore at 496 and 512 bytes")
+    return True
+
+
 def test_x64_tls(td):
     """x86-64 JIT TLS: a defined thread-local and extern errno."""
     if sys.platform != "linux" or os.uname().machine != "x86_64":
@@ -1433,6 +1490,149 @@ def test_x64_object_tls(td):
     return True
 
 
+def test_arm64_jit_tls(td):
+    """Native AArch64/RV64-style hosted JIT: __thread, block-scope static TLS and pthreads."""
+    machine = platform.machine().lower()
+    if machine not in ("arm64", "aarch64"):
+        print("  [SKIP] AArch64 JIT TLS test requires an AArch64 host")
+        return True
+    if platform.system() not in ("Darwin", "Linux"):
+        print("  [SKIP] AArch64 JIT TLS test requires macOS or Linux")
+        return True
+    linux = platform.system() == "Linux"
+    src = os.path.join(td, "jit_tls.c")
+    with open(src, "w") as f:
+        f.write(
+            "#include <pthread.h>\n#include <stdio.h>\n" +
+            ("#include <errno.h>\n" if linux else "") +
+            "__thread int t = 5;\n"
+            "static int block_bump(void) { static __thread int local = 30; return ++local; }\n"
+            "static void *worker(void *arg) {\n"
+            "    long id = (long)arg;\n"
+            "    if (t != 5) return (void *)1;\n"
+            "    for (int i = 0; i < 1000; i++) t += (int)id;\n"
+            "    return t == 5 + 1000 * id ? 0 : (void *)1;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    pthread_t th[4];\n"
+            "    int bad = 0;\n"
+            "    t += 3;\n" +
+            ("    errno = 7; int *ep = &errno; *ep += 1;\n" if linux else "") +
+            "    for (long i = 0; i < 4; i++) pthread_create(&th[i], 0, worker, (void *)(i + 1));\n"
+            "    for (int i = 0; i < 4; i++) { void *r; pthread_join(th[i], &r); if (r) bad++; }\n" +
+            ("    printf(\"%d %d %d %d %d\\n\", bad, t, block_bump(), block_bump(), errno);\n"
+             if linux else
+             "    printf(\"%d %d %d %d\\n\", bad, t, block_bump(), block_bump());\n") +
+            "    return bad || t != 8;\n"
+            "}\n")
+    r = run([CF, src], cwd=td)
+    want = "0 8 31 32 8\n" if linux else "0 8 31 32\n"
+    if r.returncode or r.stdout != want:
+        print(f"  [FAIL] AArch64 JIT TLS: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        return False
+    print("  [PASS] AArch64 JIT TLS (__thread, block-scope static TLS, "
+          + ("extern errno, " if linux else "") + "pthread isolation)")
+    return True
+
+
+def test_rv64_jit_tls(td):
+    """Native RV64 hosted JIT TLS when a riscv64 host is available."""
+    machine = platform.machine().lower()
+    if platform.system() != "Linux" or machine not in ("riscv64", "riscv"):
+        print("  [SKIP] RV64 JIT TLS test requires a Linux RV64 host")
+        return True
+    src = os.path.join(td, "jit_tls_rv64.c")
+    with open(src, "w") as f:
+        f.write(
+            "#include <pthread.h>\n#include <stdio.h>\n#include <errno.h>\n"
+            "__thread int t = 5;\n"
+            "static int block_bump(void) { static __thread int local = 30; return ++local; }\n"
+            "static void *worker(void *arg) {\n"
+            "    long id = (long)arg;\n"
+            "    if (t != 5) return (void *)1;\n"
+            "    for (int i = 0; i < 1000; i++) t += (int)id;\n"
+            "    return t == 5 + 1000 * id ? 0 : (void *)1;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    pthread_t th[4]; int bad = 0; t += 3;\n"
+            "    errno = 7; int *ep = &errno; *ep += 1;\n"
+            "    for (long i = 0; i < 4; i++) pthread_create(&th[i], 0, worker, (void *)(i + 1));\n"
+            "    for (int i = 0; i < 4; i++) { void *r; pthread_join(th[i], &r); if (r) bad++; }\n"
+            "    printf(\"%d %d %d %d %d\\n\", bad, t, block_bump(), block_bump(), errno);\n"
+            "    return bad || t != 8;\n"
+            "}\n")
+    r = run([CF, src], cwd=td)
+    if r.returncode or r.stdout != "0 8 31 32 8\n":
+        print(f"  [FAIL] RV64 JIT TLS: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        return False
+    print("  [PASS] RV64 JIT TLS (__thread, block-scope static TLS, extern errno, pthread isolation)")
+    return True
+
+
+def test_jit_tls_storage(td):
+    """Later TLS accesses must preserve existing addresses and initialized data."""
+    if platform.machine().lower() not in ("arm64", "aarch64", "x86_64", "amd64", "riscv64"):
+        print("  [SKIP] native TLS JIT backend unavailable")
+        return True
+    src = os.path.join(td, "jit_tls_storage.c")
+    with open(src, "w") as f:
+        f.write(r"""
+#include <pthread.h>
+#include <stdio.h>
+int value = 5;
+_Thread_local int first = 7;
+_Thread_local char large[65536];
+_Thread_local int *ptr = &value;
+_Thread_local char *text = "abc";
+struct Flags { unsigned a : 3; unsigned b : 5; };
+_Thread_local struct Flags flags = { 5, 9 };
+static void *check(void *arg) {
+    unsigned long before = (unsigned long)&first;
+    ++first;
+    large[0] = 3;
+    int stable = before == (unsigned long)&first && first == 8 && large[0] == 3;
+    printf("%d %d %d %u %u\n", stable, ptr == &value, text && text[0] == 'a',
+           (unsigned)flags.a, (unsigned)flags.b);
+    return 0;
+}
+int main(void) {
+    pthread_t t;
+    check(0);
+    if (pthread_create(&t, 0, check, 0)) return 1;
+    return pthread_join(t, 0);
+}
+""")
+    for mode in ("-O0", "-O2"):
+        result = run([CF, mode, src], cwd=td)
+        if result.returncode or result.stdout != "1 1 1 5 9\n" * 2:
+            print(f"  [FAIL] JIT TLS storage {mode}: {result.stdout!r} {result.stderr!r}")
+            return False
+    print("  [PASS] JIT TLS preserves addresses, pointer initializers and bit-fields")
+    return True
+
+
+def test_thread_local_syntax(td):
+    """GNU __thread and block-scope static thread-local declarations."""
+    src = os.path.join(td, "tls_syntax.c")
+    obj = os.path.join(td, "tls_syntax.o")
+    with open(src, "w") as f:
+        f.write("__thread int g = 3;\n"
+                "int f(void) { static __thread int l = 4; extern __thread int e; return g + ++l + ++e; }\n")
+    r = run([CF, "--target=x86_64-linux", "-c", "-o", obj, src], cwd=td)
+    if r.returncode:
+        print(f"  [FAIL] __thread syntax: {r.stderr!r}")
+        return False
+    bad = os.path.join(td, "tls_bad.c")
+    with open(bad, "w") as f:
+        f.write("int f(void) { _Thread_local int x = 1; return x; }\n")
+    r = run([CF, "--target=x86_64-linux", "-c", "-o", obj, bad], cwd=td)
+    if r.returncode == 0 or "static or extern" not in r.stderr:
+        print(f"  [FAIL] non-static block _Thread_local accepted: {r.returncode} {r.stderr!r}")
+        return False
+    print("  [PASS] GNU __thread and block-scope static thread-local declarations")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -1451,6 +1651,14 @@ def main():
         if not test_x64_tls(td):
             fails += 1
         if not test_x64_object_tls(td):
+            fails += 1
+        if not test_arm64_jit_tls(td):
+            fails += 1
+        if not test_rv64_jit_tls(td):
+            fails += 1
+        if not test_jit_tls_storage(td):
+            fails += 1
+        if not test_thread_local_syntax(td):
             fails += 1
         if not test_macho_object(td):
             fails += 1
@@ -1483,6 +1691,8 @@ def main():
         if not test_frame_layout_bounds(td):
             fails += 1
         if not test_frame_padding_regression(td):
+            fails += 1
+        if not test_arm64_frame_restore(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

@@ -8,6 +8,7 @@
  * ============================================================================ */
 #include "c_preprocess.h"
 #include "c_virtual_decls.h"
+#include "s390x_ebcdic.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -134,16 +135,22 @@ static bool pp_try_reserve(PpBuffer *buf, size_t extra) {
         }
         return need <= buf->cap;
     }
-    /* Switching to growth mode must not realloc a pointer into the arena. */
-    if (buf->data && pp_is_static(buf->data)) {
-        buf->data = NULL;
-        buf->len = 0;
-        buf->cap = 0;
-        buf->on_heap = false;
-    }
     size_t cap = buf->cap ? buf->cap : 256;
     while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
     if (cap < need) cap = need;
+    /* Switching to growth mode must not realloc a pointer into the arena, and
+     * must keep the text already accumulated there. */
+    if (buf->data && pp_is_static(buf->data)) {
+        size_t keep = buf->len;
+        char *copy = malloc(cap);
+        if (!copy) return false;
+        if (keep) memcpy(copy, buf->data, keep);
+        buf->data = copy;
+        buf->len = keep;
+        buf->cap = cap;
+        buf->on_heap = true;
+        return true;
+    }
     char *data = realloc(buf->data, cap);
     if (!data) return false;
     buf->data = data;
@@ -472,6 +479,29 @@ static bool is_pp_expr_space(char c) {
 static const char *pp_expr_skip_space(const char *p, const char *end) {
     while (p < end && is_pp_expr_space(*p)) p++;
     return p;
+}
+
+/* Explicit requests for real-mode services before DOS32 enters protected mode. */
+static void dos_pragma(const char *p, const char *end, int line) {
+    const char *kw = pp_expr_skip_space(p, end);
+    p = kw;
+    while (p < end && !is_pp_expr_space(*p)) ++p;
+    if (!cf_str_eq(cf_str_between(kw, p), CF_STR_LIT("dos"))) return;
+    kw = p = pp_expr_skip_space(p, end);
+    while (p < end && !is_pp_expr_space(*p)) ++p;
+    CfStr service = cf_str_between(kw, p);
+    p = pp_expr_skip_space(p, end);
+    while (end > p && is_pp_expr_space(end[-1])) --end;
+    if (cf_str_eq(service, CF_STR_LIT("vga13")) && p == end) {
+        g_cf.dos_vga13 = true;
+    } else if (cf_str_eq(service, CF_STR_LIT("preload"))) {
+        if (end - p < 3 || *p != '"' || end[-1] != '"' ||
+            memchr(p + 1, '"', end - p - 2) || (size_t)(end - p - 2) >= sizeof(g_cf.dos_preload))
+            cf_die(line, "DOS preload expects a quoted path of 1 to 63 bytes");
+        if (g_cf.dos_preload[0]) cf_die(line, "only one DOS preload is supported");
+        memcpy(g_cf.dos_preload, p + 1, end - p - 2);
+        g_cf.dos_preload[end - p - 2] = 0;
+    } else cf_die(line, "expected #pragma cf dos vga13 or #pragma cf dos preload \"path\"");
 }
 
 static void append_macro_chunk(PpBuffer *out, CfStr text, bool separate) {
@@ -839,7 +869,7 @@ typedef struct {
 } PpBinary;
 
 static unsigned hex_digit(unsigned char c);
-static int parse_escape(const char **pp, uint32_t line);
+static int narrow_character(const char **pp, uint32_t line);
 static PpInt pe_cond(PpExpr *expr, unsigned depth, bool evaluate);
 
 static bool pe_take(PpExpr *expr, char c) {
@@ -907,13 +937,7 @@ static PpInt pe_primary(PpExpr *expr, unsigned depth, bool evaluate) {
             if (next - p < 3 || next[-1] != '\'')
                 cf_die(s_source_line, "unterminated character constant in preprocessor expression");
             p++;
-            int value;
-            if (*p == '\\') {
-                p++;
-                value = parse_escape(&p, (uint32_t)s_source_line);
-            } else {
-                value = (unsigned char)*p++;
-            }
+            int value = narrow_character(&p, (uint32_t)s_source_line);
             if (p != next - 1) cf_die(s_source_line, "invalid character constant in preprocessor expression");
             expr->pos = next;
             return (PpInt){(uint64_t)value, false};
@@ -1539,11 +1563,18 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
     const char *src_end = src + strlen(src);
 #ifdef CF_LEX_PREFIX
     size_t input_size = (size_t)(src_end - src);
-    if (depth == 0 && !s_dependency_output && !g_cf.lib_mode &&
+    if (depth == 0 && !CF_DEBUG && !s_dependency_output && !g_cf.lib_mode &&
         cf_batches_object_ir() && input_size >= (1536u << 10)) {
         const char *jobs = getenv("CF_OBJECT_JOBS");
         if (jobs ? atoi(jobs) > 1 : cf_hw_threads() > 1)
             s_lex_prefix_target = input_size * 3 / 5;
+    }
+#endif
+#ifndef CF_EMBED
+    uint32_t file_id = 1;
+    if (CF_DEBUG && depth) {
+        file_id = cf_debug_file(s_inc_paths[depth - 1].data);
+        cf_debug_mark(s_pp_line, file_id, 0);
     }
 #endif
     int line = 1;
@@ -1731,6 +1762,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                     !cf_pp_inject_virtual_header(name) && required)
                     cf_die(line - 1, quoted ? "cannot open included file \"%.*s\""
                                             : "cannot open included file <%.*s>", CF_STR_FMT(name));
+                if (CF_DEBUG) cf_debug_mark(s_pp_line, file_id, 0);
             } else if (active && cf_str_eq(directive, CF_STR_LIT("error"))) {
                 /* C99 6.10.1 requires #error to issue a diagnostic.  It used to
                  * fall through to the blank-line emit below, so a translation
@@ -1739,11 +1771,26 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                 CfStr message = q < end ? cf_str_between(q, end) : CF_STR_LIT("(no message)");
                 cf_die(line, "#error %.*s", CF_STR_FMT(message));
             } else if (active && cf_str_eq(directive, CF_STR_LIT("line"))) {
-                /* accepted and ignored: we have no #line support */
+                /* accepted and ignored */
             } else if (active && cf_str_eq(directive, CF_STR_LIT("pragma"))) {
+                /* Generated frontends use a numeric file id so paths never
+                 * have to be escaped into generated C. Keep diagnostic and
+                 * macro line numbers independent of debug locations. */
+                if (CF_DEBUG && CF_DEBUG->generated && end - q > 8 && !memcmp(q, "cf line ", 8)) {
+                    unsigned file = 0, original = 0;
+                    q += 8;
+                    while (q < end && *q >= '0' && *q <= '9')
+                        file = file * 10 + (unsigned)(*q++ - '0');
+                    while (q < end && *q == ' ') q++;
+                    while (q < end && *q >= '0' && *q <= '9')
+                        original = original * 10 + (unsigned)(*q++ - '0');
+                    cf_debug_mark(s_pp_line + 1, file, original);
+                }
                 const char *r = q;
                 while (r < end && (*r == ' ' || *r == '\t')) r++;
-                if ((size_t)(end - r) >= 2 && memcmp(r, "cf", 2) == 0 &&
+                if (cf_target_dos32() && end - r > 2 && !memcmp(r, "cf", 2) && is_pp_space(r[2]))
+                    dos_pragma(r + 2, end, line);
+                if ((g_cf.cli_flags & CLI_VERILOG) && (size_t)(end - r) >= 2 && !memcmp(r, "cf", 2) &&
                     (r + 2 == end || r[2] == ' ' || r[2] == '\t')) {
                     r += 2;
                     while (r < end && (*r == ' ' || *r == '\t')) r++;
@@ -1885,6 +1932,7 @@ static void emit_virtual_tokens(const VirtualDeclSpan *span, uint32_t line) {
 }
 
 static inline uint32_t pp_source_line(uint32_t nl, uint32_t *map_index) {
+    if (CF_DEBUG) cf_debug_token(nl);
     while (*map_index + 1 < s_line_map_n && s_line_map[*map_index + 1].pp_line <= nl)
         (*map_index)++;
 #ifdef CF_EMBED
@@ -2012,6 +2060,53 @@ static int parse_escape(const char **pp, uint32_t line) {
     return val;
 }
 
+static bool numeric_escape(char c) {
+    return c == 'x' || (c >= '0' && c <= '7');
+}
+
+/* Character constants in #if and in the token stream use the same execution
+ * character set. Hex and octal escapes specify their code unit directly. */
+static int narrow_character(const char **pp, uint32_t line) {
+    const char *p = *pp;
+    int value;
+    if (*p == '\\') {
+        *pp = p + 1;
+        value = parse_escape(pp, line);
+        if (numeric_escape(p[1])) return value;
+    } else {
+        if (!*p) cf_die((int)line, "unterminated character literal");
+        value = (unsigned char)*p;
+        *pp = p + 1;
+    }
+    return g_cf.target_os == CF_OS_ZOS ? cf_s390x_to_ebcdic((uint8_t)value) : value;
+}
+
+/* Store source text in the execution character set before deduplication. */
+uint32_t cf_c_store_text(const char *text, size_t length) {
+    if (g_cf.target_os != CF_OS_ZOS) return cf_store_literal(text, length);
+    uint32_t off = cf_reserve_literal(length);
+    for (size_t i = 0; i < length; i++)
+        g_cf.str_pool[off + i] = (char)cf_s390x_to_ebcdic((uint8_t)text[i]);
+    return off;
+}
+
+/* Attributes and assembler names are read by the compiler and linker.
+ * Decode a separate copy because an identical runtime literal can share
+ * the original pool slot, and assembler labels retain their pool offset. */
+CfStr cf_c_metadata_text(const Token *token) {
+    uint32_t src = (uint32_t)token->val;
+    if (g_cf.target_os != CF_OS_ZOS) return cf_str(g_cf.str_pool + src, token->len);
+    uint8_t ascii[256] = {0};
+    for (unsigned c = 0; c < 128; c++) ascii[cf_s390x_to_ebcdic(c)] = (uint8_t)c;
+    uint32_t dst = cf_reserve_literal(token->len + 1u);
+    for (uint32_t i = 0; i < token->len; i++) {
+        uint8_t byte = (uint8_t)g_cf.str_pool[src + i];
+        g_cf.str_pool[dst + i] = (char)(ascii[byte] ? ascii[byte] : byte);
+    }
+    g_cf.str_pool[dst + token->len] = 0;
+    return cf_str(g_cf.str_pool + dst, token->len);
+}
+
 /* \u or \U, at the u or U. */
 static uint32_t parse_universal_character(const char **pp, uint32_t line) {
     const char *p = *pp;
@@ -2049,8 +2144,8 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
 
 /* ---- Prefixed character and string literals ---------------------------------
  * L (wchar_t), u (char16_t) and U (char32_t) take code units of their type:
- * UTF-16 for 16-bit units, UTF-32 for 32-bit ones.  u8 strings are UTF-8,
- * like unprefixed ones, which source text already is. */
+ * UTF-16 for 16-bit units, UTF-32 for 32-bit ones.  u8 strings keep the
+ * source UTF-8 encoding even on targets with a different execution charset. */
 
 typedef enum { ENC_NONE, ENC_UTF8, ENC_WIDE, ENC_UTF16, ENC_UTF32 } Encoding;
 
@@ -2103,7 +2198,7 @@ static uint32_t wide_character(const char **pp, uint32_t line, bool *is_unit) {
         *pp = p;
         return parse_universal_character(pp, line);
     }
-    *is_unit = *p == 'x' || (*p >= '0' && *p <= '7');
+    *is_unit = numeric_escape(*p);
     uint32_t value = 0;
     if (*p == 'x') {
         p++;
@@ -2124,19 +2219,23 @@ static void check_unit(uint32_t value, uint32_t unit_size, uint32_t line) {
         cf_die((int)line, "escape sequence out of range");
 }
 
+/* Wide strings are also read directly from the literal pool by target code. */
+static void store_wide_unit(uint32_t value, uint32_t size) {
+    uint32_t off = cf_reserve_literal(size);
+    for (uint32_t i = 0; i < size; i++) {
+        uint32_t byte = cf_target_big_endian() ? size - 1u - i : i;
+        g_cf.str_pool[off + byte] = (char)(value >> (8u * i));
+    }
+}
+
 /* Appends `code` as code units of `unit_size` bytes; returns their count. */
 static uint32_t store_code_point(uint32_t code, uint32_t unit_size) {
-    if (unit_size == 4) {
-        cf_store_literal(&code, 4);
+    if (unit_size == 4 || code < 0x10000) {
+        store_wide_unit(code, unit_size);
         return 1;
     }
-    if (code < 0x10000) {
-        uint16_t unit = (uint16_t)code;
-        cf_store_literal(&unit, 2);
-        return 1;
-    }
-    uint16_t pair[2] = { (uint16_t)(0xD800 + ((code - 0x10000) >> 10)), (uint16_t)(0xDC00 + (code & 0x3FF)) };
-    cf_store_literal(pair, 4);
+    store_wide_unit(0xD800 + ((code - 0x10000) >> 10), 2);
+    store_wide_unit(0xDC00 + (code & 0x3FF), 2);
     return 2;
 }
 
@@ -2158,15 +2257,14 @@ static int64_t lex_wide_character(const char **pp, uint32_t line, Encoding encod
     return value;
 }
 
-/* The encoding a sequence of adjacent string literals takes: the prefix of
- * any of them other than u8. */
+/* A prefix applies to the whole sequence of adjacent string literals. */
 static Encoding string_sequence_encoding(const char *p, uint32_t line) {
     Encoding result = ENC_NONE;
     for (;;) {
         Encoding encoding;
         p += encoding_prefix(p, &encoding);
         if (*p != '"') return result;
-        if (encoding != ENC_NONE && encoding != ENC_UTF8) {
+        if (encoding != ENC_NONE) {
             if (result != ENC_NONE && result != encoding)
                 cf_die((int)line, "concatenation of string literals with different prefixes");
             result = encoding;
@@ -2203,7 +2301,7 @@ static const char *lex_wide_strings(const char *p, uint32_t *line_io, Encoding e
             uint32_t value = wide_character(&p, line, &is_unit);
             if (is_unit) {
                 check_unit(value, unit_size, line);
-                cf_store_literal(&value, unit_size);
+                store_wide_unit(value, unit_size);
                 units++;
             } else {
                 units += store_code_point(value, unit_size);
@@ -2221,8 +2319,7 @@ static const char *lex_wide_strings(const char *p, uint32_t *line_io, Encoding e
         line = look_line;
     }
     if (units > UINT16_MAX) cf_die((int)line, "string literal exceeds %u characters", (unsigned)UINT16_MAX);
-    uint32_t zero = 0;
-    cf_store_literal(&zero, unit_size);
+    store_wide_unit(0, unit_size);
     emit_tok(TOK_WSTR, (uint16_t)units, line, (int64_t)off | (int64_t)encoding_base(encoding) << 32);
     *line_io = line;
     return p;
@@ -2367,6 +2464,9 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
 
     /* Built-in target identification macros */
     DEFINE_MACRO("__CFABRIC__", "1");
+    /* The target ABI, for headers that must key on it even when the program is
+     * compiled without --hosted (where __APPLE__ is not predefined). */
+    if (g_cf.target_os == CF_OS_DARWIN) DEFINE_MACRO("__CF_TARGET_DARWIN__", "1");
     if (g_cf.cli_flags & CLI_VERILOG)
         DEFINE_MACRO("__VERILOG__", "1");
     if (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
@@ -2390,6 +2490,34 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__riscv", "1");
         DEFINE_MACRO("__riscv_xlen", "64");
         if (g_cf.cli_flags & CLI_ZBB) DEFINE_MACRO("__riscv_zbb", "1");
+    } else if (g_cf.target_arch == ARCH_S390X) {
+        DEFINE_MACRO("__s390__", "1");
+        DEFINE_MACRO("__s390x__", "1");
+        DEFINE_MACRO("__zarch__", "1");
+        DEFINE_MACRO("_LP64", "1");
+        DEFINE_MACRO("__BIG_ENDIAN__", "1");
+        DEFINE_MACRO("__ORDER_BIG_ENDIAN__", "4321");
+        DEFINE_MACRO("__ORDER_LITTLE_ENDIAN__", "1234");
+        DEFINE_MACRO("__BYTE_ORDER__", "__ORDER_BIG_ENDIAN__");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "8");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "8");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "8");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "4");
+        if (g_cf.target_os == CF_OS_ZOS) {
+            DEFINE_MACRO("__MVS__", "1");
+            DEFINE_MACRO("__TOS_MVS__", "1");
+            DEFINE_MACRO("__TOS_390__", "1");
+        } else if (g_cf.target_os == CF_OS_LINUX) {
+            DEFINE_MACRO("__linux__", "1");
+            DEFINE_MACRO("__linux", "1");
+            DEFINE_MACRO("__unix__", "1");
+            DEFINE_MACRO("__unix", "1");
+            DEFINE_MACRO("__ELF__", "1");
+        }
     } else if (g_cf.target_arch == ARCH_X86) {
         /* Intel IA-32: ILP32, little-endian, `char` is signed, `long double`
          * is the 80-bit x87 type (12 bytes at 4-byte alignment). */
@@ -2437,15 +2565,14 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
         DEFINE_MACRO("__SIZEOF_WCHAR_T__", "2");
     } else if (g_cf.target_arch == ARCH_I8086) {
-        /* Intel 8086 / MS-DOS real mode: little-endian, 16-bit pointers,
-         * ILP16 .COM image.  `int` remains the frontend's 32-bit type but
-         * arithmetic is carried in 16-bit registers. */
+        /* Intel 8086 / MS-DOS real mode: little-endian, ILP16 -- 16-bit int,
+         * 32-bit long and 16-bit pointers. */
         DEFINE_MACRO("__i8086__", "1");
         DEFINE_MACRO("__i8086", "1");
         DEFINE_MACRO("__8086__", "1");
         DEFINE_MACRO("__MSDOS__", "1");
         DEFINE_MACRO("__DOS__", "1");
-        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_INT__", "2");
         DEFINE_MACRO("__SIZEOF_LONG__", "4");
         DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
         DEFINE_MACRO("__SIZEOF_POINTER__", "2");
@@ -2562,23 +2689,16 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
         /* Prefixed character and string literals */
         Encoding encoding;
         size_t prefix = encoding_prefix(p, &encoding);
-        if (prefix && (p[prefix] == '"' || (p[prefix] == '\'' && encoding != ENC_UTF8))) {
-            if (p[prefix] == '\'') {
-                p += prefix;
-                int64_t value = lex_wide_character(&p, line, encoding);
-                emit_tok(TOK_CHAR, (uint16_t)(encoding_base(encoding) + 1), line, value);
-                continue;
-            }
-            Encoding sequence = string_sequence_encoding(p, line);
-            if (sequence != ENC_NONE) {
-                p = lex_wide_strings(p, &line, sequence);
-                continue;
-            }
+        bool is_string = p[prefix] == '"';
+        if (prefix && p[prefix] == '\'' && encoding != ENC_UTF8) {
             p += prefix;
+            int64_t value = lex_wide_character(&p, line, encoding);
+            emit_tok(TOK_CHAR, (uint16_t)(encoding_base(encoding) + 1), line, value);
+            continue;
         }
 
         /* Identifiers & Keywords */
-        if (is_ident_start(*p)) {
+        if (!is_string && is_ident_start(*p)) {
             const char *st = p;
             while (is_ident_char(*p)) p++;
             size_t len = (size_t)(p - st);
@@ -2587,7 +2707,7 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
              * diagnostics here, so a single '?' keeps it usable without
              * threading a file name through the preprocessor. */
             if (len == 8 && memcmp(st, "__FILE__", 8) == 0) {
-                uint32_t off = cf_store_literal("?", 2);
+                uint32_t off = cf_c_store_text("?", 2);
                 emit_tok(TOK_STR, 1, line, (int64_t)off);
                 continue;
             }
@@ -2600,17 +2720,17 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
              * ordinary string tokens; concat_string_tokens() later joins them
              * with adjacent literals. */
             if (len == 8 && memcmp(st, "__DATE__", 8) == 0) {
-                uint32_t off = cf_store_literal("Jan 01 1970", 12);
+                uint32_t off = cf_c_store_text("Jan 01 1970", 12);
                 emit_tok(TOK_STR, 11, line, (int64_t)off);
                 continue;
             }
             if (len == 8 && memcmp(st, "__TIME__", 8) == 0) {
-                uint32_t off = cf_store_literal("00:00:00", 9);
+                uint32_t off = cf_c_store_text("00:00:00", 9);
                 emit_tok(TOK_STR, 8, line, (int64_t)off);
                 continue;
             }
             if (len == 11 && memcmp(st, "__VERSION__", 11) == 0) {
-                uint32_t off = cf_store_literal("CFabric C99", 12);
+                uint32_t off = cf_c_store_text("CFabric C99", 12);
                 emit_tok(TOK_STR, 11, line, (int64_t)off);
                 continue;
             }
@@ -2696,6 +2816,7 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                 const char *suffix = p;
 #endif
                 uint16_t sfx = 0;
+                if (hex || (st[0] == '0' && p - st > 1)) sfx |= 4; /* hex/octal/binary */
                 while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
                     if (*p == 'u' || *p == 'U') sfx |= 1;
                     if (*p == 'l' || *p == 'L') sfx |= 2;
@@ -2712,13 +2833,7 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
         /* Character literal */
         if (*p == '\'') {
             p++;
-            int val = 0;
-            if (*p == '\\') {
-                p++;
-                val = parse_escape(&p, line);
-            } else if (*p) {
-                val = (unsigned char)*p++;
-            }
+            int val = narrow_character(&p, line);
             if (*p != '\'') {
                 cf_die((int)line, "unterminated character literal");
             }
@@ -2729,12 +2844,13 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
         }
 
         /* String literal (automatically concatenates adjacent "..." "...") */
-        if (*p == '"') {
+        if (is_string) {
             Encoding sequence = string_sequence_encoding(p, line);
-            if (sequence != ENC_NONE) {
+            if (sequence != ENC_NONE && sequence != ENC_UTF8) {
                 p = lex_wide_strings(p, &line, sequence);
                 continue;
             }
+            p += prefix;
             uint32_t off = g_cf.str_used;
             uint32_t lit_len = 0;
             while (*p == '"') {
@@ -2744,7 +2860,12 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                      * quote, backslash or raw newline, so a literal costs one
                      * cf_store_literal per run instead of one per byte. */
                     size_t run = strcspn(p, "\"\\\n");
-                    if (run) { cf_store_literal(p, run); lit_len += (uint32_t)run; p += run; }
+                    if (run) {
+                        if (sequence == ENC_UTF8) cf_store_literal(p, run);
+                        else cf_c_store_text(p, run);
+                        lit_len += (uint32_t)run;
+                        p += run;
+                    }
                     if (*p != '\\' && *p != '\n') break;  /* '"' or NUL */
                     if (*p == '\n') { line++; p++; continue; }
                     /* A backslash-newline inside a literal is line splicing
@@ -2752,8 +2873,10 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                     if (p[1] == '\n') { p += 2; line++; continue; }
                     char bytes[4];
                     p++;
+                    bool raw = sequence == ENC_UTF8 || numeric_escape(*p);
                     size_t len = string_escape(&p, line, bytes);
-                    cf_store_literal(bytes, len);
+                    if (raw) cf_store_literal(bytes, len);
+                    else cf_c_store_text(bytes, len);
                     lit_len += (uint32_t)len;
                 }
                 if (*p != '"') {
@@ -2883,6 +3006,7 @@ static void concat_string_tokens(void) {
             i = j;
             continue;
         }
+        if (CF_DEBUG) cf_debug_join_tokens(out, out + j - i);
         if (total > UINT16_MAX)
             cf_die((int)g_cf.tokens[i].line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
         /* Reserve the whole joined literal first: the reservation may move the
@@ -2905,8 +3029,12 @@ static void concat_string_tokens(void) {
 }
 
 void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
-    cf_hls_pragma_take(UINT32_MAX, CF_HLS_PRAGMA_NONE, NULL);
+    g_cf.dos_vga13 = false;
+    g_cf.dos_preload[0] = 0;
+    if (g_cf.cli_flags & CLI_VERILOG) cf_hls_pragma_take(UINT32_MAX, CF_HLS_PRAGMA_NONE, NULL);
+    if (CF_DEBUG) CF_DEBUG->mark_count = CF_DEBUG->next_mark = 0;
     preprocess_source(src, use_cli_defines);
+    if (CF_DEBUG) cf_debug_token(0);
 #ifdef CF_EMBED
     uint32_t first_map_index = 0;
     (void)pp_source_line(0, &first_map_index);

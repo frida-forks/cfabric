@@ -29,7 +29,7 @@ def find_tool(name, *fallbacks):
 
 
 LLVM_READOBJ = find_tool("llvm-readobj", "/opt/homebrew/opt/llvm/bin/llvm-readobj")
-WINE = shutil.which("wine") or shutil.which("wine64")
+WINE = os.environ.get("CF_WINE") or shutil.which("wine") or shutil.which("wine64")
 
 # Wine's built-in UCRT exports the printf family as stubs.  msvcrt.dll is
 # present on every supported Windows release and is fully implemented by Wine,
@@ -38,7 +38,9 @@ COMPILE_ENV = dict(os.environ, CF_WIN_MSVCRT="1")
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=60, **kw)
+    kw.setdefault("cwd", ROOT)
+    kw.setdefault("timeout", 60)
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
 def compile_exe(td, name, source, extra=None):
@@ -72,10 +74,10 @@ def check_pe(path, expect_imports):
                 raise AssertionError(f"missing import {imp}")
 
 
-def run_wine(exe, expected):
+def run_wine(exe, expected, cwd=None):
     if not WINE:
         return None
-    p = run([WINE, exe], env=dict(os.environ, WINEDEBUG="-all"))
+    p = run([WINE, exe], cwd=cwd or ROOT, env=dict(os.environ, WINEDEBUG="-all"))
     out = p.stdout.replace("\r\n", "\n")
     if out != expected:
         raise AssertionError(f"output mismatch\nexpected={expected!r}\ngot={out!r}\nstderr={p.stderr[-500:]!r}")
@@ -158,6 +160,18 @@ def main():
          'int main(void){ printf("%s %d %.2f\\n", msg, counter + 1, scale * 2); return 0; }\n',
          "globals 8 5.00\n")
 
+    case("tls",
+         '#include <stdio.h>\n'
+         '__thread int t = 5;\n'
+         'static _Thread_local int z;\n'
+         'static int bump(void) { static __thread int local = 30; return ++local; }\n'
+         'int main(void) {\n'
+         '    t += 3; z = 4; int a = bump(), b = bump();\n'
+         '    printf("tls %d %d %d %d\\n", t, z, a, b);\n'
+         '    return t != 8 || z != 4 || a != 31 || b != 32;\n'
+         '}\n',
+         "tls 8 4 31 32\n")
+
     case("mixed_abi",
          '#include <stdio.h>\n'
          'static long mix(int a, double b, int c, double d, int e, double f) {\n'
@@ -190,6 +204,32 @@ def main():
          'static int big(int n){ volatile int a[4096]; int i; for (i = 0; i < 4096; i++) a[i] = i; return a[n & 4095] + a[0]; }\n'
          'int main(void){ printf("%d\\n", big(123)); return 0; }\n',
          "123\n")
+
+    # PE TLS directory and section structure.
+    try:
+        exe = os.path.join(td, "tls.exe")
+        assert os.path.exists(exe)
+        data = open(exe, "rb").read()
+        coff = int.from_bytes(data[0x3C:0x40], "little") + 4
+        nsec = int.from_bytes(data[coff + 2:coff + 4], "little")
+        optsz = int.from_bytes(data[coff + 16:coff + 18], "little")
+        opt = coff + 20
+        tls_rva = int.from_bytes(data[opt + 112 + 9 * 8:opt + 112 + 9 * 8 + 4], "little")
+        tls_size = int.from_bytes(data[opt + 112 + 9 * 8 + 4:opt + 112 + 9 * 8 + 8], "little")
+        assert tls_rva != 0 and tls_size == 40, (hex(tls_rva), tls_size)
+        secs = {}
+        sec = opt + optsz
+        for i in range(nsec):
+            off = sec + i * 40
+            name = data[off:off + 8].split(b"\0", 1)[0].decode()
+            vsize, rva, rawsize, rawoff = [int.from_bytes(data[off + 8 + k * 4:off + 12 + k * 4], "little")
+                                           for k in range(4)]
+            secs[name] = (rva, vsize, rawoff)
+        assert ".tls" in secs and secs[".tls"][0] <= tls_rva < secs[".tls"][0] + secs[".tls"][1], secs
+        print("  [PASS] pe_tls_directory")
+    except Exception as e:
+        failures += 1
+        print(f"  [FAIL] pe_tls_directory: {e}")
 
     # Data-model checks: these are compile-time assertions, so only the
     # object/executable generation path is exercised.
@@ -260,6 +300,130 @@ def main():
     except Exception as e:
         failures += 1
         print(f"  [FAIL] function collection: {e}")
+
+    try:
+        dllsrc = os.path.join(td, "dll.c")
+        dll = os.path.join(td, "cfwin_test.dll")
+        hostsrc = os.path.join(td, "dllhost.c")
+        hostexe = os.path.join(td, "dllhost.exe")
+        with open(dllsrc, "w") as f:
+            f.write("int g = 4;\nint add(int a, int b) { return a + b + g; }\n")
+        p = run([CFABRIC, "--target=x86_64-windows", "-shared", "-o", dll, dllsrc])
+        if p.returncode != 0:
+            raise AssertionError(p.stderr)
+        check_pe(dll, ())
+        if LLVM_READOBJ:
+            info = run([LLVM_READOBJ, "--file-headers", "--coff-exports", dll])
+            if "IMAGE_FILE_DLL" not in info.stdout:
+                raise AssertionError("DLL characteristic missing")
+            if "Name: add" not in info.stdout:
+                raise AssertionError("add export missing\n" + info.stdout)
+        with open(hostsrc, "w") as f:
+            f.write(
+                'extern void *LoadLibraryA(const char *);\n'
+                'extern void *GetProcAddress(void *, const char *);\n'
+                'extern int printf(const char *, ...);\n'
+                'int main(void) {\n'
+                '    void *h = LoadLibraryA("cfwin_test.dll");\n'
+                '    if (!h) return 1;\n'
+                '    int (*fn)(int, int) = (int (*)(int, int))GetProcAddress(h, "add");\n'
+                '    if (!fn) return 2;\n'
+                '    int r = fn(2, 3);\n'
+                '    printf("dll=%d\\n", r);\n'
+                '    return r != 9;\n'
+                '}\n')
+        p = run([CFABRIC, "--target=x86_64-windows", "--exe", "-o", hostexe, hostsrc],
+                env=COMPILE_ENV)
+        if p.returncode != 0:
+            raise AssertionError(p.stderr)
+        ran = run_wine(hostexe, "dll=9\n", cwd=td)
+        executed += 1 if ran else 0
+        print("  [PASS] dll_exports" + ("" if ran else " (structure only)"))
+    except Exception as e:
+        failures += 1
+        print(f"  [FAIL] dll_exports: {e}")
+
+    try:
+        dllsrc = os.path.join(td, "tlsdll.c")
+        dll = os.path.join(td, "cfwin_tls.dll")
+        hostsrc = os.path.join(td, "tlshost.c")
+        hostexe = os.path.join(td, "tlshost.exe")
+        with open(dllsrc, "w") as f:
+            f.write("__thread int lt = 5;\nint bump(void) { return ++lt; }\n")
+        p = run([CFABRIC, "--target=x86_64-windows", "-shared", "-o", dll, dllsrc])
+        if p.returncode != 0:
+            raise AssertionError(p.stderr)
+        with open(hostsrc, "w") as f:
+            f.write(
+                'extern void *LoadLibraryA(const char *);\n'
+                'extern void *GetProcAddress(void *, const char *);\n'
+                'extern int printf(const char *, ...);\n'
+                'int main(void) {\n'
+                '    void *h = LoadLibraryA("cfwin_tls.dll");\n'
+                '    if (!h) return 1;\n'
+                '    int (*fn)(void) = (int (*)(void))GetProcAddress(h, "bump");\n'
+                '    if (!fn) return 2;\n'
+                '    printf("dlltls=%d %d\\n", fn(), fn());\n'
+                '    return 0;\n'
+                '}\n')
+        p = run([CFABRIC, "--target=x86_64-windows", "--exe", "-o", hostexe, hostsrc],
+                env=COMPILE_ENV)
+        if p.returncode != 0:
+            raise AssertionError(p.stderr)
+        ran = run_wine(hostexe, "dlltls=6 7\n", cwd=td)
+        executed += 1 if ran else 0
+        print("  [PASS] dll_tls" + ("" if ran else " (structure only)"))
+    except Exception as e:
+        failures += 1
+        print(f"  [FAIL] dll_tls: {e}")
+
+    try:
+        a = os.path.join(td, "md_a.c")
+        b = os.path.join(td, "md_b.c")
+        dll = os.path.join(td, "cfwin_multi.dll")
+        hostsrc = os.path.join(td, "md_host.c")
+        hostexe = os.path.join(td, "md_host.exe")
+        with open(a, "w") as f:
+            f.write("int g = 4;\nint add(int a, int b) { return a + b + g; }\n")
+        with open(b, "w") as f:
+            f.write("int twice(int x) { return 2 * x; }\n")
+        p = run([CFABRIC, "--target=x86_64-windows", "--link", "-shared",
+                 "-o", dll, a, b])
+        if p.returncode != 0:
+            raise AssertionError(p.stderr)
+        check_pe(dll, ())
+        if LLVM_READOBJ:
+            info = run([LLVM_READOBJ, "--file-headers", "--coff-exports", dll])
+            if "IMAGE_FILE_DLL" not in info.stdout or "Name: add" not in info.stdout \
+                    or "Name: twice" not in info.stdout:
+                raise AssertionError("multi-TU DLL exports missing\n" + info.stdout)
+            if "__cf_init_globals" in info.stdout:
+                raise AssertionError("internal initializer exported")
+        with open(hostsrc, "w") as f:
+            f.write(
+                'extern void *LoadLibraryA(const char *);\n'
+                'extern void *GetProcAddress(void *, const char *);\n'
+                'extern int printf(const char *, ...);\n'
+                'int main(void) {\n'
+                '    void *h = LoadLibraryA("cfwin_multi.dll");\n'
+                '    if (!h) return 1;\n'
+                '    int (*f)(int, int) = (int (*)(int, int))GetProcAddress(h, "add");\n'
+                '    int (*t)(int) = (int (*)(int))GetProcAddress(h, "twice");\n'
+                '    if (!f || !t) return 2;\n'
+                '    int r = f(2, 3), s = t(21);\n'
+                '    printf("multi=%d,%d\\n", r, s);\n'
+                '    return r != 9 || s != 42;\n'
+                '}\n')
+        p = run([CFABRIC, "--target=x86_64-windows", "--exe", "-o", hostexe, hostsrc],
+                env=COMPILE_ENV)
+        if p.returncode != 0:
+            raise AssertionError(p.stderr)
+        ran = run_wine(hostexe, "multi=9,42\n", cwd=td)
+        executed += 1 if ran else 0
+        print("  [PASS] dll_multi_tu" + ("" if ran else " (structure only)"))
+    except Exception as e:
+        failures += 1
+        print(f"  [FAIL] dll_multi_tu: {e}")
 
     print(f"\nWindows x64 target: {executed} program(s) executed under Wine")
     if failures:

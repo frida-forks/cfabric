@@ -117,7 +117,8 @@ static const uint8_t ARM_VEC_ORDER[4]   = { 32+4, 32+5, 32+6, 32+7 };
 static bool pnr_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
            op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
-           op == OP_VMAX || op == OP_VCMPEQZ || op == OP_VPADAL;
+           op == OP_VMAX || op == OP_VCMPEQZ || op == OP_VPADAL ||
+           op == OP_VPACK2 || op == OP_VFCMP_LE;
 }
 static const uint8_t ARM_FP_COMB[16]    = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
                                             32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
@@ -302,6 +303,8 @@ static bool pnr_reg_callee_saved(const IPCore *core, int target_arch, uint8_t re
     return reg < 32u && (core->used_callee_mask & (1u << reg)) != 0;
 }
 
+static bool s_pnr_fp_pair_double = false;
+
 static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
                                   uint32_t s_first, uint32_t s_last,
                                   const uint32_t *slot_first, const uint32_t *slot_last,
@@ -310,11 +313,11 @@ static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
         if (!slot_used[o]) continue;
         uint8_t p = core->slots[o].phys;
         bool hit = (p == reg);
-        /* A double occupies two consecutive registers: its even home and the
-         * odd partner.  The partner is not a slot of its own, so check it
-         * here - otherwise an integer slot can take the odd half of a live
-         * double (or a second double can overlap the first's partner). */
-        if (!hit && core->slots[o].is_fp && !core->slots[o].is_f32 && !core->slots[o].is_vec) {
+        /* On 32-bit targets with paired FP/GPR double registers, a double
+         * occupies two consecutive registers: its even home and the odd
+         * partner.  64-bit targets (ARM64/x86-64/RV64/s390x) hold a full
+         * double in a single FP register. */
+        if (!hit && s_pnr_fp_pair_double && core->slots[o].is_fp && !core->slots[o].is_f32 && !core->slots[o].is_vec) {
             uint8_t partner = REG_IS_FP(p) ? REG_MAKE_FP(REG_FP_NUM(p) + 1u)
                                           : (uint8_t)(p + 1u);
             hit = (partner == reg);
@@ -1394,9 +1397,9 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                target_arch == ARCH_I8086 || target_arch == ARCH_PDP11 ||
                target_arch == ARCH_ARM32 || target_arch == ARCH_RV32 ||
                target_arch == ARCH_PPC32 || target_arch == ARCH_MIPS32 ||
-               target_arch == ARCH_OR1K) {
-        /* 8-bit targets (Z80/6502), M68K, 8086, PDP-11 and the first ARM32 and
-         * RV32 milestones: spill all locals to frame slots. */
+               target_arch == ARCH_OR1K || target_arch == ARCH_S390X) {
+        /* 8-bit targets (Z80/6502), M68K, 8086, PDP-11, s390x and the first
+         * ARM32/RV32 milestones: spill all locals to frame slots. */
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
@@ -1557,6 +1560,14 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         uint32_t end_use = s_last_use[i];
         bool is_fp = (n->flags & FLAG_FLOAT) != 0;
 
+        /* Keep the call for its effects. Both emitters can leave an unused
+         * integer result (including a void call) in the ABI return register. */
+        if ((target_arch == ARCH_ARM64 || target_arch == ARCH_X64) &&
+            n->op == OP_EXTERN_CALL && end_use == i && !is_fp && n->in2 == WIRE_NONE) {
+            n->reg = REG_NONE;
+            continue;
+        }
+
         /* The PPC32 emitter materialises an FP->int conversion through the
          * destination's own frame slot, so that result must stay in memory. */
         if (target_arch == ARCH_PPC32 && (n->op == OP_FTOI || n->op == OP_FTOU))
@@ -1666,7 +1677,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                 n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
                 n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
-                n->op == OP_VCMPEQZ || n->op == OP_VPADAL)
+                n->op == OP_VCMPEQZ || n->op == OP_VPADAL ||
+                n->op == OP_VPACK2 || n->op == OP_VFCMP_LE)
                 is_vec = true;
             if (!is_vec) {
                 uint8_t abi_cand = REG_NONE;
@@ -1720,7 +1732,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             bool is_vec = (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                            n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
                            n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
-                           n->op == OP_VCMPEQZ || n->op == OP_VPADAL);
+                           n->op == OP_VCMPEQZ || n->op == OP_VPADAL ||
+                n->op == OP_VPACK2 || n->op == OP_VFCMP_LE);
             if (!is_vec && (target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
                             (target_arch == ARCH_X64 && !is_fp))) {
                 const uint8_t *pool = NULL;
@@ -2149,9 +2162,79 @@ ppc_spill_only:;
         }
         (void)n_slot_fp;
     }
+
+    /* ---- Portable loop-scoped register pressure summary (CF_PNR_CHECK=1) ---
+     * Measures exact peak simultaneous live slots & combinational wires both
+     * overall and inside loops, plus call-crossing live count. */
+    if (getenv("CF_PNR_CHECK")) {
+        uint32_t int_bud = (target_arch == ARCH_ARM64) ? 14u
+                         : (target_arch == ARCH_RV64)  ? 15u
+                         : (target_arch == ARCH_X64)   ? 8u  : 8u;
+        uint32_t fp_bud  = (target_arch == ARCH_ARM64) ? 20u
+                         : (target_arch == ARCH_RV64)  ? 17u
+                         : (target_arch == ARCH_X64)   ? 8u  : 8u;
+        uint32_t peak_is = 0, peak_fs = 0, loop_is = 0, loop_fs = 0;
+        uint32_t peak_ic = 0, peak_fc = 0, loop_ic = 0, loop_fc = 0;
+        uint32_t call_xi = 0, call_xf = 0;
+        uint32_t n_isp = 0, n_fsp = 0, n_rem = 0, n_vec = 0;
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (!slot_used[s]) continue;
+            if (core->slots[s].is_vec) n_vec++;
+            if (core->slots[s].phys == REG_SPILLED) {
+                if (core->slots[s].is_fp) n_fsp++; else n_isp++;
+            }
+        }
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (g_cf_remat[i]) n_rem++;
+            uint32_t cur_is = 0, cur_fs = 0;
+            for (uint16_t s = 0; s < core->num_locals; s++) {
+                if (!slot_used[s]) continue;
+                if (slot_first[s] <= i && i <= slot_last[s]) {
+                    if (core->slots[s].is_fp) cur_fs++; else cur_is++;
+                }
+            }
+            uint32_t cur_ic = 0, cur_fc = 0;
+            for (uint32_t j = start; j <= i; j++) {
+                const Node *jn = &g_cf.nodes[j];
+                if ((jn->flags & FLAG_DEAD) || !op_produces_value(jn->op)) continue;
+                if (jn->op == OP_FFLOP_RD || jn->op == OP_FFLOP_WR) continue;
+                if (s_last_use[j] > i) {
+                    if (jn->flags & FLAG_FLOAT) cur_fc++; else cur_ic++;
+                }
+            }
+            if (cur_is > peak_is) peak_is = cur_is;
+            if (cur_fs > peak_fs) peak_fs = cur_fs;
+            if (cur_ic > peak_ic) peak_ic = cur_ic;
+            if (cur_fc > peak_fc) peak_fc = cur_fc;
+            if (s_loop_depth[i] > 0) {
+                if (cur_is > loop_is) loop_is = cur_is;
+                if (cur_fs > loop_fs) loop_fs = cur_fs;
+                if (cur_ic > loop_ic) loop_ic = cur_ic;
+                if (cur_fc > loop_fc) loop_fc = cur_fc;
+            }
+            if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) {
+                if (cur_is > call_xi) call_xi = cur_is;
+                if (cur_fs > call_xf) call_xf = cur_fs;
+            }
+        }
+        fprintf(stderr,
+                "[pnr-pressure] %-20s int=%u/%u(loop=%u) fp=%u/%u(loop=%u) "
+                "comb=%ui/%uf(loop=%ui/%uf) call_cross=%ui/%uf "
+                "spills=%u(int=%u,fp=%u,remat=%u) vec=%u\n",
+                core->name,
+                peak_is, int_bud, loop_is,
+                peak_fs, fp_bud,  loop_fs,
+                peak_ic, peak_fc, loop_ic, loop_fc,
+                call_xi, call_xf,
+                (unsigned)core->num_spills, n_isp, n_fsp, n_rem, n_vec);
+    }
 }
 
 void cf_pnr_allocate(int target_arch) {
+    s_pnr_fp_pair_double = (target_arch != ARCH_ARM64 && target_arch != ARCH_X64 &&
+                            target_arch != ARCH_RV64 && target_arch != ARCH_S390X);
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (core->state == CF_CORE_PRUNED || !cf_core_has_body(core)) continue;

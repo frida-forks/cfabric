@@ -18,7 +18,9 @@
 #include "cfabric_ir.h"
 #include "util.h"
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -56,6 +58,10 @@ static void put32le(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
     p[2] = (uint8_t)((v >> 16) & 0xFFu);
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static void put16le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
 void cf_bm_x86_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
@@ -151,10 +157,106 @@ void cf_bm_x86_write_elf(const char *out_path, const uint8_t *code, uint32_t cod
     fwrite(ph, sizeof(ph[0]), phnum, fp);
     cf_write_zeros(fp, SEG_FILE - (sizeof(eh) + phnum * sizeof(ph[0])));
     fwrite(stub, 1, stub_len, fp);
+    if (CF_DEBUG) cf_debug_image(fp, BM_X86_CODE_BASE + stub_len);
     if (code_len) fwrite(code, 1, code_len, fp);
     if (str_len) {
         cf_write_zeros(fp, str_file - (SEG_FILE + code_sz));
         fwrite(str_pool, 1, str_len, fp);
     }
     fclose(fp);
+}
+
+/* DOS32 uses load-relative addresses. Keep the published boot block at
+ * 0x480 even for small programs that fit entirely below it. */
+#include "dos32_stub.inc"
+
+const uint8_t *cf_dos32_wrapper(bool line, uint32_t *len) {
+    *len = line ? sizeof(dos32_stub_puts) : sizeof(dos32_stub_putchar);
+    return line ? dos32_stub_puts : dos32_stub_putchar;
+}
+
+static uint32_t dos_startup(uint8_t *stub) {
+    uint32_t used = 0;
+#define APPEND(fragment) do { \
+    memcpy(stub + used, dos32_stub_##fragment, sizeof(dos32_stub_##fragment)); \
+    used += sizeof(dos32_stub_##fragment); \
+} while (0)
+    APPEND(core);
+    if (g_cf.dos_preload[0]) APPEND(preload);
+    if (g_cf.dos_vga13) APPEND(video);
+    APPEND(enter);
+    put16le(stub + DOS_RETURN_FAR + 1, (uint16_t)used);
+    APPEND(real_exit);
+    if (g_cf.dos_vga13) APPEND(restore);
+    APPEND(terminate);
+#undef APPEND
+    return used;
+}
+
+void cf_bm_x86_dos32_write(const char *out_path, const uint8_t *code, uint32_t code_len,
+                           uint32_t entry_off, uint32_t init_off, bool has_init,
+                           const uint8_t *str_pool, uint32_t str_len, uint32_t data_used) {
+    uint8_t stub[DOS_INFO];
+    uint32_t stub_len = dos_startup(stub);
+    bool preload = g_cf.dos_preload[0] != 0;
+    /* DOS does not zero memory beyond the last loaded paragraph. Install
+     * REP STOSB only if it saves more space than the initializer costs. */
+    uint32_t stored = data_used;
+    while (stored && !g_cf.data_arena[stored - 1]) --stored;
+    uint32_t zero_len = sizeof(dos32_stub_zero_fill) + (has_init ? 5 : 1);
+    if (data_used - stored <= zero_len) stored = data_used;
+    uint32_t zero_off = stub_len;
+    if (stored < data_used) stub_len += zero_len;
+
+    uint32_t after_info = DOS_FILENAME + (preload ? sizeof(g_cf.dos_preload) : 0);
+    uint32_t code_base = (preload || stub_len + code_len + str_len > DOS_INFO)
+                       ? after_info : stub_len;
+    uint32_t str_base = code_base + code_len;
+    uint32_t data_base = (str_base + str_len + 15u) & ~15u;
+    if (data_base < after_info && data_base + data_used > DOS_INFO) data_base = after_info;
+    uint32_t image_end = stored ? data_base + stored : str_base + str_len;
+    uint32_t free_off = (data_base + data_used + 15u) & ~15u;
+    if (free_off < after_info) free_off = after_info;
+    uint32_t stack_base = free_off + (preload ? 0x10000u : 0);
+    uint32_t stack_top = stack_base + DOS_STACK_SIZE;
+    if (stack_top > 0x90000u)
+        cf_die(0, "dos32: image and stack require %u bytes of conventional memory", stack_top);
+
+    uint32_t init_addr = has_init ? code_base + init_off : 0;
+    if (stored < data_used) {
+        memcpy(stub + zero_off, dos32_stub_zero_fill, sizeof(dos32_stub_zero_fill));
+        put32le(stub + zero_off + 1, data_base + stored);
+        put32le(stub + zero_off + 6, data_used - stored);
+        uint32_t tail = zero_off + sizeof(dos32_stub_zero_fill);
+        if (has_init) {
+            stub[tail] = 0xe9; /* jmp init */
+            put32le(stub + tail + 1, init_addr - (tail + 5));
+        } else stub[tail] = 0xc3; /* ret */
+        init_addr = zero_off;
+    }
+
+    uint8_t *image = calloc(1, image_end);
+    if (!image) cf_die(0, "dos32: out of memory for image");
+    memcpy(image, stub, stub_len);
+    if (preload) {
+        memcpy(image + DOS_FILENAME, g_cf.dos_preload, strlen(g_cf.dos_preload) + 1);
+        put32le(image + DOS_LAYOUT, free_off);
+    }
+    put32le(image + DOS_LAYOUT + 8, stack_top);
+    put32le(image + DOS_LAYOUT + 12, init_addr);
+    put32le(image + DOS_LAYOUT + 16, code_base + entry_off);
+    memcpy(image + code_base, code, code_len);
+    if (str_len) memcpy(image + str_base, str_pool, str_len);
+    if (stored) memcpy(image + data_base, g_cf.data_arena, stored);
+    cf_x86_dos32_patch(image + code_base, code_base, str_base, data_base);
+
+    /* The real and protected modes use the same stack, never concurrently. */
+    uint16_t extra = (uint16_t)(stack_top / 16 - (image_end + 15) / 16);
+    FILE *f = fopen(out_path, "wb");
+    if (!f) { free(image); cf_die(0, "cannot open '%s': %s", out_path, strerror(errno)); }
+    bool ok = cf_write_mz_header(f, image_end, extra, stack_base / 16, DOS_STACK_SIZE);
+    if (ok) ok = fwrite(image, 1, image_end, f) == image_end;
+    if (fclose(f) != 0) ok = false;
+    free(image);
+    if (!ok) cf_die(0, "failed writing dos32 image '%s'", out_path);
 }

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 /* x86-64 GPR indices */
 enum X64Reg {
@@ -43,7 +44,12 @@ enum X64FixKind {
     XFIX_GOT_GLOBAL,
     XFIX_GOT_CORE,
     XFIX_GOT_EXTERN,
-    XFIX_PLT_CORE
+    XFIX_PLT_CORE,
+    XFIX_MACHO_TLS = CF_X64_FIX_MACHO_TLS,
+    XFIX_TLS_INDEX = CF_X64_FIX_TLS_INDEX,
+    XFIX_GOT_EXTERN_REL32,
+    XFIX_PC_DATA_LOCAL,
+    XFIX_PC_CODE_LOCAL
 };
 
 typedef struct {
@@ -66,7 +72,8 @@ enum {
 static uint32_t s_off;
 /* Bytes available from g_cf.jit_buf; see the note in bitstream_arm64.c. */
 static uint32_t s_end = JIT_BUF_SIZE;
-static CF_SCRATCH(X64Fixup, s_fixups, MAX_FIXUPS);
+static X64Fixup *s_fixups;
+static size_t s_fix_capacity;
 static uint32_t s_fix_cnt;
 static CF_SCRATCH(uint32_t, s_lbl_off, MAX_LABELS);
 static CF_SCRATCH(uint8_t, s_lbl_seen, MAX_LABELS);
@@ -104,6 +111,7 @@ static uint8_t  s_saved_gprs[7];
 static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
 static bool     s_win64;
+static bool     s_image;   /* fixed-address Mach-O image on x86-64 */
 static bool     s_dynamic_stack;   /* alloca: rsp is lowered during the body */
 static int32_t  s_x87_scratch;     /* 16-byte frame scratch for x87 <-> SSE/GPR */
 static uint32_t s_x64_fix_start;   /* first fixup owned by this emit run */
@@ -158,27 +166,39 @@ static inline void e64(uint64_t v) {
 }
 
 static inline void x_movabs_opcode(int dst);
+static void reserve_xfix(size_t need) {
+    if (need <= s_fix_capacity) return;
+    size_t capacity = s_fix_capacity ? s_fix_capacity : 1024;
+    while (capacity < need) {
+        if (capacity > SIZE_MAX / 2) cf_die(0, "x86-64 fixup overflow");
+        capacity *= 2;
+    }
+    if (capacity > SIZE_MAX / sizeof(*s_fixups)) cf_die(0, "x86-64 fixup overflow");
+    X64Fixup *fixups = realloc(s_fixups, capacity * sizeof(*fixups));
+    if (!fixups) cf_die(0, "cannot grow x86-64 fixup table");
+    s_fixups = fixups;
+    s_fix_capacity = capacity;
+}
+
+static void record_xfix(uint32_t kind, uint32_t target_id) {
+    reserve_xfix((size_t)s_fix_cnt + 1);
+    X64Fixup *fix = &s_fixups[s_fix_cnt++];
+    fix->patch_off = s_off;
+    fix->kind = kind;
+    fix->target_id = target_id;
+    fix->extern_name[0] = '\0';
+    fix->extern_is_var = 0;
+}
+
 static void add_xfix(uint32_t kind, uint32_t target_id) {
-    if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
-    s_fixups[s_fix_cnt].patch_off = s_off;
-    s_fixups[s_fix_cnt].kind      = kind;
-    s_fixups[s_fix_cnt].target_id = target_id;
-    s_fixups[s_fix_cnt].extern_name[0] = '\0';
-    s_fixups[s_fix_cnt].extern_is_var = 0;
-    s_fix_cnt++;
+    record_xfix(kind, target_id);
     e32(0);
 }
 
 /* Absolute 64-bit address that must be resolved after the output layout is
  * known (JIT slab or PE image). */
 static void add_xfix_abs(uint32_t kind, uint32_t target_id) {
-    if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
-    s_fixups[s_fix_cnt].patch_off = s_off;
-    s_fixups[s_fix_cnt].kind      = kind;
-    s_fixups[s_fix_cnt].target_id = target_id;
-    s_fixups[s_fix_cnt].extern_name[0] = '\0';
-    s_fixups[s_fix_cnt].extern_is_var = 0;
-    s_fix_cnt++;
+    record_xfix(kind, target_id);
     e64(0);
 }
 
@@ -340,6 +360,32 @@ static bool x64_native_object(void) {
 #endif
 }
 
+/* Direct self-contained ELF executable images also use initial-exec TLS
+ * GOT references; the image writer supplies the GOT slots and TPOFF64
+ * relocations. */
+static bool x64_elf_tls_ref(void) {
+    return x64_native_object() ||
+           (s_image && (g_cf.target_os == CF_OS_LINUX || cf_target_bsd()));
+}
+
+/* PIC objects and shared libraries use the general-dynamic TLS model so a
+ * library can be dlopen()ed.  OpenBSD's ld.so has no dynamic TLS support;
+ * its executable image writer resolves static TP offsets instead. */
+static bool x64_elf_dynamic_tls(void) {
+    return (g_cf.cli_flags & (CLI_SHARED | CLI_PIC)) != 0 &&
+           g_cf.target_os != CF_OS_OPENBSD;
+}
+
+static uint32_t x64_intern_extern(const char *name) {
+    for (uint32_t e = 0; e < g_cf.extern_count; e++)
+        if (strcmp(g_cf.externs[e].name, name) == 0) return e;
+    if (g_cf.extern_count >= MAX_EXTERNS) cf_die(0, "extern table overflow");
+    uint32_t eid = g_cf.extern_count++;
+    memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
+    snprintf(g_cf.externs[eid].name, sizeof(g_cf.externs[eid].name), "%s", name);
+    return eid;
+}
+
 static void x_object_addr(int dst, enum CfObjectTarget kind, uint32_t target) {
     cf_object_add_ref(s_off, kind, target, (unsigned)dst);
     rex(true, dst, 0, 0);
@@ -353,9 +399,23 @@ static void x_mov_extern(int dst, ExternFn *ef) {
         x_object_addr(dst, CF_OBJ_EXTERN, (uint32_t)(ef - g_cf.externs));
         return;
     }
-    if (cf_target_windows() && !(g_cf.cli_flags & CLI_BARE_METAL)) {
-        if (ef->is_var && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_link_active())
-            cf_die(0, "Windows image: extern data symbol '%s' is not supported yet", ef->name);
+    if ((cf_target_windows() || s_image) && !(g_cf.cli_flags & CLI_BARE_METAL)) {
+        if (ef->is_var && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_link_active()) {
+            if (s_image) {
+                /* External data lives in a GOT slot bound by the image writer;
+                 * load the pointer through RIP-relative addressing. */
+                rex(true, dst, 0, 0);
+                eb(0x8B);
+                eb((uint8_t)(0x05u | ((dst & 7) << 3)));
+                record_xfix(XFIX_GOT_EXTERN_REL32, (uint32_t)(ef - g_cf.externs));
+                X64Fixup *fx = &s_fixups[s_fix_cnt - 1];
+                fx->extern_is_var = 1;
+                snprintf(fx->extern_name, sizeof(fx->extern_name), "%s", ef->name);
+                e32(0);
+                return;
+            }
+            cf_die(0, "Mach-O/PE image: extern data symbol '%s' is not supported yet", ef->name);
+        }
         x_mov_fixup64(dst, XFIX_ABS_EXTERN, (uint32_t)(ef - g_cf.externs));
         snprintf(s_fixups[s_fix_cnt - 1].extern_name,
                  sizeof(s_fixups[s_fix_cnt - 1].extern_name), "%s", ef->name);
@@ -1358,6 +1418,11 @@ static void emit_x64_atomic(const Node *n) {
 static void emit_one_core_x64(IPCore *core) {
     s_dynamic_stack = core->dynamic_stack;
     core->jit_offset = s_off;
+    if (CF_DEBUG) cf_debug_core(core);
+    if (core->is_asm) {
+        s_off = cf_emit_asm_body(core, s_off, &s_end);
+        return;
+    }
 
     /* Collect exact callee-saved GPRs actually assigned by PnR */
     s_n_int_saved = 0;
@@ -1390,9 +1455,11 @@ static void emit_one_core_x64(IPCore *core) {
         s_extra_flop_off = cur + 8; cur += (int32_t)core->num_extra_flops * 8;
         s_spill_off      = cur + 8; cur += (int32_t)core->num_spills * 8;
     }
-    cur = (cur + 15) & ~15;
-    s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
+    /* Local offsets grow upward from rbp - s_local_mem_off. Align that
+     * address even when the last local leaves an odd-sized region. */
     cur += (int32_t)core->local_mem_bytes;
+    cur = (cur + 15) & ~15;
+    s_local_mem_off = cur;
     /* SysV variadic register-save area: 6 GPRs + 8 XMM regs (48 + 128 bytes). */
     s_va_off = 0;
     if (core->uses_va_start) {
@@ -1712,6 +1779,7 @@ static void emit_one_core_x64(IPCore *core) {
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
+        if (CF_DEBUG) cf_debug_pc(s_off, CF_DEBUG->nodes[i]);
         uint8_t op = n->op;
         bool is_fp  = (n->flags & FLAG_FLOAT) != 0;
         bool is_f32 = (n->flags & FLAG_F32) != 0;
@@ -2442,8 +2510,83 @@ static void emit_one_core_x64(IPCore *core) {
             break;
         }
         case OP_TLS_ADDR: {
+            if (cf_target_darwin() && (s_image || x64_native_object())) {
+                if (x64_native_object()) {
+                    /* The multi-TU writer resolves the descriptor after merging. */
+                    x_object_addr(X_RDI, n->aux ? CF_OBJ_TLS_EXTERN : CF_OBJ_TLS_GLOBAL,
+                                  (uint32_t)n->imm);
+                } else {
+                    if (n->aux)
+                        cf_die(0, "extern thread-local '%s' is not supported in x86-64 Mach-O images",
+                               g_cf.externs[n->imm].name);
+                    rex(true, X_RDI, 0, 0);
+                    eb(0x8D); eb((uint8_t)(0x05u | ((X_RDI & 7) << 3)));
+                    add_xfix(XFIX_MACHO_TLS, (uint32_t)n->imm);
+                }
+                eb(0xFF); eb(0x17); /* call *(%rdi) */
+                int rd = dst_xint(n, X_RAX);
+                if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+                store_xint(n, rd);
+                break;
+            }
+            if (g_cf.tls_desc && x64_elf_tls_ref() &&
+                g_cf.target_os != CF_OS_OPENBSD) {
+                /* x86-64 GNU2 TLSDESC: lea rax, descriptor@TLSDESC(%rip);
+                 * call *(%rax) returns the TLS address in rax. */
+                cf_object_add_ref(s_off,
+                                  n->aux ? CF_OBJ_TLSDESC_EXTERN : CF_OBJ_TLSDESC_GLOBAL,
+                                  (uint32_t)n->imm, X_RAX);
+                rex(true, X_RAX, 0, 0);
+                eb(0x8D); eb(0x05); e32(0);       /* lea rax, [rip+disp32] */
+                eb(0xFF); eb(0x10);               /* call *(%rax) */
+                /* The TLSDESC resolver returns a TP-relative offset. */
+                eb(0x64); rex(true, X_RAX, 0, 0); eb(0x03);
+                eb(0x04u | ((X_RAX & 7) << 3)); eb(0x25); e32(0);
+                int rd = dst_xint(n, X_RAX);
+                if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+                store_xint(n, rd);
+                break;
+            }
+            if (s_win64 && !x64_native_object() && !(g_cf.cli_flags & CLI_BARE_METAL)) {
+                /* Windows x64 PE: thread-local storage is reached through the
+                 * TEB TLS pointer (GS:[0x58]).  Executables use module index 0;
+                 * the PE writer stores a full copy of the data arena as the
+                 * .tls template, including each linked unit's data base. */
+                if (n->aux)
+                    cf_die(0, "extern thread-local '%s' is not supported in Windows PE images",
+                           g_cf.externs[n->imm].name);
+                const GlobalVar *var = &g_cf.globals[n->imm];
+                eb(0x65); eb(0x48); eb(0x8B); eb(0x04); eb(0x25); e32(0x58); /* mov rax, gs:[0x58] */
+                eb(0x8B); eb(0x0D); add_xfix(XFIX_TLS_INDEX, 0);              /* mov ecx, [_tls_index] */
+                eb(0x48); eb(0x8B); eb(0x04); eb(0xC8);                       /* mov rax, [rax+rcx*8] */
+                eb(0x48); eb(0x05); /* add rax, offset */
+                e32((cf_link_active() ? g_cf.data_base : 0u) + var->data_off);
+                int rd = dst_xint(n, X_RAX);
+                if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+                store_xint(n, rd);
+                break;
+            }
+            if (x64_elf_tls_ref() && x64_elf_dynamic_tls()) {
+                /* General-dynamic TLS: lea rdi, sym@tlsgd(%rip);
+                 * call __tls_get_addr.  The GOT pair holds the module id and
+                 * offset, filled by DTPMOD64/DTPOFF64 relocations. */
+                uint32_t eid = x64_intern_extern("__tls_get_addr");
+                cf_object_add_ref(s_off,
+                                  n->aux ? CF_OBJ_TLSGD_EXTERN : CF_OBJ_TLSGD_GLOBAL,
+                                  (uint32_t)n->imm, X_RDI);
+                rex(true, X_RDI, 0, 0);
+                eb(0x8D);                       /* lea rdi, [rip + disp32] */
+                eb(0x05u | ((X_RDI & 7) << 3));
+                e32(0);
+                x_mov_extern(X_R11, &g_cf.externs[eid]);
+                rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
+                int rd = dst_xint(n, X_RAX);
+                if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+                store_xint(n, rd);
+                break;
+            }
             int rd = dst_xint(n, X_RAX);
-            if (x64_native_object()) {
+            if (x64_elf_tls_ref()) {
                 /* ELF object: initial-exec TLS.  object.c expands the
                  * reference to `movq sym@gottpoff(%rip), rd`; adding %fs:0
                  * then yields the address of this thread's instance. */
@@ -2466,7 +2609,13 @@ static void emit_one_core_x64(IPCore *core) {
             /* JIT: an extern thread-local is resolved with dlsym for the
              * running thread; a defined one comes from the calling thread's
              * private TLS block (bare metal keeps the shared arena). */
-            if (n->aux) {
+            if (n->aux && g_cf.externs[n->imm].jit_tls_ref) {
+                const char *ref = cf_jit_tls_ref(&g_cf.externs[n->imm]);
+                x_mov_ri64(X_RDI, (uint64_t)(uintptr_t)ref);
+                x_mov_ri64(X_RAX, (uint64_t)(uintptr_t)cf_jit_tls_extern_addr);
+                rex(false, 0, 0, X_RAX); eb(0xFF); modrm_rr(2, X_RAX); /* call rax */
+                if (rd != X_RAX) x_mov_rr(rd, X_RAX);
+            } else if (n->aux) {
                 x_mov_extern(rd, &g_cf.externs[n->imm]);
             } else if (is_bm) {
                 uint64_t base = (uint64_t)(uintptr_t)cf_jit_data_ptr();
@@ -2519,7 +2668,7 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            if (s_win64 && !x64_native_object()) {
+            if ((s_win64 || s_image) && !x64_native_object()) {
                 uint32_t off = (uint32_t)n->imm + (cf_link_active() ? g_cf.data_base : 0u);
                 x_mov_fixup64(rd, XFIX_ABS_DATA, off);
             } else if (x64_native_object()) {
@@ -2533,7 +2682,7 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_STR_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            if (s_win64 && !x64_native_object()) {
+            if ((s_win64 || s_image) && !x64_native_object()) {
                 uint32_t off = (uint32_t)n->imm;
                 if (cf_link_active())
                     off += g_cf.data_base + ((g_cf.data_used + 15u) & ~15u);
@@ -2554,13 +2703,7 @@ static void emit_one_core_x64(IPCore *core) {
             } else if (x64_native_object()) {
                 x_object_addr(rd, CF_OBJ_CORE, (uint32_t)n->imm);
             } else {
-                x_movabs_opcode(rd);
-                if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
-                s_fixups[s_fix_cnt].patch_off = s_off;
-                s_fixups[s_fix_cnt].kind      = XFIX_CORE_ABS64;
-                s_fixups[s_fix_cnt].target_id = (uint32_t)n->imm;
-                s_fix_cnt++;
-                e64(0);
+                x_mov_fixup64(rd, XFIX_CORE_ABS64, (uint32_t)n->imm);
             }
             store_xint(n, rd);
             break;
@@ -2899,6 +3042,33 @@ static void emit_one_core_x64(IPCore *core) {
             store_xvec(n, xd);
             break;
         }
+        case OP_VPACK2: {
+            int xn = load_xfp(n->in0, 0);
+            int xm = load_xfp(n->in1, 1);
+            int xd = dst_xfp(n, 0);
+            if (xd == xm && xd != xn) { x_movsd_rr(2, xm, false); xm = 2; }
+            if (xd != xn) x_movsd_rr(xd, xn, false);
+            eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(0x14); modrm_rr(xd, xm); /* unpcklpd */
+            store_xvec(n, xd);
+            break;
+        }
+        case OP_VFCMP_LE: {
+            int xn = load_xvec(n->in0, 0);
+            int xm = load_xvec(n->in1, 1);
+            int xd = dst_xfp(n, 0);
+            if (xd == xm && xd != xn) { x_movsd_rr(2, xm, false); xm = 2; }
+            if (xd != xn) x_movsd_rr(xd, xn, false);
+            eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(0xC2); modrm_rr(xd, xm); eb(0x02); /* cmplepd */
+            store_xvec(n, xd);
+            break;
+        }
+        case OP_VANY: {
+            int xn = load_xvec(n->in0, 0);
+            int rd = dst_xint(n, X_RAX);
+            eb(0x66); rex(false, rd, 0, xn); eb(0x0F); eb(0x50); modrm_rr(rd, xn); /* movmskpd */
+            store_xint(n, rd);
+            break;
+        }
         case OP_VHSUM: {
             int xn = load_xvec(n->in0, 0);
             if (n->aux == VEC_F64x2) {
@@ -3073,6 +3243,11 @@ void cf_x64_emit_start(void) {
     if (!link) s_fix_cnt = 0;
     s_fp_pool_cnt = 0;
     s_win64       = cf_target_windows();
+    s_image       = !s_win64 &&
+                    (g_cf.target_os == CF_OS_DARWIN || g_cf.target_os == CF_OS_LINUX ||
+                     cf_target_bsd()) &&
+                    g_cf.target_arch == ARCH_X64 &&
+                    (g_cf.cli_flags & (CLI_HOSTED_EXE | CLI_HOSTED_OBJ)) == CLI_HOSTED_EXE;
 #ifdef CF_EMBED
     cf_embed_x64_frames_reset();
 #endif
@@ -3135,7 +3310,7 @@ void cf_x64_emit_finish(void) {
             s_fixups[i].target_id = g_cf.cores[s_fixups[i].target_id].jit_offset;
             continue;
         }
-        if (s_win64 && !x64_native_object() && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
+        if ((s_win64 || s_image) && !x64_native_object() && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
                         s_fixups[i].kind == XFIX_ABS_DATA ||
                         s_fixups[i].kind == XFIX_ABS_STRING ||
                         s_fixups[i].kind == XFIX_ABS_EXTERN ||
@@ -3186,8 +3361,9 @@ void cf_bitstream_emit_x64(void) {
 /* Resolve the absolute addresses that a Windows image layout determines.  The
  * caller supplies the virtual addresses of the text/data/string sections and a
  * resolver for imported symbols (the address of their import thunk). */
-void cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
-                        bool strings_in_data, uint64_t (*import_va)(const char *)) {
+void cf_x64_patch_image_ex(uint64_t text_va, uint64_t data_va, uint64_t string_va,
+                           bool strings_in_data, uint64_t (*import_va)(const char *),
+                           uint64_t (*import_got_va)(const char *)) {
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
         uint64_t addr = 0;
@@ -3206,10 +3382,35 @@ void cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
             if (cf_link_lookup_off(name, &is_code, &off))
                 addr = (is_code ? text_va : data_va) + off;
             else {
-                if (!import_va) cf_die(0, "Windows image: no import resolver");
+                if (!import_va) cf_die(0, "image writer: no import resolver");
                 addr = import_va(name);
             }
             break;
+        }
+        case XFIX_GOT_EXTERN_REL32: {
+            const char *name = x64_fix_extern_name(i);
+            int is_code = 0;
+            uint32_t off = 0;
+            uint64_t got = 0;
+            if (cf_link_lookup_off(name, &is_code, &off))
+                got = (is_code ? text_va : data_va) + off;
+            else {
+                if (!import_got_va) cf_die(0, "image writer: no GOT resolver");
+                got = import_got_va(name);
+            }
+            int32_t disp = (int32_t)((int64_t)got -
+                                     (int64_t)(text_va + (uint64_t)poff + 4u));
+            memcpy(g_cf.jit_buf + poff, &disp, 4);
+            continue;
+        }
+        case XFIX_PC_DATA_LOCAL:
+        case XFIX_PC_CODE_LOCAL: {
+            uint64_t target = (s_fixups[i].kind == XFIX_PC_DATA_LOCAL) ? data_va : text_va;
+            target += s_fixups[i].target_id;
+            int32_t disp = (int32_t)((int64_t)target -
+                                     (int64_t)(text_va + (uint64_t)poff + 4u));
+            memcpy(g_cf.jit_buf + poff, &disp, 4);
+            continue;
         }
         case XFIX_CORE_ABS64:
             addr = text_va + g_cf.cores[s_fixups[i].target_id].jit_offset;
@@ -3224,18 +3425,29 @@ void cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
     }
 }
 
+void cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
+                        bool strings_in_data, uint64_t (*import_va)(const char *)) {
+    cf_x64_patch_image_ex(text_va, data_va, string_va, strings_in_data,
+                          import_va, import_va);
+}
+
+static bool x64_fix_is_import(const X64Fixup *fx) {
+    return fx->kind == XFIX_ABS_EXTERN || fx->kind == XFIX_GOT_EXTERN_REL32;
+}
+
 const char *cf_x64_import_name(uint32_t index) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
-        if (s_fixups[i].kind != XFIX_ABS_EXTERN) continue;
+        if (!x64_fix_is_import(&s_fixups[i])) continue;
         const char *name = x64_fix_extern_name(i);
         if (cf_link_lookup_off(name, NULL, NULL)) continue;
-        if (s_fixups[i].extern_is_var)
+        if (s_fixups[i].kind == XFIX_ABS_EXTERN && s_fixups[i].extern_is_var)
             cf_die(0, "Windows image: extern data symbol '%s' is not supported yet", name);
         bool seen = false;
-        for (uint32_t j = 0; j < i; j++)
-            if (s_fixups[j].kind == XFIX_ABS_EXTERN &&
-                !strcmp(x64_fix_extern_name(j), name)) { seen = true; break; }
+        for (uint32_t j = 0; j < i; j++) {
+            if (!x64_fix_is_import(&s_fixups[j])) continue;
+            if (!strcmp(x64_fix_extern_name(j), name)) { seen = true; break; }
+        }
         if (seen) continue;
         if (count++ == index) return name;
     }
@@ -3265,25 +3477,429 @@ void cf_x64_fixup_get(uint32_t i, uint32_t *patch_off, uint32_t *kind, uint32_t 
 uint32_t cf_x64_import_count(void) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
-        if (s_fixups[i].kind != XFIX_ABS_EXTERN) continue;
+        if (!x64_fix_is_import(&s_fixups[i])) continue;
         const char *name = x64_fix_extern_name(i);
         int is_code = 0; uint32_t off = 0;
         if (cf_link_lookup_off(name, &is_code, &off)) continue;
         bool seen = false;
-        for (uint32_t j = 0; j < i; j++)
-            if (s_fixups[j].kind == XFIX_ABS_EXTERN &&
-                !strcmp(x64_fix_extern_name(j), name)) { seen = true; break; }
+        for (uint32_t j = 0; j < i; j++) {
+            if (!x64_fix_is_import(&s_fixups[j])) continue;
+            if (!strcmp(x64_fix_extern_name(j), name)) { seen = true; break; }
+        }
         if (!seen) count++;
     }
     return count;
 }
 
 #ifdef CF_EMBED
+void cf_embed_x64_release(void) {
+    free(s_fixups);
+    s_fixups = NULL;
+    s_fix_capacity = 0;
+    s_fix_cnt = 0;
+}
+
 const CfScratch cf_scratch_x64[] = {
-    CF_SCRATCH_ENTRY(s_fixups),
     CF_SCRATCH_ENTRY(s_lbl_off),
     CF_SCRATCH_ENTRY(s_lbl_seen),
     CF_SCRATCH_ENTRY(s_use_flags),
     {NULL, 0}
 };
 #endif
+
+
+/* --- x86-64 in-memory hosted object capture and merge -------------------- *
+ * Captures direct image-mode state (machine code, strings, data and address
+ * fixups that still need final layout) so a program and its CORE unit can be
+ * linked without an external linker. Merging rebases local section references,
+ * resolves cross-object external definitions, and reuses the existing x64
+ * Mach-O/ELF image writers through an in-memory view of g_cf. */
+
+typedef struct {
+    char name[CF_IDENT_SIZE];
+    uint32_t offset;
+    uint8_t is_code;
+    uint8_t visibility;
+    bool weak;
+} X64SnapSym;
+
+typedef struct {
+    uint8_t *text;
+    uint32_t text_len;
+    uint8_t *consts;
+    uint32_t const_len;
+    uint8_t *data;
+    uint32_t data_len;
+    X64Fixup *fixups;
+    uint32_t nfix;
+    X64SnapSym *syms;
+    uint32_t nsyms;
+    uint32_t main_offset;
+    uint32_t init_offset;
+} X64SnapObject;
+
+/* Copy the current x64 image into a heap snapshot. Kept fixups are limited to
+ * section-relative data/string references, extern/GOT relocations and
+ * image-relative code references that a later multi-object image merge can
+ * rebind; the merge in cf_x64_link_objects() adjusts them against the new
+ * text/const/data bases and writes the final Mach-O/ELF executable. */
+void *cf_x64_capture_object(void) {
+    X64SnapObject *obj = (X64SnapObject *)calloc(1, sizeof(*obj));
+    if (!obj) cf_die(0, "cannot allocate x86-64 snapshot");
+    obj->text_len = g_cf.jit_len;
+    obj->text = (uint8_t *)malloc(obj->text_len ? obj->text_len : 1);
+    if (!obj->text) cf_die(0, "cannot allocate x86-64 text snapshot");
+    if (obj->text_len) memcpy(obj->text, g_cf.jit_buf, obj->text_len);
+    obj->const_len = g_cf.str_used;
+    obj->consts = (uint8_t *)malloc(obj->const_len ? obj->const_len : 1);
+    if (!obj->consts) cf_die(0, "cannot allocate x86-64 constant snapshot");
+    if (obj->const_len) memcpy(obj->consts, g_cf.str_pool, obj->const_len);
+    obj->data_len = g_cf.data_used;
+    obj->data = (uint8_t *)malloc(obj->data_len ? obj->data_len : 1);
+    if (!obj->data) cf_die(0, "cannot allocate x86-64 data snapshot");
+    if (obj->data_len) memcpy(obj->data, cf_jit_data_ptr(), obj->data_len);
+
+    obj->main_offset = UINT32_MAX;
+    if (g_cf.main_core_id >= 0 && (uint32_t)g_cf.main_core_id < g_cf.core_count) {
+        const IPCore *core = &g_cf.cores[g_cf.main_core_id];
+        if (core->is_defined && core->jit_offset != UINT32_MAX)
+            obj->main_offset = core->jit_offset;
+    }
+    obj->init_offset = UINT32_MAX;
+    if (g_cf.init_core_id >= 0 && (uint32_t)g_cf.init_core_id < g_cf.core_count) {
+        const IPCore *core = &g_cf.cores[g_cf.init_core_id];
+        if (core->is_defined && core->jit_offset != UINT32_MAX)
+            obj->init_offset = core->jit_offset;
+    }
+
+    uint32_t cap = g_cf.core_count + g_cf.global_count + 8;
+    obj->syms = (X64SnapSym *)calloc(cap ? cap : 1, sizeof(*obj->syms));
+    if (!obj->syms) cf_die(0, "cannot allocate x86-64 symbol snapshot");
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        const IPCore *core = &g_cf.cores[i];
+        if (!core->is_defined || core->is_static || !core->name[0] ||
+            core->jit_offset == UINT32_MAX)
+            continue;
+        X64SnapSym *sym = &obj->syms[obj->nsyms++];
+        snprintf(sym->name, sizeof(sym->name), "%s", core->name);
+        sym->offset = core->jit_offset;
+        sym->is_code = 1;
+        sym->visibility = core->visibility;
+        sym->weak = core->weak;
+    }
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        const GlobalVar *var = &g_cf.globals[i];
+        if (var->replacement || var->is_static || !var->name[0]) continue;
+        X64SnapSym *sym = &obj->syms[obj->nsyms++];
+        snprintf(sym->name, sizeof(sym->name), "%s", var->name);
+        sym->offset = var->data_off;
+        sym->is_code = 0;
+        sym->visibility = var->visibility;
+        sym->weak = var->weak;
+    }
+
+    obj->fixups = (X64Fixup *)calloc(s_fix_cnt ? s_fix_cnt : 1, sizeof(*obj->fixups));
+    if (!obj->fixups) cf_die(0, "cannot allocate x86-64 fixup snapshot");
+    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+        const X64Fixup *src = &s_fixups[i];
+        X64Fixup fx = *src;
+        bool keep = false;
+        switch (src->kind) {
+        case XFIX_ABS_DATA:
+        case XFIX_ABS_STRING:
+        case XFIX_ABS_EXTERN:
+        case XFIX_GOT_EXTERN_REL32:
+        case XFIX_IMAGE_CODE64:
+            keep = true;
+            break;
+        case XFIX_CORE_ABS64:
+            if (src->target_id < g_cf.core_count) {
+                fx.kind = XFIX_IMAGE_CODE64;
+                fx.target_id = g_cf.cores[src->target_id].jit_offset;
+                keep = true;
+            }
+            break;
+        default:
+            break;
+        }
+        if (!keep) continue;
+        if (fx.kind == XFIX_ABS_EXTERN || fx.kind == XFIX_GOT_EXTERN_REL32) {
+            snprintf(fx.extern_name, sizeof(fx.extern_name), "%s",
+                     x64_fix_extern_name(i));
+        }
+        obj->fixups[obj->nfix++] = fx;
+    }
+    return obj;
+}
+
+void cf_x64_release_object(void *object) {
+    if (!object) return;
+    X64SnapObject *obj = (X64SnapObject *)object;
+    free(obj->text);
+    free(obj->consts);
+    free(obj->data);
+    free(obj->fixups);
+    free(obj->syms);
+    free(obj);
+}
+
+static const X64SnapSym *x64_snap_find_sym(const X64SnapSym *syms, uint32_t count,
+                                           const char *name) {
+    for (uint32_t i = 0; i < count; i++)
+        if (!strcmp(syms[i].name, name)) return &syms[i];
+    return NULL;
+}
+
+/* Merge captured x64 program/CORE snapshots into one image: lay out the
+ * text/const/data sections, build one initializer stub, resolve symbol
+ * references and rebind fixups before handing off to the image writer. */
+int cf_x64_link_objects(void *const *objects, int count, const char *out_path,
+                        const char *identifier, bool shared, bool elf,
+                        struct CfDwarf *debug) {
+    if (!out_path || count <= 0 || shared) {
+        fprintf(stderr, "cfabric: unsupported x86-64 hosted link request\n");
+        return 1;
+    }
+    uint32_t *text_base = (uint32_t *)calloc((size_t)count, sizeof(uint32_t));
+    uint32_t *const_base = (uint32_t *)calloc((size_t)count, sizeof(uint32_t));
+    uint32_t *data_base = (uint32_t *)calloc((size_t)count, sizeof(uint32_t));
+    if (!text_base || !const_base || !data_base) cf_die(0, "out of memory");
+    uint32_t text_len = 0, const_len = 0, data_len = 0;
+    uint32_t total_syms = 0, total_fix = 0;
+    bool any_init = false;
+    uint32_t merged_main = UINT32_MAX;
+    for (int i = 0; i < count; i++) {
+        X64SnapObject *obj = (X64SnapObject *)objects[i];
+        if (!obj) {
+            fprintf(stderr, "cfabric: missing x86-64 snapshot %d\n", i);
+            return 1;
+        }
+        text_base[i] = (text_len + 15u) & ~15u;
+        text_len = text_base[i] + obj->text_len;
+        const_base[i] = (const_len + 15u) & ~15u;
+        const_len = const_base[i] + obj->const_len;
+        data_base[i] = (data_len + 15u) & ~15u;
+        data_len = data_base[i] + obj->data_len;
+        total_syms += obj->nsyms;
+        if (obj->nfix > UINT32_MAX - total_fix) cf_die(0, "x86-64 merged fixup overflow");
+        total_fix += obj->nfix;
+        if (obj->init_offset != UINT32_MAX) any_init = true;
+        if (merged_main == UINT32_MAX && obj->main_offset != UINT32_MAX)
+            merged_main = text_base[i] + obj->main_offset;
+    }
+
+    X64SnapSym *syms = (X64SnapSym *)calloc(total_syms ? total_syms : 1, sizeof(*syms));
+    if (!syms) cf_die(0, "out of memory");
+    uint32_t nsyms = 0;
+    for (int i = 0; i < count; i++) {
+        X64SnapObject *obj = (X64SnapObject *)objects[i];
+        for (uint32_t s = 0; s < obj->nsyms; s++) {
+            X64SnapSym sym = obj->syms[s];
+            for (uint32_t q = 0; q < nsyms; q++) {
+                if (sym.is_code == syms[q].is_code && !strcmp(syms[q].name, sym.name)) {
+                    fprintf(stderr, "cfabric: duplicate hosted symbol '%s'\n", sym.name);
+                    return 1;
+                }
+            }
+            sym.offset = (sym.is_code ? text_base[i] : data_base[i]) + sym.offset;
+            syms[nsyms++] = sym;
+        }
+    }
+
+    uint32_t init_stub_off = (text_len + 15u) & ~15u;
+    uint32_t init_n = 0;
+    if (any_init) {
+        for (int i = 0; i < count; i++) {
+            X64SnapObject *obj = (X64SnapObject *)objects[i];
+            if (obj->init_offset != UINT32_MAX) init_n++;
+        }
+    }
+    size_t text_cap = (size_t)init_stub_off + (any_init ? (size_t)init_n * 5u + 9u : 0u);
+    uint8_t *text = (uint8_t *)calloc(text_cap ? text_cap : 1, 1);
+    uint8_t *consts = (uint8_t *)calloc(const_len ? const_len : 1, 1);
+    uint8_t *data = (uint8_t *)calloc(data_len ? data_len : 1, 1);
+    if (!text || !consts || !data) cf_die(0, "cannot allocate x86-64 merged sections");
+    for (int i = 0; i < count; i++) {
+        X64SnapObject *obj = (X64SnapObject *)objects[i];
+        if (obj->text_len) memcpy(text + text_base[i], obj->text, obj->text_len);
+        if (obj->const_len) memcpy(consts + const_base[i], obj->consts, obj->const_len);
+        if (obj->data_len) memcpy(data + data_base[i], obj->data, obj->data_len);
+    }
+    uint32_t final_text_len = text_len;
+    if (any_init) {
+        uint32_t p = init_stub_off;
+        text[p++] = 0x48; text[p++] = 0x83; text[p++] = 0xEC; text[p++] = 0x08;
+        for (int i = 0; i < count; i++) {
+            X64SnapObject *obj = (X64SnapObject *)objects[i];
+            if (obj->init_offset == UINT32_MAX) continue;
+            uint32_t target = text_base[i] + obj->init_offset;
+            text[p++] = 0xE8;
+            int32_t rel = (int32_t)(target - (p + 4u));
+            memcpy(text + p, &rel, 4);
+            p += 4;
+        }
+        text[p++] = 0x48; text[p++] = 0x83; text[p++] = 0xC4; text[p++] = 0x08;
+        text[p++] = 0xC3;
+        final_text_len = p;
+    }
+
+    X64Fixup *merged_fix = (X64Fixup *)calloc(total_fix ? total_fix : 1, sizeof(*merged_fix));
+    if (!merged_fix) cf_die(0, "out of memory");
+    uint32_t nfix = 0;
+    for (int i = 0; i < count; i++) {
+        X64SnapObject *obj = (X64SnapObject *)objects[i];
+        for (uint32_t f = 0; f < obj->nfix; f++) {
+            X64Fixup fx = obj->fixups[f];
+            fx.patch_off += text_base[i];
+            switch (fx.kind) {
+            case XFIX_ABS_DATA:
+                fx.target_id += data_base[i];
+                break;
+            case XFIX_ABS_STRING:
+                fx.target_id += const_base[i];
+                break;
+            case XFIX_IMAGE_CODE64:
+                fx.target_id += text_base[i];
+                break;
+            case XFIX_ABS_EXTERN:
+            case XFIX_GOT_EXTERN_REL32: {
+                const X64SnapSym *found = x64_snap_find_sym(syms, nsyms, fx.extern_name);
+                if (found) {
+                    if (fx.kind == XFIX_ABS_EXTERN) {
+                        fx.kind = found->is_code ? XFIX_IMAGE_CODE64 : XFIX_ABS_DATA;
+                        fx.target_id = found->offset;
+                    } else {
+                        if (fx.patch_off >= 1 && text[fx.patch_off - 1] == 0x8B)
+                            text[fx.patch_off - 1] = 0x8D;
+                        fx.kind = found->is_code ? XFIX_PC_CODE_LOCAL : XFIX_PC_DATA_LOCAL;
+                        fx.target_id = found->offset;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+            merged_fix[nfix++] = fx;
+        }
+    }
+
+    uint8_t *save_jit_buf = g_cf.jit_buf;
+    uint32_t save_jit_len = g_cf.jit_len;
+    char *save_str_pool = g_cf.str_pool;
+    uint32_t save_str_used = g_cf.str_used;
+    uint8_t *save_data_arena = g_cf.data_arena;
+    uint32_t save_data_used = g_cf.data_used;
+    uint32_t save_data_base = g_cf.data_base;
+    uint8_t *save_jit_unit_data = g_cf.jit_unit_data;
+    uint32_t save_core_count = g_cf.core_count;
+    uint32_t save_global_count = g_cf.global_count;
+    int32_t save_main = g_cf.main_core_id;
+    int32_t save_init = g_cf.init_core_id;
+    X64Fixup *save_fixups = s_fixups;
+    size_t save_fix_capacity = s_fix_capacity;
+    uint32_t save_fix_cnt = s_fix_cnt;
+
+    uint32_t fake_cores = 0;
+    int32_t main_idx = -1;
+    for (uint32_t s = 0; s < nsyms && fake_cores < MAX_CORES; s++) {
+        if (!syms[s].is_code) continue;
+        IPCore *core = &g_cf.cores[fake_cores];
+        memset(core, 0, sizeof(*core));
+        snprintf(core->name, sizeof(core->name), "%s", syms[s].name);
+        core->is_defined = 1;
+        core->is_static = 0;
+        core->jit_offset = syms[s].offset;
+        core->visibility = syms[s].visibility;
+        core->weak = syms[s].weak;
+        if (!strcmp(syms[s].name, "main")) main_idx = (int32_t)fake_cores;
+        fake_cores++;
+    }
+    if (main_idx < 0 && merged_main != UINT32_MAX && fake_cores < MAX_CORES) {
+        IPCore *core = &g_cf.cores[fake_cores];
+        memset(core, 0, sizeof(*core));
+        snprintf(core->name, sizeof(core->name), "%s", "main");
+        core->is_defined = 1;
+        core->is_static = 1;
+        core->jit_offset = merged_main;
+        main_idx = (int32_t)fake_cores++;
+    }
+    int32_t init_idx = -1;
+    if (any_init && fake_cores < MAX_CORES) {
+        IPCore *core = &g_cf.cores[fake_cores];
+        memset(core, 0, sizeof(*core));
+        snprintf(core->name, sizeof(core->name), "%s", "__cf_merged_init");
+        core->is_defined = 1;
+        core->is_static = 1;
+        core->jit_offset = init_stub_off;
+        init_idx = (int32_t)fake_cores++;
+    }
+    uint32_t fake_globals = 0;
+    for (uint32_t s = 0; s < nsyms && fake_globals < MAX_GLOBALS; s++) {
+        if (syms[s].is_code) continue;
+        GlobalVar *var = &g_cf.globals[fake_globals];
+        memset(var, 0, sizeof(*var));
+        snprintf(var->name, sizeof(var->name), "%s", syms[s].name);
+        var->data_off = syms[s].offset;
+        var->byte_size = 1;
+        var->alignment = 1;
+        var->visibility = syms[s].visibility;
+        var->weak = syms[s].weak;
+        fake_globals++;
+    }
+    g_cf.jit_buf = text;
+    g_cf.jit_len = final_text_len;
+    g_cf.str_pool = (char *)consts;
+    g_cf.str_used = const_len;
+    g_cf.data_arena = data;
+    g_cf.data_used = data_len;
+    g_cf.data_base = 0;
+    g_cf.jit_unit_data = NULL;
+    g_cf.core_count = fake_cores;
+    g_cf.global_count = fake_globals;
+    g_cf.main_core_id = main_idx;
+    g_cf.init_core_id = init_idx;
+    /* A merged image may need more fixups than either input's buffer. */
+    s_fixups = merged_fix;
+    s_fix_capacity = total_fix;
+    s_fix_cnt = nfix;
+
+    int rc;
+    if (elf) {
+        rc = cf_x64_write_elf_executable(out_path, debug);
+    } else {
+        const char *ident = identifier;
+        if (!ident || !*ident) {
+            ident = strrchr(out_path, '/');
+            ident = ident ? ident + 1 : out_path;
+            if (!ident[0]) ident = "a.out";
+        }
+        rc = cf_macho_x64_write(out_path, ident, debug);
+    }
+    if (rc == 0) chmod(out_path, 0755);
+
+    g_cf.jit_buf = save_jit_buf;
+    g_cf.jit_len = save_jit_len;
+    g_cf.str_pool = save_str_pool;
+    g_cf.str_used = save_str_used;
+    g_cf.data_arena = save_data_arena;
+    g_cf.data_used = save_data_used;
+    g_cf.data_base = save_data_base;
+    g_cf.jit_unit_data = save_jit_unit_data;
+    g_cf.core_count = save_core_count;
+    g_cf.global_count = save_global_count;
+    g_cf.main_core_id = save_main;
+    g_cf.init_core_id = save_init;
+    s_fixups = save_fixups;
+    s_fix_capacity = save_fix_capacity;
+    s_fix_cnt = save_fix_cnt;
+    free(text);
+    free(consts);
+    free(data);
+    free(syms);
+    free(merged_fix);
+    free(text_base);
+    free(const_base);
+    free(data_base);
+    return rc;
+}

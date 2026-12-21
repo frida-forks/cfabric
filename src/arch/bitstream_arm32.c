@@ -16,6 +16,7 @@
  * milestones land.
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "object.h"
 #include "arm32_enc.h"
 
 #include <string.h>
@@ -41,7 +42,8 @@ enum {
     AFIX_OBJ_GLOB = CF_ARM32_FIX_OBJ_GLOB,
     AFIX_OBJ_CORE = CF_ARM32_FIX_OBJ_CORE,
     AFIX_OBJ_EXTERN = CF_ARM32_FIX_OBJ_EXTERN,
-    AFIX_EXTERN_CALL = CF_ARM32_FIX_EXTERN_CALL
+    AFIX_EXTERN_CALL = CF_ARM32_FIX_EXTERN_CALL,
+    AFIX_OBJ_TLS = CF_ARM32_FIX_OBJ_TLS
 };
 
 static bool arm_object_mode(void) {
@@ -577,6 +579,7 @@ static void arm32_atomic(const IPCore *core, const Node *n) {
 
 static void emit_core(IPCore *core) {
     core->jit_offset = s_b.off;
+    if (CF_DEBUG) cf_debug_core(core);
     s_argc = 0;
     s_va_home = core->uses_va_start != 0;
     s_va_base = 0;
@@ -720,6 +723,7 @@ static void emit_core(IPCore *core) {
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
+        if (CF_DEBUG) cf_debug_pc(s_b.off, CF_DEBUG->nodes[i]);
         s_dbg_node = i;
 
         switch (n->op) {
@@ -1230,6 +1234,34 @@ static void emit_core(IPCore *core) {
             emit_pc_addr(AFIX_GLOB, (uint32_t)n->imm);
             store_wire(core, i, ARM_R0);
             break;
+        case OP_TLS_ADDR: {
+            if (n->aux)
+                cf_die(0, "ARM32 hosted TLS: extern thread-local is not supported yet");
+            if (g_cf.cli_flags & CLI_SHARED) {
+                /* r0 = __tls_get_addr(&tls_index) */
+                arm32_ldr_literal(&s_b, ARM_R0, 0);
+                arm32_b(&s_b, 8);
+                add_fixup(AFIX_OBJ_TLS, s_b.off, (uint32_t)n->imm);
+                arm32_emit(&s_b, 0);
+                add_fixup(AFIX_EXTERN_CALL, s_b.off, cf_elf32_tls_resolver());
+                arm32_bl(&s_b, 0);
+                store_wire(core, i, ARM_R0);
+                break;
+            }
+            /* Read the thread pointer, load the module's TP-relative offset
+             * from a linker-provided GOT slot (filled by R_ARM_TLS_TPOFF32),
+             * and add the two. */
+            arm32_emit(&s_b, 0xEE1D0F70u); /* mrc p15, 0, r0, c13, c0, 3 */
+            arm32_ldr_literal(&s_b, ARM_R1, 0);
+            arm32_b(&s_b, 8);
+            add_fixup(AFIX_OBJ_TLS, s_b.off, (uint32_t)n->imm);
+            arm32_emit(&s_b, 0);
+            arm32_ldr_imm(&s_b, ARM_R1, ARM_R1, 0);
+            arm32_dp_reg(&s_b, ARM_CC_AL, ARM_OP_ADD, false, ARM_R0, ARM_R0, ARM_R1,
+                         ARM_SH_LSL, 0);
+            store_wire(core, i, ARM_R0);
+            break;
+        }
         case OP_CORE_ADDR:
             if (n->aux == 1) {
                 if (!arm_object_mode())

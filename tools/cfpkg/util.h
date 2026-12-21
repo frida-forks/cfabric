@@ -1,0 +1,40 @@
+#ifndef CFPKG_UTIL_H
+#define CFPKG_UTIL_H
+
+#include <stddef.h>
+
+/* Longest path cfpkg builds in a fixed buffer.  Paths longer than this are
+ * rejected instead of sizing a stack frame from user input. */
+#define CFPKG_PATH_MAX 4096
+
+/* Reads a whole file and appends a NUL terminator. Caller frees *data. */
+int cfpkg_read_file(const char *path, char **data, size_t *length,
+                    char *error, size_t error_size);
+int cfpkg_write_file(const char *path, const char *data, size_t length,
+                     char *error, size_t error_size);
+int cfpkg_mkdir_p(const char *path, char *error, size_t error_size);
+/* Removes a file or directory recursively. A missing path succeeds. */
+int cfpkg_remove_tree(const char *path, char *error, size_t error_size);
+
+int cfpkg_path_exists(const char *path);
+int cfpkg_is_regular_file(const char *path);
+int cfpkg_is_directory(const char *path);
+
+/* Finds the nearest ancestor directory containing cfabric.toml. Returns an
+ * allocated absolute directory path, or NULL with error set. */
+char *cfpkg_find_package_root(char *error, size_t error_size);
+
+/* Resolves the cfabric executable: --cfabric, $CFABRIC, sibling of argv0,
+ * then PATH. Returns an allocated path, or NULL with error set. */
+char *cfpkg_find_cfabric(const char *override_path, const char *argv0,
+                         char *error, size_t error_size);
+
+/* Runs argv[0] with inherited stdio and returns its exit status (128+signal
+ * when killed), or -1 if the process could not be started. */
+int cfpkg_run_process(char *const argv[]);
+
+/* Runs argv[0] capturing its stdout into a malloc'd NUL-terminated buffer
+ * (stderr stays inherited). Returns the exit status or -1 on tool failure. */
+int cfpkg_run_capture(char *const argv[], char **output, size_t *length);
+
+#endif

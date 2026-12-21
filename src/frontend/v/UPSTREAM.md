@@ -1,5 +1,792 @@
 # Reference V compatibility notes
 
+## Slice bounds failures bypass result propagation on V `ddfe518035`
+
+Reproduced on macOS ARM64 with V 0.5.3 built from the same checkout as
+`vlib/v/tests/fixed_array_slice_propagation_test.v`. That test covers valid
+bounds. This example exercises the error path.
+
+```v
+fn head(n int) ![]int {
+    a := [1, 2]!
+    return a[..n]!
+}
+
+fn main() {
+    println(head(3) or {
+        println('caught')
+        return
+    })
+}
+```
+
+With `v -gc none -cc clang run main.v`, V accepts the program and panics in
+`array.slice` with `slice bounds out of range (3 >= 2)`. The native ARM64
+backend also reports the bounds failure without entering the caller’s
+`or` block. CFabric prints `caught`, as expected when `!` propagates the
+failure. Changing the array to `[1, 2]` reproduces the panic with Clang,
+even with `return a[..n] or { return error('slice') }`. As a control,
+changing the return type to `!int` and the expression to `a[n]!` prints
+`caught` with both V’s C backend and CFabric.
+
+## Open findings on V `cab2e7f328`
+
+These standalone programs reproduce differences on macOS ARM64 with V
+0.5.3 built from the same checkout as the language tests. Save each as
+`main.v` and run the following commands from its directory.
+
+```sh
+v -gc none -cc clang run main.v
+v -gc none -b arm64 run main.v
+cfabric main.v
+```
+
+The test paths below are relative to `vlib/v/tests`. Each example was
+checked with both V backends and CFabric. Variable results are examples
+from individual runs.
+
+### ARM64 loses an indexed write when the right-hand side grows the array
+
+Clang and CFabric print `10001` and `42`. ARM64 prints `10001` and `1`.
+The call to `grow` reallocates the array before the assignment stores its
+result. Replacing `(*base(mut a))[0]` with `a[0]` makes ARM64 print `42`
+as well.
+
+Upstream test `array_scalar_store_test.v`.
+
+```v
+fn grow(mut a []i64) i64 {
+	for i in 0 .. 10000 {
+		a << i64(i)
+	}
+	return 42
+}
+
+fn base(mut a []i64) &[]i64 {
+	return &a
+}
+
+fn main() {
+	mut a := []i64{cap: 1}
+	a << 1
+	unsafe { (*base(mut a))[0] = grow(mut a) }
+	println(a.len)
+	println(a[0])
+}
+```
+
+### ARM64 loses the closed-channel error in a receive fallback
+
+Clang and CFabric print `channel closed`, `false` and `99`. ARM64 prints an
+empty line, `true` and `99`. A channel receive binds `err` in the fallback
+even though an ordinary option does not.
+
+```v
+fn main() {
+	ch := chan int{}
+	ch.close()
+	n := <-ch or {
+		println(err.msg())
+		println(err is none)
+		99
+	}
+	println(n)
+}
+```
+
+### ARM64 tries to join empty thread handles in an array
+
+Clang and CFabric print `[0, 0, 7]`. ARM64 exits with
+`native thread operation failed`. The two handles created by `len: 2`
+have no workers. The result should preserve their positions.
+
+Upstream test `builtin_arrays/array_of_threads_wait_test.v`.
+Proposed fix [vlang/v#35368](https://github.com/vlang/v/pull/35368).
+
+```v
+fn worker() int {
+	return 7
+}
+fn main() {
+	mut workers := []thread int{len: 2}
+	workers << go worker()
+	println(workers.wait())
+}
+```
+
+### A generic method return loses a string alias during interpolation
+
+Both V backends print `string`, `label:test`, `test`. The direct `str()`
+call uses the custom method but interpolation ignores it. CFabric prints
+`DisplayLabel`, `label:test`, `label:test`. Replacing the first two lines
+of `main` with `value := DisplayLabel('test')` gives the CFabric output
+on both V backends as well. Both backends still reproduce the discrepancy
+on V `4c65f5923f`.
+
+Related upstream test `generics/generic_receiver_param_named_like_main_alias_test.v`
+returns a named alias directly. This example returns the type parameter.
+
+```v
+type DisplayLabel = string
+
+fn (text DisplayLabel) str() string {
+	return 'label:' + string(text)
+}
+
+struct ShadowBox[D] {
+	item D
+}
+
+fn (box ShadowBox[D]) get() D {
+	return box.item
+}
+
+fn main() {
+	box := ShadowBox[DisplayLabel]{DisplayLabel('test')}
+	value := box.get()
+	println(typeof(value).name)
+	println(value.str())
+	println('${value}')
+}
+```
+
+### Comparing a nil struct pointer with a value crashes both backends
+
+Proposed fix [vlang/v#35357](https://github.com/vlang/v/pull/35357).
+
+Both V backends print `true` twice, then exit with status 139 on
+`absent == value`. CFabric treats a nil pointer as unequal to any struct
+value and prints `true`, `true`, `false`, `true`.
+
+Related upstream test `struct_pointer_eq_operand_order_test.v` covers
+non-nil operands in both orders.
+
+```v
+struct Point {
+	x int
+}
+fn main() {
+	p := &Point{1}
+	value := Point{1}
+	absent := unsafe { &Point(nil) }
+	println(p == value)
+	println(value == p)
+	println(absent == value)
+	println(value != absent)
+}
+```
+
+### ARM64 crashes when calling a bound mutable method
+
+Draft fix [vlang/v#35364](https://github.com/vlang/v/pull/35364) depends
+on [vlang/v#35344](https://github.com/vlang/v/pull/35344). The prerequisite
+alone still crashes on this mutable pointer receiver.
+
+Clang and CFabric print `7`. The ARM64 executable exits with status 138
+before printing the updated value. Compiling with `-o` and running the
+executable separately gives the same result as `run`.
+
+Related upstream test `generics/generic_program_inplace_annotations_test.v`.
+
+```v
+struct Counter {
+mut:
+	n int
+}
+fn (mut c Counter) bump(by int) { c.n += by }
+fn main() {
+	mut c := &Counter{2}
+	bump := c.bump
+	bump(5)
+	println(c.n)
+}
+```
+
+### A generic method value on a pointer receiver fails on both backends
+
+Proposed fix [vlang/v#35363](https://github.com/vlang/v/pull/35363)
+passes the Clang reproducer. ARM64 also prints `[3, 3]` with the native
+method binding changes from [vlang/v#35344](https://github.com/vlang/v/pull/35344)
+and [vlang/v#35364](https://github.com/vlang/v/pull/35364) through
+`5e1bc185b0`. Before that last change the combined build exited with status 138.
+
+CFabric prints `[3, 3]`. V generates the C expression `box->items[v_int]`,
+which Clang rejects because `Box` has no field named `items` and `v_int`
+is undeclared. The ARM64 executable exits with status 139. Changing
+`&Box{2}` to `Box{2}` makes the Clang build print `[3, 3]`.
+
+Related upstream test `generics/generic_method_value_type_args_test.v`.
+
+```v
+struct Box {
+	n int
+}
+
+fn (b Box) items[T](item T) []T {
+	return []T{len: b.n, init: item}
+}
+
+fn main() {
+	box := &Box{2}
+	items := box.items[int]
+	println(items(3))
+}
+```
+
+### Subtracting two references with an overloaded operator
+
+Proposed fix [vlang/v#35360](https://github.com/vlang/v/pull/35360).
+
+Both V backends reject the following program at `.value` with
+`` `int` has no property `value` ``. V treats the difference between two
+references as an integer. CFabric selects the overloaded subtraction
+method and prints `5`. This is a compatibility difference in CFabric.
+The upstream `structs/operator_overloading_with_reference_operands_test.v`
+covers addition on references, where the compilers agree.
+
+```v
+struct Distance {
+	value int
+}
+
+fn (a &Distance) - (b &Distance) Distance {
+	return Distance{a.value - b.value}
+}
+
+fn main() {
+	a := &Distance{9}
+	b := &Distance{4}
+	println((a - b).value)
+}
+```
+
+### ARM64 panics while compiling a channel print
+
+Proposed fix [vlang/v#35312](https://github.com/vlang/v/pull/35312).
+
+The ARM64 compiler exits with status 1 during SSA generation. It reports
+``unknown function `v_chan_str``. Clang and CFabric both print the channel
+with capacity 2 and `closed: true`.
+
+Upstream test `concurrency/channels_test.v`.
+
+```v
+fn main() {
+	c := chan string{cap: 2}
+	c.close()
+	println(c)
+}
+```
+
+### ARM64 loses a mutation through an embedded interface receiver
+
+Proposed fix [vlang/v#35311](https://github.com/vlang/v/pull/35311).
+
+The interface method increments the second embedded field. Clang and
+CFabric print `7` and `1`. ARM64 prints `7` and `0`, leaving the original
+counter unchanged.
+
+Related upstream test `interfaces/interface_struct_embedding_mut_order_regression_test.v`
+checks a read from the second embedded field. This example also checks
+that a write reaches the original object.
+
+```v
+struct Padding {
+	x i64
+}
+
+struct Counter {
+mut:
+	value int
+}
+
+struct Holder {
+	Padding
+	Counter
+}
+
+fn (mut c Counter) increment() {
+	c.value++
+}
+
+interface Incrementer {
+mut:
+	increment()
+}
+
+fn main() {
+	mut holder := Holder{ x: 7 }
+	mut counter := Incrementer(&holder)
+	counter.increment()
+	println(holder.x)
+	println(holder.value)
+}
+```
+
+### C backend compares matching nested arrays as unequal after map
+
+Proposed fix [vlang/v#35355](https://github.com/vlang/v/pull/35355).
+
+The Clang build prints `false`. ARM64 and CFabric print `true`. The mapped
+rows contain `[4, 5]`, `[5, 6]` and `[6, 7]`. Storing the mapped rows in
+a local before comparing gives the same discrepancy. The upstream
+`builtin_arrays/array_lambda_local_scope_test.v` checks the string form
+of nested maps, which succeeds.
+
+```v
+fn main() {
+	data := [1, 2, 3]
+	println(data.map(|x| [3, 4].map(|y| x + y)) == [[4, 5], [5, 6], [6, 7]])
+}
+```
+
+### ARM64 compares a copied fixed array element unequal
+
+Proposed fix [vlang/v#35358](https://github.com/vlang/v/pull/35358).
+
+ARM64 prints `false` after copying the second row to the first. Clang
+and CFabric print `true`.
+
+Upstream test `builtin_arrays/array_with_fixed_array_test.v`.
+
+```v
+fn main() {
+	mut rows := [][2]int{len: 2}
+	rows[1] = [1, 2]!
+	rows[0] = rows[1]
+	println(rows[0] == [1, 2]!)
+}
+```
+
+### ARM64 interpolates incorrect bytes for an optional fixed array
+
+Proposed fix [vlang/v#35361](https://github.com/vlang/v/pull/35361).
+
+Clang and CFabric print `Option([1, 2, 3])`. ARM64 printed
+`Option([56, 232, 19])` and `Option([56, 104, 20])` on separate runs.
+
+Upstream test `builtin_arrays/array_of_option_fixed_array_test.v`.
+
+```v
+fn main() {
+	mut items := []?[3]u8{}
+	items << [u8(1), 2, 3]!
+	println('${items[0]}')
+}
+```
+
+### ARM64 reads an incorrect field in a nested fixed array
+
+Proposed fix [vlang/v#35365](https://github.com/vlang/v/pull/35365).
+
+Clang and CFabric print the field default `10`. ARM64 printed
+`105553175380752` and `105553182819088` on separate runs.
+
+Upstream test `builtin_arrays/multiple_fixed_array_var_init_test.v`.
+
+```v
+struct Cell {
+	value int = 10
+}
+
+fn main() {
+	cells := [2][2]Cell{}
+	println(cells[0][0].value)
+}
+```
+
+### ARM64 compares an enum reference incorrectly with a shorthand member
+
+Proposed fix [vlang/v#35352](https://github.com/vlang/v/pull/35352).
+
+ARM64 prints `false` twice. Clang and CFabric print `true` twice. Both
+operand orders compare the referenced value with the same enum member.
+
+Upstream test `builtin_maps/map_reference_enum_comparison_test.v`.
+
+```v
+enum Status {
+	off
+	on
+}
+
+fn main() {
+	value := Status.on
+	p := &value
+	println(p == .on)
+	println(.on == p)
+}
+```
+
+### ARM64 loses a postfix increment on a map value field
+
+Proposed fix [vlang/v#35353](https://github.com/vlang/v/pull/35353).
+
+ARM64 prints `0`. Clang and CFabric print `1`. The key exists before
+the increment.
+
+Upstream test `builtin_maps/map_value_field_postfix_test.v`.
+
+```v
+struct Counter {
+mut:
+	value int
+}
+
+fn main() {
+	mut counters := {'a': Counter{}}
+	counters['a'].value++
+	println(counters['a'].value)
+}
+```
+
+### ARM64 fails the successful branch of an f32 option comparison
+
+Proposed fix [vlang/v#35354](https://github.com/vlang/v/pull/35354).
+
+ARM64 prints `true` then `false`. Clang and CFabric print `true` twice.
+The integer fallback works for `none`. The comparison fails when the
+function returns `1.5`.
+
+Upstream test `options/or_block_negative_int_literal_float_test.v`.
+
+```v
+fn maybe(ok bool) ?f32 {
+	if ok { return 1.5 }
+	return none
+}
+
+fn main() {
+	println((maybe(false) or { -1 }) == f32(-1))
+	println((maybe(true) or { -1 }) == f32(1.5))
+}
+```
+
+### ARM64 misreads an optional field after tuple assignment
+
+Proposed fix [vlang/v#35356](https://github.com/vlang/v/pull/35356).
+
+Clang and CFabric print `456`. ARM64 printed `6168602464` in one run.
+The first tuple element already has type `?int`.
+
+Upstream test `options/option_multi_ret_test.v`.
+
+```v
+struct Pair {
+mut:
+	a ?int
+	b ?string
+}
+
+fn parts() (?int, string) { return 456, 'foo' }
+
+fn main() {
+	mut p := Pair{}
+	p.a, p.b = parts()
+	println(p.a or { -1 })
+}
+```
+
+### ARM64 crashes when invoking a returned closure with a result
+
+Proposed fix [vlang/v#35359](https://github.com/vlang/v/pull/35359).
+
+The ARM64 program exits with status 139 before printing anything.
+Clang and CFabric print `VLang`. The returned function captures a string
+and returns `!string`.
+
+Upstream test `fns/call_on_anon_test.v`.
+
+```v
+fn greet(s string) fn (string) !string {
+	return fn [s] (name string) !string { return s + name }
+}
+
+fn main() {
+	println(greet('V')('Lang')!)
+}
+```
+
+### ARM64 calls to user functions named like file lock helpers return zero
+
+Proposed fix [vlang/v#35362](https://github.com/vlang/v/pull/35362).
+
+ARM64 prints `0`. Clang and CFabric print `7`. Both functions are
+defined in the program, which imports no modules.
+
+Upstream test `fns/fn_named_like_runtime_helper_test.v`.
+
+```v
+fn v_filelock_lock() int { return 3 }
+
+fn v_filelock_unlock() int { return 4 }
+
+fn main() {
+	println(v_filelock_lock() + v_filelock_unlock())
+}
+```
+
+## Signed fallback expressions on V `cab2e7f328`
+
+Both V backends print `empty`, `-1` and `3`. CFabric used to parse the
+negative fallback as subtraction from the preceding void call. It now
+starts a new expression at the same indentation and continues subtraction
+on a more deeply indented line.
+
+Upstream test `options/or_expr_with_multi_stmts_test.v`.
+
+```v
+fn main() {
+	x := ?int(none)
+	n := x or {
+		println('empty')
+		-1
+	}
+	total := 4
+		- 1
+	println(n)
+	println(total)
+}
+```
+
+## Spawning callbacks on V `cab2e7f328`
+
+Both V backends print `42`, `43` and `44`. CFabric previously rejected
+the local callback, inline closure and generic function as spawn targets.
+It now accepts all three and returns the same results.
+
+```v
+fn twice[T](x T) T {
+	return x + x
+}
+fn main() {
+	base := 40
+	add := fn [base] (n int) int {
+		return base + n
+	}
+	a := spawn add(2)
+	b := spawn fn [base] () int {
+		return base + 3
+	}()
+	c := spawn twice[int](22)
+	println(a.wait())
+	println(b.wait())
+	println(c.wait())
+}
+```
+
+## Floating-point closure captures on V `cab2e7f328`
+
+The C and ARM64 backends both print `1.25`. CFabric previously crashed
+with an illegal instruction on ARM64 because it stored the capture's
+address in a floating-point slot. It now stores the address in a pointer
+slot and loads the captured value as `f64`.
+
+```v
+fn main() {
+	base := 2.5
+	half := fn [base] () f64 {
+		return base / 2
+	}
+	println(half())
+}
+```
+
+## Optional pointers on V `cab2e7f328`
+
+Both V backends distinguish an absent `?&Tag` from a present pointer
+whose address is zero. Comparing with `unsafe { nil }` tests absence.
+CFabric previously rejected the zero initializer and ignored the pointer
+depth in `$if T.indirections != 0`. It now matches both backends.
+
+```v
+struct Tag {
+	child ?&Tag
+}
+fn main() {
+	t := Tag{child: 0}
+	println(t.child == none)
+	println(t.child == unsafe { nil })
+}
+```
+
+All three print `false` twice. With `Tag{}` both comparisons are true.
+Related tests are `options/option_ptr_zero_test.v` and
+`options/option_generic_method_ret_ptr_none_assert_test.v`.
+
+## CFabric array compatibility on macOS ARM64
+
+### Appending a struct can copy nested array storage
+
+Both V backends at `cab2e7f328` print `2`. CFabric prints `1` because
+transferring the appended struct to the destination's allocation owner
+can copy its child array. V preserves the shared backing in this case.
+
+Related test `arrays/array_append_last_use_nested_test.v`.
+
+```v
+struct Node {
+mut:
+	n int
+	children []Node
+}
+
+fn main() {
+	mut value := Node{children: [Node{n: 1}]}
+	mut out := []Node{}
+	out << value
+	value.children[0].n = 2
+	println(out[0].children[0].n)
+}
+```
+
+### Appending through a rebound field
+
+The right side of `outer.child.cmd_buf << replace_child(mut outer, second).bytes()`
+can replace `outer.child`. Both V backends append to the new child in
+`builtin_arrays/array_append_string_bytes_test.v`. CFabric previously
+appended to the original child and now matches V on that test.
+
+### Dropping elements exposes the difference in default integer width
+
+On V `cab2e7f328`, both Clang and native ARM64 print `8`, `8`, `16`.
+CFabric prints `4`, `4`, `8`. All three measure the array offset in bytes.
+CFabric uses a narrower default `int`, so dropping two elements advances
+the data pointer by eight fewer bytes. Explicitly sized elements such as
+`u16` avoid this difference.
+
+```v
+fn main() {
+	mut a := [11, 22, 33, 44]
+	a.drop(2)
+	println(sizeof(int))
+	println(a.element_size)
+	println(a.offset)
+}
+```
+
+## Historical reports
+
+The entries below preserve prior reproductions and links to upstream
+changes. Their output describes the cited revisions. See the open
+findings above for the current comparison.
+
+## The ARM64 backend rejects immediately invoked closure chains
+
+**Fixed in https://github.com/vlang/v/pull/34548**
+
+Reference V `7db554fe71` on macOS ARM64 panics during compilation with
+`v -gc none -b arm64 run main.v`. The SSA builder reports an unnamed unknown
+function in `main`. The Clang backend and CFabric print `5`.
+
+```v
+fn main() {
+	println(fn (a int) fn (int) int {
+		return fn [a] (b int) int { return a - b }
+	}(9)(4))
+}
+```
+
+## The ARM64 backend misses a write through an array data cast
+
+**Fixed in https://github.com/vlang/v/pull/34549**
+
+Reference V `7db554fe71` on macOS ARM64 prints `0` with
+`v -gc none -b arm64 run main.v`. The Clang backend and CFabric print `42`.
+The cast takes a pointer to the array's byte storage, so assigning through
+it is visible through the original array.
+
+```v
+fn main() {
+	mut bytes := []u8{len: 2}
+	address := unsafe { &u8(&bytes) }
+	unsafe { address[0] = 42 }
+	println(bytes[0])
+}
+```
+
+## The C backend loses the first optional value in an optional tuple
+
+**Fixed in https://github.com/vlang/v/pull/34550**
+
+Reference V `7db554fe71` on macOS ARM64 prints `0` and `true` with
+`v -gc none -cc clang run main.v`. The ARM64 backend and CFabric print
+`1` and `true`.
+
+```v
+fn values() ?(?int, ?int) {
+	return ?int(1), none
+}
+
+fn main() {
+	a, b := values() or { panic('missing tuple') }
+	println(a or { -1 })
+	println(b == none)
+}
+```
+
+## The ARM64 backend compares an untyped float sum at `f64` precision
+
+**Fixed in https://github.com/vlang/v/pull/34551**
+
+Reference V `7db554fe71` on macOS ARM64 prints three `false` values with
+`v -gc none -b arm64 run main.v`. The Clang backend and CFabric print three
+`true` values. In these comparisons, V converts the untyped sum to `f32`
+after evaluating its terms. The ARM64 result also fails the upstream
+`f32_untyped_float_constant_operand_test.v` assertion on line 27.
+
+```v
+const named = 1.2 + 0.1
+
+@[noinline]
+fn narrow() f32 {
+	return f32(1.3)
+}
+
+fn main() {
+	value := narrow()
+	println(value == named)
+	println(1.2 + 0.1 == value)
+	println(value == (1.2 + 0.1))
+}
+```
+
+## The ARM64 backend compares mutable array parameters by address
+
+**Fixed in https://github.com/vlang/v/pull/34552**
+
+Reference V `7db554fe71` on macOS ARM64 prints `false`, `false`, `false`
+with `v -gc none -b arm64 run main.v`. The Clang backend and CFabric print
+`true`, `true`, `false`. The two empty arrays and the two arrays containing
+`1, 2` compare equal by content. The ARM64 result also fails the upstream
+`builtin_arrays/array_equality_test.v` assertion on line 154.
+
+```v
+@[noinline]
+fn same(mut a []u8, mut b []u8) bool {
+	return a == b
+}
+
+fn main() {
+	mut empty_a := []u8{}
+	mut empty_b := []u8{}
+	mut data_a := [u8(1), 2]
+	mut data_b := [u8(1), 2]
+	mut other := [u8(8)]
+	println(same(mut empty_a, mut empty_b))
+	println(same(mut data_a, mut data_b))
+	println(same(mut data_a, mut other))
+}
+```
+
+## Struct updates in constant initializers
+
+**Fixed in https://github.com/vlang/v/pull/33341**
+
+Current reference V and CFabric accept `const config = Config{...defaults, height: 30}`.
+The initializer copies the fields of `defaults`, applies the explicit `height`, and
+leaves the base constant available to other initializers.
+
 ## A generic mutable parameter can specialize to a scalar
 
 **Fixed in https://github.com/vlang/v/pull/33875**
@@ -25,7 +812,7 @@ distinction and passes the original storage to generic specializations.
 
 ## Interface calls can bypass an implementation's unsafe annotation
 
-**Upstream fix in https://github.com/vlang/v/pull/33891**
+**Fixed in https://github.com/vlang/v/pull/33891**
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `7` for this program
 with `v -gc none run main.v`.
@@ -49,14 +836,11 @@ fn main() {
 }
 ```
 
-Reference V warns on a direct call to `device.read()` outside an `unsafe`
-block. CFabric retains the concrete implementation's annotation in the
-interface value and checks it at dispatch.
-
-The upstream PR rejects `Reader(device)` because `Reader.read()` has
-no `@[unsafe]` annotation. Declaring the interface method `@[unsafe]`
-allows the conversion and applies the same call diagnostic through the
-interface. A safe implementation can satisfy either interface declaration.
+Current reference V and CFabric reject `Reader(device)` because
+`Reader.read()` has no `@[unsafe]` annotation. Declaring the interface
+method `@[unsafe]` allows the conversion and requires an `unsafe` block
+at the call. A safe implementation can satisfy either interface declaration.
+Converting between interfaces also preserves the method's `@[unsafe]` requirement.
 The PR also marks the `free()` methods of `hash.Hash`, `log.Logger`, and
 `rand.PRNG` unsafe.
 
@@ -87,7 +871,7 @@ to preserve lenient decoding of nested `null` values.
 
 ## An option field's address points to the whole option
 
-**Upstream fix in https://github.com/vlang/v/pull/34180**
+**Fixed in https://github.com/vlang/v/pull/34180**
 
 Reference V from `ea0ce81ca8` and CFabric accept this program and print `é`.
 
@@ -177,6 +961,8 @@ the temporary's address. CFabric passes the original addresses and prints
 
 ## Returning a constant map can expose its values to mutation
 
+**Fixed in https://github.com/vlang/v/pull/34532**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `changed` for this
 program with `v -gc none run main.v`.
 
@@ -201,6 +987,8 @@ the map into the caller's scope and prints `root`.
 
 ## Printing a temporary fixed-array clone can read incorrect values
 
+**Fixed in https://github.com/vlang/v/pull/34533**
+
 With reference V 0.5.3 (`3845720`) on macOS ARM64, this program prints
 `[1, 2]` for the first call and incorrect values for the second using
 `v -gc none run main.v`.
@@ -217,6 +1005,8 @@ fn main() {
 ```
 
 ## Embedded interfaces can silently discard a conflicting method
+
+**Fixed in https://github.com/vlang/v/pull/34535**
 
 Reference V 0.5.3 (`3845720`) accepts these declarations on macOS ARM64.
 
@@ -237,6 +1027,8 @@ CFabric reports the conflicting signatures at the embedding declaration.
 
 ## Implicit integer overflow checks differ for scalars and arrays
 
+**Fixed in https://github.com/vlang/v/pull/33162**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this program with
 `v -gc none run main.v`. It prints `8` and `2147483648`.
 
@@ -255,6 +1047,8 @@ implicit `int`. The uncast SHA-256 round constants in
 `vlib/crypto/sha256/sha256block_generic.v` rely on the array behavior.
 
 ## Embedded structs can lose anonymous callback defaults
+
+**Fixed in https://github.com/vlang/v/pull/34536**
 
 Reference V 0.5.3 (`3845720`) emits an empty C initializer for `run` in
 this program with `V_C_ERROR_BUG_REPORT_DISABLED=1 v -gc none run main.v`.
@@ -279,6 +1073,8 @@ CFabric prints `7`.
 
 ## The reference checker rejects a high-bit `u64` enum value as negative
 
+**Fixed in https://github.com/vlang/v/pull/34537**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 rejects this initializer with
 `v -gc none run main.v`.
 
@@ -298,6 +1094,8 @@ assertion passes.
 
 ## Asserting that an optional empty interface is `none` can emit invalid C
 
+**Fixed in https://github.com/vlang/v/pull/34898**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 fails to compile this application.
 
 ```v
@@ -316,8 +1114,11 @@ Run `V_C_ERROR_BUG_REPORT_DISABLED=1 v -cc clang -gc none run main.v`.
 Clang reports an assignment from `int` to `string` in the generated C.
 Using the same comparison in an `if` statement builds and takes the true
 branch. The assertion also builds when the field type is `?int`.
+Reference V `0ec6ccb98a` compiles and passes the original assertion with Clang.
 
 ## A checkout rename can break imports of its own package
+
+**Verified fixed on reference V `3de7162201`**
 
 With reference V 0.5.3 (`3845720`) on macOS ARM64, a project that imports its
 own package can fail to build when the checkout directory is renamed. This
@@ -340,6 +1141,8 @@ self-import using the manifest's `name` and `base_url`.
 
 ## Repeated `defer(fn)` registrations are grouped by source site
 
+**Documented in https://github.com/vlang/v/pull/35062**
+
 With reference V 0.5.3 (`3845720`), multiple function-scope defer sites in
 one loop run in reverse source order, once per registration. They do not
 interleave in reverse registration order across sites. The blocks see the
@@ -358,6 +1161,8 @@ This prints `b`, `b`, `a`, `a`. CFabric follows the observed order.
 
 ## A C compiler error can trigger an outbound bug report
 
+**Fixed in https://github.com/vlang/v/pull/34900**
+
 Reference V 0.5.3 (`3845720`) invoked `v bug-report-send` after a
 local C diagnostic while building a VTK C consumer. The connection
 failed in the workspace. The driver would send the primary C diagnostic
@@ -367,13 +1172,29 @@ should keep diagnostics offline.
 
 ## The reference ARM64 backend stops on C constants used by VTK
 
+**Fixed in https://github.com/vlang/v/pull/35070**
+
 Reference V 0.5.3 (`3845720`) cannot build VTK's desktop with
 `v -b native -gc none -o /tmp/vtk-desktop app/desktop.v` on macOS ARM64.
 It reports unresolved C constants including `C.SIGSTOP` in
 `os/process_nix.c.v` and `C.BRKINT` in VTK's `lib/platform_nix.c.v`.
 The build also emits `build_expr: unsupported expr kind: assoc` diagnostics.
 
+## Native ARM64 C constant probing depends on output mode
+
+**Documented in https://github.com/vlang/v/pull/35073**
+
+On reference V `3de7162201`, a macOS ARM64 executable can resolve an
+additional constant from a C header through the C toolchain. A `.c.v`
+file including `<limits.h>` accepts `C.CHAR_BIT` for an executable but
+reports an unresolved constant when built as a standalone native object.
+The full VTK native build can also still fail on other third-party C
+constants. These are separate from the target values of `C.SIGSTOP`
+and `C.BRKINT`.
+
 ## The reference ARM64 backend mispasses `f32` to a C variadic call
+
+**Fixed in https://github.com/vlang/v/pull/34709**
 
 On macOS ARM64, reference V 0.5.3 (`3845720`) builds this program with both
 `v -b c -gc none` and `v -b native -gc none`.
@@ -390,6 +1211,10 @@ The C backend prints `V 7 1.5`. The native backend prints `V 7 0.0`.
 The C variadic ABI requires promoting the `f32` argument to `f64`.
 
 ## Implicit `int` literals use a narrower range than `int` storage
+
+**Fixed in https://github.com/vlang/v/pull/33162**
+
+Current reference V `3de7162201` accepts the inferred literal on macOS ARM64.
 
 On macOS ARM64, both reference V 0.5.3 (`3845720`) backends report
 `sizeof(int)` as 8 and print `2147483648` for the value in this program.
@@ -414,6 +1239,10 @@ an implicit `int` overflow. The SHA-256 round-constant table in
 
 ## The reference ARM64 backend uses signed division for a `u64` constant
 
+**Verified fixed on reference V `a0c229603e`**
+
+The native backend now prints `9223372036854775807` and `1` for this example.
+
 On macOS ARM64, reference V 0.5.3 (`3845720`) builds this program with both
 `v -b c -gc none` and `v -b native -gc none`.
 
@@ -433,6 +1262,8 @@ to a function with two `u64` parameters produced the expected quotient
 on both backends.
 
 ## `os.args_after` drops repeated cut words and skips `argv[0]`
+
+**Fixed in https://github.com/vlang/v/pull/34683**
 
 With reference V 0.5.3 (`3845720`) on macOS ARM64, build this program with
 `v -gc none -o /tmp/v-args-cut main.v` and run
@@ -457,7 +1288,9 @@ all extra arguments after the cut and none before it. Both loops in
 
 ## The builtin string field comment overlooks embedded NUL bytes
 
-The comment on `string.len` in `vlib/builtin/string.v` says it always equals
+**Fixed in https://github.com/vlang/v/pull/34892**
+
+The old comment on `string.len` in `vlib/builtin/string.v` said it always equaled
 `strlen(.str)`. Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `3` and
 `1` for the program below with `v -gc none run main.v`.
 
@@ -476,6 +1309,8 @@ counts both bytes while `strlen` stops at the first NUL.
 
 ## `strings.find_between_pair_string` loops with an empty opening marker
 
+**Fixed in https://github.com/vlang/v/pull/34221**
+
 On macOS ARM64, a reference V 0.5.3 (`3845720`) executable built with
 `v -gc none` failed to return within 1.5 seconds for this input.
 
@@ -491,10 +1326,12 @@ The empty opening marker matches a zero-length slice. The match branch
 subtracts one from `i` and the loop increment restores that same position.
 The closing marker is never checked. A control run with nonempty markers
 returned `x[b]y` for `strings.find_between_pair_string('a[x[b]y]z', '[', ']')`.
+CFabric with the updated V standard library returns `''` when either marker
+is empty and still returns `x[b]y` for the nested pair.
 
 ## Casting a local array alias to an array pointer can emit invalid C
 
-**Upstream fix proposed in https://github.com/vlang/v/pull/34075**
+**Fixed in https://github.com/vlang/v/pull/34075**
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this cast in the checker.
 With `V_C_ERROR_BUG_REPORT_DISABLED=1 v -cc clang -gc none run main.v`, Clang
@@ -510,11 +1347,13 @@ fn main() {
 }
 ```
 
-Changing the operand to `&bytes` builds and prints `1`. The original cast also
-works when `bytes` is a mutable method receiver. CFabric points both forms
-at the live array header.
+Current reference V and CFabric point both `&[]u8(bytes)` and `&[]u8(&bytes)`
+at the live array header. A cast of a temporary array from an `if` or `match`
+expression can also return a reference that stays valid in the caller.
 
 ## Borrowed strings and owned clones share the same type
+
+**Documented in https://github.com/vlang/v/pull/34917**
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 compiles this program with
 `v -cc clang -gc none`. It aborts when `free()` tries to release the stack
@@ -538,7 +1377,7 @@ registry before releasing string storage.
 
 ## `array.trim()` can set a negative length in safe code
 
-**Upstream fix proposed in https://github.com/vlang/v/pull/34074**
+**Fixed in https://github.com/vlang/v/pull/34074**
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `-1` for this program
 with `v -cc clang -gc none run main.v`.
@@ -553,7 +1392,7 @@ fn main() {
 
 In `vlib/builtin/array.v`, the nonnegative check only guards the shared-buffer
 path. The negative argument falls through to the assignment to `a.len`.
-CFabric raises a runtime diagnostic before updating the array.
+Current reference V and CFabric raise a runtime diagnostic before updating the array.
 
 ## `tos` is used on builder bytes without a spare terminator slot
 
@@ -568,6 +1407,8 @@ CFabric copies that byte range into terminated storage when the source has
 no spare byte for the terminator.
 
 ## A `filter` callback factory can reference an out-of-scope `it`
+
+**Fixed in https://github.com/vlang/v/pull/34899**
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this call in the
 checker. With `V_C_ERROR_BUG_REPORT_DISABLED=1 v -cc clang -gc none run main.v`,
@@ -590,6 +1431,8 @@ frontend lowering.
 
 ## `vbytes()` accepts a negative length and produces an invalid header
 
+**Fixed in https://github.com/vlang/v/pull/34682**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `-1` for both
 fields with `v -cc clang -gc none run main.v`.
 
@@ -606,6 +1449,8 @@ the header without checking that it is nonnegative. CFabric checks it
 before constructing the view.
 
 ## Enum interpolation can change signedness when the backing type is implicit
+
+**Fixed in https://github.com/vlang/v/pull/34681**
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `kind=4294967293`
 with `v -cc clang -gc none run main.v`.
@@ -631,6 +1476,8 @@ spelling.
 
 ## `\e` decodes differently in strings and runes
 
+**Documented in https://github.com/vlang/v/pull/34919**
+
 On macOS ARM64, reference V 0.5.3 (`3845720`) preserves the two bytes of
 `'\e'` in both the C and native backends. The rune literal decodes to
 U+001B. The C backend also decodes `c'\e'` to byte 27.
@@ -651,6 +1498,8 @@ those bytes in V strings and emits byte 27 for C string and rune literals.
 
 ## Fixed array endpoint methods reference undefined C symbols
 
+**Fixed in https://github.com/vlang/v/pull/34710**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts the endpoint calls
 below. With `v -cc clang -gc none run main.v`, the generated C fails to
 link because `__2int__first` and `__2int__last` are undefined.
@@ -666,6 +1515,8 @@ Changing the literal to a dynamic array builds and runs. CFabric reads
 both endpoints using the fixed array's element type and length.
 
 ## Array predicates evaluate differently across backends
+
+**Documented in https://github.com/vlang/v/pull/35063**
 
 On V 0.5.3 (`3845720`) on macOS ARM64, the default C backend evaluates
 every predicate in `array.any` and `array.all`. The `-b fastc` backend
@@ -688,6 +1539,8 @@ Adding `-b fastc` omits both prints. CFabric follows the default backend's
 predicate evaluation order.
 
 ## The C backend can leave an option field wrapped on the right of `||`
+
+**Verified fixed on reference V `3de7162201`**
 
 Reference V 0.5.3 (`3845720`) accepts this option check. On macOS ARM64,
 `v -cc clang -gc none` fails to compile the generated C because it reads
@@ -713,6 +1566,8 @@ operand when the option is absent.
 
 ## `time.C.timeval` declares widths that differ from the Darwin C ABI
 
+**Fixed in https://github.com/vlang/v/pull/34901**
+
 V 0.5.3 (`3845720`) declares both fields as `u64` in
 `vlib/time/time.c.v`. On macOS ARM64, the C headers define `tv_sec` as
 a signed 8-byte integer and `tv_usec` as a signed 4-byte integer.
@@ -733,9 +1588,12 @@ With `v -cc clang -gc none run`, this prints `u64`, `u64`, and `8`.
 A C probe using `<sys/time.h>` reports `sizeof(stamp.tv_usec) == 4`.
 The generated C can still call `gettimeofday` correctly because it uses
 the system's `struct timeval`. CFabric uses the host headers for both the
-layout and the integer loads.
+layout and the integer loads. Reference V `0ec6ccb98a` prints `i64`, `i32`, and `4`
+on macOS ARM64.
 
 ## Implicit borrowing of a struct constant can return a stack address
+
+**Fixed in https://github.com/vlang/v/pull/35071**
 
 V 0.5.3 (`3845720`) accepts this program with `-cc clang -gc none`:
 
@@ -763,13 +1621,20 @@ In the default C backend, `table_ref` copies the global `table` to an
 automatic local named `__ref_arg_0` and returns the address of that copy
 through `borrow`. The copy's lifetime ends when `table_ref` returns.
 CFabric borrows the constant directly from application storage.
-The same escape occurs with an ordinary local. Replacing the body of
-`table_ref` with `local := Table{values: [3, 5, 7]}` followed by
-`return borrow(local)` produces `return borrow(&local)` in C, where
-`local` has automatic storage. CFabric retains a copy for a call that
-can return the reference.
+
+## Implicit borrowing of a local struct can return a stack address
+
+**Fixed in https://github.com/vlang/v/pull/35072**
+
+The implicit reference can also escape from an ordinary local. Replacing
+the preceding example's `table_ref` body with
+`local := Table{values: [3, 5, 7]}` followed by `return borrow(local)`
+produces `return borrow(&local)` in C, where `local` has automatic
+storage. CFabric retains a copy for a call that can return the reference.
 
 ## Address-taking can discard a local struct's static storage
+
+**Fixed in https://github.com/vlang/v/pull/34711**
 
 V 0.5.3 (`3845720`) with `-cc clang -gc none` allocates a fresh
 `Cache` on each call to `count`. The two references differ and the second
@@ -804,6 +1669,8 @@ address.
 
 ## `termios.set_state` applies settings to descriptor zero
 
+**Fixed in https://github.com/vlang/v/pull/34684**
+
 On macOS ARM64, V 0.5.3 (`3845720`) implements
 `vlib/term/termios/termios_darwin.c.v:set_state(fd, new_state)` by
 calling `tcsetattr(0, C.TCSANOW, ...)`. The Linux implementation uses
@@ -824,6 +1691,8 @@ In a pseudoterminal, the last call prints `0` even though the supplied
 descriptor is invalid. The test reuses the terminal's existing settings.
 
 ## Compile-time `is` and `$match` can ignore `.pointee_type`
+
+**Fixed in https://github.com/vlang/v/pull/34922**
 
 On V 0.5.3 (`3845720`) with `-cc clang -gc none`, the type accessor below
 prints `true` and the compile-time condition prints `false`.
@@ -850,6 +1719,8 @@ CFabric selects the same pointee type in both compile-time constructs.
 
 ## A plus flag silently changes hexadecimal interpolation to decimal
 
+**Fixed in https://github.com/vlang/v/pull/34916**
+
 V 0.5.3 (`3845720`) with `-cc clang -gc none` prints `[42]` for
 `'[${value:+6x}]'` with `value := 42`. It accepts the format and drops
 both the hexadecimal conversion and the width. The interpolation
@@ -858,12 +1729,16 @@ CFabric diagnoses the combination.
 
 ## Negative pointer indices depend on how the offset is written
 
+**Fixed in https://github.com/vlang/v/pull/34712**
+
 V 0.5.3 (`3845720`) with `-cc clang -gc none` rejects
 `unsafe { ptr[-1] }` as a negative index. Given `ptr := &values[1]`,
 `back := -1`, and the same allocation, `unsafe { ptr[back] }` reads
 the preceding element. The two forms use the same offset and address.
 
 ## A channel send shares nested array storage with the sender
+
+**Documented in https://github.com/vlang/v/pull/35064**
 
 V 0.5.3 (`3845720`) prints `9` with `-cc clang -gc none`, also
 with `-autofree`.
@@ -897,6 +1772,8 @@ same element. CFabric copies array storage on send and prints `1`.
 
 ## Vlib's `C.timeval` fields differ from the Darwin C declaration
 
+**Fixed in https://github.com/vlang/v/pull/34901**
+
 V 0.5.3 (`3845720`) declares `tv_sec` and `tv_usec` as `u64` in
 `vlib/os/fd.c.v` and `vlib/time/time.c.v`. On macOS ARM64, C static
 assertions against `<sys/time.h>` confirm that the fields are a signed
@@ -904,6 +1781,8 @@ assertions against `<sys/time.h>` confirm that the fields are a signed
 the native field widths and applies C integer conversion on initialization.
 
 ## Mutable iteration over a slice can write to an immutable array
+
+**Fixed in https://github.com/vlang/v/pull/34220**
 
 V 0.5.3 (`3845720`) prints `23` in this program. Changing the loop's
 source to `values` gives the error that the array is immutable.
@@ -918,11 +1797,15 @@ fn main() {
 }
 ```
 
-CFabric preserves the array's immutability when it creates a slice.
-Mutable iteration over struct references in a slice can modify the
-referenced struct or rebind the loop variable locally.
+Current reference V and CFabric reject this loop because the slice borrows
+immutable elements. Slicing a fixed array view again copies its elements, and
+the copied scalar elements can be changed by a `for mut` loop. CFabric also
+allows a loop over a slice of struct references to modify the pointed-to
+struct or rebind its local loop variable.
 
 ## Integer interpolation ignores precision without a conversion specifier
+
+**Documented in https://github.com/vlang/v/pull/35065**
 
 V 0.5.3 (`3845720`) formats the integer `5` as `05` with
 `${value:02.0}` and as `5` with `${value:.3}`. The same precision
@@ -931,6 +1814,8 @@ with an explicit decimal conversion, as in `${value:.3d}`, is rejected.
 accepts it and preserves the width and padding behavior.
 
 ## Flag enum reflection changes the comparison for bit 31
+
+**Fixed in https://github.com/vlang/v/pull/34895**
 
 V 0.5.3 (`3845720`) with Clang on macOS ARM64 prints `2147483648`
 twice and then `false`. CFabric prints the same numbers and `true`.
@@ -959,6 +1844,8 @@ CFabric compares both values in the enum's unsigned representation.
 
 ## Result propagation into an option-returning test loses the error message
 
+**Fixed in https://github.com/vlang/v/pull/34924**
+
 Reference V 0.5.3 (`54228a4`) on macOS ARM64 accepts this file as
 `propagation_test.v` and reports `failed propagation with error: none`
 with `v -gc none propagation_test.v`.
@@ -981,6 +1868,8 @@ accepts the Result propagation but discards its diagnostic.
 
 ## Array stringification can hide element boundaries
 
+**Documented in https://github.com/vlang/v/pull/35066**
+
 Reference V 0.5.3 (`54228a4`) on macOS ARM64 prints lengths `1` and `2`,
 then renders both arrays as `['a', 'b']` and prints `true`.
 
@@ -1001,6 +1890,8 @@ element verbatim. CFabric matches that display format.
 
 ## Optional dynamic array initialization puts array fields on the option wrapper
 
+**Fixed in https://github.com/vlang/v/pull/34686**
+
 Reference V 0.5.3 (`54228a4`) on macOS ARM64 accepts this source but fails
 to compile the generated C with `v -gc none -cc clang run main.v`.
 
@@ -1016,6 +1907,8 @@ The generated C applies `.len = 1` to `__v_option_Array`, which has no
 `Option([0])`.
 
 ## A multiline dump call breaks an assertion comparison
+
+**Fixed in https://github.com/vlang/v/pull/34685**
 
 Reference V 0.5.3 (`54228a4`) rejects the comparison with
 `expression evaluated but not used` in this program.
@@ -1034,6 +1927,8 @@ accepts the multiline form, prints the dumped value, and evaluates the
 comparison.
 
 ## Imports of same-named sibling modules can resolve to the same module
+
+**Fixed in https://github.com/vlang/v/pull/34923**
 
 Reference V 0.5.3 (`54228a4` and `70be23c`) on macOS ARM64 prints `11` twice
 with `v -gc none -cc clang run main.v` in the project below. CFabric prints
@@ -1071,6 +1966,8 @@ but V binds both calls to the western copy.
 
 ## Printing an option containing a nil struct reference crashes
 
+**Fixed in https://github.com/vlang/v/pull/34714**
+
 Reference V 0.5.3 (`54228a4` and `70be23c`) on macOS ARM64 prints `true`
 and then faults with signal 11 when run with
 `v -gc none -cc clang run main.v`.
@@ -1093,6 +1990,8 @@ checks the reference before reading any fields and prints `Option(&nil)`.
 
 ## `typeof` loses the result type of a fixed array's `sorted()`
 
+**Fixed in https://github.com/vlang/v/pull/34713**
+
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints
 `[]int` followed by `unknown` with `v -gc none -cc clang run main.v`.
 
@@ -1109,6 +2008,8 @@ Both expressions refer to a dynamic array of integers. CFabric reports
 `[]int` for both operands without running the sort inside `typeof`.
 
 ## `sort_with_compare` skips type checking for inline callbacks
+
+**Fixed in https://github.com/vlang/v/pull/34716**
 
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 accepts and
 runs this program with `v -gc none -cc clang run main.v`.
@@ -1131,6 +2032,8 @@ string comparator for an empty integer array. CFabric checks the element
 type in both callback forms.
 
 ## Assigning a field through a missing outer map key discards the update
+
+**Documented in https://github.com/vlang/v/pull/34920**
 
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints `0`
 then `1` with `v -gc none -cc clang run main.v`.
@@ -1158,6 +2061,8 @@ checks the first case.
 
 ## Initializing a fixed array alias emits a struct field designator
 
+**Fixed in https://github.com/vlang/v/pull/34687**
+
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 emits C that
 Clang rejects with `v -gc none -cc clang run main.v`.
 
@@ -1176,6 +2081,8 @@ CFabric prints `3` for both forms.
 
 ## A plus sign changes binary interpolation to decimal
 
+**Fixed in https://github.com/vlang/v/pull/34896**
+
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints
 `101010`, `42`, and `42` with `v -gc none -cc clang run main.v`.
 
@@ -1192,6 +2099,8 @@ The sign flag changes the base and discards the requested padding.
 CFabric accepts binary padding and diagnoses the explicit plus flag.
 
 ## Incrementing a common sum-type field emits an invalid C assignment
+
+**Fixed in https://github.com/vlang/v/pull/34715**
 
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 accepts
 this source, then Clang rejects the generated C with
@@ -1224,6 +2133,8 @@ active field's address and prints `2` with either form.
 
 ## A global array constructor emits an undeclared index variable
 
+**Fixed in https://github.com/vlang/v/pull/34717**
+
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 accepts
 this source, then Clang rejects the generated C with
 `v -nocache -gc none -cc clang run main.v`.
@@ -1245,6 +2156,8 @@ works as a local declaration inside `main`. CFabric binds `index` to
 the loop counter in both locations, and the assertion passes.
 
 ## Fixed-array match cases are evaluated past the first match
+
+**Fixed in https://github.com/vlang/v/pull/34897**
 
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints
 `1234` with `v -nocache -gc none -cc clang run main.v`.
@@ -1277,6 +2190,8 @@ print `123`. CFabric prints `123` for all three types.
 
 ## Fixed floating-point arrays compare signed zero by representation
 
+**CFabric aligned with reference V `cab2e7f328`** ([upstream discussion](https://github.com/vlang/v/pull/34718))
+
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints
 `true`, `true`, and `false` with `v -nocache -gc none -cc clang run main.v`.
 
@@ -1290,13 +2205,15 @@ fn main() {
 }
 ```
 
-The generated C uses `memcmp` for the fixed array, so it observes the
-sign bit. CFabric compares elements by numeric value for both array
-types. For map keys, both compilers preserve the distinct floating-point
-representations, so positive and negative zero can identify separate
-entries.
+Both reference backends at `cab2e7f328` still produce those three
+values. CFabric now matches them. Fixed arrays compare the stored bits,
+including the sign bit of zero and the payload of a NaN. Dynamic arrays
+compare elements numerically. Floating-point map keys retain distinct
+representations for positive and negative zero.
 
 ## Mutable iteration over a map reference copies option values
+
+**Documented in https://github.com/vlang/v/pull/35067**
 
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints
 `Option(41)` and `Option(43)` with `v -nocache -gc none -cc clang run main.v`.
@@ -1322,6 +2239,8 @@ follows this distinction for compatibility.
 
 ## Casting a returned map reference can leave it on the stack
 
+**Fixed in https://github.com/vlang/v/pull/34925**
+
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 segfaults
 with `v -nocache -gc none -cc clang run main.v`.
 
@@ -1346,6 +2265,8 @@ frame is gone when the caller tries to update the map. With
 program prints `5`. CFabric retains the map for both return forms.
 
 ## A fixed-array initializer inside sizeof runs at runtime
+
+**Fixed in https://github.com/vlang/v/pull/34894**
 
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints
 `4` and `1` with `v -nocache -gc none -cc clang run main.v`.
@@ -1373,6 +2294,8 @@ the call after computing the array size. CFabric inspects the operand
 type and prints `4` and `0`.
 
 ## Flag enum all evaluates its argument twice
+
+**Fixed in https://github.com/vlang/v/pull/34688**
 
 Reference V 0.5.3 (`54228a4` and `d630812`) on macOS ARM64 prints
 `true` and `2` with `v -nocache -gc none -cc clang run main.v`.
@@ -1404,3 +2327,127 @@ fn main() {
 The generated C emits the argument in both the bitwise intersection
 and the equality check. CFabric uses the same evaluated value in both
 places and prints `true` and `1`.
+
+## The ARM64 backend converts a nonzero integer to false
+
+**Fixed in https://github.com/vlang/v/pull/34689**
+
+Reference V `7db554fe71` on macOS ARM64 prints `false` and `0` with
+`v -gc none -b arm64 run main.v`. The C backend with Clang and CFabric
+print `true` and `1`. An unsafe cast to `bool` maps every nonzero
+integer to `true`.
+
+```v
+@[noinline]
+fn as_bool(n int) bool {
+	return unsafe { bool(n) }
+}
+
+fn main() {
+	positive := as_bool(10)
+	println(positive == true)
+	println(int(positive))
+}
+```
+
+The upstream `vlib/v/tests/bool_cast_int_test.v` also fails in the
+ARM64 backend at the assertion `v10 == true`.
+
+## The ARM64 backend misreads an element of a returned fixed array
+
+**Fixed in https://github.com/vlang/v/pull/34690**
+
+Reference V `7db554fe71` on macOS ARM64 prints an incorrect, varying
+integer on the first line and `40` on the second with
+`v -gc none -b arm64 run main.v`. The C backend with Clang and CFabric
+print `40` on both lines.
+
+```v
+@[noinline]
+fn make(count int) [2]int {
+	return [count, count + 1]!
+}
+
+fn main() {
+	println(make(40)[0])
+	values := make(40)
+	println(values[0])
+}
+```
+
+In the upstream `vlib/v/tests/builtin_arrays/fixed_array_conditional_copy_test.v`,
+the ARM64 backend also fails on the assertion that indexes the result of
+`conditional_army(&army, .town, 1)` directly.
+
+## Reversing an unsigned loop comparison bypasses its overflow guard
+
+**Fixed in https://github.com/vlang/v/pull/34893**
+
+Reference V `7db554fe71` on macOS ARM64 prints `254`, `255`, and `0`
+with both `v -gc none -cc clang run main.v` and
+`v -gc none -b arm64 run main.v`. Writing the equivalent condition
+`i <= upper` makes both backends stop after `255`. CFabric stops after
+`255` with either spelling.
+
+```v
+fn main() {
+	upper := u8(255)
+	mut count := 0
+	for i := u8(254); upper >= i; i++ {
+		println(i)
+		count++
+		if count == 3 {
+			break
+		}
+	}
+}
+```
+
+The explicit break limits the output if the counter wraps.
+
+## The ARM64 backend overflows its stack on a recursive interface field
+
+**Fixed in https://github.com/vlang/v/pull/34914**
+
+Reference V `0ec6ccb98a` on macOS ARM64 fails during compilation with
+`v -gc none -b arm64 run main.v`. The compiler reports a stack overflow
+and exits with status 139. Its stack trace repeatedly enters
+`ssa__Builder__register_checker_interface`, `ssa__Builder__ssa_type_from_checker_type`
+and `ssa__Builder__register_checker_interface_inner`.
+
+```v
+interface Link {
+	next ?&Link
+}
+
+struct Node implements Link {
+	next ?&Link
+}
+
+fn main() {
+	node := Link(Node{})
+	println(node.next == none)
+}
+```
+
+Both `v -gc none -cc clang run main.v` and CFabric print `true`. The
+optional reference is empty, so this program never follows a link.
+
+## The ARM64 backend prints a spurious number for a successful void option
+
+**Fixed in https://github.com/vlang/v/pull/34915**
+
+Reference V `0ec6ccb98a` on macOS ARM64 prints `Option(4294967297)` with
+`v -gc none -b arm64 run main.v`. Both `v -gc none -cc clang run main.v`
+and CFabric print `Option(0)`.
+
+```v
+fn success() ? {}
+
+fn main() {
+	println(success())
+}
+```
+
+An explicit bare `return` gives the same discrepancy. Returning `none`
+instead prints `Option(none)` on both V backends.

@@ -29,6 +29,12 @@ static bool regular_file(const char *path) {
     return stat(path, &status) == 0 && S_ISREG(status.st_mode);
 }
 
+static bool same_file(const char *path, const struct stat *other) {
+    struct stat status;
+    return path && stat(path, &status) == 0 &&
+           status.st_dev == other->st_dev && status.st_ino == other->st_ino;
+}
+
 bool v_is_source_directory(const char *path) {
     if (!path || !directory(path)) return false;
     DIR *dir = opendir(path);
@@ -88,8 +94,12 @@ bool v_target_bsd(void) {
            !strcmp(target, "netbsd") || !strcmp(target, "dragonfly");
 }
 
+bool v_is_c_file(const char *path) {
+    return path && suffix(path, ".c.v");
+}
+
 static CfStr source_stem(const char *name) {
-    return cf_str(name, strlen(name) - (suffix(name, ".c.v") ? 4 : 2));
+    return cf_str(name, strlen(name) - (v_is_c_file(name) ? 4 : 2));
 }
 
 static size_t arch_suffix(CfStr stem, int *arch) {
@@ -134,7 +144,7 @@ static int source_rank(const char *path, CfStr *family) {
     size_t tail = arch_suffix(*family, &arch);
     bool specialized = tail && family->ptr[family->len - tail] == '.';
     if (specialized) family->len -= tail;
-    return suffix(path, ".c.v") ? 2 : specialized;
+    return v_is_c_file(path) ? 2 : specialized;
 }
 
 bool v_source_override(const char *common, const char *specialized) {
@@ -220,7 +230,7 @@ static void parent(char *path) {
     else *last = '\0';
 }
 
-static void find_project_root(char root[PATH_MAX], const char *entry_directory) {
+static bool find_project_root(char root[PATH_MAX], const char *entry_directory) {
     strcpy(root, entry_directory);
     char current[PATH_MAX];
     strcpy(current, entry_directory);
@@ -229,11 +239,32 @@ static void find_project_root(char root[PATH_MAX], const char *entry_directory) 
         join_path(marker, current, "v.mod");
         if (regular_file(marker)) {
             strcpy(root, current);
-            return;
+            return true;
         }
-        if (!strcmp(current, "/")) return;
+        if (!strcmp(current, "/")) return false;
         parent(current);
     }
+}
+
+void v_module_root(const VProgram *program, uint16_t file, char root[PATH_MAX]) {
+    uint16_t module = program->files[file].module;
+    if (module == V_BUILTIN_NAMESPACE) {
+        strcpy(root, program->vlib_project_root);
+    } else if (!module || !find_project_root(root, program->modules[module].directory)) {
+        strcpy(root, program->root);
+    }
+}
+
+uint32_t v_location_literal(const VFile *file, VToken token) {
+    char text[PATH_MAX];
+    if (token.kind == V_CT_LINE) {
+        snprintf(text, sizeof(text), "%d", token.line);
+    } else {
+        if (!file->path) cf_die(token.line, "V: @FILE and @DIR require a source file");
+        if (!realpath(file->path, text)) cf_die(token.line, "V: cannot locate source file '%s'", file->path);
+        if (token.kind == V_CT_DIR) parent(text);
+    }
+    return v_store_string_text(cf_str_cstr(text), token.line);
 }
 
 uint32_t v_manifest_literal(VProgram *program, uint16_t file_id, int line) {
@@ -266,6 +297,21 @@ uint32_t v_manifest_literal(VProgram *program, uint16_t file_id, int line) {
     data[program->manifest_count++] = (VManifestLiteral){duplicate(manifest), offset};
     file->manifest_literal = offset + 1;
     return offset;
+}
+
+/* A V checkout keeps vlib beside the compiler. Follow installation symlinks,
+ * but let launch scripts and nonstandard layouts report their own VROOT. */
+static bool installed_vroot(char root[PATH_MAX]) {
+    if (!cf_find_executable("v", root)) return false;
+    FILE *file = fopen(root, "rb");
+    if (!file) return false;
+    int first = fgetc(file);
+    fclose(file);
+    if (first == EOF || first == '#') return false;
+    parent(root);
+    char builtin[PATH_MAX];
+    int n = snprintf(builtin, sizeof(builtin), "%s/vlib/builtin/builtin.v", root);
+    return n > 0 && (size_t)n < sizeof(builtin) && regular_file(builtin);
 }
 
 static bool query_vroot(char root[PATH_MAX]) {
@@ -323,7 +369,7 @@ static void discover_vlib(VProgram *program) {
     const char *vroot = getenv("VROOT");
     char detected[PATH_MAX];
     if (!vroot || !*vroot) {
-        if (!query_vroot(detected)) return;
+        if (!installed_vroot(detected) && !query_vroot(detected)) return;
         vroot = detected;
     }
     join_path(program->vlib, vroot, "vlib");
@@ -624,13 +670,23 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
     g_cf.diagnostic_file = file->path;
     VLexer lex = {.next = source, .token.line = 1};
     v_advance(&lex);
-    if (lex.token.kind == '@') {
-        VLexer header = lex;
-        if (take(&header, '@') && take(&header, '[') && header.token.kind == V_NAME &&
-            cf_str_eq(header.token.text, CF_STR_LIT("has_globals"))) {
+    /* Consume attributes only when they belong to the module. */
+    VLexer header = lex;
+    bool translated = false;
+    while (take(&header, '@') && take(&header, '[')) {
+        do {
+            if (header.token.kind != V_NAME) break;
+            if (cf_str_eq(header.token.text, CF_STR_LIT("translated"))) translated = true;
+            else if (!cf_str_eq(header.token.text, CF_STR_LIT("has_globals")) &&
+                     !cf_str_eq(header.token.text, CF_STR_LIT("generated")) &&
+                     !cf_str_eq(header.token.text, CF_STR_LIT("strict_map_index"))) break;
             v_advance(&header);
-            expect(&header, ']', "']' after has_globals");
-            if (header.token.kind == V_MODULE) lex = header;
+        } while (take(&header, ';'));
+        if (!take(&header, ']')) break;
+        if (header.token.kind == V_MODULE) {
+            lex = header;
+            file->translated = translated;
+            break;
         }
     }
     CfStr name = CF_STR_LIT("main");
@@ -758,7 +814,50 @@ static bool search_builtin_conditional(VLexer *lex, const VBuiltinSearch *search
     return false;
 }
 
-static bool search_builtin_scope(VLexer lex, const VBuiltinSearch *search, VLexer *declaration, unsigned depth) {
+/* Keep the lexer position before attributes, leaving receiver matching,
+ * access checks and parsing to the normal declaration reader. */
+typedef struct {
+    VLexer start;
+    size_t next;
+} VBuiltinCandidate;
+
+enum { BUILTIN_BUCKETS = 64 };
+typedef struct VBuiltinIndex {
+    VLexer cursor;
+    size_t heads[BUILTIN_BUCKETS];
+    CF_VEC(VBuiltinCandidate) candidates;
+} VBuiltinIndex;
+
+static void index_builtin(VBuiltinIndex *index, VLexer start, VLexer head) {
+    int kind = head.token.kind;
+    if (kind != V_FN && kind != V_STRUCT && kind != V_ENUM && kind != V_CONST) return;
+    v_advance(&head);
+    if (kind == V_FN && head.token.kind == '(') v_skip_group(&head, '(');
+    if (head.token.kind != V_NAME) return;
+    size_t bucket = cf_str_hash(head.token.text) % BUILTIN_BUCKETS;
+    VBuiltinCandidate *items = cf_vec_reserve(index->candidates.data, &index->candidates.capacity,
+                                             index->candidates.count + 1, sizeof(*items));
+    if (!items) cf_die(start.token.line, "V: cannot index builtin declarations");
+    index->candidates.data = items;
+    items[index->candidates.count++] = (VBuiltinCandidate){start, index->heads[bucket]};
+    index->heads[bucket] = index->candidates.count;
+}
+
+static bool builtin_matches(VLexer head, const VBuiltinSearch *search) {
+    int kind = search->kind;
+    if (kind == V_FN) return matching_builtin_function(head, search->name, search->receiver);
+    return take(&head, kind) && head.token.kind == V_NAME && cf_str_eq(head.token.text, search->name) &&
+           take(&head, V_NAME) && (kind == V_CONST ? head.token.kind == '=' : head.token.kind == '{' ||
+                                   (kind == V_ENUM && head.token.kind == V_AS));
+}
+
+static bool builtin_head(VLexer *lex) {
+    while (take(lex, '@') && lex->token.kind == '[') v_skip_group(lex, '[');
+    return take(lex, V_PUB);
+}
+
+static bool scan_builtin_scope(VLexer lex, const VBuiltinSearch *search, VLexer *declaration,
+                               unsigned depth, VBuiltinIndex *index) {
     while (lex.token.kind && lex.token.kind != '}') {
         if (lex.token.kind == V_CT_IF && search->test_condition) {
             if (search_builtin_conditional(&lex, search, declaration, depth)) return true;
@@ -769,20 +868,47 @@ static bool search_builtin_scope(VLexer lex, const VBuiltinSearch *search, VLexe
             continue;
         }
         VLexer start = lex;
-        while (take(&lex, '@') && lex.token.kind == '[') v_skip_group(&lex, '[');
-        bool public = take(&lex, V_PUB);
-        VLexer head = lex;
-        int kind = search->kind;
-        bool matches = kind == V_FN ? matching_builtin_function(head, search->name, search->receiver)
-            : take(&head, kind) && head.token.kind == V_NAME && cf_str_eq(head.token.text, search->name) &&
-              take(&head, V_NAME) &&
-              (kind == V_CONST ? head.token.kind == '=' : head.token.kind == '{' ||
-               (kind == V_ENUM && head.token.kind == V_AS));
-        if ((public || search->local) && matches) {
+        bool public = builtin_head(&lex);
+        if (index) index_builtin(index, start, lex);
+        bool match = (public || search->local) && builtin_matches(lex, search);
+        if (lex.token.kind && lex.token.text.ptr == start.token.text.ptr) v_advance(&lex);
+        if (match) {
             if (declaration) *declaration = start;
+            if (index) index->cursor = lex;
             return true;
         }
-        if (lex.token.kind && lex.token.text.ptr == start.token.text.ptr) v_advance(&lex);
+    }
+    if (index) index->cursor = lex;
+    return false;
+}
+
+static bool search_builtin_scope(VLexer lex, const VBuiltinSearch *search, VLexer *declaration, unsigned depth) {
+    return scan_builtin_scope(lex, search, declaration, depth, NULL);
+}
+
+static bool search_builtin_index(VBuiltinIndex *index, const VBuiltinSearch *search, VLexer *declaration) {
+    size_t bucket = cf_str_hash(search->name) % BUILTIN_BUCKETS;
+    const VBuiltinCandidate *first = NULL;
+    /* Chains run backwards. Keep the earliest matching declaration. */
+    for (size_t i = index->heads[bucket]; i;) {
+        const VBuiltinCandidate *candidate = &index->candidates.data[i - 1];
+        VLexer head = candidate->start;
+        if ((builtin_head(&head) || search->local) && builtin_matches(head, search)) first = candidate;
+        i = candidate->next;
+    }
+    if (first) {
+        if (declaration) *declaration = first->start;
+        return true;
+    }
+    /* Stop at a match. Unused portions of a builtin may use syntax outside
+     * the frontend's subset, so indexing must stay as lazy as lookup. */
+    return scan_builtin_scope(index->cursor, search, declaration, 0, index);
+}
+
+static bool contains_symbol(const char *source, const char *symbol, size_t len) {
+    for (const char *match = source; (match = strstr(match, symbol)); match++) {
+        if ((match == source || !v_name_char((unsigned char)match[-1])) &&
+            !v_name_char((unsigned char)match[len])) return true;
     }
     return false;
 }
@@ -797,24 +923,26 @@ static int find_builtin_in_file(VProgram *program, VBuiltinEntry *entry, const c
     int id = entry->file;
     bool loaded = id >= 0;
     char *source = loaded ? program->files[id].owned_source : entry->source;
-    if (!source) return -1;
-    /* A substring of a longer identifier cannot name a declaration. */
-    if (!search->name.len) return -1;
-    const char *match = source;
-    size_t len = search->name.len;
-    for (;;) {
-        match = strstr(match, symbol);
-        if (!match) return -1;
-        if ((match == source || !v_name_char((unsigned char)match[-1])) &&
-            !v_name_char((unsigned char)match[len])) break;
-        match++;
-    }
-
+    if (!source || !search->name.len) return -1;
+    /* Conditional C declarations need the active branch for each lookup. */
+    VBuiltinIndex *index = search->test_condition ? NULL : entry->index;
+    if ((!index || index->cursor.token.kind) && !contains_symbol(source, symbol, search->name.len)) return -1;
     const char *saved = g_cf.diagnostic_file;
     g_cf.diagnostic_file = path;
-    VLexer lex = {.next = source, .token.line = 1};
-    v_advance(&lex);
-    bool found = search_builtin_scope(lex, search, declaration, 0);
+    bool found;
+    if (search->test_condition) {
+        VLexer lex = {.next = source, .token.line = 1};
+        v_advance(&lex);
+        found = search_builtin_scope(lex, search, declaration, 0);
+    } else {
+        if (!index) {
+            index = entry->index = calloc(1, sizeof(*index));
+            if (!index) cf_die(0, "V: cannot allocate builtin index");
+            index->cursor = (VLexer){.next = source, .token.line = 1};
+            v_advance(&index->cursor);
+        }
+        found = search_builtin_index(index, search, declaration);
+    }
     if (!loaded && found) {
         if (program->file_count == V_MAX_FILES) cf_die(0, "V: too many source files");
         id = program->file_count++;
@@ -989,7 +1117,11 @@ static void load_directory(VProgram *program, uint16_t id, bool portable_bits, b
         join_path(standard, path, "bits.v");
         portable_bits = regular_file(standard);
     }
+    /* A file entry has already been loaded, possibly under a relative path or alias. */
+    struct stat entry;
+    bool have_entry = same_module_only && stat(program->files[0].path, &entry) == 0;
     for (size_t i = 0; i < files.count; i++) {
+        if (have_entry && same_file(files.data[i], &entry)) continue;
         const char *name = strrchr(files.data[i], '/') + 1;
         /* The installed bits module includes portable versions of its asm routines. */
         if (portable_bits && (!strcmp(name, "bits.arm64.v") || !strcmp(name, "bits.amd64.v"))) continue;
@@ -999,11 +1131,51 @@ static void load_directory(VProgram *program, uint16_t id, bool portable_bits, b
     free_source_list(files);
 }
 
+/* Builtin methods are registered on first use, after the module passes.
+ * Bring in the library used by numeric string conversions before those
+ * passes, without making strconv visible to the importing source. */
+static bool uses_numeric_conversion(VLexer lex) {
+    static const char *names[] = {"int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+                                  "f32", "f64", "parse_int", "parse_uint"};
+    while (lex.token.kind) {
+        /* Interpolated expressions are one token until body lowering. */
+        if (lex.token.kind == V_INTERPOLATED_STRING && memchr(lex.token.text.ptr, '.', lex.token.text.len))
+            return true;
+        if (lex.token.kind == V_FLOAT || (lex.token.kind == V_NAME &&
+            (cf_str_eq(lex.token.text, CF_STR_LIT("f32")) || cf_str_eq(lex.token.text, CF_STR_LIT("f64")))))
+            return true;
+        if (!take(&lex, '.')) {
+            v_advance(&lex);
+            continue;
+        }
+        if (lex.token.kind != V_NAME) continue;
+        CfStr name = lex.token.text;
+        v_advance(&lex);
+        if (lex.token.kind == '(')
+            for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+                if (cf_str_eq(name, cf_str_cstr(names[i]))) return true;
+    }
+    return false;
+}
+
+static void load_numeric_conversions(VProgram *program) {
+    discover_vlib(program);
+    if (!program->vlib[0]) return;
+    char path[PATH_MAX], canonical[PATH_MAX];
+    resolve_vlib_module(program, "strconv", path);
+    if (!realpath(path, canonical) || loaded_module(program, canonical) >= 0) return;
+    if (program->module_count == V_MAX_MODULES) cf_die(0, "V: too many modules");
+    uint16_t id = program->module_count++;
+    program->modules[id] = (VModule){.directory = duplicate(canonical)};
+    load_directory(program, id, false, false);
+}
+
 void v_load_program(VProgram *program, const char *path, const char *source,
                     VCondition test_condition, void *context) {
     char canonical[PATH_MAX];
     if (!realpath(path ? path : ".", canonical)) cf_die(0, "V: cannot find input '%s'", path ? path : ".");
     bool grouped = path && directory(canonical);
+    bool main_file = path && suffix(canonical, "/main.v");
     if (path && !grouped) parent(canonical);
     find_project_root(program->root, canonical);
     program->module_count = 1;
@@ -1013,13 +1185,20 @@ void v_load_program(VProgram *program, const char *path, const char *source,
     } else {
         load_file(program, 0, path, source, false);
         CfStr name = program->modules[0].name;
-        if (v_is_test_file(path) && program->files[0].declares_module && !cf_str_eq(name, CF_STR_LIT("builtin")))
+        bool application = main_file && cf_str_eq(name, CF_STR_LIT("main"));
+        bool test = v_is_test_file(path) && !cf_str_eq(name, CF_STR_LIT("builtin"));
+        if (program->files[0].declares_module && (application || test))
             load_directory(program, 0, false, true);
     }
+    bool conversions = false;
     for (uint16_t i = 0; i < program->file_count; i++) {
         VFile *file = &program->files[i];
         g_cf.diagnostic_file = file->path;
         read_header_imports(program, file, file->declarations, true, test_condition, context, 0);
+        if (!conversions && uses_numeric_conversion(file->declarations)) {
+            conversions = true;
+            load_numeric_conversions(program);
+        }
     }
 }
 
@@ -1027,11 +1206,16 @@ void v_check_output(const VProgram *program, const char *path) {
     struct stat output;
     if (!path || stat(path, &output)) return;
     for (uint16_t i = 0; i < program->file_count; i++) {
-        const char *input = program->files[i].path;
-        struct stat source;
-        if (input && !stat(input, &source) && source.st_dev == output.st_dev && source.st_ino == output.st_ino)
+        if (same_file(program->files[i].path, &output))
             cf_die(0, "output '%s' is an input file", path);
     }
+}
+
+static void free_builtin_entry(VBuiltinEntry *entry) {
+    if (entry->index) free(entry->index->candidates.data);
+    free(entry->index);
+    free(entry->source);
+    free(entry->path);
 }
 
 void v_free_program(VProgram *program) {
@@ -1044,13 +1228,9 @@ void v_free_program(VProgram *program) {
     for (size_t i = 0; i < program->manifest_count; i++) free(program->manifests[i].path);
     free(program->manifests);
     VBuiltinCache *builtin = &program->builtin;
-    for (size_t i = 0; i < builtin->entry_count; i++) {
-        free(builtin->entries[i].path);
-        free(builtin->entries[i].source);
-    }
+    for (size_t i = 0; i < builtin->entry_count; i++) free_builtin_entry(&builtin->entries[i]);
     free(builtin->entries);
     free(builtin->matches);
-    free(builtin->c_functions.path);
-    free(builtin->c_functions.source);
+    free_builtin_entry(&builtin->c_functions);
     *program = (VProgram){0};
 }

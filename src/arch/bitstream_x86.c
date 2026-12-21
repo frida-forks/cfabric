@@ -38,13 +38,15 @@ enum X86FixKind {
     XF_ABS_STRING   = CF_X86_FIX_ABS_STRING,
     XF_ABS_CORE     = CF_X86_FIX_ABS_CORE,
     XF_ABS_EXTERN   = CF_X86_FIX_ABS_EXTERN,
-    XF_LBL_ABS32    = CF_X86_FIX_LBL_ABS32
+    XF_LBL_ABS32    = CF_X86_FIX_LBL_ABS32,
+    XF_ABS_TLS      = CF_X86_FIX_ABS_TLS,
+    XF_TLS_INDEX    = CF_X86_FIX_TLS_INDEX
 };
 
 /* Relocatable ELF32 output: absolute references and cross-symbol calls become
  * relocations for the linker instead of being patched to runtime addresses. */
 static bool x86_object_mode(void) {
-    return (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+    return (g_cf.cli_flags & CLI_HOSTED) != 0;
 }
 
 typedef struct {
@@ -215,15 +217,13 @@ static void mov_fix32(uint8_t rd, uint32_t kind, uint32_t target_id) {
 }
 
 /* --- Frame slots ------------------------------------------------------------ */
-/* Extra Flip-Flop slots are 8 bytes apart: a spilled double needs a full
- * 8-byte home and the integer slots simply waste the upper half. */
+/* Bases mark the high end of each downward-growing area. Slot zero must
+ * fit a full double below that boundary, clear of the saved edi. */
 static int32_t extra_disp(uint32_t slot) {
-    return -(int32_t)(s_extra_base + slot * 8u);
+    return -(int32_t)(s_extra_base + (slot + 1u) * 8u);
 }
 static int32_t spill_disp(uint32_t slot) {
-    /* One 8-byte slot per spilled wire: x87 values are up to 8 bytes and the
-     * frame accounts for num_spills * 8. */
-    return -(int32_t)(s_spill_base + slot * 8u);
+    return -(int32_t)(s_spill_base + (slot + 1u) * 8u);
 }
 /* Local objects are laid out upward from the low end of the local region, so
  * the object at `off` starts at [ebp - local_top + off].  Addressing them from
@@ -365,8 +365,13 @@ static void emit_prologue(IPCore *core) {
             continue;
         }
         if (phys == REG_SPILLED) {
+            int32_t dst = extra_disp(core->slots[p].spill_idx);
             mov_rm(X_EAX, X_EBP, -1, 0, src);
-            mov_mr(X_EBP, -1, 0, extra_disp(core->slots[p].spill_idx), X_EAX);
+            mov_mr(X_EBP, -1, 0, dst, X_EAX);
+            if (ty_is_float(pty) && !ty_is_f32(pty)) {
+                mov_rm(X_EAX, X_EBP, -1, 0, src + 4);
+                mov_mr(X_EBP, -1, 0, dst + 4, X_EAX);
+            }
         } else if (phys != REG_NONE) {
             mov_rm(phys, X_EBP, -1, 0, src);
         }
@@ -504,6 +509,7 @@ static void emit_core_code(IPCore *core) {
         const Node *n = &g_cf.nodes[i];
         s_cur_node = i;
         if (n->flags & FLAG_DEAD) continue;
+        if (CF_DEBUG) cf_debug_pc(s_off, CF_DEBUG->nodes[i]);
         uint8_t op = n->op;
         if ((n->flags & FLAG_FLOAT) && op != OP_ARG && !x86_handles_fp(op))
             cf_die(0, "IA-32: floating point op %s is not implemented yet (core=%s node=%u)",
@@ -940,8 +946,8 @@ static void emit_core_code(IPCore *core) {
                 break;
             default: cf_die(0, "IA-32: bad FP condition %u", n->aux);
             }
+            pop_r(X_EAX); /* A spilled comparison uses eax for its result. */
             eb(0x0F); eb(0xB6); modrm_rr((uint8_t)rd, X_ECX); /* movzx rd, cl */
-            pop_r(X_EAX);
             store_int_dst(n, rd);
             break;
         }
@@ -1053,6 +1059,36 @@ static void emit_core_code(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_TLS_ADDR: {
+            if (n->aux) cf_die(0, "IA-32 hosted TLS: extern thread-local is not supported yet");
+            if (cf_target_windows()) {
+                if (!x86_object_mode()) cf_die(0, "IA-32 TLS requires a hosted image or object");
+                uint32_t rd = dst_int_reg(n, X_EAX);
+                eb(0x64); eb(0xA1); e32(0x2C);  /* mov eax, fs:[0x2c] */
+                eb(0x8B); eb(0x0D); add_fixup(XF_TLS_INDEX, 0); /* mov ecx, [_tls_index] */
+                eb(0x8B); eb(0x04); eb(0x88);   /* mov eax, [eax + ecx*4] */
+                eb(0x05); add_fixup(XF_ABS_TLS, (uint32_t)n->imm); /* add eax, TLS offset */
+                if (rd != X_EAX) mov_rr((uint8_t)rd, X_EAX);
+                store_int_dst(n, rd);
+                break;
+            }
+            if (!x86_object_mode()) cf_die(0, "IA-32 TLS requires a hosted image or object");
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            if (g_cf.cli_flags & CLI_SHARED) {
+                /* i386 ___tls_get_addr takes &tls_index in eax (regparm). */
+                mov_fix32(X_EAX, XF_ABS_TLS, (uint32_t)n->imm);
+                eb(0xE8);
+                add_fixup(XF_EXTERN_REL32, cf_elf32_tls_resolver());
+            } else {
+                eb(0x65); eb(0xA1); e32(0);          /* mov eax, gs:[0] */
+                mov_fix32(X_ECX, XF_ABS_TLS, (uint32_t)n->imm);
+                eb(0x8B); modrm_mem(X_ECX, X_ECX, -1, 0, 0); /* mov ecx,[ecx] */
+                alu_rr(0, X_EAX, X_ECX);             /* add eax, ecx */
+            }
+            if (rd != X_EAX) mov_rr((uint8_t)rd, X_EAX);
+            store_int_dst(n, rd);
+            break;
+        }
         case OP_STR_ADDR: {
             uint32_t rd = dst_int_reg(n, X_EAX);
             mov_fix32((uint8_t)rd, XF_ABS_STRING, (uint32_t)n->imm);
@@ -1153,9 +1189,16 @@ static void emit_core_code(IPCore *core) {
             break;
 
         case OP_CORE_CALL: case OP_CORE_TAIL: case OP_CALL_IND: case OP_EXTERN_CALL: {
-            if (op == OP_EXTERN_CALL && !x86_object_mode())
-                cf_die(0, "IA-32: extern call '%s' is not available in bare-metal mode",
-                       g_cf.externs[n->imm].name);
+            bool dos_console = op == OP_EXTERN_CALL && !x86_object_mode();
+            if (dos_console) {
+                const ExternFn *fn = &g_cf.externs[n->imm];
+                if (!cf_target_dos32() || s_argc != 1 || !(cf_console_puts(fn) || cf_console_putchar(fn)))
+                    cf_die(0, "IA-32: extern call '%s' is not available in bare-metal mode", fn->name);
+                /* These leaf wrappers use EAX for both argument and result. */
+                uint32_t reg = load_int_op(s_args[0].wire, X_EAX);
+                if (reg != X_EAX) mov_rr(X_EAX, (uint8_t)reg);
+                s_argc = 0;
+            }
             /* cdecl: push the padding first (higher addresses), then the
              * arguments in reverse order so arg0 ends up at [esp]. */
             /* Resolve each argument's stack width first: cdecl alignment
@@ -1520,17 +1563,88 @@ static void emit_core_code(IPCore *core) {
 /* --- Driver ---------------------------------------------------------------- */
 static void emit_one_core(IPCore *core) {
     core->jit_offset = s_off;
+    if (CF_DEBUG) cf_debug_core(core);
     s_argc = 0;
     emit_core_code(core);
 }
 
+/* DOS32 image: absolute references become offsets from the image base and
+ * are patched by the MZ writer once code/string/data bases are known. */
+typedef struct {
+    uint32_t off;
+    uint8_t  kind;   /* 0=data, 1=string, 2=core, 3=label */
+    uint32_t add;
+} X86DosFix;
+static X86DosFix *s_dos_fix;
+static uint32_t s_dos_cnt, s_dos_cap;
+
+static void dos_fix_add(uint8_t kind, uint32_t off, uint32_t add) {
+    if (s_dos_cnt == s_dos_cap) {
+        uint32_t cap = s_dos_cap ? s_dos_cap * 2u : 1024u;
+        X86DosFix *p = realloc(s_dos_fix, (size_t)cap * sizeof(*p));
+        if (!p) cf_die(0, "IA-32: cannot allocate DOS32 fixup table");
+        s_dos_fix = p;
+        s_dos_cap = cap;
+    }
+    s_dos_fix[s_dos_cnt++] = (X86DosFix){ off, kind, add };
+}
+
+void cf_x86_dos32_patch(uint8_t *code, uint32_t code_base, uint32_t str_base, uint32_t data_base) {
+    for (uint32_t i = 0; i < s_dos_cnt; i++) {
+        uint32_t val;
+        switch (s_dos_fix[i].kind) {
+        case 0: val = data_base + s_dos_fix[i].add; break;
+        case 1: val = str_base  + s_dos_fix[i].add; break;
+        default: val = code_base + s_dos_fix[i].add; break;
+        }
+        memcpy(code + s_dos_fix[i].off, &val, 4);
+    }
+}
+
 static void patch_fixups(void) {
+    uint32_t puts_off = 0, putchar_off = 0;
     for (uint32_t f = 0; f < s_fix_cnt; f++) {
         X86Fixup *fx = &s_fix[f];
         int32_t rel = 0;
         uint32_t abs = 0;
         /* In object mode the linker owns everything except intra-core labels. */
         if (x86_object_mode() && fx->kind != XF_LBL_REL32) continue;
+        if (cf_target_dos32()) {
+            if (fx->kind == XF_EXTERN_REL32) {
+                bool line = cf_console_puts(&g_cf.externs[fx->target_id]);
+                uint32_t *off = line ? &puts_off : &putchar_off;
+                if (!*off) {
+                    uint32_t len;
+                    const uint8_t *bytes = cf_dos32_wrapper(line, &len);
+                    *off = s_off;
+                    for (uint32_t i = 0; i < len; ++i) eb(bytes[i]);
+                }
+                rel = (int32_t)*off - (int32_t)(fx->patch_off + 4);
+                memcpy(g_cf.jit_buf + fx->patch_off, &rel, 4);
+                continue;
+            }
+            if (fx->kind == XF_ABS_DATA) {
+                dos_fix_add(0, fx->patch_off, fx->target_id);
+                memset(g_cf.jit_buf + fx->patch_off, 0, 4);
+                continue;
+            }
+            if (fx->kind == XF_ABS_STRING) {
+                dos_fix_add(1, fx->patch_off, fx->target_id);
+                memset(g_cf.jit_buf + fx->patch_off, 0, 4);
+                continue;
+            }
+            if (fx->kind == XF_ABS_CORE) {
+                dos_fix_add(2, fx->patch_off, (uint32_t)g_cf.cores[fx->target_id].jit_offset);
+                memset(g_cf.jit_buf + fx->patch_off, 0, 4);
+                continue;
+            }
+            if (fx->kind == XF_LBL_ABS32) {
+                if (!s_lbl_seen[fx->target_id]) cf_die(0, "IA-32: unresolved label %u", fx->target_id);
+                dos_fix_add(3, fx->patch_off, s_lbl[fx->target_id]);
+                memset(g_cf.jit_buf + fx->patch_off, 0, 4);
+                continue;
+            }
+        }
         switch (fx->kind) {
         case XF_LBL_REL32:
             if (!s_lbl_seen[fx->target_id]) cf_die(0, "IA-32: unresolved label %u", fx->target_id);
@@ -1571,6 +1685,7 @@ void cf_bitstream_emit_x86(void) {
     s_off = 0;
     s_end = cf_jit_capacity();
     s_fix_cnt = 0;
+    s_dos_cnt = 0;
     memset((void *)s_lbl, 0, sizeof(s_lbl));
     memset((void *)s_lbl_seen, 0, sizeof(s_lbl_seen));
     for (uint32_t c = 0; c < g_cf.core_count; c++) {

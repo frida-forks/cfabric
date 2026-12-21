@@ -355,6 +355,79 @@ fn test_returned_array_header() {
 	assert *second == [u8(22), 42]
 }
 
+fn test_array_reference_cast_to_element_pointer() {
+	mut bytes := []u8{len: 2}
+	mut words := [u16(1), 2]
+	unsafe {
+		address := &u8(&bytes)
+		address[0] = 42
+		address[1] = 7
+		word_address := &u16(&words)
+		word_address[1] = u16(513)
+		assert (&array(&bytes)).len == 2
+	}
+	assert bytes == [u8(42), 7]
+	assert words == [u16(1), 513]
+}
+
+fn test_array_pointer_round_trip_updates_the_original() {
+	mut values := [1, 2]
+	unsafe {
+		reference := &[]int(voidptr(&values))
+		(*reference)[0] += 4
+		(*reference)[1] = 9
+	}
+	assert values == [5, 9]
+}
+
+fn addressed_bytes(n u8) &[]u8 {
+	mut bytes := [n]
+	ref := &bytes
+	bytes << u8(42)
+	assert ref == &bytes
+	return ref
+}
+
+fn test_dynamic_array_header_addresses() {
+	a := []u8{}
+	b := []u8{}
+	assert &a != &b && &a == &a
+	first := addressed_bytes(11)
+	second := addressed_bytes(22)
+	assert first != second
+	assert *first == [u8(11), 42] && *second == [u8(22), 42]
+	mut values := [u8(1), 2]
+	ref := &values
+	assert voidptr(ref) != values.data
+	values = [u8(7)]
+	assert *ref == [u8(7)]
+}
+
+@[noinline]
+fn branch_header(n u8) &[]u8 {
+	return unsafe { &[]u8(if n == 0 { [u8(11)] } else { [n, 42] }) }
+}
+
+@[noinline]
+fn match_header(n u8) &[]u8 {
+	return unsafe {
+		&[]u8(match n {
+			0 { [u8(22)] }
+			else { [n, 43] }
+		})
+	}
+}
+
+fn test_array_header_from_branch_temporaries() {
+	first := branch_header(0)
+	second := branch_header(31)
+	third := match_header(0)
+	fourth := match_header(32)
+	assert first != second && third != fourth
+	assert *first == [u8(11)] && *second == [u8(31), 42]
+	assert *third == [u8(22)] && *fourth == [u8(32), 43]
+}
+
 fn value_header(bytes Bytes) !&[]u8 {
 	return unsafe { &[]u8(bytes) }
 }
@@ -579,6 +652,15 @@ fn (mut bytes Bytes) finish_text() string {
 	bytes.clear()
 	assert voidptr(text.str) == raw
 	return text
+}
+
+fn test_memdup() {
+	mut bytes := [u8(97), 98, 99, 0]!
+	copy := unsafe { memdup(&bytes[0], 4) }
+	bytes[0] = 65
+	text := unsafe { tos(&u8(copy), 3) }
+	assert text == 'abc'
+	unsafe { text.free() }
 }
 
 fn test_memdup_noscan() {
@@ -1140,6 +1222,18 @@ fn test_unsafe_scalar_pointer_indexing() {
 }
 
 const indexed_numbers = [10, 20, 30]
+const indexed_names = ['first', 'second']
+
+fn test_constant_array_address() {
+	unsafe {
+		first := &indexed_numbers
+		assert first == &indexed_numbers
+		assert first.len == 3 && first[2] == 30
+		assert &int(first.data) == &indexed_numbers[0]
+		assert (&array(&indexed_names)).len == 2
+		assert (&indexed_names)[1] == 'second'
+	}
+}
 
 fn test_wide_array_subscripts() {
 	index := u32(1)
@@ -1209,6 +1303,14 @@ fn test_dynamic_array_cast() {
 	assert []u8(buffer) == [u8(4), 8]
 }
 
+fn test_parenthesized_receiver_after_void_call() {
+	mut first := [1]
+	mut second := [2]
+	first.clear()
+	(second).clear()
+	assert first.len == 0 && second.len == 0
+}
+
 fn append_sample(mut samples [][]int, value int) {
 	samples[0] << value
 }
@@ -1237,4 +1339,95 @@ fn test_append_to_mutable_array_iteration_value() {
 		row << 4
 	}
 	assert table['row'] == [1, 4]
+}
+
+fn test_drop_pop_left_and_grow_len() {
+	mut a := [u16(11), 22, 33, 44]
+	view := unsafe { a[..] }
+	cap := a.cap
+	a.drop(-1)
+	assert a.len == 4 && a.offset == 0
+	assert a.pop_left() == 11
+	a.drop(1)
+	assert a == [u16(33), 44]
+	assert a.offset == 4 && a.cap == cap - 2
+	a.drop(100)
+	assert a.len == 0 && a.offset == 8
+	assert view == [u16(11), 22, 33, 44]
+	unsafe { a.grow_len(6) }
+	assert a.len == 6 && a.cap >= 6
+	a[0] = 77
+	unsafe { a.grow_len(1) }
+	assert a.len == 7 && a[0] == 77
+}
+
+struct Entry {
+	name string
+}
+
+type Word = string
+type Words = []string
+type Cell = int | string
+
+fn test_array_argument_inference() {
+	mut entries := []Entry{}
+	entries.prepend(name: 'b')
+	entries.insert(0, name: 'a')
+	assert entries[0].name == 'a' && entries[1].name == 'b'
+	mut rows := [][][]int{}
+	rows << [[[]]]
+	assert rows.len == 1 && rows[0].len == 1 && rows[0][0].len == 0
+	mut cells := []Cell{}
+	cells << [1, 'ok']
+	assert cells[1] as string == 'ok'
+	mut words := Words([])
+	words << 'abc'
+	assert words == ['abc']
+	assert unsafe { *(&words.cap) } == words.cap
+	assert sizeof(words.cap) == sizeof(int)
+	aliases := [Word('foo'), Word('bar')]
+	assert aliases.join('-') == 'foo-bar'
+	mut items := ?[]string(none)
+	items = []
+	assert items? == []
+	items? << 'ok'
+	assert items? == ['ok']
+}
+
+@[heap]
+struct Db {
+mut:
+	cmd_buf []u8
+}
+
+struct AppendOuter {
+mut:
+	child &Db
+}
+
+fn replace_child(mut outer AppendOuter, next &Db) string {
+	outer.child = next
+	return 'x'
+}
+
+fn test_append_after_field_rebinding() {
+	mut first := &Db{ cmd_buf: 'a'.bytes() }
+	mut second := &Db{ cmd_buf: 'b'.bytes() }
+	mut outer := AppendOuter{ child: first }
+	outer.child.cmd_buf << replace_child(mut outer, second).bytes()
+	assert first.cmd_buf.bytestr() == 'a'
+	assert second.cmd_buf.bytestr() == 'bx'
+}
+
+fn test_dereferenced_updates() {
+	mut values := [1, 2]
+	for mut v in values {
+		(*v)++
+		assert *v == v
+	}
+	assert values == [2, 3]
+	mut value := 5
+	mut p := &value
+	(*p)--
+	assert value == 4
 }

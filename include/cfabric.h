@@ -20,6 +20,47 @@ extern "C" {
  * Callers must externally serialize calls to cf_compile(), cf_link_files(),
  * cf_add_symbol(), cf_reset_globals(), and other state-mutating functions. */
 
+/* Each session owns its host bindings, settings, diagnostics and images.
+ * Separate sessions can submit C builds from different threads. Compiler
+ * builds on the same worker queue internally. Serialize use of one session
+ * and keep legacy API calls separate from session operations. Callbacks must
+ * not reenter the compiler. */
+typedef struct CfSession CfSession;
+/* Optional. Register a trusted, distinct copy of this exact library build
+ * using an absolute path. The default worker plus up to seven added workers
+ * stay loaded until process exit. New sessions use the worker with fewest
+ * live sessions. Returns 0 on success, -1 for a duplicate, full pool or error. */
+int cf_session_add_worker(const char *absolute_library_path);
+CfSession *cf_session_create(void);
+/* Stop using all session code and data on every thread before destruction.
+ * Destroy releases all session images and invalidates their pointers.
+ * The legacy compiler and other sessions remain live. NULL is accepted. */
+void cf_session_destroy(CfSession *session);
+int cf_session_add_symbol(CfSession *session, const char *name, void *address);
+void cf_session_set_buffer_growth(CfSession *session, int enabled);
+int cf_session_compile(CfSession *session, const char *source);
+int cf_session_link_files(CfSession *session, const char *const *paths, int n,
+                          const char *const *inc_dirs, int n_inc,
+                          const char *const *defs, int n_defs, int emit_only);
+/* Most recent successful build in this session, or NULL after failure.
+ * For links this includes exported objects, as with cf_link_get_fn. */
+void *cf_session_get_fn(CfSession *session, const char *name);
+const char *cf_session_last_error(const CfSession *session);
+
+/* Synchronous build errors. Strings are borrowed for the callback only.
+ * path may be NULL, line is one-based or zero when unknown. Do not call
+ * back into the compiler. Pass NULL as the handler to stop delivery. */
+typedef enum { CF_DIAG_COMPILE, CF_DIAG_LINK } CfDiagnosticStage;
+typedef struct {
+    CfDiagnosticStage stage;
+    const char *path;
+    int line;
+    const char *message;
+} CfDiagnostic;
+typedef void (*CfDiagnosticHandler)(const CfDiagnostic *diagnostic, void *user);
+void cf_set_diagnostic_handler(CfDiagnosticHandler handler, void *user);
+void cf_session_set_diagnostic_handler(CfSession *session, CfDiagnosticHandler handler, void *user);
+
 /* Compile C99 source directly into live executable JIT memory.
  * Previously compiled function pointers remain valid across calls.
  * Returns 0 on success, -1 on error (inspect cf_last_error()). */
@@ -29,6 +70,8 @@ int cf_compile_typed_forth(const char *source);
 /* Allow raw TForth extern declarations for this compilation only. The caller
  * must trust the source and verify the ABI and effects of its imports. */
 int cf_compile_typed_forth_unsafe(const char *source);
+/* Trusted input only. HolyC #exe blocks run native code during compilation. */
+int cf_compile_holyc(const char *source);
 int cf_compile_ts(const char *ts_src);
 int cf_compile_vala(const char *vala_src);
 typedef enum {
@@ -74,7 +117,7 @@ void cf_reset_globals(void);
 void *cf_data_arena_ptr(void);
 uint32_t cf_data_size(void);
 
-/* Byte offset of a global/static variable inside the data arena, or
+/* Byte offset of a global/static variable (exported objects for links), or
  * 0xFFFFFFFFu when not found. Offsets are stable across CPU and GPU runs. */
 uint32_t cf_global_offset(const char *name);
 
@@ -95,11 +138,13 @@ int cf_link_files(const char *const *paths, int n,
                   const char *const *defs, int n_defines,
                   int emit_only);
 
+/* Link results survive ordinary compilations. A new link attempt retires
+ * the previous linked image, including its global data and entry points. */
 /* Address of the linked program's main(), or NULL if no TU defined one. */
 void *cf_link_entry(void);
 
-/* Any linked symbol (function or object) by name, or NULL.  Object addresses
- * point at the data arena (e.g. a global `uint32_t *DG_ScreenBuffer`). */
+/* Any linked symbol (function or object) by name, or NULL. Ordinary objects
+ * live in the data arena. TLS addresses belong to the calling thread. */
 void *cf_link_get_fn(const char *name);
 
 /* Launch a generated GPU kernel in-process. `source` is PTX (--gpu=cuda) or

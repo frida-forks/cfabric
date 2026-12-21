@@ -17,17 +17,9 @@ typedef struct {
     uint32_t cap;
 } I8086Buf;
 
-/* Load address of a MS-DOS .COM image, and the size of the startup stub the
- * writer prepends.  Compiled code therefore starts at CODE_ORG + STUB_LEN. */
-#define I8086_COM_ORG       0x0100u
-#define I8086_COM_STUB_LEN  14u
-#define I8086_COM_CODE_ORG  (I8086_COM_ORG + I8086_COM_STUB_LEN)
+uint32_t cf_i8086_emit_puts(I8086Buf *b);
 
-/* MZ .EXE images use the small model: code in one segment, data and stack in
- * a second segment (DS = SS), so code and data no longer compete for the same
- * 64 KiB.  The startup stub derives DS/ES from CS. */
-#define I8086_EXE_STUB_LEN  20u
-#define I8086_EXE_CODE_ORG  I8086_EXE_STUB_LEN
+#define I8086_COM_ORG 0x0100u
 #define I8086_EXE_STACK_BYTES 0x2000u
 
 /* 16-bit general registers */
@@ -97,19 +89,51 @@ void i8086_imul(I8086Buf *b, uint8_t reg);
 void i8086_div(I8086Buf *b, uint8_t reg);
 void i8086_idiv(I8086Buf *b, uint8_t reg);
 
-/* Shifts (count 1 or CL) */
+/* Shifts (count 1, immediate on 80186+, or CL) */
 void i8086_shl_1(I8086Buf *b, uint8_t reg);
 void i8086_shr_1(I8086Buf *b, uint8_t reg);
 void i8086_sar_1(I8086Buf *b, uint8_t reg);
 void i8086_shl_cl(I8086Buf *b, uint8_t reg);
 void i8086_shr_cl(I8086Buf *b, uint8_t reg);
 void i8086_sar_cl(I8086Buf *b, uint8_t reg);
+void i8086_shl_ri8(I8086Buf *b, uint8_t reg, uint8_t count);
+void i8086_shr_ri8(I8086Buf *b, uint8_t reg, uint8_t count);
+void i8086_sar_ri8(I8086Buf *b, uint8_t reg, uint8_t count);
+
+/* 80186/80386 additions (gated by --cpu=386 on the DOS target) */
+void i8086_setcc(I8086Buf *b, uint8_t cc);
+void i8086_imul_rr(I8086Buf *b, uint8_t dst, uint8_t src);
+void i8086_movzx_rm8(I8086Buf *b, uint8_t dst, uint8_t rm, int16_t disp);
+void i8086_movsx_rm8(I8086Buf *b, uint8_t dst, uint8_t rm, int16_t disp);
+void i8086_movzx_rm16(I8086Buf *b, uint8_t dst, uint8_t rm, int16_t disp);
+void i8086_movsx_rm16(I8086Buf *b, uint8_t dst, uint8_t rm, int16_t disp);
+void i8086_push_imm16(I8086Buf *b, uint16_t imm);
 
 /* Stack */
 void i8086_push(I8086Buf *b, uint8_t reg);
 void i8086_pop(I8086Buf *b, uint8_t reg);
 void i8086_sub_sp(I8086Buf *b, uint16_t imm);
 void i8086_add_sp(I8086Buf *b, uint16_t imm);
+
+/* x87 floating point (memory operands; the x87 stack is kept empty between
+ * IR operations except for the return value in ST(0)) */
+void i8086_fld32(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fld64(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fstp32(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fstp64(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_farith32(I8086Buf *b, uint8_t ext, uint8_t rm, int16_t disp);
+void i8086_farith64(I8086Buf *b, uint8_t ext, uint8_t rm, int16_t disp);
+void i8086_fcomp32(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fcomp64(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fild32(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fistp32(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fldcw(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fnstcw(I8086Buf *b, uint8_t rm, int16_t disp);
+void i8086_fchs(I8086Buf *b);
+void i8086_fabs(I8086Buf *b);
+void i8086_fsqrt(I8086Buf *b);
+void i8086_frndint(I8086Buf *b);
+void i8086_fstsw_ax(I8086Buf *b);
 
 /* Control flow */
 void i8086_call_rel16(I8086Buf *b, uint16_t rel);

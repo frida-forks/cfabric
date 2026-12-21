@@ -1,0 +1,576 @@
+/* Shared bytecode runtime for dynamic meta bytecode and numeric deopt.
+ * Both tiers emit one WrnBcInsn instruction model with one opcode set and one
+ * dispatch loop; dynamic meta programs use the object-facing ops while numeric
+ * deopt uses local/field-slot ops over the same stack and root lifecycle. */
+
+#if WRN_FEAT_DEOPT
+static int wrn_deopt_forced_init(void) {
+    const char *s = getenv("CF_WREN_NATIVE_FORCE_DEOPT");
+    wrn_deopt_forced_flag = (s && s[0] && strcmp(s, "0") != 0) ? 1 : 0;
+    return wrn_deopt_forced_flag;
+}
+#endif
+
+static WrnVal wrn_bc_binop(int op, WrnVal a, WrnVal b) {
+    switch (op) {
+#if WRN_BC_ROP_MASK & (1u << 0)
+        case ROP_ADD: return wrn_add(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 1)
+        case ROP_SUB: return wrn_sub(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 2)
+        case ROP_MUL: return wrn_mul(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 3)
+        case ROP_DIV: return wrn_div(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 4)
+        case ROP_MOD: return wrn_mod(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 10)
+        case ROP_EQ: return wrn_eq(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 11)
+        case ROP_NE: return wrn_ne(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 12)
+        case ROP_LT: return wrn_lt(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 13)
+        case ROP_LE: return wrn_le(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 14)
+        case ROP_GT: return wrn_gt(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 15)
+        case ROP_GE: return wrn_ge(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 18)
+        case ROP_IS: return wrn_is(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 5)
+        case ROP_BITAND: return wrn_bitand(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 6)
+        case ROP_BITOR: return wrn_bitor(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 7)
+        case ROP_BITXOR: return wrn_bitxor(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 8)
+        case ROP_SHL: return wrn_shl(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 9)
+        case ROP_SHR: return wrn_shr(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 19)
+        case ROP_RANGE: return wrn_range_incl(a, b);
+#endif
+#if WRN_BC_ROP_MASK & (1u << 20)
+        case ROP_RANGE_EXCL: return wrn_range_excl(a, b);
+#endif
+        default: wrn_fail("unsupported binary operator"); return wrn_null();
+    }
+}
+
+static void wrn_bc_spush(WrnVal *st, int *sp, int cap, WrnVal v) {
+    if (*sp >= cap) wrn_fail("bytecode stack overflow");
+    st[(*sp)++] = v;
+}
+
+static WrnVal wrn_bc_exec_state(WrnBcProto *p, void *frame, void *env,
+                                void *closure, WrnVal self, int argc, WrnVal *argv,
+                                int start_pc, const WrnVal *snap, int snap_sp) {
+    if (!p || !p->ins) wrn_fail("invalid bytecode prototype");
+    int is_deopt = p->is_deopt;
+#if WRN_FEAT_DEOPT
+    WrnClosure *wrn_cl = (WrnClosure *)closure;
+#else
+    (void)closure;
+#endif
+#if !WRN_FEAT_DEOPT
+    if (is_deopt) wrn_fail("deopt bytecode unavailable");
+#endif
+#if !WRN_FEAT_VM
+    if (!is_deopt) wrn_fail("runtime bytecode unavailable");
+#endif
+    int nlocals = 0, stack_cap = 0;
+#if WRN_FEAT_DEOPT
+    if (is_deopt) {
+        nlocals = p->nlocals > 0 ? p->nlocals : 1;
+        stack_cap = 256;
+    }
+#endif
+#if WRN_FEAT_VM
+    if (!is_deopt) stack_cap = 128;
+#endif
+    int cap = nlocals + stack_cap;
+    WrnVal *slots = (WrnVal *)malloc(sizeof(WrnVal) * (size_t)cap);
+    if (!slots) wrn_fail("out of memory");
+    for (int i = 0; i < cap; i++) slots[i] = wrn_null();
+    size_t root_base = wrn_root_top;
+    WrnVal *stack = slots + nlocals;
+    int pc = start_pc, sp = snap_sp;
+#if WRN_FEAT_DEOPT
+    WrnVal self_root = self;
+    if (is_deopt) {
+        wrn_root_push(&self_root);
+        for (int i = 0; i < cap; i++) wrn_root_push(&slots[i]);
+        if (snap) {
+            if (snap_sp < 0 || snap_sp > stack_cap) wrn_fail("invalid deopt snapshot");
+            for (int i = 0; i < nlocals; i++) slots[i] = snap[i];
+            for (int i = 0; i < snap_sp; i++) stack[i] = snap[nlocals + i];
+            pc = start_pc;
+            sp = snap_sp;
+        } else {
+            for (int i = 0; i < p->nparams; i++) {
+                WrnVal av = (i < argc && argv) ? argv[i] : wrn_null();
+                slots[i] = av;
+            }
+            pc = 0;
+            sp = 0;
+        }
+    }
+#endif
+#if WRN_FEAT_VM
+    WrnVal env_root = wrn_null();
+    WrnVmFrame *f = (WrnVmFrame *)frame;
+    if (!is_deopt) {
+        for (int i = 0; i < cap; i++) wrn_root_push(&slots[i]);
+        env_root = wrn_v_gc(env);
+        wrn_root_push(&env_root);
+        f->env = (WrnEnv *)env;
+    }
+    (void)self; (void)argc; (void)argv;
+#endif
+    if (!is_deopt) { pc = 0; sp = 0; }
+    WrnVal ret = wrn_null();
+#define RBC_PUSH(v) wrn_bc_spush(stack, &sp, stack_cap, (v))
+#define RBC_POP() (stack[--sp])
+    for (;;) {
+        if (pc < 0 || pc >= p->nins) { ret = wrn_null(); break; }
+        WrnBcInsn *in = &p->ins[pc++];
+        switch (in->op) {
+            case WRN_OP_NOP: break;
+            case WRN_OP_CONST_NUM: RBC_PUSH(wrn_num(in->d)); break;
+            case WRN_OP_CONST_BOOL: RBC_PUSH(wrn_bool(in->a)); break;
+            case WRN_OP_CONST_NULL: RBC_PUSH(wrn_null()); break;
+            case WRN_OP_BINOP: {
+                WrnVal b = RBC_POP();
+                WrnVal a = RBC_POP();
+                RBC_PUSH(wrn_bc_binop(in->a, a, b));
+                break;
+            }
+#if WRN_BC_OP_MASK & (1ULL << 21)
+            case WRN_OP_UNARY: {
+                WrnVal a = RBC_POP();
+#if WRN_BC_UOP_MASK & (1u << 0)
+                if (in->a == 0) RBC_PUSH(wrn_neg(a));
+#endif
+#if WRN_BC_UOP_MASK & (1u << 1)
+                if (in->a == 1) RBC_PUSH(wrn_not(a));
+#endif
+#if WRN_BC_UOP_MASK & (1u << 2)
+                if (in->a == 2) RBC_PUSH(wrn_bitnot(a));
+#endif
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 22)
+            case WRN_OP_TOBOOL: {
+                WrnVal a = stack[sp - 1];
+                stack[sp - 1] = wrn_bool(wrn_truthy(a));
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 23)
+            case WRN_OP_DUP:
+                RBC_PUSH(stack[sp - 1]);
+                break;
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 24)
+            case WRN_OP_POP:
+                if (sp > 0) sp--;
+                else wrn_fail("bytecode stack underflow");
+                break;
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 25)
+            case WRN_OP_SWAP: {
+                WrnVal t = stack[sp - 1];
+                stack[sp - 1] = stack[sp - 2];
+                stack[sp - 2] = t;
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 26)
+            case WRN_OP_JMP:
+                pc = in->a;
+                break;
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 27)
+            case WRN_OP_JZ: {
+                WrnVal a = RBC_POP();
+                if (!wrn_truthy(a)) pc = in->a;
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 28)
+            case WRN_OP_JT: {
+                WrnVal a = RBC_POP();
+                if (wrn_truthy(a)) pc = in->a;
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 29)
+            case WRN_OP_TRUTHY_JZ: {
+                WrnVal a = RBC_POP();
+                if (!wrn_truthy(a)) pc = in->a;
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 30)
+            case WRN_OP_TRUTHY_JT: {
+                WrnVal a = RBC_POP();
+                if (wrn_truthy(a)) pc = in->a;
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 40)
+            case WRN_OP_ITERATE: {
+                WrnVal it = RBC_POP();
+                WrnVal src = RBC_POP();
+                RBC_PUSH(wrn_iterate(src, it));
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 41)
+            case WRN_OP_ITERATOR_VALUE: {
+                WrnVal it = RBC_POP();
+                WrnVal src = RBC_POP();
+                RBC_PUSH(wrn_iterator_value(src, it));
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 42)
+            case WRN_OP_RANGE_INCL: {
+                WrnVal b = RBC_POP();
+                WrnVal a = RBC_POP();
+                RBC_PUSH(wrn_range_incl(a, b));
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 43)
+            case WRN_OP_RANGE_EXCL: {
+                WrnVal b = RBC_POP();
+                WrnVal a = RBC_POP();
+                RBC_PUSH(wrn_range_excl(a, b));
+                break;
+            }
+#endif
+            case WRN_OP_RETURN:
+                ret = RBC_POP();
+                goto shared_done;
+#if WRN_FEAT_VM
+            case WRN_OP_CONST_STR: RBC_PUSH(wrn_str(in->s ? in->s : "")); break;
+            case WRN_OP_THIS: RBC_PUSH(f->self); break;
+            case WRN_OP_VAR: RBC_PUSH(r_bc_var_get(f, in->s)); break;
+            case WRN_OP_STORE_VAR: {
+                WrnVal v = RBC_POP();
+                RBC_PUSH(r_bc_var_store(f, in->s, v));
+                break;
+            }
+            case WRN_OP_SET_MODULE: {
+                WrnVal v = RBC_POP();
+                wrn_mod_set_dyn(f->module, in->s, v);
+                break;
+            }
+            case WRN_OP_GET_FIELD: {
+                WrnVal v;
+                if (in->s[0] == '_' && in->s[1] == '_')
+                    v = r_sfield_get(f->owner_class, in->s);
+                else
+                    v = r_field_get_named(f->self, f->owner_class, in->s);
+                RBC_PUSH(v);
+                break;
+            }
+            case WRN_OP_STORE_FIELD: {
+                WrnVal v = RBC_POP();
+                WrnVal r;
+                if (in->s[0] == '_' && in->s[1] == '_')
+                    r = r_sfield_set(f->owner_class, in->s, v);
+                else
+                    r = r_field_set_named(f->self, f->owner_class, in->s, v);
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_GET_PROPERTY: {
+                WrnVal recv = RBC_POP();
+                RBC_PUSH(r_vm_call(recv, r_sym_getter(in->s), 0, 0));
+                break;
+            }
+            case WRN_OP_SET_PROPERTY: {
+                WrnVal v = RBC_POP();
+                WrnVal recv = RBC_POP();
+                RBC_PUSH(r_vm_call(recv, r_sym_setter(in->s), 1, &v));
+                break;
+            }
+            case WRN_OP_SUPER_VALUE:
+                RBC_PUSH(r_super_same_call(f, 0, 0));
+                break;
+            case WRN_OP_SUPER_PROPERTY:
+                RBC_PUSH(r_super_named_getter(f, in->s));
+                break;
+            case WRN_OP_GET_INDEX: {
+                int n = in->a;
+                WrnVal obj = stack[sp - n - 1];
+                WrnVal *idx = &stack[sp - n];
+                WrnVal r = wrn_index_get(obj, n, idx, r_sym_method("[]", n));
+                sp -= n + 1;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_SET_INDEX: {
+                int n = in->a;
+                WrnVal v = stack[sp - 1];
+                WrnVal *idx = &stack[sp - 1 - n];
+                WrnVal obj = stack[sp - 2 - n];
+                WrnVal r = wrn_index_set(obj, n, idx, v, r_sym_method("[]=", n + 1));
+                sp -= n + 2;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_INDEX_COMPOUND: {
+                int n = in->a;
+                WrnVal rhs = stack[sp - 1];
+                WrnVal *idx = &stack[sp - 1 - n];
+                WrnVal obj = stack[sp - 2 - n];
+                WrnVal oldv = wrn_index_get(obj, n, idx, r_sym_method("[]", n));
+                WrnVal nv = wrn_bc_binop(in->b, oldv, rhs);
+                stack[sp - 1] = nv;
+                WrnVal r = wrn_index_set(obj, n, idx, nv, r_sym_method("[]=", n + 1));
+                sp -= n + 2;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_LIST: {
+                int n = in->a;
+                WrnVal r = wrn_list_new(n, n > 0 ? &stack[sp - n] : 0);
+                sp -= n;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_MAP: {
+                int n = in->a;
+                if (n > 64) wrn_fail("too many map entries");
+                WrnVal keys[64], vals[64];
+                for (int i = 0; i < n; i++) {
+                    keys[i] = stack[sp - 2 * n + i * 2];
+                    vals[i] = stack[sp - 2 * n + i * 2 + 1];
+                }
+                WrnVal r = wrn_map_new(n, n > 0 ? keys : 0, n > 0 ? vals : 0);
+                sp -= 2 * n;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_CALL_METHOD: {
+                int argc = in->a;
+                WrnVal *args = &stack[sp - argc];
+                WrnVal recv = stack[sp - argc - 1];
+                WrnVal r = r_vm_call(recv, r_sym_method(in->s, argc), argc, args);
+                sp -= argc + 1;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_CALL_BARE: {
+                int argc = in->a;
+                WrnVal *args = &stack[sp - argc];
+                WrnVal r = r_bc_call_bare(f, in->s, argc, args);
+                sp -= argc;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_CALL_SUPER: {
+                int argc = in->a;
+                WrnVal *args = &stack[sp - argc];
+                WrnVal r = r_super_named_call(f, in->s, argc, args);
+                sp -= argc;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_CALL_SUPER_SELF: {
+                int argc = in->a;
+                WrnVal *args = &stack[sp - argc];
+                WrnVal r = r_super_same_call(f, argc, args);
+                sp -= argc;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_CALL_VALUE: {
+                int argc = in->a;
+                WrnVal *args = &stack[sp - argc];
+                WrnVal callee = stack[sp - argc - 1];
+                if (wrn_v_tag(callee) != WRV_FN) wrn_fail("only named methods and constructors can be called");
+                WrnVal r = wrn_call_fn(callee, argc, args);
+                sp -= argc + 1;
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_CLOSURE: {
+                WrnProto *cp = (WrnProto *)in->ptr;
+                WrnVal r = r_make_closure(cp, f->env, f->self, f->owner_class,
+                                          f->method_name, f->method_kind,
+                                          f->is_static, f->module ? f->module : cp->module,
+                                          cp->nparams);
+                RBC_PUSH(r);
+                break;
+            }
+            case WRN_OP_ENV_PUSH: {
+                WrnEnv *ne = wrn_env_new(f->env);
+                f->env = ne;
+                env_root = wrn_v_gc(ne);
+                break;
+            }
+            case WRN_OP_ENV_POP: {
+                int n = in->a;
+                for (int i = 0; i < n; i++)
+                    if (f->env) f->env = f->env->parent;
+                env_root = wrn_v_gc(f->env);
+                break;
+            }
+            case WRN_OP_DEFINE: {
+                WrnVal v = RBC_POP();
+                wrn_env_define(f->env, in->s, v);
+                break;
+            }
+            case WRN_OP_CLASS: {
+                RClassDecl *decl = (RClassDecl *)in->ptr;
+                WrnClass *cls = r_create_dynamic_class(decl, f->module);
+                wrn_mod_set_dyn(f->module, decl->name, wrn_class_val(cls));
+                break;
+            }
+#endif
+#if WRN_FEAT_DEOPT
+#if WRN_BC_OP_MASK & (1ULL << 46)
+            case WRN_OP_PUSH_LOCAL: {
+                int idx = in->a;
+                if (idx < 0 || idx >= nlocals) wrn_fail("invalid deopt local");
+                RBC_PUSH(slots[idx]);
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 47)
+            case WRN_OP_STORE_LOCAL: {
+                int idx = in->a;
+                if (idx < 0 || idx >= nlocals || sp < 1) wrn_fail("invalid deopt store");
+                slots[idx] = RBC_POP();
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 48)
+            case WRN_OP_PUSH_FIELD_SLOT:
+                RBC_PUSH(wrn_field_get(self_root, in->a));
+                break;
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 49)
+            case WRN_OP_STORE_FIELD_SLOT: {
+                if (sp < 1) wrn_fail("invalid deopt store");
+                WrnVal v = RBC_POP();
+                (void)wrn_field_set(self_root, in->a, v);
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 50)
+            case WRN_OP_CALL_FN: {
+                int fidx = in->a, cargc = in->b;
+                if (fidx < 0 || fidx >= p->nfns || !p->fns)
+                    wrn_fail("invalid deopt call target");
+                if (cargc < 0 || cargc > sp || cargc > 64)
+                    wrn_fail("deopt call stack underflow");
+                WrnVal *args = &stack[sp - cargc];
+                WrnVal r = p->fns[fidx](self_root, cargc, args);
+                sp -= cargc;
+                if (sp >= stack_cap) wrn_fail("bytecode stack overflow");
+                stack[sp++] = r;
+                break;
+            }
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 51)
+            case WRN_OP_PUSH_UPVAL:
+                if (!wrn_cl || in->a < 0 || in->a >= wrn_cl->nupvals ||
+                    !wrn_cl->upvals[in->a])
+                    wrn_fail("invalid upvalue access");
+                RBC_PUSH(wrn_cl->upvals[in->a]->value);
+                break;
+#endif
+#if WRN_BC_OP_MASK & (1ULL << 52)
+            case WRN_OP_STORE_UPVAL: {
+                if (!wrn_cl || in->a < 0 || in->a >= wrn_cl->nupvals ||
+                    !wrn_cl->upvals[in->a] || sp < 1)
+                    wrn_fail("invalid upvalue assignment");
+                WrnVal v = RBC_POP();
+                wrn_cl->upvals[in->a]->value = v;
+                break;
+            }
+#endif
+#endif
+            default:
+                wrn_fail("unknown bytecode opcode");
+                break;
+        }
+    }
+shared_done:;
+    {
+        WrnVal out = ret;
+        wrn_root_pop_to(root_base);
+        free(slots);
+        return out;
+    }
+#undef RBC_PUSH
+#undef RBC_POP
+}
+
+static WrnVal wrn_bc_exec_shared(WrnBcProto *p, void *frame, void *env,
+                                 WrnVal self, int argc, WrnVal *argv) {
+    return wrn_bc_exec_state(p, frame, env, 0, self, argc, argv, 0, 0, 0);
+}
+
+#if WRN_FEAT_DEOPT
+static WrnVal wrn_deopt_box;
+static int wrn_deopt_box_set;
+
+static WrnVal wrn_bc_resume_cl(WrnBcProto *p, void *closure, WrnVal self,
+                               int start_pc, const WrnVal *snap, int sp) {
+    if (!p || !p->ins || !p->is_deopt) wrn_fail("invalid deopt resume");
+    return wrn_bc_exec_state(p, 0, 0, closure, self, 0, 0, start_pc, snap, sp);
+}
+
+static WrnVal wrn_bc_resume(WrnBcProto *p, WrnVal self, int start_pc,
+                            const WrnVal *snap, int sp) {
+    return wrn_bc_resume_cl(p, 0, self, start_pc, snap, sp);
+}
+
+static WrnVal wrn_deopt_take_box(void) {
+    WrnVal v = wrn_deopt_box;
+    wrn_deopt_box_set = 0;
+    return v;
+}
+
+static double wrn_fast_deopt_result(WrnVal v) {
+    if (wrn_v_tag(v) == WRV_NUM) return wrn_v_dbl(v);
+    wrn_deopt_box = v;
+    wrn_deopt_box_set = 1;
+    return 0.0;
+}
+
+static WrnVal wrn_deopt_call_cl(const WrnBcProto *proto, void *closure,
+                                WrnVal self, int argc, WrnVal *argv) {
+    return wrn_bc_exec_state((WrnBcProto *)proto, 0, 0, closure,
+                             self, argc, argv, 0, 0, 0);
+}
+
+static WrnVal wrn_deopt_call(const WrnBcProto *proto, WrnVal self,
+                             int argc, WrnVal *argv) {
+    return wrn_deopt_call_cl(proto, 0, self, argc, argv);
+}
+#endif

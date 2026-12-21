@@ -1,10 +1,10 @@
 typedef struct {
     CfStr export_name;
-    uint32_t alignment;
-    uint8_t pack;
+    VLayoutAttributes layout;
+    VMemberAttributes metadata;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
     bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive, noreturn, trusted, ignore_overflow;
-    bool cinit, noalloc, flag, json_as_number;
+    bool cinit, noalloc, nosuspend, flag, json_as_number, allow_multiple_enum_values, comptime;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -20,6 +20,29 @@ typedef struct {
 } VGenericFunction;
 
 static CF_VEC(VGenericFunction) generic_functions;
+
+/* Both declaration passes visit functions in source order. Remember where
+ * the first pass landed so the second need only parse the signature.
+ * A specialization or a lazily loaded builtin can interrupt that order. */
+typedef struct {
+    const char *open;
+    VLexer after;
+} VBodyEnd;
+static CF_VEC(VBodyEnd) body_ends;
+static size_t next_body;
+
+static void skip_declared_body(VParser *p) {
+    const char *open = p->lex.next;
+    if (!p->declaring_records && next_body < body_ends.count && body_ends.data[next_body].open == open) {
+        p->lex = body_ends.data[next_body++].after;
+        return;
+    }
+    skip_block(&p->lex);
+    if (p->declaring_records) {
+        V_RESERVE(body_ends, body_ends.count + 1, line(p), "V: cannot allocate function positions");
+        body_ends.data[body_ends.count++] = (VBodyEnd){open, p->lex};
+    }
+}
 
 static CfStr attribute_string(VParser *p) {
     VToken value = expect(p, V_STRING, "an attribute string");
@@ -53,9 +76,19 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.inactive |= !enabled;
                 continue;
             }
+            VToken argument = {0};
+            if (take(p, V_STRING) || take(p, V_RAWSTRING)) {
+                add_metadata(&attrs.metadata, attribute, argument);
+                continue;
+            }
             expect(p, V_NAME, "an attribute name");
             if (cf_str_eq(attribute.text, CF_STR_LIT("inline"))) {
                 attrs.inline_hint = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("generated")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("keep_args_alive")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("non_exhaustive")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("attribute"))) {
+                /* Source metadata. Native calls keep argument storage alive. */
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("noinline"))) {
                 attrs.no_inline = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("direct_array_access"))) {
@@ -76,6 +109,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.no_trace = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("noalloc"))) {
                 attrs.noalloc = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("nosuspend"))) {
+                attrs.nosuspend = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("noreturn"))) {
                 attrs.noreturn = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("trusted"))) {
@@ -86,14 +121,26 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.ignore_overflow = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("expand_simple_interpolation"))) {
                 /* Interpolation calls still evaluate to the same string argument. */
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("comptime"))) {
+                attrs.comptime = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
                 attrs.heap = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("flag"))) {
                 attrs.flag = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("_allow_multiple_values"))) {
+                attrs.allow_multiple_enum_values = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("json_as_number"))) {
                 attrs.json_as_number = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("size"))) {
+                if (attrs.layout.size) cf_die(attribute.line, "V: duplicate size attribute");
+                expect(p, ':', "':' after size");
+                attrs.layout.size = layout_number(token(p), "size", attribute.line);
+                if (!attrs.layout.size) cf_die(attribute.line, "V: struct size must be positive");
+                v_advance(&p->lex);
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("offset"))) {
+                cf_die(attribute.line, "V: offset applies to struct fields");
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("aligned"))) {
                 uint32_t alignment = 16;
                 if (take(p, ':')) {
@@ -102,9 +149,9 @@ static VAttributes declaration_attributes(VParser *p) {
                 }
                 if (!alignment || alignment > 4096 || (alignment & (alignment - 1)))
                     cf_die(attribute.line, "V: alignment must be a power of two from 1 to 4096");
-                if (alignment > attrs.alignment) attrs.alignment = alignment;
+                if (alignment > attrs.layout.alignment) attrs.layout.alignment = alignment;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("packed")) || cf_str_eq(attribute.text, CF_STR_LIT("_packed"))) {
-                attrs.pack = 1;
+                attrs.layout.pack = 1;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("_pack"))) {
                 expect(p, ':', "':' after _pack");
                 CfStr size = attribute_string(p);
@@ -112,7 +159,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 unsigned i = 0;
                 while (i < sizeof(sizes) / sizeof(*sizes) && !cf_str_eq(size, cf_str_cstr(sizes[i]))) i++;
                 if (i == sizeof(sizes) / sizeof(*sizes)) cf_die(attribute.line, "V: _pack requires 1, 2, 4, 8, or 16");
-                attrs.pack = (uint8_t)(1u << i);
+                attrs.layout.pack = (uint8_t)(1u << i);
+                attrs.layout.custom_pack = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("typedef"))) {
                 attrs.c_typedef = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("deprecated"))) {
@@ -128,9 +176,28 @@ static VAttributes declaration_attributes(VParser *p) {
                 if (!c_symbol(name) || cf_str_eq(name, CF_STR_LIT("main")))
                     cf_die(string.line, "V: invalid or reserved C export name '%.*s'", CF_STR_FMT(name));
                 attrs.export_name = name;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("minify")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("type")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("json")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("doc")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("footer")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("attrs")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("table")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("comment")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("autostr")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("callconv")) ||
+                       cf_str_eq(attribute.text, CF_STR_LIT("sumtype_to")) ||
+                       (attribute.text.ptr[0] >= 'A' && attribute.text.ptr[0] <= 'Z')) {
+                if (take(p, ':')) argument = metadata_argument(p);
+                else if (kind(p) == '(') {
+                    argument = token(p);
+                    if (!v_skip_group(&p->lex, '(')) cf_die(attribute.line, "V: unterminated attribute arguments");
+                    argument.text = cf_str_between(argument.text.ptr, token(p).text.ptr);
+                }
             } else {
                 cf_die(attribute.line, "V: unsupported attribute '%.*s'", CF_STR_FMT(attribute.text));
             }
+            add_metadata(&attrs.metadata, attribute, argument);
         } while (take(p, ';') && kind(p) != ']');
         expect(p, ']', "']' after attribute");
     }
@@ -161,6 +228,13 @@ static bool operator_method_name(int kind) {
     return arithmetic_method_name(kind) || kind == V_EQ || kind == '<';
 }
 
+static VToken index_method_name(VParser *p) {
+    VToken name = expect(p, '[', "'[' in index operator");
+    expect(p, ']', "']' in index operator");
+    name.text = take(p, '=') ? CF_STR_LIT("[]=") : CF_STR_LIT("[]");
+    return name;
+}
+
 static CfStr static_method_owner(VParser *p, bool has_receiver, VToken *name) {
     if (has_receiver || !take(p, '.')) return (CfStr){0};
     VToken owner = *name;
@@ -180,19 +254,27 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     uint8_t count = 0;
     uint16_t module = current_module(p);
     if (take(p, '(')) {
-        bool mutable = take(p, V_MUT);
+        bool shared = shared_modifier(p);
+        if (shared) {
+            v_advance(&p->lex);
+            set_parameter_bit(&function.shared_params, 0);
+        }
+        bool mutable = shared || take(p, V_MUT);
         names[1] = expect(p, V_NAME, "a method receiver name").text;
         function.borrow_receiver = take(p, '&');
-        function.receiver = parse_type(p);
-        if (function.borrow_receiver && !record_type(function.receiver) && !array_type(function.receiver))
+        if (function.borrow_receiver) set_parameter_bit(&function.reference_params, 0);
+        bool foreign = function.borrow_receiver && kind(p) == V_NAME && peek(p) == '.' &&
+                       cf_str_eq(token(p).text, CF_STR_LIT("C"));
+        function.receiver = foreign ? parse_pointer_target(p, 1) : parse_type(p);
+        if (function.borrow_receiver && !foreign && !record_type(function.receiver) && !array_type(function.receiver))
             cf_die(line(p), "V: a borrowed receiver must be a struct or an array");
-        if (method_module(function.receiver) != module &&
+        if (!foreign && method_module(function.receiver) != module &&
             !(module == V_BUILTIN_NAMESPACE && vlib_scalar_receiver(function.receiver)))
             cf_die(line(p), "V: method receiver must be a local type");
         if (mutable) {
             if (uses_mutable_cell(function.receiver))
                 cf_die(line(p), "V: a mutable receiver must be a struct or an array");
-            set_parameter_mutable(&function.mutable_params, 0);
+            set_parameter_bit(&function.mutable_params, 0);
         }
         function.params[count++] = function.borrow_receiver && record_type(function.receiver)
             ? typed_pointer_tag(function.receiver, 1, line(p)) : function.receiver;
@@ -200,7 +282,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     }
     VToken name = token(p);
     bool operator = function.receiver && operator_method_name(name.kind);
-    if (operator) v_advance(&p->lex);
+    if (function.receiver && name.kind == '[') name = index_method_name(p);
+    else if (operator) v_advance(&p->lex);
     else if (function.receiver) name = expect_member_name(p, "a method name");
     else name = expect(p, V_NAME, "a function or method name");
     function.owner = static_method_owner(p, function.receiver != VT_VOID, &name);
@@ -215,17 +298,22 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     if (kind(p) != ')') {
         do {
             uint8_t first = count;
-            bool mutable = take(p, V_MUT);
+            bool shared = shared_modifier(p);
+            if (shared) v_advance(&p->lex);
+            bool mutable = shared || take(p, V_MUT);
             do {
                 if (count == MAX_CALL_ARGS) cf_die(line(p), "V: too many parameters");
                 names[++count] = expect(p, V_NAME, "a parameter name").text;
             } while (take(p, ','));
+            bool reference = kind(p) == '&';
             VType type = parse_parameter_type(p, mutable, &function.variadic);
             if (function.variadic && count != first + 1)
                 cf_die(line(p), "V: a variadic parameter must have one name");
             for (uint8_t i = first; i < count; i++) {
                 function.params[i] = type;
-                if (mutable) set_parameter_mutable(&function.mutable_params, i);
+                if (reference) set_parameter_bit(&function.reference_params, i);
+                if (shared) set_parameter_bit(&function.shared_params, i);
+                if (mutable) set_parameter_bit(&function.mutable_params, i);
             }
         } while (take(p, ',') && kind(p) != ')');
     }
@@ -236,6 +324,13 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     uint8_t num_params = native_parameter_count(result, count + sized_receiver + sized_result, name.line);
     if (attrs.conditional && result != VT_VOID)
         cf_die(name.line, "V: conditional functions cannot return values");
+    if (name.kind == '[') {
+        bool setter = name.text.len == 3;
+        if (count != (setter ? 3 : 2) || function.variadic || (result == VT_VOID) != setter ||
+            (setter && !parameter_bit(function.mutable_params, 0)) ||
+            parameter_bit(function.mutable_params, 1) || parameter_bit(function.mutable_params, 2))
+            cf_die(name.line, "V: invalid index operator signature");
+    }
     if (operator && (count != 2 || function.variadic || result == VT_VOID))
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
     if (operator && (name.kind == V_EQ || name.kind == '<') &&
@@ -267,7 +362,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(result);
     for (uint8_t i = 0; i < count; i++) {
         VType type = function.params[i];
-        if (parameter_is_mutable(function.mutable_params, i) && uses_mutable_cell(type)) type = VT_POINTER;
+        if (parameter_bit(function.mutable_params, i) && uses_mutable_cell(type)) type = VT_POINTER;
         g_cf.param_types[core->param_offset + hidden + i] = abi_type(type);
     }
     uint32_t extra = core->param_offset + hidden + count;
@@ -278,6 +373,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     if (is_main) g_cf.main_core_id = (int32_t)id;
     if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
     function.name = name.text;
+    function.attributes = attrs.metadata;
     function.body = p->lex;
     function.result = result;
     function.param_count = count;
@@ -290,7 +386,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         function_next[id] = function_heads[bucket];
         function_heads[bucket] = (uint16_t)(id + 1);
     }
-    skip_block(&p->lex);
+    skip_declared_body(p);
     return (uint16_t)id;
 }
 
@@ -308,14 +404,15 @@ static int register_builtin_declaration(VParser *p, int file, VLexer declaration
     VAttributes attrs = declaration_attributes(p);
     bool public = take(p, V_PUB);
     if (attrs.noalloc && !foreign) cf_die(line(p), "V: noalloc is currently supported on C declarations");
+    if (attrs.nosuspend && !foreign) cf_die(line(p), "V: nosuspend is currently supported on C declarations");
     int function = -1;
     if (foreign) register_foreign(p, true, attrs.noreturn);
     else if (kind(p) == V_STRUCT)
-        register_record(p, public, attrs.params, attrs.noinit, attrs.heap, attrs.pack, attrs.alignment);
+        register_record(p, public, attrs.params, attrs.noinit, attrs.heap, attrs.layout, attrs.metadata);
     else if (take(p, V_ENUM)) {
         bool declaring = p->declaring_records;
         p->declaring_records = true;
-        register_enum(p, public, attrs.flag, declaration);
+        register_enum(p, public, attrs.flag, attrs.allow_multiple_enum_values, declaration);
         p->declaring_records = declaring;
     }
     else function = register_function(p, public, attrs, 0);
@@ -410,7 +507,8 @@ static int parameter_index(const VTypeParams *params, CfStr name) {
 }
 
 static void read_generic_receiver(VParser *p, VGenericFunction *generic) {
-    take(p, V_MUT);
+    if (shared_modifier(p)) v_advance(&p->lex);
+    else take(p, V_MUT);
     expect(p, V_NAME, "a method receiver name");
     take(p, '&');
     if (kind(p) == '[' || (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("map")) && peek(p) == '[')) {
@@ -421,17 +519,23 @@ static void read_generic_receiver(VParser *p, VGenericFunction *generic) {
         return;
     }
     generic->receiver = expect(p, V_NAME, "a method receiver type").text;
+    if (cf_str_eq(generic->receiver, CF_STR_LIT("C")) && take(p, '.'))
+        generic->receiver = expect(p, V_NAME, "a C receiver type").text;
     if (take(p, '[')) {
+        int record = find_generic_record(generic->module, generic->receiver);
+        const VTypeParams *params = record < 0 ? NULL : &generic_records.data[record].type_params;
         unsigned bracket_depth = 1, slot = 0;
         bool first_token = true;
         while (bracket_depth && kind(p)) {
             VToken arg = token(p);
+            /* A repeated receiver parameter shadows an unrelated module type. */
+            bool declared = params && slot < params->count && cf_str_eq(params->names[slot], arg.text);
             if (bracket_depth == 1 && first_token && arg.kind == V_NAME && isupper((unsigned char)arg.text.ptr[0]) &&
-                (peek(p) == ',' || peek(p) == ']') && !builtin_type(arg) &&
-                !find_alias(V_BUILTIN_NAMESPACE, arg.text) &&
-                !find_alias(generic->module, arg.text) && !find_record(generic->module, arg.text) &&
-                find_generic_record(generic->module, arg.text) < 0 &&
-                v_find_import(&p->program->files[p->file], arg.text, true) < 0 &&
+                (peek(p) == ',' || peek(p) == ']') &&
+                (declared || (!builtin_type(arg) && !find_alias(V_BUILTIN_NAMESPACE, arg.text) &&
+                    !find_alias(generic->module, arg.text) && !find_record(generic->module, arg.text) &&
+                    find_generic_record(generic->module, arg.text) < 0 &&
+                    v_find_import(&p->program->files[p->file], arg.text, true) < 0)) &&
                 parameter_index(&generic->type_params, arg.text) < 0) {
                 if (slot >= V_MAX_TYPE_PARAMS) cf_die(arg.line, "V: too many generic receiver parameters");
                 generic->receiver_slots[generic->type_params.count] = (uint8_t)slot;
@@ -449,6 +553,19 @@ static void read_generic_receiver(VParser *p, VGenericFunction *generic) {
     expect(p, ')', "')' after method receiver");
 }
 
+static void skip_function_body(VParser *p) {
+    while (kind(p) && kind(p) != '{' && kind(p) != '}') {
+        int group = kind(p);
+        if (group == '(' || group == '[') {
+            if (!v_skip_group(&p->lex, group)) cf_die(line(p), "V: unterminated function signature");
+        } else {
+            v_advance(&p->lex);
+        }
+    }
+    if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
+    skip_declared_body(p);
+}
+
 static bool register_generic_function(VParser *p, bool public, VAttributes attrs) {
     VGenericFunction generic = {.declaration = p->lex, .attrs = attrs, .file = p->file,
                                 .module = current_module(p), .public = public};
@@ -456,7 +573,8 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     bool has_receiver = take(p, '(');
     if (has_receiver) read_generic_receiver(p, &generic);
     VToken name = token(p);
-    if (has_receiver && operator_method_name(name.kind)) v_advance(&p->lex);
+    if (has_receiver && name.kind == '[') name = index_method_name(p);
+    else if (has_receiver && operator_method_name(name.kind)) v_advance(&p->lex);
     else if (has_receiver) name = expect_member_name(p, "a method name");
     else name = expect(p, V_NAME, "a function or method name");
     generic.owner = static_method_owner(p, has_receiver, &name);
@@ -499,9 +617,7 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
         generic_functions.count++;
     }
     generic_functions.data[i] = generic;
-    while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
-    if (kind(p) != '{') cf_die(line(p), "V: expected a generic function body");
-    skip_block(&p->lex);
+    skip_function_body(p);
     return true;
 }
 
@@ -515,22 +631,159 @@ static VType inference_named_literal(VParser *p, uint16_t module, VToken name, V
     return path_value_type(p, type, argument, true);
 }
 
-static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, unsigned depth) {
-    VType type = local_or_global_type(p, name);
+static VType inference_constant_operand(VParser *p, const VConstant *value, VLexer *argument,
+                                       VNumericOperand *operand) {
+    if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
+    VType type = value->type;
+    bool untyped_integer = type == VT_INT && value->untyped_integer;
+    bool untyped = value->untyped_float || untyped_integer;
+    int64_t integer = untyped_integer ? value->value.integer : 0;
+    const char *suffix = argument->token.text.ptr;
+    type = path_value_type(p, type, argument, true);
+    if (untyped && suffix == argument->token.text.ptr) {
+        operand->constant = true;
+        operand->integer = integer;
+    }
+    return type;
+}
+
+static VType inference_array_call(VParser *p, VType type, VToken member, VLexer args, unsigned depth) {
+    VType result = VT_VOID;
+    if (cf_str_eq(member.text, CF_STR_LIT("map"))) {
+        CfStr it = CF_STR_LIT("it");
+        VType element = array_of(type).element;
+        VInferenceNames binding = {&it, &element, 1};
+        const VInferenceNames *outer = p->inference_names;
+        p->inference_names = &binding;
+        v_advance(&args);
+        VType mapped = inference_expression(p, &args, 1, depth + 1).type;
+        p->inference_names = outer;
+        if (!mapped || args.token.kind != ')') return VT_VOID;
+        if (callback_type(mapped)) return VT_VOID;
+        return mapped ? array_tag(mapped, array_of(type).length, member.line) : VT_VOID;
+    }
+    if (cf_str_eq(member.text, CF_STR_LIT("wait")) && thread_type(array_of(type).element)) {
+        VType payload = thread_result(array_of(type).element);
+        if (payload) result = array_tag(payload, 0, member.line);
+    } else if (cf_str_eq(member.text, CF_STR_LIT("filter")))
+        result = array_tag(array_of(type).element, 0, member.line);
+    else if (cf_str_eq(member.text, CF_STR_LIT("sorted")) ||
+             cf_str_eq(member.text, CF_STR_LIT("sorted_with_compare")))
+        result = array_of(type).length ? array_tag(array_of(type).element, 0, member.line) : type;
+    else if (cf_str_eq(member.text, CF_STR_LIT("clone")) ||
+             cf_str_eq(member.text, CF_STR_LIT("reverse")) ||
+             (!array_of(type).length && cf_str_eq(member.text, CF_STR_LIT("repeat"))))
+        result = type;
+    else if (cf_str_eq(member.text, CF_STR_LIT("count")) ||
+             cf_str_eq(member.text, CF_STR_LIT("index")) ||
+             cf_str_eq(member.text, CF_STR_LIT("last_index")))
+        result = VT_INT;
+    else if (cf_str_eq(member.text, CF_STR_LIT("any")) ||
+             cf_str_eq(member.text, CF_STR_LIT("all")) ||
+             cf_str_eq(member.text, CF_STR_LIT("contains")) ||
+             cf_str_eq(member.text, CF_STR_LIT("equals")))
+        result = VT_BOOL;
+    return result;
+}
+
+static VType inference_scalar_method(VParser *p, VType type, VToken member) {
+    if (!vlib_scalar_receiver(underlying(type))) return VT_VOID;
+    int id = register_vlib_function(p, underlying(type), member);
+    return id < 0 ? VT_VOID : functions[id].result;
+}
+
+static VType inference_call_path(VParser *p, VType type, VLexer *argument, unsigned depth) {
+    while (type) {
+        if (argument->token.kind == '!' && result_type(type)) {
+            type = result_payload_type(type);
+            v_advance(argument);
+        } else if (argument->token.kind == '?' && option_type(type)) {
+            type = record_of(type)->fields[0].type;
+            v_advance(argument);
+        }
+        type = path_value_type(p, type, argument, true);
+        if (!type || argument->token.kind != '.') break;
+        VLexer args = *argument;
+        v_advance(&args);
+        VToken member = args.token;
+        v_advance(&args);
+        if (args.token.kind != '(') break;
+        VType receiver = method_receiver_type(type);
+        int module = method_module(receiver);
+        VType next = module < 0 ? VT_VOID :
+            inference_call_result(p, (uint16_t)module, member, receiver, args, depth + 1);
+        if (!next) next = inference_scalar_method(p, type, member);
+        if (!next && array_type(type)) next = inference_array_call(p, type, member, args, depth);
+        type = next;
+        *argument = args;
+        if (!v_skip_group(argument, '(')) return VT_VOID;
+    }
+    return type;
+}
+
+static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, unsigned depth,
+                                     VNumericOperand *operand) {
+    VType type = p->comptime_frame ? comptime_local_value(p, name.text).type : VT_VOID;
+    if (p->inference_names) {
+        for (unsigned i = 0; i < p->inference_names->count; i++) {
+            if (cf_str_eq(p->inference_names->names[i], name.text)) {
+                type = p->inference_names->types[i];
+                break;
+            }
+        }
+    }
+    if (!type) type = local_or_global_type(p, name);
+    if (p->narrowing && sum_type(method_receiver_type(type))) {
+        int local = find_local(p, name.text);
+        VType narrowed = local < 0 ? VT_VOID : narrowed_local_type(p->narrowing, local);
+        if (narrowed) type = narrowed;
+    }
     const VFile *scope = &p->program->files[p->file];
     int imported = v_find_import(scope, name.text, true);
     if (!type && argument->token.kind != '(' &&
         (argument->token.kind != '.' || v_find_import(scope, name.text, false) < 0)) {
         const VConstant *value = unqualified_constant(p, name, imported);
-        if (value && value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
-        if (value) type = value->type;
+        if (value) type = inference_constant_operand(p, value, argument, operand);
+    } else if (type) {
+        VType receiver = method_receiver_type(type);
+        if (record_type(receiver) && argument->token.kind == '.') {
+            VLexer after = *argument;
+            v_advance(&after);
+            VToken member = after.token;
+            v_advance(&after);
+            if (member.kind == V_NAME && after.token.kind != '(' && after.token.kind != '[' &&
+                !select_field(record_of(receiver), member, &(VField){0})) {
+                int module = method_module(receiver);
+                int id = module < 0 ? -1 : find_function(p, module, member.text, receiver);
+                if (id < 0 && module >= 0) id = specialize_interface_method(p, module, member.text, receiver);
+                if (id >= 0) {
+                    const VFunction *fn = &functions[id];
+                    VType full = callback_tag(fn->result, fn->params, fn->param_count, fn->mutable_params,
+                                              fn->variadic, member.line);
+                    *argument = after;
+                    return bound_callback_type(*callback_of(full), member.line);
+                }
+            }
+        }
+        type = path_value_type(p, type, argument, true);
     }
-    if (type) type = path_value_type(p, type, argument, true);
+    if (type && (argument->token.kind == '!' || argument->token.kind == '?'))
+        return inference_call_path(p, type, argument, depth);
+    if (!type && argument->token.kind == '[' && type_application_followed_by(*argument, '(')) {
+        VLexer saved = p->lex;
+        p->lex = *argument;
+        int id = specialize_function(p, current_module(p), name, VT_VOID, true);
+        if (id >= 0) *argument = p->lex;
+        p->lex = saved;
+        if (id >= 0 && v_skip_group(argument, '('))
+            return inference_call_path(p, functions[id].result, argument, depth);
+    }
     if (!type && argument->token.kind == '{')
         return inference_named_literal(p, current_module(p), name, argument);
     if (argument->token.kind == '.') {
         v_advance(argument);
         VToken member = argument->token;
+        if (member.kind == '$') member = reflected_method_selector(p, member);
         v_advance(argument);
         int module;
         VType receiver = VT_VOID;
@@ -544,7 +797,7 @@ static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, 
             return inference_named_literal(p, (uint16_t)module, member, argument);
         if (argument->token.kind != '(') {
             const VConstant *value = receiver ? NULL : accessible_constant(p, module, member);
-            if (value) return path_value_type(p, value->type, argument, true);
+            if (value) return inference_constant_operand(p, value, argument, operand);
             if (receiver) return VT_VOID;
             if (module < 0) {
                 type = unqualified_alias(p, name);
@@ -558,28 +811,15 @@ static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, 
         }
         VLexer args = *argument;
         if (!v_skip_group(argument, '(')) return VT_VOID;
-        VType result = module >= 0
-            ? inference_call_result(p, (uint16_t)module, member, receiver, args, depth + 1)
-            : VT_VOID;
-        if (!result && array_type(type)) {
-            if (cf_str_eq(member.text, CF_STR_LIT("filter")))
-                result = array_tag(array_of(type).element, 0, member.line);
-            else if (cf_str_eq(member.text, CF_STR_LIT("sorted")) ||
-                     cf_str_eq(member.text, CF_STR_LIT("sorted_with_compare")))
-                result = array_of(type).length ? array_tag(array_of(type).element, 0, member.line) : type;
-            else if (cf_str_eq(member.text, CF_STR_LIT("clone")))
-                result = type;
-            else if (cf_str_eq(member.text, CF_STR_LIT("count")) ||
-                     cf_str_eq(member.text, CF_STR_LIT("index")) ||
-                     cf_str_eq(member.text, CF_STR_LIT("last_index")))
-                result = VT_INT;
-            else if (cf_str_eq(member.text, CF_STR_LIT("any")) ||
-                     cf_str_eq(member.text, CF_STR_LIT("all")) ||
-                     cf_str_eq(member.text, CF_STR_LIT("contains")) ||
-                     cf_str_eq(member.text, CF_STR_LIT("equals")))
-                result = VT_BOOL;
-        }
-        return result ? path_value_type(p, result, argument, true) : VT_VOID;
+        VType result = module >= 0 && !receiver ? call_cast_type(p, member, (uint16_t)module) : VT_VOID;
+        if (!result && module >= 0)
+            result = inference_call_result(p, (uint16_t)module, member, receiver, args, depth + 1);
+        if (!result && receiver) result = inference_scalar_method(p, type, member);
+        if (!result && map_type(type) &&
+            (cf_str_eq(member.text, CF_STR_LIT("keys")) || cf_str_eq(member.text, CF_STR_LIT("values"))))
+            result = record_of(type)->fields[member.text.ptr[0] == 'v'].type;
+        if (!result && array_type(type)) result = inference_array_call(p, type, member, args, depth);
+        return inference_call_path(p, result, argument, depth);
     }
     if (argument->token.kind == '(') {
         VLexer args = *argument;
@@ -587,12 +827,20 @@ static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, 
         if (callback_type(type)) return path_value_type(p, callback_of(type)->result, argument, true);
         if (type) return VT_VOID;
         uint16_t module = current_module(p);
+        if (cf_str_eq(name.text, CF_STR_LIT("error"))) return VT_ERROR;
         VType cast = call_cast_type(p, name, module);
-        if (cast) return path_value_type(p, cast, argument, true);
+        if (cast) return inference_call_path(p, cast, argument, depth);
         VType result = inference_call_result(p, module, name, VT_VOID, args, depth + 1);
         if (!result && imported >= 0)
             result = inference_call_result(p, (uint16_t)imported, name, VT_VOID, args, depth + 1);
-        return result ? path_value_type(p, result, argument, true) : VT_VOID;
+        return inference_call_path(p, result, argument, depth);
+    }
+    if (!type && (argument->token.kind == ',' || argument->token.kind == ')')) {
+        int id = find_function(p, imported >= 0 ? imported : current_module(p), name.text, VT_VOID);
+        if (id >= 0) {
+            const VFunction *fn = &functions[id];
+            type = callback_tag(fn->result, fn->params, fn->param_count, fn->mutable_params, fn->variadic, name.line);
+        }
     }
     return type;
 }
@@ -642,7 +890,7 @@ static VType inference_array_literal(VParser *p, VLexer start, VLexer *argument,
         v_advance(&after);
     }
     *argument = after;
-    return path_value_type(p, array_tag(element, count, start.token.line), argument, true);
+    return inference_call_path(p, array_tag(element, count, start.token.line), argument, depth);
 }
 
 static VType inference_map_literal(VParser *p, VLexer start, VLexer *argument, unsigned depth) {
@@ -655,11 +903,98 @@ static VType inference_map_literal(VParser *p, VLexer start, VLexer *argument, u
     return path_value_type(p, map_tag(key, value, start.token.line), argument, true);
 }
 
+static bool inference_find_block(VLexer *lex) {
+    while (lex->token.kind && lex->token.kind != '{') {
+        int kind = lex->token.kind;
+        if (kind == ')' || kind == ']' || kind == '}') return false;
+        if (kind == '(' || kind == '[') {
+            if (!v_skip_group(lex, kind)) return false;
+        } else v_advance(lex);
+    }
+    return lex->token.kind == '{';
+}
+
+/* Infer from a single-expression arm. Lowering checks the remaining arms. */
+static VType inference_branch(VParser *p, VLexer *argument, bool match, unsigned depth) {
+    VLexer body = *argument;
+    if (!inference_find_block(&body)) return VT_VOID;
+    VLexer after = body;
+    if (!v_skip_group(&after, '{')) return VT_VOID;
+    if (match) {
+        v_advance(&body);
+        if (!inference_find_block(&body)) return VT_VOID;
+    } else {
+        while (after.token.kind == V_ELSE) {
+            v_advance(&after);
+            if (after.token.kind == V_IF && !inference_find_block(&after)) return VT_VOID;
+            if (!v_skip_group(&after, '{')) return VT_VOID;
+        }
+    }
+    v_advance(&body);
+    VType type = inference_expression(p, &body, 1, depth + 1).type;
+    if (!type || body.token.kind != '}') return VT_VOID;
+    *argument = after;
+    return path_value_type(p, type, argument, true);
+}
+
+static VNumericOperand infer_anonymous_fields(VParser *p, VToken start, VLexer *argument, int close, unsigned depth) {
+    VRecord shape = anonymous_shape(p, start);
+    while (argument->token.kind == V_NAME) {
+        VToken name = argument->token;
+        v_advance(argument);
+        if (argument->token.kind != ':') break;
+        v_advance(argument);
+        VType type = inference_expression(p, argument, 1, depth + 1).type;
+        if (!type) break;
+        VField member = {.type = type, .name = name.text, .mutable = true, .public = true};
+        layout_struct_field(p, &shape, name, member);
+        if (argument->token.kind == ',') v_advance(argument);
+    }
+    if (argument->token.kind != close) {
+        free(shape.fields);
+        return (VNumericOperand){0};
+    }
+    v_advance(argument);
+    return (VNumericOperand){.type = intern_anonymous(&shape, start.line)->type};
+}
+
 static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned depth) {
     VLexer start = *argument;
     VToken value = argument->token;
     v_advance(argument);
     switch (value.kind) {
+    case V_IF: case V_MATCH:
+        return (VNumericOperand){.type = inference_branch(p, argument, value.kind == V_MATCH, depth)};
+    case V_SPAWN: {
+        VNumericOperand work = inference_operand(p, argument, depth + 1);
+        return (VNumericOperand){.type = thread_tag(work.type, value.line)};
+    }
+    case V_STRUCT: case V_UNION: {
+        if (argument->token.kind != '{') return (VNumericOperand){0};
+        v_advance(argument);
+        return infer_anonymous_fields(p, value, argument, '}', depth);
+    }
+    case V_FN: {
+        while (argument->token.kind == '[')
+            if (!v_skip_group(argument, '[')) return (VNumericOperand){0};
+        VLexer saved = p->lex;
+        p->lex = *argument;
+        CfStr names[MAX_CALL_ARGS];
+        VCallback sig = parse_callback_signature(p, names, false, NULL);
+        *argument = p->lex;
+        p->lex = saved;
+        if (!v_skip_group(argument, '{')) return (VNumericOperand){0};
+        return (VNumericOperand){.type = callback_tag(sig.result, sig.params, sig.count, sig.mutable_params,
+                                                     sig.variadic, value.line)};
+    }
+    case V_UNSAFE: {
+        if (argument->token.kind != '{') return (VNumericOperand){0};
+        v_advance(argument);
+        VNumericOperand inner = inference_expression(p, argument, 1, depth + 1);
+        if (argument->token.kind != '}') return (VNumericOperand){0};
+        v_advance(argument);
+        return inner;
+    }
     case '(': {
         VNumericOperand inner = inference_expression(p, argument, 1, depth + 1);
         if (argument->token.kind != ')') return (VNumericOperand){0};
@@ -667,7 +1002,7 @@ static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned 
         VType type = path_value_type(p, inner.type, argument, true);
         return type == inner.type ? inner : (VNumericOperand){.type = type};
     }
-    case '&': case '*': case '!': case '-': case '~': {
+    case '&': case '*': case '!': case '+': case '-': case '~': {
         VNumericOperand inner = inference_expression(p, argument, 6, depth + 1);
         if (!inner.type) return inner;
         switch (value.kind) {
@@ -677,6 +1012,7 @@ static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned 
             return (VNumericOperand){.type = target ? target : scalar_pointer_target(inner.type)};
         }
         case '!': return (VNumericOperand){.type = VT_BOOL};
+        case '+': break;
         case '-': if (inner.constant && inner.type == VT_INT) inner.integer = -inner.integer; break;
         default: inner.constant = false; break;
         }
@@ -685,12 +1021,16 @@ static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned 
     }
     case '[': return (VNumericOperand){.type = inference_array_literal(p, start, argument, depth)};
     case '{': return (VNumericOperand){.type = inference_map_literal(p, start, argument, depth)};
-    case '?': return (VNumericOperand){.type = inference_typed_literal(p, start, argument)};
-    case V_NAME:
-        if (cf_str_eq(value.text, CF_STR_LIT("map")) && argument->token.kind == '[' &&
-            !local_or_global_type(p, value))
+    case V_AND: case '?': return (VNumericOperand){.type = inference_typed_literal(p, start, argument)};
+    case V_NAME: {
+        if ((argument->token.kind == '[' || argument->token.kind == '{') && !local_or_global_type(p, value) &&
+            ((argument->token.kind == '[' && cf_str_eq(value.text, CF_STR_LIT("map"))) ||
+             unqualified_generic_record(p, value.text) >= 0))
             return (VNumericOperand){.type = inference_typed_literal(p, start, argument)};
-        return (VNumericOperand){.type = inference_named_operand(p, value, argument, depth)};
+        VNumericOperand operand = {0};
+        operand.type = inference_named_operand(p, value, argument, depth, &operand);
+        return operand;
+    }
     case V_INTEGER: {
         int64_t integer = signed_integer_literal(value, false, VT_USIZE);
         return (VNumericOperand){VT_INT, (uint64_t)integer <= INT32_MAX, integer};
@@ -699,6 +1039,8 @@ static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned 
     case V_TRUE: case V_FALSE: return (VNumericOperand){.type = VT_BOOL};
     case V_RUNE: return (VNumericOperand){.type = VT_RUNE};
     case V_CSTRING: return (VNumericOperand){.type = VT_C_STRING};
+    case V_CT_FILE: case V_CT_DIR: case V_CT_LINE: case V_CT_CC:
+    case V_CT_FILE_LINE: case V_CT_LOCATION: case V_CT_OWNER:
     case V_STRING: case V_INTERPOLATED_STRING: case V_RAWSTRING:
         return (VNumericOperand){.type = path_value_type(p, VT_STRING, argument, true)};
     default: return (VNumericOperand){0};
@@ -708,6 +1050,12 @@ static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned 
 static VNumericOperand inference_expression(VParser *p, VLexer *argument, int min_prec, unsigned depth) {
     if (depth >= V_MAX_DEPTH) return (VNumericOperand){0};
     VNumericOperand lhs = inference_operand(p, argument, depth);
+    if (argument->token.kind == V_OR_BLOCK && (option_type(lhs.type) || result_type(lhs.type))) {
+        v_advance(argument);
+        if (!v_skip_group(argument, '{')) return (VNumericOperand){0};
+        lhs = (VNumericOperand){.type = result_type(lhs.type) ? result_payload_type(lhs.type) :
+                                record_of(lhs.type)->fields[0].type};
+    }
     for (int prec; (prec = precedence(argument->token.kind)) >= min_prec;) {
         int op = argument->token.kind;
         if (op == V_ARROW || op == V_IS || op == V_NOT_IS) return (VNumericOperand){0};
@@ -727,10 +1075,13 @@ static VNumericOperand inference_expression(VParser *p, VLexer *argument, int mi
                  flag_bit_operation(arith_op(op))) type = lhs.type;
         else if (lhs.type == array_flags_type ||
                  ((op == V_SHL || op == V_SHR || op == V_USHR) && integer_width(lhs.type)))
-            type = lhs.type;
+            type = op == V_USHR ? unsigned_integer_type(lhs.type) : lhs.type;
         else if ((integer_width(lhs.type) || floating(lhs.type)) &&
                  (integer_width(rhs.type) || floating(rhs.type))) type = common_numeric_type(lhs, rhs);
-        lhs = (VNumericOperand){.type = type};
+        bool untyped = type == VT_F64 && lhs.constant && rhs.constant &&
+            (lhs.type == VT_INT || lhs.type == VT_F64) && (rhs.type == VT_INT || rhs.type == VT_F64) &&
+            (op == '+' || op == '-' || op == '*' || op == '/');
+        lhs = (VNumericOperand){.type = type, .constant = untyped};
     }
     return lhs;
 }
@@ -750,10 +1101,233 @@ static int optional_return_parameter(const VGenericFunction *generic) {
     return result.token.kind == '{' ? parameter_index(&generic->type_params, payload.text) : -1;
 }
 
+/* For Chain[T] = Empty | Node[T], Node[int] supplies the same binding
+ * as Chain[int]. Only forward an unchanged single type parameter. */
+static bool forwards_sum_parameter(const VGenericRecord *sum, VType actual) {
+    if (!sum->is_sum || sum->type_params.count != 1 || !record_type(actual)) return false;
+    const VRecord *record = record_of(actual);
+    if (!record->generic) return false;
+    const VGenericRecord *member = &generic_records.data[record->generic - 1];
+    if (member->module != sum->module || member->type_params.count != 1) return false;
+    VLexer arm = sum->body;
+    while (arm.token.kind == V_NAME) {
+        bool matches = cf_str_eq(arm.token.text, member->name);
+        v_advance(&arm);
+        if (arm.token.kind == '[') {
+            VLexer arg = arm;
+            if (!v_skip_group(&arm, '[')) return false;
+            v_advance(&arg);
+            if (matches && cf_str_eq(arg.token.text, sum->type_params.names[0])) {
+                v_advance(&arg);
+                if (arg.token.kind == ']') return true;
+            }
+        }
+        if (arm.token.kind != '|') break;
+        v_advance(&arm);
+    }
+    return false;
+}
+
+static void infer_record_parameters(VTypeBindings *bindings, VLexer pattern, const VTypeBindings *concrete) {
+    v_advance(&pattern);
+    for (uint8_t i = 0; i < concrete->params.count; i++) {
+        v_advance(&pattern);
+        VToken name = pattern.token;
+        if (name.kind != V_NAME) return;
+        v_advance(&pattern);
+        if (pattern.token.kind != ',' && pattern.token.kind != ']') return;
+        int index = parameter_index(&bindings->params, name.text);
+        if (index >= 0 && !bindings->types[index]) bindings->types[index] = concrete->types[i];
+        if (pattern.token.kind == ']') break;
+    }
+}
+
+/* Infer type arguments from the concrete specialization of a parameter
+ * such as Pair[B, A]. The ordinary argument check still verifies its type. */
+static void infer_specialization(VTypeBindings *bindings, VLexer pattern, VType actual, int generic) {
+    uint16_t source;
+    if (alias_type(actual) && alias_of(actual)->generic == generic + 1)
+        source = alias_of(actual)->bindings;
+    else if ((record_type(actual) && record_of(actual)->generic == generic + 1) ||
+             forwards_sum_parameter(&generic_records.data[generic], actual))
+        source = record_of(actual)->bindings;
+    else if (generic_records.data[generic].direct_variant && actual) {
+        /* A value passed to Sum[T] can directly supply its T variant. */
+        v_advance(&pattern);
+        v_advance(&pattern);
+        int index = parameter_index(&bindings->params, pattern.token.text);
+        v_advance(&pattern);
+        if (pattern.token.kind == ']' && index >= 0 && !bindings->types[index]) bindings->types[index] = actual;
+        return;
+    } else return;
+    infer_record_parameters(bindings, pattern, &type_bindings.data[source - 1]);
+}
+
+static void infer_type_component(VTypeBindings *bindings, uint16_t module, VLexer pattern, VType actual) {
+    if (pattern.token.kind == '&' && single_pointer_target(actual)) {
+        actual = single_pointer_target(actual);
+        v_advance(&pattern);
+    }
+    if (pattern.token.kind == '?' && option_type(actual)) {
+        actual = record_of(actual)->fields[0].type;
+        v_advance(&pattern);
+    }
+    if (pattern.token.kind == '!' && result_type(actual)) {
+        actual = result_payload_type(actual);
+        v_advance(&pattern);
+    }
+    while (pattern.token.kind == '[' && array_type(actual)) {
+        if (!v_skip_group(&pattern, '[')) return;
+        actual = array_of(actual).element;
+    }
+    if (pattern.token.kind == '(' && tuple_type(actual)) {
+        const VRecord *tuple = record_of(actual);
+        for (unsigned i = 0; i < tuple->field_count; i++) {
+            v_advance(&pattern);
+            infer_type_component(bindings, module, pattern, tuple->fields[i].type);
+            while (pattern.token.kind && pattern.token.kind != ',' && pattern.token.kind != ')')
+                v_advance(&pattern);
+            if (pattern.token.kind != ',') break;
+        }
+        return;
+    }
+    if (pattern.token.kind != V_NAME) return;
+    int index = parameter_index(&bindings->params, pattern.token.text);
+    if (index >= 0) {
+        if (!bindings->types[index]) bindings->types[index] = actual;
+    } else {
+        int generic = find_generic_record(module, pattern.token.text);
+        if (generic >= 0) infer_specialization(bindings, pattern, actual, generic);
+    }
+}
+
+/* Inspect initializer expressions without emitting code. The ordinary
+ * specialized initializer still checks and evaluates each field once. */
+static bool infer_literal_bindings(VParser *p, const VGenericRecord *generic, VTypeBindings *bindings, VLexer *argument) {
+    if (generic->is_alias || generic->is_interface || generic->is_sum) return false;
+    VLexer saved_lex = p->lex;
+    VLexer item = argument ? *argument : saved_lex;
+    p->lex = generic->body;
+    skip_implements(p);
+    VLexer body = p->lex, positional = body;
+    p->lex = saved_lex;
+    if (body.token.kind != '{') return false;
+    if (!argument) v_advance(&item);
+    v_advance(&positional);
+    while (item.token.kind && item.token.kind != '}') {
+        VLexer after = item;
+        v_advance(&after);
+        bool named = after.token.kind == ':';
+        VLexer field = named ? body : positional;
+        if (named) v_advance(&field);
+        for (;;) {
+            if (field.token.kind == V_PUB) v_advance(&field);
+            if (field.token.kind == V_MUT) v_advance(&field);
+            if (field.token.kind == ':') v_advance(&field);
+            if (!word_token(field.token)) return false;
+            VToken name = field.token;
+            v_advance(&field);
+            VLexer pattern = field;
+            VLexer saved = p->lex;
+            p->lex = field;
+            skip_alias_target(p);
+            field = p->lex;
+            p->lex = saved;
+            if (field.token.kind == ';') v_advance(&field);
+            if (named && !cf_str_eq(name.text, item.token.text)) continue;
+            if (named) {
+                item = after;
+                v_advance(&item);
+            } else positional = field;
+            VType actual = inference_expression(p, &item, 1, 0).type;
+            if (!actual) return false;
+            infer_type_component(bindings, generic->module, pattern, actual);
+            break;
+        }
+        unsigned i = 0;
+        while (i < bindings->params.count && bindings->types[i]) i++;
+        if (argument) {
+            *argument = item;
+            if (item.token.kind != ',') return true;
+            VLexer next = item;
+            v_advance(&next);
+            if (!word_token(next.token)) return true;
+            v_advance(&next);
+            if (next.token.kind != ':') return true;
+        } else if (i == bindings->params.count) return true;
+        if (item.token.kind == ',') v_advance(&item);
+    }
+    return false;
+}
+
+static void infer_callback_bindings(VTypeBindings *bindings, uint16_t module, VLexer pattern, VType actual) {
+    if (!callback_type(actual)) return;
+    VCallback sig = *callback_of(actual);
+    v_advance(&pattern);
+    if (pattern.token.kind != '(') return;
+    v_advance(&pattern);
+    for (unsigned i = 0; i < sig.count; i++) {
+        if (pattern.token.kind == V_MUT) v_advance(&pattern);
+        if (pattern.token.kind == V_NAME) {
+            VLexer next = pattern;
+            v_advance(&next);
+            if (type_starts(next.token.kind)) pattern = next;
+        }
+        infer_type_component(bindings, module, pattern, sig.params[i]);
+        while (pattern.token.kind && pattern.token.kind != ',' && pattern.token.kind != ')') {
+            if (pattern.token.kind == '[' || pattern.token.kind == '(') {
+                if (!v_skip_group(&pattern, pattern.token.kind)) return;
+            } else v_advance(&pattern);
+        }
+        if (pattern.token.kind == ',') v_advance(&pattern);
+    }
+    if (pattern.token.kind == ')' && sig.result) {
+        v_advance(&pattern);
+        infer_type_component(bindings, module, pattern, sig.result);
+    }
+}
+
+/* Resolve a short lambda's parameters against the formal callback, then
+ * infer its result without evaluating the body or allocating local slots. */
+static void infer_lambda_result(VParser *p, VTypeBindings *bindings, uint16_t module, VLexer pattern,
+                                VLexer *argument, unsigned depth) {
+    VLexer body = *argument;
+    v_advance(&pattern);
+    if (pattern.token.kind != '(') return;
+    v_advance(&pattern);
+    VTypeBindings names = {0};
+    v_advance(&body);
+    while (body.token.kind == V_NAME && pattern.token.kind == V_NAME) {
+        if (names.params.count == V_MAX_TYPE_PARAMS) return;
+        int index = parameter_index(&bindings->params, pattern.token.text);
+        VType type = index >= 0 ? bindings->types[index] : builtin_type(pattern.token);
+        if (!type) return;
+        names.params.names[names.params.count] = body.token.text;
+        names.types[names.params.count++] = type;
+        v_advance(&body);
+        v_advance(&pattern);
+        if (body.token.kind != ',' || pattern.token.kind != ',') break;
+        v_advance(&body);
+        v_advance(&pattern);
+    }
+    if (body.token.kind != '|' || pattern.token.kind != ')') return;
+    v_advance(&body);
+    v_advance(&pattern);
+    *argument = body;
+    const VInferenceNames *saved = p->inference_names;
+    VInferenceNames params = {names.params.names, names.types, names.params.count};
+    p->inference_names = &params;
+    VNumericOperand result = infer_argument(p, body, depth + 1);
+    p->inference_names = saved;
+    if (result.type) infer_type_component(bindings, module, pattern, result.type);
+}
+
 static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLexer argument,
-                               VTypeBindings *bindings, VType expected, unsigned depth) {
+                               VTypeBindings *bindings, VType expected, unsigned depth,
+                               const VStaticValue *evaluated, unsigned evaluated_count) {
     VType literal_types[V_MAX_TYPE_PARAMS] = {0};
     VLexer parameter = generic->parameters;
+    unsigned argument_index = 0;
     v_advance(&parameter);
     while (parameter.token.kind && parameter.token.kind != ')' && argument.token.kind && argument.token.kind != ')') {
         if (parameter.token.kind == V_MUT) v_advance(&parameter);
@@ -768,8 +1342,11 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
         if (variadic) v_advance(&parameter);
         bool option = parameter.token.kind == '?';
         if (option) v_advance(&parameter);
-        bool reference = parameter.token.kind == '&';
+        unsigned reference = parameter.token.kind == V_AND ? 2 : parameter.token.kind == '&';
         if (reference) v_advance(&parameter);
+        bool chan = parameter.token.kind == V_CHAN;
+        bool thread = parameter.token.kind == V_NAME && cf_str_eq(parameter.token.text, CF_STR_LIT("thread"));
+        if (chan || thread) v_advance(&parameter);
         bool map = parameter.token.kind == V_NAME && cf_str_eq(parameter.token.text, CF_STR_LIT("map"));
         int key_index = -1;
         if (map) {
@@ -793,25 +1370,74 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
             if (!v_skip_group(&parameter, '[')) return false;
             arrays++;
         }
+        bool optional_element = arrays && parameter.token.kind == '?';
+        if (optional_element) v_advance(&parameter);
         int index = parameter.token.kind == V_NAME ? parameter_index(&bindings->params, parameter.token.text) : -1;
+        VLexer pattern = parameter;
         v_advance(&parameter);
+        int pattern_module = generic->module;
+        if (parameter.token.kind == '.' && pattern.token.kind == V_NAME) {
+            pattern_module = v_find_import(&p->program->files[generic->file], pattern.token.text, false);
+            v_advance(&parameter);
+            pattern = parameter;
+            v_advance(&parameter);
+        }
+        int nested = parameter.token.kind == '[' && pattern.token.kind == V_NAME && pattern_module >= 0
+            ? find_generic_record((uint16_t)pattern_module, pattern.token.text) : -1;
         if (parameter.token.kind != ',' && parameter.token.kind != ')') index = -1;
         while (parameter.token.kind && parameter.token.kind != ',' && parameter.token.kind != ')') {
             if (parameter.token.kind == '[') v_skip_group(&parameter, '[');
             else if (parameter.token.kind == '(') v_skip_group(&parameter, '(');
             else v_advance(&parameter);
         }
-        for (unsigned i = 0; (variadic || i < count) && argument.token.kind != ')'; i++) {
+        for (unsigned i = 0; (variadic || i < count) && argument.token.kind != ')'; i++, argument_index++) {
             if (argument.token.kind == V_MUT) v_advance(&argument);
             bool spread = variadic && argument.token.kind == V_INCLUSIVE;
             if (spread) v_advance(&argument);
             bool infer_value = index >= generic->receiver_params && !bindings->types[index];
             bool infer_key = key_index >= generic->receiver_params && !bindings->types[key_index];
-            if (infer_value || infer_key) {
-                VNumericOperand actual = infer_argument(p, argument, depth);
+            if (infer_value || infer_key || nested >= 0 || pattern.token.kind == V_FN) {
+                VNumericOperand actual;
+                VLexer next = argument;
+                if (word_token(argument.token)) v_advance(&next);
+                if (!evaluated && next.token.kind == ':' && (nested >= 0 || parameter.token.kind == ')')) {
+                    if (nested >= 0) {
+                        const VGenericRecord *record = &generic_records.data[nested];
+                        VTypeBindings fields = {.params = record->type_params};
+                        if (infer_literal_bindings(p, record, &fields, &argument))
+                            infer_record_parameters(bindings, pattern, &fields);
+                        if (argument.token.kind == ',') v_advance(&argument);
+                    } else if (infer_value) {
+                        VToken start = argument.token;
+                        start.kind = V_STRUCT;
+                        bindings->types[index] = infer_anonymous_fields(p, start, &argument, ')', depth).type;
+                    }
+                    break;
+                }
+                if (evaluated) {
+                    if (argument_index >= evaluated_count) return false;
+                    VStaticValue value = evaluated[argument_index];
+                    actual = (VNumericOperand){.type = value.type,
+                        .constant = value.untyped_float || value.untyped_integer};
+                } else if (pattern.token.kind == V_FN && argument.token.kind == '|') {
+                    infer_lambda_result(p, bindings, generic->module, pattern, &argument, depth);
+                    actual = (VNumericOperand){0};
+                } else {
+                    actual = infer_argument(p, argument, depth);
+                }
                 if (spread) actual.type = array_type(actual.type) ? array_of(actual.type).element : VT_VOID;
                 if (option && option_type(actual.type)) actual.type = record_of(actual.type)->fields[0].type;
-                if (reference) actual.type = single_pointer_target(actual.type);
+                if (reference && pointer_type(actual.type)) {
+                    VPointerType ptr = pointer_types.data[underlying(actual.type) - VT_POINTER_BASE];
+                    for (unsigned j = 0; j < reference && pointer_type(actual.type); j++) {
+                        actual.type = ptr.pointee;
+                        if (pointer_type(actual.type)) ptr = pointer_types.data[underlying(actual.type) - VT_POINTER_BASE];
+                    }
+                }
+                if (chan) actual.type = channel_type(actual.type) ? channel_of(actual.type)->element : VT_VOID;
+                if (thread) actual.type = thread_type(actual.type) ? thread_result(actual.type) : VT_VOID;
+                if (nested >= 0 && record_type(single_pointer_target(actual.type)))
+                    actual.type = single_pointer_target(actual.type);
                 if (map) {
                     const VRecord *record = map_type(actual.type) ? record_of(actual.type) : NULL;
                     if (infer_key && record) bindings->types[key_index] = array_of(record->fields[0].type).element;
@@ -819,6 +1445,9 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
                 }
                 for (unsigned level = 0; level < arrays; level++)
                     actual.type = array_type(actual.type) ? array_of(actual.type).element : VT_VOID;
+                if (optional_element && option_type(actual.type)) actual.type = record_of(actual.type)->fields[0].type;
+                if (pattern.token.kind == V_FN) infer_callback_bindings(bindings, generic->module, pattern, actual.type);
+                if (nested >= 0) infer_specialization(bindings, pattern, actual.type, nested);
                 if (infer_value && !reference && !arrays && !map && actual.constant &&
                     (actual.type == VT_INT || actual.type == VT_F64)) {
                     if (!literal_types[index] || actual.type == VT_F64) literal_types[index] = actual.type;
@@ -852,11 +1481,16 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
     return true;
 }
 
+#include "comptime_types.inc"
+
 static int find_generic_function(uint16_t module, CfStr name, VType receiver, CfStr owner) {
     CfStr receiver_name = {0};
     const VRecord *record = record_type(receiver) ? record_of(receiver) : NULL;
     VType collection = VT_VOID;
-    if (alias_type(receiver)) receiver_name = cf_str_cstr(alias_of(receiver)->name);
+    if (alias_type(receiver)) {
+        const VNamedType *alias = alias_of(receiver);
+        receiver_name = alias->generic ? generic_records.data[alias->generic - 1].name : cf_str_cstr(alias->name);
+    }
     else if (array_type(receiver) || map_type(receiver)) collection = receiver;
     else if (record) receiver_name = record->generic
         ? generic_records.data[record->generic - 1].name : cf_str_cstr(record->name);
@@ -869,9 +1503,51 @@ static int find_generic_function(uint16_t module, CfStr name, VType receiver, Cf
     return -1;
 }
 
+static int specialize_interface_method(VParser *p, uint16_t module, CfStr name, VType receiver) {
+    int index = find_generic_function(module, name, receiver, (CfStr){0});
+    if (index < 0) return -1;
+    const VGenericFunction *generic = &generic_functions.data[index];
+    /* An interface conversion has no call arguments for inference. */
+    if (generic->receiver_params != generic->type_params.count ||
+        (!generic->public && module != current_module(p))) return -1;
+    return specialize_function(p, module, (VToken){name, V_NAME, line(p)}, receiver, false);
+}
+
+static void specialize_reflected_methods(VParser *p, VType type) {
+    if (!record_type(type) || !record_of(type)->generic) return;
+    const VRecord *record = record_of(type);
+    CfStr name = generic_records.data[record->generic - 1].name;
+    for (size_t i = 0; i < generic_functions.count; i++) {
+        const VGenericFunction *generic = &generic_functions.data[i];
+        if (generic->module == record->module && cf_str_eq(generic->receiver, name))
+            specialize_interface_method(p, record->module, generic->name, type);
+    }
+}
+
+static bool bind_receiver_types(VType receiver, const VGenericFunction *generic, VTypeBindings *bindings) {
+    if (!generic->receiver_params) return true;
+    uint16_t id = alias_type(receiver) ? alias_of(receiver)->bindings :
+                  record_type(receiver) ? record_of(receiver)->bindings : 0;
+    if (!id) return false;
+    const VTypeBindings *source = &type_bindings.data[id - 1];
+    for (uint8_t i = 0; i < generic->receiver_params; i++) {
+        uint8_t slot = generic->receiver_slots[i];
+        if (slot >= source->params.count) return false;
+        bindings->types[i] = source->types[slot];
+    }
+    return true;
+}
+
 static VType inference_call_result(VParser *p, uint16_t module, VToken name, VType receiver,
                                    VLexer arguments, unsigned depth) {
     int function = find_function(p, module, name.text, receiver);
+    VType base = receiver;
+    while (function < 0 && alias_type(base) && (record_type(base) || array_type(base))) {
+        base = alias_of(base)->aliased;
+        int base_module = method_module(base);
+        if (base_module >= 0)
+            function = find_function(p, (uint16_t)base_module, name.text, base);
+    }
     if (function >= 0) return functions[function].result;
     if (depth >= V_MAX_DEPTH) return VT_VOID;
     int id = find_generic_function(module, name.text, receiver, (CfStr){0});
@@ -885,14 +1561,9 @@ static VType inference_call_result(VParser *p, uint16_t module, VToken name, VTy
         VType builtin = builtin_type(result.token);
         if (builtin) return builtin;
     }
-    if (generic.receiver_params) {
-        const VRecord *record = record_type(receiver) ? record_of(receiver) : NULL;
-        if (!record || !record->bindings) return VT_VOID;
-        for (uint8_t i = 0; i < generic.receiver_params; i++)
-            bindings.types[i] = type_bindings.data[record->bindings - 1].types[generic.receiver_slots[i]];
-    }
+    if (!bind_receiver_types(receiver, &generic, &bindings)) return VT_VOID;
     v_advance(&arguments);
-    if (!infer_call_bindings(p, &generic, arguments, &bindings, VT_VOID, depth)) return VT_VOID;
+    if (!infer_call_bindings(p, &generic, arguments, &bindings, VT_VOID, depth, NULL, 0)) return VT_VOID;
     VLexer saved = p->lex;
     uint16_t file = p->file, caller_bindings = p->bindings;
     const char *path = g_cf.diagnostic_file;
@@ -912,23 +1583,25 @@ static int specialize_qualified_function(VParser *p, uint16_t module, VToken nam
                                          CfStr owner, bool explicit_types) {
     int index = find_generic_function(module, name.text, receiver, owner);
     if (index < 0) return -1;
-    const VRecord *record = record_type(receiver) ? record_of(receiver) : NULL;
     VGenericFunction declaration = generic_functions.data[index];
     const VGenericFunction *generic = &declaration;
     if (!generic->public && module != current_module(p))
         cf_die(name.line, "V: generic function '%.*s' is private", CF_STR_FMT(name.text));
-    if (generic->receiver_params && (!record || !record->bindings))
-        cf_die(name.line, "V: generic method requires a specialized receiver");
     VTypeBindings bindings = {.params = generic->type_params};
-    for (uint8_t i = 0; i < generic->receiver_params; i++)
-        bindings.types[i] = type_bindings.data[record->bindings - 1].types[generic->receiver_slots[i]];
+    if (!bind_receiver_types(receiver, generic, &bindings))
+        cf_die(name.line, "V: generic method requires a specialized receiver");
     if (explicit_types) {
-        parse_type_arguments(p, &bindings, generic->receiver_params);
+        if (generic->receiver_params && generic->receiver_params == bindings.params.count) {
+            VTypeBindings explicit = {.params = generic->type_params};
+            parse_type_arguments(p, &explicit, 0);
+            if (memcmp(explicit.types, bindings.types, bindings.params.count * sizeof(*bindings.types)))
+                cf_die(name.line, "V: explicit type arguments do not match the receiver");
+        } else parse_type_arguments(p, &bindings, generic->receiver_params);
     } else if (generic->receiver_params < bindings.params.count) {
         VLexer argument = p->lex;
         if (owner.len && argument.token.kind == '(') v_advance(&argument);
         VType expected = p->expected_branch_depth == p->depth ? p->expected_branch : VT_VOID;
-        if (!infer_call_bindings(p, generic, argument, &bindings, expected, 0))
+        if (!infer_call_bindings(p, generic, argument, &bindings, expected, 0, NULL, 0))
             cf_die(name.line, "V: generic function '%.*s' requires type arguments", CF_STR_FMT(name.text));
     }
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
@@ -958,9 +1631,9 @@ static int specialize_qualified_function(VParser *p, uint16_t module, VToken nam
 
 #include "directives.inc"
 
-static void register_global_array_initializer(VParser *p, VGlobal *global) {
+static void register_global_collection_initializer(VParser *p, VGlobal *global) {
     VLexer expression = p->lex;
-    bool constructor = fixed_array_type_followed_by(expression, '{');
+    bool constructor = kind(p) == V_NAME || fixed_array_type_followed_by(expression, '{');
     if (peek(p) == ']') {
         VLexer after = expression;
         v_advance(&after);
@@ -974,13 +1647,13 @@ static void register_global_array_initializer(VParser *p, VGlobal *global) {
         } else {
             VType type = parse_type(p);
             if (global->type && underlying(global->type) != type)
-                cf_die(global->line, "V: global array initializer must match the declared type");
+                cf_die(global->line, "V: global collection initializer must match the declared type");
             if (!global->type) global->type = type;
         }
-        if (kind(p) != '{') cf_die(line(p), "V: expected '{' after global array type");
+        if (kind(p) != '{') cf_die(line(p), "V: expected '{' after global collection type");
         bool empty = peek(p) == '}';
         if (!v_skip_group(&p->lex, '{'))
-            cf_die(global->line, "V: unterminated global array initializer");
+            cf_die(global->line, "V: unterminated global collection initializer");
         if (empty) return;
     } else {
         if (!v_skip_group(&p->lex, '['))
@@ -1015,8 +1688,12 @@ static void register_global(VParser *p, bool cinit) {
             else global.type = parse_type(p);
         }
         if (take(p, '=')) {
-            if (kind(p) == '[') {
-                register_global_array_initializer(p, &global);
+            if (kind(p) == '[' || (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("map")) && peek(p) == '[')) {
+                register_global_collection_initializer(p, &global);
+            } else if (kind(p) == V_UNSAFE) {
+                global.expression = p->lex;
+                v_advance(&p->lex);
+                skip_block(&p->lex);
             } else if (!typed && kind(p) == '?') {
                 if (p->declaring_records) skip_alias_target(p);
                 else global.type = parse_type(p);
@@ -1038,7 +1715,7 @@ static void register_global(VParser *p, bool cinit) {
                 p->scanning_static = true;
                 VStaticValue scanned = parse_static_value(p, name.text);
                 p->scanning_static = false;
-                if (scanned.type) {
+                if (scanned.type && scanned.type != VT_STRING) {
                     p->lex = expr;
                     global.initial = parse_static_value(p, name.text);
                 } else {
@@ -1073,6 +1750,10 @@ static void register_declarations(VParser *p) {
         VLexer attributes = p->lex;
         VAttributes attrs = declaration_attributes(p);
         bool public = take(p, V_PUB);
+        if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("comptime")) && peek(p) == V_FN) {
+            v_advance(&p->lex);
+            attrs.comptime = true;
+        }
         bool foreign = foreign_declaration(p->lex);
         bool foreign_record = foreign_record_declaration(p->lex);
         bool global = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("__global"));
@@ -1080,26 +1761,33 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: params attribute requires a struct");
         if (attrs.noinit && kind(p) != V_STRUCT)
             cf_die(line(p), "V: noinit attribute requires a struct");
-        if (attrs.pack && kind(p) != V_STRUCT && kind(p) != V_UNION)
+        if (attrs.layout.size && (foreign_record || kind(p) != V_STRUCT))
+            cf_die(line(p), "V: size applies to non-empty, non-generic V structs");
+        if (attrs.layout.pack && kind(p) != V_STRUCT && kind(p) != V_UNION)
             cf_die(line(p), "V: pack attribute requires a struct or union");
-        if (attrs.alignment && (foreign_record || (kind(p) != V_STRUCT && kind(p) != V_UNION)))
+        if (attrs.layout.alignment && (foreign_record || (kind(p) != V_STRUCT && kind(p) != V_UNION)))
             cf_die(line(p), "V: aligned attribute requires a V struct or union");
-        if (attrs.heap && kind(p) != V_STRUCT)
-            cf_die(line(p), "V: heap attribute requires a struct");
+        if (attrs.heap && kind(p) != V_STRUCT && kind(p) != V_INTERFACE)
+            cf_die(line(p), "V: heap attribute requires a struct or interface");
         if (attrs.flag && kind(p) != V_ENUM)
             cf_die(line(p), "V: flag attribute requires an enum");
+        if (attrs.allow_multiple_enum_values && kind(p) != V_ENUM)
+            cf_die(line(p), "V: _allow_multiple_values attribute requires an enum");
         if (attrs.json_as_number && kind(p) != V_ENUM)
             cf_die(line(p), "V: json_as_number attribute requires an enum");
         if (attrs.c_typedef && !foreign_record)
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
         if (attrs.cinit && !global)
             cf_die(line(p), "V: cinit attribute requires a global variable");
-        if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT && kind(p) != V_FN && kind(p) != V_TYPE)
+        bool type_declaration = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("type"));
+        if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT && kind(p) != V_FN && !type_declaration)
             cf_die(line(p), "V: markused requires a constant, struct, type, or function declaration");
         if (attrs.c_extern && !foreign)
             cf_die(line(p), "V: c_extern is currently supported on C functions");
         if (attrs.noalloc && !foreign)
             cf_die(line(p), "V: noalloc is currently supported on C declarations");
+        if (attrs.nosuspend && !foreign)
+            cf_die(line(p), "V: nosuspend is currently supported on C declarations");
         if (attrs.noreturn && kind(p) != V_FN)
             cf_die(line(p), "V: noreturn attribute requires a function");
         if (attrs.trusted && kind(p) != V_FN)
@@ -1107,15 +1795,18 @@ static void register_declarations(VParser *p) {
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.no_profile || attrs.no_trace ||
-             attrs.conditional || attrs.ignore_overflow || (kind(p) != V_INTERFACE && kind(p) != V_ENUM &&
+             attrs.conditional || attrs.ignore_overflow || attrs.comptime || (kind(p) != V_INTERFACE && kind(p) != V_ENUM &&
              kind(p) != V_STRUCT &&
              (attrs.deprecated.present || attrs.deprecated.deadline.len))))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p, attrs.c_extern, attrs.noreturn);
         else if (foreign_record) register_foreign_record(p, attrs.c_typedef);
-        else if (take(p, V_TYPE)) register_alias(p, public);
-        else if (take(p, V_ENUM)) register_enum(p, public, attrs.flag, attributes);
-        else if (take(p, V_INTERFACE)) register_interface(p, public);
+        else if (type_declaration) {
+            v_advance(&p->lex);
+            register_alias(p, public);
+        }
+        else if (take(p, V_ENUM)) register_enum(p, public, attrs.flag, attrs.allow_multiple_enum_values, attributes);
+        else if (take(p, V_INTERFACE)) register_interface(p, public, attrs.heap);
         else if (take(p, V_CONST)) register_constant(p, public, attrs.markused);
         else if (global) {
             v_advance(&p->lex);
@@ -1126,11 +1817,15 @@ static void register_declarations(VParser *p) {
             }
         }
         else if ((kind(p) == V_STRUCT || kind(p) == V_UNION) && p->declaring_records)
-            register_record(p, public, attrs.params, attrs.noinit, attrs.heap, attrs.pack, attrs.alignment);
+            register_record(p, public, attrs.params, attrs.noinit, attrs.heap, attrs.layout, attrs.metadata);
+        else if (kind(p) == V_FN && register_comptime_type_function(p, public, attrs.comptime, attrs.inactive)) {
+            continue;
+        }
         else if (kind(p) == V_FN && !p->declaring_records) {
             if (!register_generic_function(p, public, attrs)) register_function(p, public, attrs, 0);
         }
-        else if (kind(p) == V_STRUCT || kind(p) == V_UNION || kind(p) == V_FN) {
+        else if (kind(p) == V_FN) skip_function_body(p);
+        else if (kind(p) == V_STRUCT || kind(p) == V_UNION) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
             if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");
             skip_block(&p->lex);
@@ -1140,14 +1835,57 @@ static void register_declarations(VParser *p) {
     }
 }
 
-static uint16_t register_function_literal(VParser *p, int at) {
+/* A shorthand lambda gets its ABI from the destination callback. Omitted
+ * trailing parameters still occupy their normal argument slots. */
+static VCallback lambda_signature(VParser *p, VType expected, CfStr *names) {
+    VCallback signature = *callback_of(expected);
+    if (signature.variadic) cf_die(line(p), "V: variadic lambda parameters are unsupported");
+    for (unsigned i = 0; i < signature.count; i++) names[i] = CF_STR_LIT("_");
+    if (!take(p, V_OR)) {
+        expect(p, '|', "'|' before lambda parameters");
+        unsigned i = 0;
+        do {
+            if (i == signature.count) cf_die(line(p), "V: too many lambda parameters");
+            /* The callback type determines which arguments are passed by reference. */
+            take(p, V_MUT);
+            names[i++] = expect(p, V_NAME, "a lambda parameter name").text;
+        } while (take(p, ','));
+        expect(p, '|', "'|' after lambda parameters");
+    }
+    return signature;
+}
+
+static uint16_t register_function_literal(VParser *p, int at, VType expected) {
+    bool shorthand = expected && !take(p, V_FN);
     uint32_t capture_start = (uint32_t)closure_captures.count;
     uint32_t capture_alignment = 8;
     uint32_t capture_size = read_closure_captures(p, capture_start, &capture_alignment);
     uint16_t capture_count = (uint16_t)(closure_captures.count - capture_start);
+    /* A closure in a specialized function can list the enclosing type
+     * parameters after its captures. They need no runtime storage. */
+    if (take(p, '[')) {
+        VTypeParams types = type_parameter_names(p);
+        for (uint8_t i = 0; i < types.count; i++) {
+            if (!bound_type(p, types.names[i]) || types.constraints[i].token.kind)
+                cf_die(at, "V: expected a bound closure type parameter '%.*s'", CF_STR_FMT(types.names[i]));
+        }
+    }
     CfStr names[MAX_CALL_ARGS + 1] = {0};
-    VCallback signature = parse_callback_signature(p, names + 1, false);
-    if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
+    VParameterMask references = {0};
+    VCallback signature = shorthand ? lambda_signature(p, expected, names + 1)
+                                   : parse_callback_signature(p, names + 1, false, &references);
+    if (!shorthand && kind(p) != '{') cf_die(line(p), "V: expected a callback body");
+    if (expected && !shorthand && !signature.variadic) {
+        const VCallback *target = callback_of(expected);
+        /* Keep the explicit prefix for type checking. Omitted arguments must
+         * precede hidden result owners and closure captures in the ABI. */
+        while (!target->variadic && signature.count < target->count) {
+            unsigned i = signature.count++;
+            names[i + 1] = CF_STR_LIT("_");
+            signature.params[i] = target->params[i];
+            if (parameter_bit(target->mutable_params, i)) set_parameter_bit(&signature.mutable_params, i);
+        }
+    }
     if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions");
     uint32_t id = g_cf.core_count++;
     IPCore *core = &g_cf.cores[id];
@@ -1164,7 +1902,7 @@ static uint16_t register_function_literal(VParser *p, int at) {
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(signature.result);
     for (uint8_t i = 0; i < signature.count; i++) {
         VType type = signature.params[i];
-        if (parameter_is_mutable(signature.mutable_params, i) && uses_mutable_cell(type)) type = VT_POINTER;
+        if (parameter_bit(signature.mutable_params, i) && uses_mutable_cell(type)) type = VT_POINTER;
         g_cf.param_types[core->param_offset + hidden + i] = abi_type(type);
     }
     if (owns) g_cf.param_types[core->param_offset + hidden + signature.count] = abi_type(VT_POINTER);
@@ -1176,15 +1914,26 @@ static uint16_t register_function_literal(VParser *p, int at) {
                             .capture_start = capture_start, .capture_size = capture_size,
                             .capture_alignment = capture_alignment,
                             .capture_count = capture_count,
+                            .reference_params = references,
                             .mutable_params = signature.mutable_params, .variadic = signature.variadic,
                             .bindings = p->bindings};
     memcpy(function->params, signature.params, signature.count * sizeof(*signature.params));
-    skip_block(&p->lex);
+    if (shorthand) {
+        /* Leave the argument or field separator for the enclosing parser. */
+        while (kind(p) && kind(p) != ',' && kind(p) != ')' && kind(p) != '}' && kind(p) != ']') {
+            if (kind(p) == V_NAME && peek(p) == ':') break;
+            if (kind(p) == '(' || kind(p) == '[' || kind(p) == '{') {
+                if (!v_skip_group(&p->lex, kind(p))) cf_die(at, "V: unterminated lambda body");
+            } else v_advance(&p->lex);
+        }
+        function->expression_end = token(p).text.ptr;
+        if (function->body.token.text.ptr == function->expression_end) cf_die(at, "V: expected a lambda body");
+    } else skip_block(&p->lex);
     return (uint16_t)id;
 }
 
-static VValue parse_function_literal(VParser *p, int at) {
-    uint16_t id = register_function_literal(p, at);
+static VValue parse_function_literal(VParser *p, int at, VType expected) {
+    uint16_t id = register_function_literal(p, at, expected);
     VValue code = function_reference(p, id, (VToken){functions[id].name, V_FN, at});
     return capture_closure(p, &functions[id], code, at);
 }

@@ -40,6 +40,11 @@ static VValue invoke_v_callback(VParser *p, VValue callback, VType type, const V
 
 static uint32_t read_closure_captures(VParser *p, uint32_t start, uint32_t *alignment) {
     uint32_t size = 8; /* Code pointer at offset zero. */
+    if (kind(p) == '[' && peek(p) == V_NAME) {
+        VLexer first = p->lex;
+        v_advance(&first);
+        if (bound_type(p, first.token.text) && find_local(p, first.token.text) < 0) return size;
+    }
     if (!take(p, '[')) return size;
     while (!take(p, ']')) {
         bool mutable = take(p, V_MUT);
@@ -52,6 +57,9 @@ static uint32_t read_closure_captures(VParser *p, uint32_t start, uint32_t *alig
             if (cf_str_eq(name.text, closure_captures.data[i].name))
                 cf_die(name.line, "V: duplicate closure capture '%.*s'", CF_STR_FMT(name.text));
         VType type = p->locals[local].type;
+        if (!mutable && option_type(type) && !void_option(type) && p->narrowing &&
+            narrowed_option(p, local_value(p, local)))
+            type = record_of(type)->fields[0].type;
         bool binding = mutable && array_type(type) && !array_of(type).length;
         bool borrowed_record = mutable && p->locals[local].borrowed_record && record_of(type)->heap;
         uint32_t align = record_type(type) && !borrowed_record ? storage_alignment(type) : 8;
@@ -64,7 +72,8 @@ static uint32_t read_closure_captures(VParser *p, uint32_t start, uint32_t *alig
         if (closure_captures.count == UINT32_MAX) cf_die(name.line, "V: too many closure captures");
         VField *data = V_RESERVE(closure_captures, closure_captures.count + 1, name.line, "V: cannot allocate closure captures");
         data[closure_captures.count++] = (VField){.name = name.text, .type = type, .offset = size,
-            .mutable = mutable, .array_binding = binding, .borrowed_record = borrowed_record};
+            .mutable = mutable, .array_binding = binding, .borrowed_record = borrowed_record,
+            .reference_parameter = p->locals[local].reference_parameter};
         size += bytes;
         if (!take(p, ',') && kind(p) != ']') cf_die(line(p), "V: expected ',' or ']' after closure capture");
     }
@@ -79,9 +88,16 @@ static VValue capture_closure(VParser *p, const VFunction *function, VValue code
     for (uint16_t i = 0; i < function->capture_count; i++) {
         const VField *capture = &closure_captures.data[function->capture_start + i];
         VValue value = local_value(p, find_local(p, capture->name));
+        if (option_type(value.type) && value.type != capture->type) value = narrow_option_member(p, value);
         if (capture->borrowed_record) {
             value.type = VT_POINTER;
             store_field(p, context, &(VField){.type = VT_POINTER, .offset = capture->offset}, value);
+            continue;
+        }
+        /* Mutable fixed locals already have application-lifetime storage.
+         * Capture their descriptor so both scopes write the same elements. */
+        if (capture->mutable && array_type(value.type) && array_of(value.type).length && value.stable_record) {
+            store_field(p, context, capture, value);
             continue;
         }
         if (borrows_array(value.type)) {
@@ -104,15 +120,93 @@ static void bind_closure_captures(VParser *p, const VFunction *function) {
     for (uint16_t i = 0; i < function->capture_count; i++) {
         const VField *capture = &closure_captures.data[function->capture_start + i];
         VToken name = {capture->name, V_NAME, line(p)};
-        uint16_t local = add_local(p, name, capture->type, capture->mutable);
+        /* The slot holds the address of the capture, even for floating-point values. */
+        uint16_t local = add_local(p, name, VT_POINTER, capture->mutable);
+        p->locals[local].type = capture->type;
         VValue storage = record_at(p, context, VT_POINTER, capture->offset);
         if (capture->borrowed_record) storage = load_field(p, storage, &closure_code);
         write_slot(p, local, storage);
         VLocal *binding = &p->locals[local];
         binding->addressable_record = record_type(capture->type);
         binding->borrowed_record = capture->borrowed_record;
+        binding->reference_parameter = capture->reference_parameter;
         binding->stable_record = binding->addressable_record;
         binding->array_binding = capture->array_binding;
         binding->element_ref = !binding->addressable_record && !binding->array_binding;
     }
+}
+
+/* A bound method is an ordinary V closure. Share one adapter for each
+ * public callback signature, regardless of the concrete receiver type. */
+static const VField bound_code = {.type = VT_POINTER, .offset = 8};
+static const VField bound_receiver = {.type = VT_POINTER, .offset = 16};
+
+static VType bound_callback_type(VCallback method, int at) {
+    VParameterMask mutable = {0};
+    for (unsigned i = 1; i < method.count; i++)
+        if (parameter_bit(method.mutable_params, i)) set_parameter_bit(&mutable, i - 1);
+    return callback_tag(method.result, method.params + 1, method.count - 1, mutable, method.variadic, at);
+}
+
+static VType callback_parameter(const VCallback *signature, unsigned i) {
+    VType type = signature->params[i];
+    return parameter_bit(signature->mutable_params, i) && uses_mutable_cell(type) ? VT_POINTER : type;
+}
+
+static VValue bind_method(VParser *p, VValue receiver, VValue code, int at) {
+    VType type = bound_callback_type(*callback_of(code.type), at);
+    VCallback *signature = &callbacks.data[type - VT_CALLBACK_BASE];
+    if (!signature->adapter) {
+        if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many bound methods");
+        uint16_t id = (uint16_t)g_cf.core_count++;
+        signature->adapter = id;
+        functions[id] = (VFunction){0};
+        IPCore *core = &g_cf.cores[id];
+        cf_reset_core(core);
+        snprintf(core->name, sizeof(core->name), ".Lcf_v_method_%u", id);
+        core->is_static = true;
+        VType result = signature->result;
+        core->ret_type = abi_type(indirect_result(result) ? VT_VOID : result);
+        core->num_params = native_parameter_count(result, signature->count + 1, at);
+        core->param_offset = cf_reserve_param_types(core->num_params);
+        unsigned first = indirect_result(result);
+        for (unsigned i = 0; i < core->num_params; i++) {
+            VType param = i >= first && i < first + signature->count
+                ? callback_parameter(signature, i - first) : VT_POINTER;
+            g_cf.param_types[core->param_offset + i] = abi_type(param);
+        }
+    }
+    VValue context = allocate_application(p, constant(p, VT_USIZE, 24), 8, "bound methods", at);
+    VValue adapter = {.type = VT_POINTER, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0,
+        WIRE_NONE, WIRE_NONE, WIRE_NONE, signature->adapter)};
+    store_field(p, context, &closure_code, adapter);
+    store_field(p, context, &bound_code, code);
+    store_field(p, context, &bound_receiver, receiver);
+    VValue tag = constant(p, VT_I64, INT64_MIN);
+    return (VValue){.type = type, .wire = op(p, OP_OR, context.wire, tag.wire)};
+}
+
+static void lower_method_adapter(VParser *p, const VCallback *signature) {
+    p->core = &g_cf.cores[signature->adapter];
+    p->core->start_node = g_cf.node_count;
+    /* Forward the caller's hidden result and allocation owner unchanged.
+     * Replace the trailing closure context with the leading receiver. */
+    VValue args[MAX_CALL_ARGS];
+    unsigned first = indirect_result(signature->result);
+    if (first) args[0] = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+    for (unsigned i = 0; i < signature->count; i++) {
+        VType type = callback_parameter(signature, i);
+        args[first + 1 + i] = read_slot(p, type, typed_slot(p, type));
+    }
+    uint8_t count = p->core->num_params;
+    if (owns_array_result(signature->result))
+        args[count - 1] = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+    VValue context = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
+    args[first] = load_field(p, context, &bound_receiver);
+    VValue code = load_field(p, context, &bound_code);
+    VType result = first ? VT_VOID : signature->result;
+    VValue returned = call(p, OP_CALL_IND, code.wire, result, args, count, count);
+    emit(p, OP_RET, 0, 0, result ? returned.wire : WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
 }

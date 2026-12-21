@@ -4,10 +4,17 @@
 
 typedef struct JitUnitData {
     struct JitUnitData *previous;
+    uint32_t data_size;
 } JitUnitData;
 
 /* The API keeps all compiled entry points live, including their static data. */
 static JitUnitData *s_jit_units;
+JitUnitData *cf_select_jit_units(JitUnitData *units) {
+    JitUnitData *previous = s_jit_units;
+    s_jit_units = units;
+    return previous;
+}
+
 enum { JIT_UNIT_HEADER = 16 };
 
 uint8_t *cf_jit_data_ptr(void) {
@@ -21,14 +28,49 @@ const char *cf_jit_strings_ptr(void) {
 }
 
 static void prepare_jit_unit_data(void) {
+    /* A library JIT function can outlive its ExternFn. Keep the descriptor
+     * and name in the same persistent pool as this unit's string literals. */
+    if (cf_jit_preinit_scalars() && !cf_target_windows()) {
+        for (uint32_t i = 0; i < g_cf.extern_count; i++) {
+            ExternFn *ef = &g_cf.externs[i];
+            if (!ef->thread_local) continue;
+            CfJitTlsRef ref = {0};
+            ef->jit_tls_ref = cf_store_literal(&ref, sizeof(ref)) + 1;
+            cf_store_literal(ef->name, strlen(ef->name) + 1);
+        }
+    }
     if (!g_cf.lib_mode || cf_link_active() || (!g_cf.data_used && !g_cf.str_used)) return;
     size_t globals = (g_cf.data_used + 15u) & ~15u;
     JitUnitData *unit = calloc(1, JIT_UNIT_HEADER + globals + g_cf.str_used);
     if (!unit) cf_die(0, "cannot allocate JIT unit data");
+    unit->data_size = g_cf.data_used;
     unit->previous = s_jit_units;
     s_jit_units = unit;
     g_cf.jit_unit_data = (uint8_t *)unit + JIT_UNIT_HEADER;
     if (g_cf.str_used) memcpy(g_cf.jit_unit_data + globals, g_cf.str_pool, g_cf.str_used);
+}
+
+const char *cf_jit_tls_ref(ExternFn *symbol) {
+    const char *ref = cf_jit_strings_ptr() + (symbol->jit_tls_ref - 1);
+    if (!symbol->resolved_addr) {
+        /* Link mode must wait for later definitions before trying the host.
+         * Record one descriptor relocation per used symbol. */
+        if (cf_link_active()) {
+            uint32_t off = (uint32_t)(ref - (const char *)g_cf.data_arena);
+            cf_link_record_reloc(CF_LINK_TLS_RELOC | off, symbol->name);
+        } else if (!cf_resolve_extern(symbol->name)) {
+            cf_die(0, "unresolved external symbol '%s' (not available for this target)", symbol->name);
+        }
+        symbol->resolved_addr = (void *)ref;
+    }
+    return ref;
+}
+
+void *cf_jit_tls_extern_addr(const char *ref) {
+    CfJitTlsRef desc;
+    memcpy(&desc, ref, sizeof(desc));   /* literal pool may be unaligned */
+    if (desc.image) return cf_jit_tls_addr(desc.image, 0, desc.size);
+    return cf_resolve_extern(ref + sizeof(desc));
 }
 
 static void apply_scalar_global_inits(void) {
@@ -57,9 +99,17 @@ void cf_discard_jit_unit_data(void) {
     if (!g_cf.jit_unit_data) return;
     JitUnitData *unit = s_jit_units;
     s_jit_units = unit->previous;
+    cf_jit_tls_invalidate();
     g_cf.jit_unit_data = NULL;
     free(unit);
-    cf_jit_tls_invalidate();
+}
+
+void cf_release_jit_units(void) {
+    while (s_jit_units) {
+        g_cf.data_used = s_jit_units->data_size;
+        g_cf.jit_unit_data = (uint8_t *)s_jit_units + JIT_UNIT_HEADER;
+        cf_discard_jit_unit_data();
+    }
 }
 
 int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
@@ -118,6 +168,18 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
     bool trace_phase = getenv("CF_LINK_TRACE") != NULL;
     bool trace_step = getenv("CF_JIT_TRACE") != NULL;
 
+    /* Keep the frontend's scalar operations and function boundaries intact.
+     * LLVM does its own optimization, instruction selection and allocation. */
+    if (g_cf.target_arch == ARCH_LLVM) {
+        if (!cf_ir_validate("llvm")) cf_die(0, "llvm: invalid netlist");
+        g_cf.parse_ns = parsed - start;
+        g_cf.ir_gen_ns = lowered - parsed;
+        g_cf.opt_ns = g_cf.codegen_ns = 0;
+        g_cf.compile_ns = cf_now_ns() - start;
+        g_cf.jit_len = 0;
+        return 0;
+    }
+
     if (trace_step) fprintf(stderr, "[step] opt\n");
     cf_opt_netlist();
     int64_t t_opt = cf_now_ns();
@@ -174,7 +236,11 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
         apply_scalar_global_inits();
         if (trace_step) fprintf(stderr, "[step] emit\n");
         cf_fabric_write_enable();
-        if (g_cf.target_arch == ARCH_ARM64) {
+        if (cf_emit_console_program()) {
+            g_cf.cores[g_cf.main_core_id].jit_offset = 0;
+        } else if (g_cf.console_only) {
+            cf_die(0, "TypeScript on this target requires constant console output and a constant exit status");
+        } else if (g_cf.target_arch == ARCH_ARM64) {
             cf_bitstream_emit_arm64();
         } else if (g_cf.target_arch == ARCH_RV64) {
             cf_bitstream_emit_rv64();
@@ -186,6 +252,8 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
             cf_bitstream_emit_mips32();
         } else if (g_cf.target_arch == ARCH_OR1K) {
             cf_bitstream_emit_or1k();
+        } else if (g_cf.target_arch == ARCH_S390X) {
+            cf_bitstream_emit_s390x();
         } else if (g_cf.target_arch == ARCH_XTENSA) {
             cf_bitstream_emit_xtensa();
         } else if (g_cf.target_arch == ARCH_Z80) {

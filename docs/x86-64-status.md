@@ -23,12 +23,27 @@ available natively on this host (see below).
   data object with a function-pointer initializer currently references the
   pointer at the wrong offset (observed: `fn` stored at `0x4010` but loaded
   at `buffer + 1000`). Tracked as a separate object-layout bug.
-- **TLS**: `_Thread_local` is isolated per thread in the JIT (each thread
+- **TLS**: `_Thread_local` and GNU `__thread`, including block-scope static
+  thread-local declarations, are isolated per thread in the JIT (each thread
   gets a private block on first access; externs such as `errno` come from
-  `dlsym`) and in hosted ELF objects, which emit `.tdata`/`.tbss` sections
-  and initial-exec (`@gottpoff`) relocations. Covered by `test_x64_tls` and
-  `test_x64_object_tls` in `tests/integration/test_tooling.py` (pthread isolation,
-  cross-TU executable and shared library).
+  `dlsym`), in hosted ELF objects (`.tdata`/`.tbss` sections; non-PIC objects
+  use initial-exec `@gottpoff` relocations, `-fPIC` objects use
+  general-dynamic `R_X86_64_TLSGD` plus `__tls_get_addr`), and in
+  self-contained Linux/BSD ELF executables, multi-TU/object links and shared
+  libraries. Executables use initial-exec `R_X86_64_TPOFF64`; shared
+  libraries use general-dynamic 16-byte GOT `tls_index` pairs with
+  `R_X86_64_DTPMOD64`/`R_X86_64_DTPOFF64` so they can be `dlopen`ed without
+  startup preload. Compiler-generated TLSDESC objects (Clang
+  `-mtls-dialect=gnu2`, including `_TLS_MODULE_BASE_` + DTPOFF32 local-static
+  sequences) are also linked through GOT descriptor pairs and
+  `R_X86_64_TLSDESC` relocations. OpenBSD executables instead resolve their
+  TLS GOT slots to static TP-relative offsets because OpenBSD's `ld.so`
+  rejects dynamic TLS relocations; OpenBSD shared TLS objects are emitted and
+  structurally tested but not runtime-preloaded, and TLSDESC objects are
+  rejected there. Covered by `test_x64_tls`/`test_x64_object_tls`
+  in `tests/integration/test_tooling.py`, the ELF structural suites, and the
+  Linux/BSD QEMU runtime suites (pthread isolation, cross-TU executable and
+  shared library, `dlopen`).
 - **`alloca` / `__builtin_alloca`**: dynamic stack allocation with calls
   afterwards; register staging is `rbp`-relative, so a lowered `rsp` cannot
   corrupt it. Covered by `tests/programs/44_alloca.c`.
@@ -49,7 +64,8 @@ available natively on this host (see below).
   variadic definitions read it from `overflow_arg_area`. Covered by
   `tests/programs/45_long_double.c` and the native interop test in
   `tests/integration/test_tooling.py`.
-- **Windows x64 cross-target** (PE32+/COFF), unchanged.
+- **x86-64 Mach-O TLS**: self-contained executables emit TLV descriptors/templates, `MH_HAS_TLV_DESCRIPTORS`, per-thread export trie entries, `__tlv_bootstrap` binds and TLVP fixups (Rosetta-tested); dylib TLS remains unsupported.
+- **Windows x64 cross-target** (PE32+/COFF): executables now emit `.tls` and a PE32+ TLS directory and access TLS through `GS:[0x58]`; IA-32 PE32 uses `FS:[0x2C]` and ARM64 PE32+ uses the TEB `x18` pointer with matching TLS directories. Windows x64/IA-32 DLLs use the loader-written `_tls_index` and support base relocation of TLS metadata; x64/IA-32 DLL TLS is Wine-tested. ARM64 PE DLL TLS and cross-module/extern TLS imports remain unsupported.
 - **Compile speed**: 0.55 ms pipeline geomean over 46 programs, 2.3x faster
   than TinyCC and 31x faster than GCC `-O2` on this host (see
   `docs/performance.md`).

@@ -34,15 +34,36 @@ static void bind_receiver(TsParser *p, bool arguments) {
     }
 }
 
+static void lower_resume(TsParser *p, TsClosure info) {
+    p->generator_body = true;
+    p->resume_index = 0;
+    for (unsigned i = 0; i < info.count; i++) {
+        TsLocal local = captures[info.first+i];
+        local.slot = slot(p, local.cell ? TS_TYPE_ANY : local.type);
+        p->locals[p->local_count++] = local;
+    }
+    resume_frame(p);
+    hoist_js_locals(p);
+    if (!block(p)) release_locals(p, 0);
+    branch(p, OP_LABEL, WIRE_NONE, p->resume_label);
+    emit(p, OP_RET, 0, 0, empty_value(p, false).wire, WIRE_NONE, 0);
+    p->generator_body = false;
+}
+
 static void lower_closure(TsParser *p, uint32_t id) {
     TsClosure info = closures[id];
     for (unsigned i = 0; i < 3; i++) slot(p, TS_TYPE_ANY);
     TsValue result = ts_value(TY_VOID, WIRE_NONE);
     bool returns = false;
-    if (info.constructor) result = dynamic_constructor(p, info.constructor);
+    if (info.resume) {
+        lower_resume(p, info);
+        returns = true;
+    }
+    else if (info.constructor) result = dynamic_constructor(p, info.constructor);
     else if (info.named) result = invoke_named_callback(p, info.named-1);
     else {
-        bool ordinary = take(p, TS_FUNCTION);
+        bool ordinary = take(p, TS_FUNCTION) || p->lex.token.kind == '*';
+        bool generator = ordinary && take(p, '*');
         if (ordinary) {
             if (p->lex.token.kind == TS_NAME) name_token(p);
             bind_receiver(p, true);
@@ -64,7 +85,7 @@ static void lower_closure(TsParser *p, uint32_t id) {
                 uint8_t type = take(p, ':') ? parse_type(p, false, false, false) : TS_TYPE_ANY;
                 if (optional) {
                     if (type == TS_TYPE_HANDLE || p->lex.token.kind == '=')
-                        cf_die(param.line, "TypeScript: invalid optional callback parameter");
+                        ts_die(param.line, "invalid optional callback parameter");
                     type = TS_TYPE_ANY;
                 }
                 TsValue arg = callback_argument(p, count++, rest);
@@ -88,7 +109,8 @@ static void lower_closure(TsParser *p, uint32_t id) {
             p->locals[p->local_count-1] = local;
             write_slot(p, coerce(p, p->lex.token.line, type, callback_item(p, 0, i)), local.slot);
         }
-        if (p->lex.token.kind == '{') {
+        if (generator) result = generator_factory(p);
+        else if (p->lex.token.kind == '{') {
             hoist_js_locals(p);
             returns = block(p);
         }

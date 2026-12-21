@@ -20,8 +20,9 @@ static const char *const fsp_methods[] = {
 static TsValue node_member(TsParser *p, const char *module, const char *method, int line) {
     TsValue path = ascii_literal(p, cf_str_cstr(module));
     TsValue ns = call_builtin(p, CF_STR_LIT("__cf_ts_node_namespace"), TS_TYPE_ANY, &path, 1);
-    TsValue args[] = {ns, coerce(p, line, TS_TYPE_ANY, ascii_literal(p, cf_str_cstr(method)))};
-    return call_builtin(p, CF_STR_LIT("__cf_ts_any_get"), TS_TYPE_ANY, args, 2);
+    TsValue member = get_property(p, ns, ascii_literal(p, cf_str_cstr(method)), line);
+    release_value(p, ns);
+    return member;
 }
 
 static TsValue parse_fsp_call(TsParser *p, uint32_t method, int line) {
@@ -63,7 +64,7 @@ static TsValue parse_fs_call(TsParser *p, uint32_t method, int line) {
         args[0] = call_builtin(p, CF_STR_LIT("__cf_ts_fs_read"), TS_TYPE_ANY, args, 1);
         return text ? call_builtin(p, CF_STR_LIT("__cf_ts_buffer_text"), TS_TYPE_STRING, args, 1) : args[0];
     }
-    cf_die(line, "TypeScript: invalid node:fs method");
+    ts_die(line, "invalid node:fs method");
 }
 
 static bool file_type_method(TsParser *p, TsValue self, TsToken method, TsValue *result) {

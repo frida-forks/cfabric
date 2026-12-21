@@ -77,7 +77,10 @@ static const char *scan_number(const char *s, int *kind) {
         s += 2;
     } else {
         while (isdigit((unsigned char)*s) || *s == '_') s++;
-        if (s[0] == '.' && s[1] != '.') {
+        /* A selector ends the integer, but 2.e-3 is still one literal. */
+        bool exponent = s[0] == '.' && (s[1] == 'e' || s[1] == 'E') &&
+                        (isdigit((unsigned char)s[2]) || s[2] == '+' || s[2] == '-');
+        if (s[0] == '.' && s[1] != '.' && (!isalpha((unsigned char)s[1]) || exponent)) {
             *kind = V_FLOAT;
             s++;
             while (isdigit((unsigned char)*s) || *s == '_') s++;
@@ -96,14 +99,14 @@ static int keyword(CfStr word) {
 #define WORD(s, k) if (cf_str_eq(word, CF_STR_LIT(s))) return k
     switch (word.len) {
     case 2:
-        WORD("fn", V_FN); WORD("is", V_IS); WORD("as", V_AS);
+        WORD("go", V_SPAWN); WORD("fn", V_FN); WORD("is", V_IS); WORD("as", V_AS);
         WORD("if", V_IF); WORD("in", V_IN); WORD("or", V_OR_BLOCK);
         break;
     case 3:
         WORD("pub", V_PUB); WORD("mut", V_MUT); WORD("for", V_FOR);
         break;
     case 4:
-        WORD("type", V_TYPE); WORD("enum", V_ENUM); WORD("chan", V_CHAN);
+        WORD("enum", V_ENUM); WORD("chan", V_CHAN);
         WORD("else", V_ELSE); WORD("goto", V_GOTO); WORD("true", V_TRUE);
         break;
     case 5:
@@ -129,8 +132,20 @@ static int keyword(CfStr word) {
 static void scan_token(VLexer *lex, unsigned depth) {
     lex->token.line += lex->trailing_lines;
     lex->trailing_lines = 0;
+    int previous_line = lex->token.line;
+    const char *before = lex->next;
     v_skip_trivia(lex);
+    lex->newline_before = lex->token.line != previous_line;
     const char *start = lex->next, *end = start;
+    if (lex->newline_before || !lex->token.kind) {
+        const char *line = start;
+        while (line > before && line[-1] != '\n' && line[-1] != '\r') line--;
+        lex->indent = 0;
+        while (line < start && (*line == ' ' || *line == '\t')) {
+            lex->indent++;
+            line++;
+        }
+    }
     int kind = (unsigned char)*start;
     if (isdigit((unsigned char)*start) || (*start == '.' && isdigit((unsigned char)start[1]))) {
         end = scan_number(start, &kind);
@@ -152,10 +167,16 @@ static void scan_token(VLexer *lex, unsigned depth) {
             {CF_STR_INIT("@VMOD_FILE"), V_CT_VMOD_FILE}, {CF_STR_INIT("@VMODROOT"), V_CT_VMODROOT},
             {CF_STR_INIT("@VEXEROOT"), V_CT_VEXEROOT}, {CF_STR_INIT("@VEXE"), V_CT_VEXE},
             {CF_STR_INIT("@FN"), V_CT_FN}, {CF_STR_INIT("@METHOD"), V_CT_METHOD},
+            {CF_STR_INIT("@BACKEND"), V_CT_BACKEND}, {CF_STR_INIT("@CCOMPILER"), V_CT_CC},
+            {CF_STR_INIT("@FILE_LINE"), V_CT_FILE_LINE}, {CF_STR_INIT("@LOCATION"), V_CT_LOCATION},
+            {CF_STR_INIT("@STRUCT"), V_CT_OWNER}, {CF_STR_INIT("$typeof"), V_CT_TYPEOF},
+            {CF_STR_INIT("$tmpl"), V_CT_TEMPLATE}, {CF_STR_INIT("$html"), V_CT_HTML}, {CF_STR_INIT("$embed_file"), V_CT_EMBED},
+            {CF_STR_INIT("@FILE"), V_CT_FILE}, {CF_STR_INIT("@DIR"), V_CT_DIR}, {CF_STR_INIT("@LINE"), V_CT_LINE},
             {CF_STR_INIT("$if"), V_CT_IF}, {CF_STR_INIT("$else"), V_CT_ELSE},
             {CF_STR_INIT("$for"), V_CT_FOR}, {CF_STR_INIT("$match"), V_CT_MATCH},
             {CF_STR_INIT("$pkgconfig"), V_CT_PKGCONFIG}, {CF_STR_INIT("$d"), V_CT_DEFINE},
-            {CF_STR_INIT("$zero"), V_CT_ZERO},
+            {CF_STR_INIT("$zero"), V_CT_ZERO}, {CF_STR_INIT("$new"), V_CT_NEW},
+            {CF_STR_INIT("$comptime"), V_CT_EVAL}, {CF_STR_INIT("$struct"), V_CT_STRUCT},
         };
         end = start + 2;
         while (v_name_char((unsigned char)*end)) end++;
@@ -163,7 +184,17 @@ static void scan_token(VLexer *lex, unsigned depth) {
         for (size_t i = 0; i < sizeof(directives) / sizeof(*directives); i++) {
             if (cf_str_eq(text, directives[i].text)) { kind = directives[i].kind; break; }
         }
-        if (kind == '@') end = start + 1;
+        if (*start == '$' && (cf_str_eq(text, CF_STR_LIT("$sizeof")) ||
+            cf_str_eq(text, CF_STR_LIT("$isreftype")) || cf_str_eq(text, CF_STR_LIT("$__offsetof")) ||
+            cf_str_eq(text, CF_STR_LIT("$dump")))) {
+            start++;
+            kind = V_NAME;
+        }
+        /* Escaped identifiers keep the @ as part of their V name. */
+        if (kind == '@') {
+            if (islower((unsigned char)start[1]) || start[1] == '_') kind = V_NAME;
+            else end = start + 1;
+        }
     } else if (*start) {
         static const uint16_t equals[256] = {
             [':'] = V_DECLARE, ['='] = V_EQ, ['!'] = V_NE, ['<'] = V_LE, ['>'] = V_GE,
@@ -310,6 +341,20 @@ static uint32_t store_string_bytes(CfStr text, int line, bool c_string, uint32_t
         if (ch == '\\') {
             if (s == end) cf_die(line, "V: incomplete string escape");
             switch (ch = *s++) {
+            case 'a': ch = '\a'; break;
+            case 'b': ch = '\b'; break;
+            case 'f': ch = '\f'; break;
+            case 'v': ch = '\v'; break;
+            case '0': case '1': case '2': case '3':
+            case '4': case '5': case '6': case '7':
+                if (end - s >= 2 && s[0] >= '0' && s[0] <= '7' && s[1] >= '0' && s[1] <= '7') {
+                    s--;
+                    unsigned byte = escape_digits(&s, end, 3, 8, line, "octal string");
+                    if (byte > 255) cf_die(line, "V: string byte escape is out of range");
+                    ch = (char)byte;
+                } else if (ch == '0') ch = '\0';
+                else *out++ = '\\';
+                break;
             case 'n': ch = '\n'; break;
             case 'r': ch = '\r'; break;
             case 't': ch = '\t'; break;

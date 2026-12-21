@@ -86,6 +86,13 @@ fn test_record_interpolation() {
 	assert 'item ${empty}' == 'item &nil'
 }
 
+fn test_string_interpolation_width() {
+	name := 'café'
+	assert '[${name:6s}][${name:-6}][${name:2}]' == '[  café][café  ][café]'
+	assert '[${true:5}][${false:-6}]' == '[ true][false ]'
+	assert '[${name:06}][${name:-06}]' == '[café][café00]'
+}
+
 fn test_numeric_interpolation_format() {
 	hours, minutes, seconds := 7, 8, 9
 	assert '${hours:02}:${minutes:02}:${seconds:02}' == '07:08:09'
@@ -93,6 +100,8 @@ fn test_numeric_interpolation_format() {
 	assert '[${zero:.0}] [${hours:02.0}] [${hours:.3}]' == '[0] [07] [7]'
 	negative := -4
 	assert '[${negative:04}][${negative:-4}]' == '[-004][-4  ]'
+	assert '[${negative:-06d}][${u64(25):-05}][${negative:-01}]' == '[-40000][25000][-4]'
+	assert '[${negative:-06x}][${f64(2.5):-06.1f}]' == '[-4    ][2.5   ]'
 	denominator := 8.0
 	assert '${1.0 / denominator:.3f}' == '0.125'
 }
@@ -140,4 +149,56 @@ fn test_callback_signatures() {
 	assert '${?Formatter(formatter)}' == 'Option(fn (int) string)'
 	assert '${FormattingCallbacks{}}' == 'FormattingCallbacks{\n    callback: fn (int) string\n}'
 	assert formatter(7) == 'count=7'
+}
+
+@[heap]
+struct DisplayNode {
+	name string
+mut:
+	left &DisplayNode = unsafe { nil }
+	right &DisplayNode = unsafe { nil }
+}
+
+fn test_recursive_display_tracks_ancestors_only() {
+	mut root := &DisplayNode{name: 'root'}
+	leaf := &DisplayNode{name: 'leaf'}
+	root.left = leaf
+	root.right = leaf
+	text := root.str()
+	assert text.count("name: 'leaf'") == 2
+	assert !text.contains('<circular>')
+	root.left = root
+	assert root.str().contains('left: &<circular>')
+}
+
+type DisplayTree = []DisplayTree | int | map[string]DisplayTree
+
+fn test_recursive_sum_display() {
+	leaf := DisplayTree(7)
+	items := DisplayTree([leaf, leaf])
+	assert items.str() == 'DisplayTree([DisplayTree(7), DisplayTree(7)])'
+	assert DisplayTree({'a': leaf}).str() == "DisplayTree({'a': DisplayTree(7)})"
+}
+
+fn test_interpolate_references() {
+	name := 'John'
+	assert '${[&name]}' == "[&'John']"
+	empty := unsafe { []&int{len: 2} }
+	assert '${empty}' == '[nil, nil]'
+}
+
+fn test_rune_and_u32_formatting() {
+	r := `λ`
+	n := u32(955)
+	assert '${r} ${n} ${[r]} ${[n]}' == 'λ 955 [`λ`] [955]'
+	assert '${r + 1} ${n + 1}' == 'μ 956'
+	assert typeof(r).name == 'rune'
+	assert typeof(n).name == 'u32'
+}
+
+fn test_method_calls_on_numeric_literals() {
+	assert 42.str() == '42'
+	assert -0xffff.str() == '-65535'
+	assert -12.25.str() == '-12.25'
+	assert 2.e-3.str() == '0.002'
 }

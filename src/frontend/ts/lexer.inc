@@ -26,12 +26,13 @@ static int keyword(CfStr name) {
         {CF_STR_INIT("this"), TS_THIS}, {CF_STR_INIT("super"), TS_SUPER}, {CF_STR_INIT("try"), TS_TRY},
         {CF_STR_INIT("catch"), TS_CATCH}, {CF_STR_INIT("finally"), TS_FINALLY},
         {CF_STR_INIT("do"), TS_DO}, {CF_STR_INIT("await"), TS_AWAIT},
+        {CF_STR_INIT("yield"), TS_YIELD},
         {CF_STR_INIT("delete"), TS_DELETE}, {CF_STR_INIT("instanceof"), TS_INSTANCEOF},
         {CF_STR_INIT("in"), TS_IN},
     };
     static const char *const reserved[] = {
         "debugger", "implements", "package", "private",
-        "protected", "public", "static", "with", "yield",
+        "protected", "public", "static", "with",
     };
     for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++)
         if (cf_str_eq(name, words[i].text)) return words[i].kind;
@@ -44,7 +45,7 @@ static const char *scan_digits(const char *s, unsigned radix, int line) {
     while (bi_digit(*s) < radix) {
         s++;
         if (*s == '_' && bi_digit(*++s) >= radix)
-            cf_die(line, "TypeScript: invalid digit separator");
+            ts_die(line, "invalid digit separator");
     }
     return s;
 }
@@ -86,7 +87,7 @@ static void advance(TsLexer *lex) {
                 line += *s == '\n' || (*s == '\r' && s[1] != '\n');
                 s++;
             }
-            if (!*s) cf_die(start_line, "TypeScript: unterminated block comment");
+            if (!*s) ts_die(start_line, "unterminated block comment");
             s += 2;
         } else {
             break;
@@ -107,11 +108,11 @@ static void advance(TsLexer *lex) {
             line += *s == '\n' || (*s == '\r' && s[1] != '\n');
             s++;
         }
-        if (!*s) cf_die(start_line, "TypeScript: unterminated template literal");
+        if (!*s) ts_die(start_line, "unterminated template literal");
         kind = TS_TEMPLATE_END;
         if (*s++ == '$') {
             if (lex->template_count == sizeof(lex->braces) / sizeof(*lex->braces))
-                cf_die(line, "TypeScript: template nesting limit exceeded");
+                ts_die(line, "template nesting limit exceeded");
             lex->braces[lex->template_count++] = 0;
             kind = resume ? TS_TEMPLATE_MIDDLE : TS_TEMPLATE_HEAD;
         }
@@ -124,7 +125,7 @@ static void advance(TsLexer *lex) {
             if (*s == '\\' && s[1] && s[1] != '\n' && s[1] != '\r') s++;
             s++;
         }
-        if (*s != quote) cf_die(line, "TypeScript: unterminated string literal");
+        if (*s != quote) ts_die(line, "unterminated string literal");
         s++;
         kind = TS_STRING;
     } else if (digit(*s) || (*s == '.' && digit(s[1]))) {
@@ -132,11 +133,11 @@ static void advance(TsLexer *lex) {
         if (radix) {
             s += 2;
             if (bi_digit(*s) >= radix)
-                cf_die(line, radix == 16 ? "TypeScript: expected hexadecimal digits" :
-                                          "TypeScript: expected digits after radix prefix");
+                ts_die(line, radix == 16 ? "expected hexadecimal digits" :
+                                          "expected digits after radix prefix");
         } else {
             if (*s == '0' && (digit(s[1]) || s[1] == '_'))
-                cf_die(line, "TypeScript: leading zero in decimal literal");
+                ts_die(line, "leading zero in decimal literal");
             radix = 10;
         }
         s = scan_digits(s, radix, line);
@@ -145,7 +146,7 @@ static void advance(TsLexer *lex) {
             kind = TS_BIGINT;
             s++;
         } else if (radix == 2 || radix == 8) {
-            cf_die(line, "TypeScript: expected 'n' after BigInt digits");
+            ts_die(line, "expected 'n' after BigInt digits");
         }
         if (kind == TS_NUM && radix == 10 && *s == '.') {
             s++;
@@ -154,11 +155,11 @@ static void advance(TsLexer *lex) {
         if (kind == TS_NUM && radix == 10 && (*s == 'e' || *s == 'E')) {
             s++;
             if (*s == '+' || *s == '-') s++;
-            if (!digit(*s)) cf_die(line, "TypeScript: expected digits in decimal exponent");
+            if (!digit(*s)) ts_die(line, "expected digits in decimal exponent");
             s = scan_digits(s, 10, line);
         }
         if (name_start(*s) || digit(*s))
-            cf_die(line, radix == 16 ? "TypeScript: invalid hexadecimal literal" : "TypeScript: invalid numeric literal");
+            ts_die(line, radix == 16 ? "invalid hexadecimal literal" : "invalid numeric literal");
     } else if (*s) {
         s++;
         for (size_t i = 0; i < sizeof(operators) / sizeof(*operators); i++) {
@@ -171,8 +172,8 @@ static void advance(TsLexer *lex) {
     }
     if (lex->template_count) {
         uint16_t *depth = &lex->braces[lex->template_count - 1];
-        if (!kind) cf_die(line, "TypeScript: unterminated template interpolation");
-        if (kind == '{' && ++*depth == 0) cf_die(line, "TypeScript: too many nested braces");
+        if (!kind) ts_die(line, "unterminated template interpolation");
+        if (kind == '{' && ++*depth == 0) ts_die(line, "too many nested braces");
         if (kind == '}') (*depth)--;
     }
     lex->token = (TsToken){cf_str_between(start, s), kind, start_line};
@@ -188,13 +189,13 @@ static bool take(TsParser *p, int kind) {
 }
 
 static void expect(TsParser *p, int kind, const char *what) {
-    if (!take(p, kind)) cf_die(p->lex.token.line, "TypeScript: expected %s", what);
+    if (!take(p, kind)) ts_die(p->lex.token.line, "expected %s", what);
 }
 
 static TsToken name_token(TsParser *p) {
     TsToken name = p->lex.token;
     expect(p, TS_NAME, "an identifier");
-    if (name.text.len >= CF_IDENT_SIZE) cf_die(name.line, "TypeScript: identifier too long");
+    if (name.text.len >= CF_IDENT_SIZE) ts_die(name.line, "identifier too long");
     return name;
 }
 
@@ -205,7 +206,7 @@ static TsToken member_token(TsParser *p) {
 
 static void expect_word(TsParser *p, const char *word) {
     TsToken token = name_token(p);
-    if (!cf_str_eq(token.text, cf_str_cstr(word))) cf_die(token.line, "TypeScript: expected '%s'", word);
+    if (!cf_str_eq(token.text, cf_str_cstr(word))) ts_die(token.line, "expected '%s'", word);
 }
 
 static bool take_word(TsParser *p, CfStr word) {
@@ -219,7 +220,7 @@ static CfStr string_text(TsParser *p, const char *what) {
 }
 
 static void enter(TsParser *p) {
-    if (++p->depth > 128) cf_die(p->lex.token.line, "TypeScript: nesting limit exceeded");
+    if (++p->depth > 128) ts_die(p->lex.token.line, "nesting limit exceeded");
 }
 
 /* Only an operand can start a regexp. Scan from the slash itself so quotes,
@@ -245,14 +246,100 @@ static CfStr syntax_regexp(TsLexer *lex) {
         }
         s++;
     }
-    cf_die(lex->token.line, "TypeScript: unterminated regular expression");
+    ts_die(lex->token.line, "unterminated regular expression");
+}
+
+static uint64_t capture_bit(CfStr name) {
+    return UINT64_C(1) << (cf_str_hash(name) & 63);
 }
 
 static void skip_to_closing(TsParser *p, int open, int close) {
     unsigned depth = 1;
-    bool operand = true;
+    bool operand = true, closure = false;
+    int prev_kind = 0;
+    CfStr prev_name = {0};
+    bool bracket_destr[32] = {0};
+    unsigned bracket_depth = 0;
+    bool last_bracket_destr = true;
+    uint16_t paren_owner[32] = {0};
+    unsigned paren_depth = 0;
+    uint16_t closed_paren_owner = 0;
+    uint64_t method_braces = 0;
+    unsigned method_depth = 0;
     while (p->lex.token.kind) {
         int kind = p->lex.token.kind;
+        if (p->registering && open == '{') {
+            if (kind == '(') {
+                if (paren_depth < 32) paren_owner[paren_depth] = (uint16_t)prev_kind;
+                paren_depth++;
+            } else if (kind == ')') {
+                if (paren_depth > 0) {
+                    paren_depth--;
+                    closed_paren_owner = paren_depth < 32 ? paren_owner[paren_depth] : 0;
+                } else {
+                    closed_paren_owner = 0;
+                }
+            } else if (kind == '{') {
+                /* A brace after a member/literal parameter list is a
+                 * shorthand method, class method or nested function body.
+                 * Control statements (if/for/while/switch/catch) have their
+                 * keyword as owner and are ordinary blocks. */
+                bool method = prev_kind == ')' &&
+                    (closed_paren_owner == TS_NAME || closed_paren_owner == TS_STRING ||
+                     closed_paren_owner == TS_NUM || closed_paren_owner == ']');
+                if (method) {
+                    p->saw_closure = true;
+                    if (depth + 1 < 64) {
+                        method_braces |= UINT64_C(1) << (depth + 1);
+                        method_depth++;
+                    }
+                }
+            } else if (kind == '}') {
+                if (depth < 64 && (method_braces & (UINT64_C(1) << depth))) {
+                    method_braces &= ~(UINT64_C(1) << depth);
+                    if (method_depth) method_depth--;
+                }
+            }
+            if (kind == '[') {
+                bool is_destr = (prev_kind != TS_NAME && prev_kind != ')' && prev_kind != ']');
+                if (bracket_depth < 32) bracket_destr[bracket_depth] = is_destr;
+                bracket_depth++;
+            } else if (kind == ']') {
+                if (bracket_depth > 0) {
+                    bracket_depth--;
+                    last_bracket_destr = bracket_depth < 32 ? bracket_destr[bracket_depth] : true;
+                } else {
+                    last_bracket_destr = true;
+                }
+            }
+            /* A for-in or for-of target can be assigned without an '='. */
+            if (kind == '=' || kind == TS_INC || kind == TS_DEC || kind == TS_COMPOUND ||
+                kind == TS_LOGICAL_ASSIGN || kind == TS_FOR) {
+                p->saw_write = true;
+                if (kind == '=' || kind == TS_COMPOUND || kind == TS_LOGICAL_ASSIGN) {
+                    if (prev_kind == TS_NAME) p->write_names |= capture_bit(prev_name);
+                    else if (prev_kind == '}' || (prev_kind == ']' && last_bracket_destr))
+                        p->write_names = UINT64_MAX;
+                } else if ((kind == TS_INC || kind == TS_DEC) && prev_kind == TS_NAME) {
+                    p->write_names |= capture_bit(prev_name);
+                }
+            }
+            if ((prev_kind == TS_INC || prev_kind == TS_DEC) && kind == TS_NAME)
+                p->write_names |= capture_bit(p->lex.token.text);
+            if (kind == TS_NAME && (cf_str_eq(p->lex.token.text, CF_STR_LIT("of")) ||
+                                    cf_str_eq(p->lex.token.text, CF_STR_LIT("in"))))
+                p->write_names = UINT64_MAX;
+            /* Overestimate callback references. An arrow or function can
+             * extend to the next outer semicolon. Shorthand method bodies
+             * are tracked by method_depth while their braces are open. Hash
+             * collisions and missing semicolons only keep extra bindings shared. */
+            if (kind == TS_ARROW || kind == TS_FUNCTION) closure = true;
+            if (kind == ';' && depth == 1) closure = false;
+            if (kind == TS_NAME && (closure || method_depth > 0))
+                p->capture_names |= capture_bit(p->lex.token.text);
+        }
+        prev_kind = kind;
+        if (kind == TS_NAME) prev_name = p->lex.token.text;
         if (kind == '/' && operand) {
             syntax_regexp(&p->lex);
             operand = false;
@@ -268,7 +355,7 @@ static void skip_to_closing(TsParser *p, int open, int close) {
         if (kind == close && --depth == 0) return;
         operand = kind == '(' || kind == '[' || kind == ',' || kind == ':' || kind == '=' ||
                   kind == '?' || kind == '!' || kind == TS_ARROW || kind == TS_RETURN ||
-                  kind == TS_AND || kind == TS_OR || kind == TS_THROW || kind == ';';
+                  kind == TS_AND || kind == TS_OR || kind == TS_THROW || kind == TS_YIELD || kind == ';';
         advance(&p->lex);
     }
 }

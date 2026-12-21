@@ -2,7 +2,7 @@
  * borrow the capture array, receiver and argument array for this invocation. */
 typedef struct {
     uint32_t first, count, named, constructor;
-    bool active;
+    bool active, resume;
 } TsClosure;
 static TsClosure closures[MAX_CORES];
 static TsLocal captures[MAX_CORES * 2];
@@ -17,6 +17,8 @@ static TsValue callback_item(TsParser *p, uint16_t index, unsigned i) {
  * the enclosing function always see the same value. */
 static void share_local(TsParser *p, TsLocal *local) {
     if (!p->has_closures || local->read_only || local->cell || local->type == TS_TYPE_HANDLE) return;
+    if ((local->type == TY_F64 || local->type == TY_BOOL) &&
+        !(p->capture_names & capture_bit(local->name))) return;
     TsValue value = ts_value(local->type, read_slot(p, local->type, local->slot));
     TsValue cell = runtime_call(p, CF_STR_LIT("__cf_ts_any_array"), TS_TYPE_ANY, NULL, 0);
     append_array_item(p, cell, value, p->lex.token.line);
@@ -26,11 +28,12 @@ static void share_local(TsParser *p, TsLocal *local) {
 }
 
 static uint32_t callback_core(TsParser *p, TsLexer start, uint32_t named) {
-    if (g_cf.core_count == MAX_CORES) cf_die(start.token.line, "TypeScript: too many callbacks");
+    if (g_cf.core_count == MAX_CORES) ts_die(start.token.line, "too many callbacks");
     uint32_t id = g_cf.core_count++;
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
     snprintf(core->name, sizeof(core->name), ".Lcf_ts_cb_%u", id);
+    cf_core_origin(core, files[p->file].path, start.token.line, "<callback>");
     core->is_static = true;
     core->no_fp_contract = true;
     core->ret_type = abi_type(TS_TYPE_ANY);
@@ -62,9 +65,9 @@ static TsValue function_value(TsParser *p, uint32_t fn) {
 
 static TsValue inline_closure(TsParser *p) {
     TsLexer start = p->lex;
-    bool ordinary = start.token.kind == TS_FUNCTION;
+    bool ordinary = start.token.kind == TS_FUNCTION || start.token.kind == '*';
     p->syntax_only = true;
-    if (take(p, TS_FUNCTION)) syntax_function(p, true);
+    if (take(p, TS_FUNCTION) || start.token.kind == '*') syntax_function(p, true);
     else syntax_expr(p, 1);
     p->syntax_only = false;
     uint32_t id = callback_core(p, start, 0);
@@ -73,6 +76,7 @@ static TsValue inline_closure(TsParser *p) {
     TsLexer lex = start;
     if (ordinary) {
         advance(&lex);
+        if (lex.token.kind == '*') advance(&lex);
         if (lex.token.kind == TS_NAME) advance(&lex);
     }
     if (lex.token.kind == '(') {
@@ -89,12 +93,15 @@ static TsValue inline_closure(TsParser *p) {
     bool body = ordinary;
     while (lex.token.kind && lex.token.text.ptr < p->lex.token.text.ptr) {
         if (lex.token.kind == '/' && (!prev || prev == '(' || prev == '=' || prev == ',' ||
-                                      prev == ':' || prev == TS_RETURN || prev == TS_ARROW)) {
+                                      prev == ':' || prev == TS_RETURN || prev == TS_YIELD || prev == TS_ARROW)) {
             syntax_regexp(&lex);
             prev = TS_STRING;
             continue;
         }
-        if (lex.token.kind == TS_ARROW || lex.token.kind == TS_FUNCTION) {
+        /* Object methods have no function keyword. As in skip_to_closing,
+         * a control block may conservatively keep extra bindings shared. */
+        if (lex.token.kind == TS_ARROW || lex.token.kind == TS_FUNCTION ||
+            (prev == ')' && lex.token.kind == '{')) {
             if (body) functions[id].has_closures = true;
             body = true;
         }
@@ -109,9 +116,9 @@ static TsValue inline_closure(TsParser *p) {
         if (!used[i]) continue;
         TsLocal local = p->locals[i];
         if (local.type == TS_TYPE_HANDLE)
-            cf_die(start.token.line, "TypeScript: cannot capture a borrowed NativeHandle");
+            ts_die(start.token.line, "cannot capture a borrowed NativeHandle");
         if (capture_count == sizeof(captures)/sizeof(*captures))
-            cf_die(start.token.line, "TypeScript: too many captured bindings");
+            ts_die(start.token.line, "too many captured bindings");
         uint8_t type = local.cell ? TS_TYPE_ANY : local.type;
         TsValue value = ts_value(type, read_slot(p, type, local.slot));
         append_array_item(p, context, retain_value(p, value), start.token.line);

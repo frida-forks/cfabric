@@ -48,6 +48,18 @@ fn test_boolean_numeric_casts() {
 	assert f64(count == 5) == 0.0
 }
 
+@[noinline]
+fn bool_from_int(value i64) bool {
+	return unsafe { bool(value) }
+}
+
+fn test_integer_casts_produce_canonical_booleans() {
+	assert bool_from_int(10) == true && int(bool_from_int(10)) == 1
+	assert bool_from_int(-2) == true && int(bool_from_int(-2)) == 1
+	assert !bool_from_int(0) && int(bool_from_int(0)) == 0
+	assert unsafe { bool(u64(1) << 63) } == true
+}
+
 fn crc_step(initial u32, polynomial u32, shift int) u32 {
 	mut state := initial
 	if state & u32(0x80000000) != 0 {
@@ -88,6 +100,20 @@ fn test_mixed_integer_comparisons() {
 	assert exponent < 1023 + (64 - 11 - 1)
 }
 
+const narrow_increment = 1 + 2
+const typed_increment = int(3)
+const wrapped_byte = u8(255) + narrow_increment
+const widened_byte = u8(255) + typed_increment
+
+fn test_named_small_integer_operand_types() {
+	byte := u8(255)
+	assert byte + narrow_increment == 2
+	assert typeof(byte + narrow_increment).name == 'u8'
+	assert byte + typed_increment == 258
+	assert typeof(byte + typed_increment).name == 'int'
+	assert wrapped_byte == u8(2) && widened_byte == 258
+}
+
 fn lowest_set_bit(value u64) u64 {
 	return value & -value
 }
@@ -101,6 +127,32 @@ fn test_wrapping_unsigned_negation() {
 	assert lowest_set_bit(u64(0x8000000000000000)) == u64(0x8000000000000000)
 	assert lowest_set_bit(0) == 0
 	assert negate_byte(5) == u8(251)
+}
+
+const shifted_i16 = i16(-5) >>> 1
+
+@[noinline]
+fn runtime_shift_count(value int) int {
+	return value
+}
+
+fn test_integer_shift_bounds_and_types() {
+	assert typeof(shifted_i16).name == 'u16' && shifted_i16 == u16(32765)
+	assert typeof(i8(-5) >>> 1).name == 'u8'
+	assert i8(-5) >>> 1 == u8(125)
+	assert i16(-5) >>> 1 == u16(32765)
+	assert i64(-5) >>> 1 == u64(9223372036854775805)
+	assert u16(3) << runtime_shift_count(16) == u16(0)
+	assert i64(-5) >> runtime_shift_count(64) == i64(0)
+	assert u64(1) >>> runtime_shift_count(64) == u64(0)
+	assert u64(1) << runtime_shift_count(-1) == u64(0)
+	mut value := i16(-5)
+	value >>>= runtime_shift_count(0)
+	assert value == i16(-5)
+	value >>>= runtime_shift_count(1)
+	assert value == i16(32765)
+	value >>= runtime_shift_count(16)
+	assert value == i16(0)
 }
 
 fn test_mixed_integer_arithmetic() {

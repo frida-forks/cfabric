@@ -16,11 +16,29 @@ bool cf_object_write_globals(void *ctx, const CfObjectGlobals *writer);
 
 enum CfObjectTarget {
     CF_OBJ_CORE, CF_OBJ_GLOBAL, CF_OBJ_STRING, CF_OBJ_EXTERN,
-    CF_OBJ_TLS_GLOBAL, CF_OBJ_TLS_EXTERN
+    CF_OBJ_TLS_GLOBAL, CF_OBJ_TLS_EXTERN,
+    CF_OBJ_TLSGD_GLOBAL, CF_OBJ_TLSGD_EXTERN,
+    CF_OBJ_TLSDESC_GLOBAL, CF_OBJ_TLSDESC_EXTERN
 };
 
+uint32_t cf_elf32_tls_resolver(void);
 void cf_object_reset_refs(void);
 void cf_object_add_ref(uint32_t offset, enum CfObjectTarget kind, uint32_t target, unsigned reg);
+size_t cf_object_ref_count(void);
+void cf_object_ref_get(size_t index, uint32_t *offset, enum CfObjectTarget *kind,
+                       uint32_t *target, unsigned *reg);
 bool cf_object_write_asm(FILE *out, bool macho);
+
+enum CfObjectSectionClass {
+    CF_OSEC_SKIP = 0,
+    CF_OSEC_TEXT = 1,
+    CF_OSEC_RO = 2,
+    CF_OSEC_DATA = 3,
+    CF_OSEC_BSS = 4,
+    CF_OSEC_TLS = 5
+};
+int cf_object_section_class(const char *name, uint32_t type, uint64_t flags);
+typedef bool (*CfObjectFileLoader)(void *ctx, const char *path);
+bool cf_object_load_archive(void *ctx, CfObjectFileLoader loader, const char *path);
 
 #endif

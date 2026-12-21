@@ -1,7 +1,10 @@
 #include "object.h"
+#include "dwarf.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Preserve source order for writes to the same aligned word, including
  * repeated designators. Every supported scalar fits in a single word. */
@@ -140,6 +143,23 @@ void cf_object_add_ref(uint32_t offset, enum CfObjectTarget kind, uint32_t targe
     s_refs[s_ref_count++] = (ObjectRef){offset, target, kind, reg};
 }
 
+size_t cf_object_ref_count(void) { return s_ref_count; }
+
+void cf_object_ref_get(size_t index, uint32_t *offset, enum CfObjectTarget *kind,
+                       uint32_t *target, unsigned *reg) {
+    if (index >= s_ref_count) {
+        if (offset) *offset = 0;
+        if (kind) *kind = CF_OBJ_CORE;
+        if (target) *target = 0;
+        if (reg) *reg = 0;
+        return;
+    }
+    if (offset) *offset = s_refs[index].offset;
+    if (kind) *kind = s_refs[index].kind;
+    if (target) *target = s_refs[index].target;
+    if (reg) *reg = s_refs[index].reg;
+}
+
 typedef struct {
     FILE *out;
     const GlobalVar **globals;
@@ -222,7 +242,7 @@ static void asm_address(const ObjectAsm *obj, const ObjectRef *ref) {
     };
     char name[CF_IDENT_SIZE + 2];
     uint32_t addend = 0;
-    bool got = false, tls = false;
+    bool got = false, tls = false, tlsgd = false;
     switch (ref->kind) {
     case CF_OBJ_CORE:
         core_name(obj, ref->target, name);
@@ -252,9 +272,25 @@ static void asm_address(const ObjectAsm *obj, const ObjectRef *ref) {
         extern_name(obj, &g_cf.externs[ref->target], name);
         tls = true;
         break;
+    case CF_OBJ_TLSGD_GLOBAL:
+        global_name(obj, &g_cf.globals[ref->target], name);
+        tlsgd = true;
+        break;
+    case CF_OBJ_TLSGD_EXTERN:
+        extern_name(obj, &g_cf.externs[ref->target], name);
+        tlsgd = true;
+        break;
+    case CF_OBJ_TLSDESC_GLOBAL:
+    case CF_OBJ_TLSDESC_EXTERN:
+        cf_die(0, "native assembly output does not support TLSDESC");
+        break;
     }
     FILE *out = obj->out;
-    if (tls) {
+    if (tlsgd) {
+        /* General-dynamic TLS: pass a GOT tls_index pointer to
+         * __tls_get_addr; the caller emits the call after this LEA. */
+        fprintf(out, "\tleaq %s@tlsgd(%%rip), %s\n", name, x64_registers[ref->reg]);
+    } else if (tls) {
         /* Initial-exec TLS: load the thread-pointer offset from the GOT and
          * add it to the thread pointer (%fs:0) emitted by the backend. */
         fprintf(out, "\tmovq %s@gottpoff(%%rip), %s\n", name, x64_registers[ref->reg]);
@@ -366,8 +402,147 @@ static void asm_init_pointer(void *ctx, const GlobalInit *init) {
     fprintf(obj->out, "\t.quad %s%+lld\n", name, (long long)addend);
 }
 
+/* The assembler can introduce alignment between bodies. Reference the
+ * actual labels instead of assuming that it preserves slab offsets. */
+#ifndef CF_EMBED
+static void asm_debug(ObjectAsm *obj) {
+    CfDwarf dw;
+    cf_dwarf_build(&dw, 0);
+    FILE *out = obj->out;
+    for (unsigned i = 0; i < DW_SECTIONS; i++) {
+        DwarfSection *s = &dw.section[i];
+        if (obj->macho) fprintf(out, "\t.section __DWARF,__%s,regular,debug\n", cf_dwarf_names[i] + 1);
+        else fprintf(out, "\t.section %s,\"\",@progbits\n.Lcf_debug_%u:\n", cf_dwarf_names[i], i);
+        unsigned pos = 0;
+        for (unsigned j = 0; j < s->count; j++) {
+            DwarfRef ref = s->refs[j];
+            if (ref.target != DW_TEXT && obj->macho) continue;
+            asm_bytes(out, s->bytes + pos, ref.offset - pos);
+            if (ref.target == DW_TEXT) {
+                char name[CF_IDENT_SIZE + 2];
+                core_name(obj, ref.core, name);
+                fprintf(out, "\t.quad %s+%u\n", name, ref.addend);
+                pos = ref.offset + 8;
+            } else {
+                fprintf(out, "\t.long .Lcf_debug_%u\n", ref.target);
+                pos = ref.offset + 4;
+            }
+        }
+        asm_bytes(out, s->bytes + pos, s->size - pos);
+    }
+    cf_dwarf_free(&dw);
+}
+#endif
+
+
+int cf_object_section_class(const char *name, uint32_t type, uint64_t flags) {
+    /* ELF SHF_ALLOC=2, SHF_WRITE=1, SHF_EXECINSTR=4, SHF_TLS=0x400; SHT_NOBITS=8. */
+    if (!(flags & 0x2u)) return CF_OSEC_SKIP;
+    if (flags & 0x4u) return CF_OSEC_TEXT;
+    if (flags & 0x400u) return CF_OSEC_TLS;
+    if (!strncmp(name, ".eh_frame", 9) || !strncmp(name, ".gcc_except_table", 17))
+        return CF_OSEC_SKIP;
+    if (type == 8u) return CF_OSEC_BSS;
+    if (flags & 0x1u) return CF_OSEC_DATA;
+    return CF_OSEC_RO;
+}
+
+bool cf_object_load_archive(void *ctx, CfObjectFileLoader loader, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "cfabric: cannot open '%s'\n", path); return false; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long lsize = ftell(f);
+    if (lsize < 8 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+    size_t size = (size_t)lsize;
+    uint8_t *buf = malloc(size);
+    if (!buf || fread(buf, 1, size, f) != size) { fclose(f); free(buf); return false; }
+    fclose(f);
+    if (memcmp(buf, "!<arch>\n", 8) != 0) {
+        fprintf(stderr, "cfabric: '%s' is not an ar archive\n", path);
+        free(buf);
+        return false;
+    }
+    size_t pos = 8;
+    bool loaded = false;
+    while (pos + 60 <= size) {
+        const uint8_t *h = buf + pos;
+        if (h[58] != '`' || h[59] != '\n') {
+            fprintf(stderr, "cfabric: malformed ar member header in '%s'\n", path);
+            free(buf);
+            return false;
+        }
+        char szbuf[11];
+        memcpy(szbuf, h + 48, 10);
+        szbuf[10] = 0;
+        char *endp = NULL;
+        long msize = strtol(szbuf, &endp, 10);
+        if (msize < 0 || endp == szbuf || (size_t)msize > size - pos - 60) {
+            fprintf(stderr, "cfabric: truncated ar member in '%s'\n", path);
+            free(buf);
+            return false;
+        }
+        const uint8_t *member = h + 60;
+        size_t mlen = (size_t)msize;
+        /* BSD ar stores long names at the start of the member data. */
+        if (h[0] == '#' && h[1] == '1' && h[2] == '/') {
+            char lbuf[12];
+            memcpy(lbuf, h + 3, 9);
+            lbuf[9] = 0;
+            long nlen = strtol(lbuf, NULL, 10);
+            if (nlen < 0 || (size_t)nlen > mlen) {
+                fprintf(stderr, "cfabric: malformed ar name in '%s'\n", path);
+                free(buf);
+                return false;
+            }
+            member += nlen;
+            mlen -= (size_t)nlen;
+        }
+        if (mlen >= 4 && !memcmp(member, "\x7f""ELF", 4)) {
+            char tmpl[128];
+            const char *tmpdir = getenv("TMPDIR");
+            if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+            snprintf(tmpl, sizeof(tmpl), "%s/cf-obj-XXXXXX", tmpdir);
+            int fd = mkstemp(tmpl);
+            if (fd < 0) {
+                fprintf(stderr, "cfabric: cannot create archive member temp file\n");
+                free(buf);
+                return false;
+            }
+            size_t written = 0;
+            while (written < mlen) {
+                ssize_t n = write(fd, member + written, mlen - written);
+                if (n <= 0) break;
+                written += (size_t)n;
+            }
+            if (close(fd) != 0 || written != mlen) {
+                unlink(tmpl);
+                fprintf(stderr, "cfabric: cannot write archive member from '%s'\n", path);
+                free(buf);
+                return false;
+            }
+            bool ok = loader(ctx, tmpl);
+            unlink(tmpl);
+            if (!ok) { free(buf); return false; }
+            loaded = true;
+        }
+        size_t step = 60 + (size_t)msize;
+        if (step & 1u) step++;
+        if (step > size - pos) {
+            free(buf);
+            return false;
+        }
+        pos += step;
+    }
+    free(buf);
+    if (!loaded) {
+        fprintf(stderr, "cfabric: archive '%s' contains no ELF objects\n", path);
+        return false;
+    }
+    return true;
+}
+
 bool cf_object_write_asm(FILE *out, bool macho) {
-    bool asm_input = g_cf.core_count && g_cf.cores[0].is_asm;
+    bool asm_input = cf_standalone_asm();
     ObjectAsm obj = {.out = out, .macho = macho, .risc_v = g_cf.target_arch == ARCH_RV64,
                      .split = !asm_input && (g_cf.cli_flags & CLI_GC_FUNCTIONS)};
     const GlobalVar **globals = malloc((g_cf.global_count + 1u) * sizeof(*globals));
@@ -430,6 +605,9 @@ bool cf_object_write_asm(FILE *out, bool macho) {
     if (!macho) fputs("\t.section .note.GNU-stack,\"\",@progbits\n", out);
     const CfObjectGlobals writer = { .begin = asm_global_begin, .zeros = asm_zeros,
                                       .bytes = asm_data_bytes, .pointer = asm_init_pointer };
+#ifndef CF_EMBED
+    if (CF_DEBUG) asm_debug(&obj);
+#endif
     bool ok = cf_object_write_globals(&obj, &writer) && !ferror(out);
     free(globals);
     return ok;

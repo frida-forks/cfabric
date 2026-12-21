@@ -103,6 +103,7 @@ void cf_embed_release_state(void) {
     cf_embed_lexer_release();
     cf_embed_builder_release();
     cf_embed_arm64_release();
+    cf_embed_x64_release();
     cf_embed_object_release();
     cf_function_gc_end();
     for (uint32_t i = 0; i < MAX_CORES; i++) free(g_cf.cores[i].slots);
@@ -302,11 +303,13 @@ static void target_unavailable(void) {
     cf_die(0, "target not available in the embedded build");
 }
 
+bool cf_emit_console_program(void) { return false; }
 void cf_bitstream_emit_rv64(void) { target_unavailable(); }
 void cf_bitstream_emit_rv32(void) { target_unavailable(); }
 void cf_bitstream_emit_ppc32(void) { target_unavailable(); }
 void cf_bitstream_emit_mips32(void) { target_unavailable(); }
 void cf_bitstream_emit_or1k(void) { target_unavailable(); }
+void cf_bitstream_emit_s390x(void) { target_unavailable(); }
 void cf_bitstream_emit_xtensa(void) { target_unavailable(); }
 void cf_bitstream_emit_z80(void) { target_unavailable(); }
 void cf_bitstream_emit_6502(void) { target_unavailable(); }
@@ -318,6 +321,19 @@ void cf_bitstream_emit_arm32_thumb(void) { target_unavailable(); }
 void cf_bitstream_emit_x86(void) { target_unavailable(); }
 void cf_bitstream_emit_wasm(void) { target_unavailable(); }
 void cf_gpu_emit_source(void) { target_unavailable(); }
+int cf_x64_write_elf_executable(const char *path, struct CfDwarf *debug) {
+    (void)path;
+    (void)debug;
+    target_unavailable();
+    return -1;
+}
+int cf_macho_x64_write(const char *path, const char *identifier, struct CfDwarf *debug) {
+    (void)path;
+    (void)identifier;
+    (void)debug;
+    target_unavailable();
+    return -1;
+}
 uint32_t cf_rv64_label_offset(uint32_t id) {
     (void)id;
     target_unavailable();

@@ -3,6 +3,140 @@ module interfaces_test
 
 interface Context {}
 
+fn equal_contexts(left Context, right Context) bool {
+	return left == right
+}
+
+struct BoxedText {
+	text string
+}
+
+type ContextPointer = &Context
+
+fn test_interface_reference_equality() {
+	a := Context(BoxedText{'same'})
+	b := Context(BoxedText{'same'})
+	c := Context(BoxedText{'other'})
+	pa := &a
+	pb := &b
+	assert pa == b && b == pa
+	assert pa == pb && pa != c
+	assert ContextPointer(&a) == ContextPointer(&b)
+}
+
+fn test_dynamic_interface_equality() {
+	assert equal_contexts(BoxedText{'same'}, BoxedText{'same'})
+	assert !equal_contexts(BoxedText{'same'}, BoxedText{'other'})
+	assert !equal_contexts(BoxedText{'same'}, 'same')
+	assert equal_contexts('same', 'sa' + 'me')
+	assert !equal_contexts(0, false)
+	assert equal_contexts(0.0, -0.0)
+	values := [Context(BoxedText{'one'}), Context(BoxedText{'two'})]
+	assert values.index(Context(BoxedText{'two'})) == 1
+	assert Context(BoxedText{'other'}) !in values
+}
+
+interface Named {
+	name string
+}
+
+@[heap]
+interface Linked {
+mut:
+	name string
+	next ?&Linked
+}
+
+@[heap]
+struct Link implements Linked {
+mut:
+	name string
+	next ?&Linked
+}
+
+fn connect(mut first Link, mut second Linked) {
+	first.next = second
+	second.next = first
+}
+
+fn test_heap_interface_links() {
+	mut first := &Link{name: 'first'}
+	mut second := &Link{name: 'second'}
+	connect(mut first, mut second)
+	first.name = 'changed'
+	assert first.next?.name == 'second'
+	assert second.next?.name == 'changed'
+	next := first.next or { panic('missing link') }
+	if next.next != none {
+		assert next.next.name == 'changed'
+	} else {
+		assert false
+	}
+	second.next = none
+	assert second.next == none
+}
+
+interface Measured {
+	Named
+	total() int
+mut:
+	samples [2]int
+	count int
+}
+
+struct Meter implements Named, Measured {
+	prefix bool
+mut:
+	count int
+	name string
+	samples [2]int
+}
+
+fn (meter &Meter) total() int {
+	return meter.count + meter.samples[1]
+}
+
+fn test_interface_fields_share_the_receiver() {
+	mut meter := &Meter{name: 'first', count: 2}
+	mut view := Measured(meter)
+	name := Named(view)
+	meter.name = 'next'
+	assert name.name == 'next'
+	view.count += 3
+	view.samples[1] = 4
+	assert meter.count == 5 && meter.samples[1] == 4
+	assert view.total() == 9
+	copy := Measured(*meter)
+	meter.count = 6
+	assert copy.count == 5 && view.count == 6
+	absent := unsafe { &Meter(nil) }
+	assert Named(absent).name == ''
+}
+
+interface Source[T] {
+	get() T
+}
+
+struct BoxedValue[T] implements Source[T] {
+	value T
+}
+
+fn (box &BoxedValue[T]) get() T {
+	return box.value
+}
+
+fn source_for[T](value T) Source[T] {
+	return BoxedValue[T]{value}
+}
+
+fn test_generic_interface_dispatch() {
+	numbers := source_for(42)
+	labels := Source[string](BoxedValue[string]{'ready'})
+	assert numbers.get() == 42
+	assert labels.get() == 'ready'
+	assert numbers is BoxedValue[int]
+}
+
 struct ContextSlot {
 	data ?Context
 }
@@ -36,7 +170,16 @@ fn retain_context(context Context) ContextSlot {
 	return ContextSlot{data: context}
 }
 
+fn choose_context(flag bool) Context {
+	return match flag {
+		true { 42 }
+		false { 'empty' }
+	}
+}
+
 fn test_empty_interface() {
+	assert choose_context(true) is int
+	assert choose_context(false) is string
 	slot := retain_context(42)
 	value := slot.data or { panic('missing context') }
 	assert value is int && value !is string
@@ -131,6 +274,11 @@ interface Reader {
 
 struct Device {}
 
+interface UnsafeReader {
+	@[unsafe]
+	read() int
+}
+
 @[unsafe]
 fn (device &Device) read() int {
 	return 7
@@ -138,7 +286,7 @@ fn (device &Device) read() int {
 
 fn test_unsafe_interface_method() {
 	device := &Device{}
-	value := Reader(device)
+	value := UnsafeReader(device)
 	assert unsafe { value.read() } == 7
 }
 interface ByteSource {
@@ -206,4 +354,81 @@ fn test_mutable_value_as_short_interface_argument() {
 	mut writer := CountWriter{}
 	write_through(mut writer)
 	assert writer.total == 42
+}
+
+fn boxed_numbers() Context {
+	return Context([1, 2, 3])
+}
+
+fn test_array_payload_outlives_function() {
+	value := boxed_numbers()
+	assert value is []int
+	assert (value as []int) == [1, 2, 3]
+}
+
+const default_text_box = &BoxedText{'default'}
+
+fn test_reference_constant() {
+	assert default_text_box.text == 'default'
+}
+
+fn test_interface_array_string() {
+	values := [Context('hello'), Context([1, 2]), Context(true)]
+	assert values.str() == "[Context('hello'), Context([1, 2]), Context(true)]"
+}
+
+struct CounterSlot {
+mut:
+	value int
+}
+
+fn update_slot(mut slot &CounterSlot) {
+	slot.value++
+	slot = &CounterSlot{value: 20}
+}
+
+fn test_temporary_pointer_slot() {
+	mut counter := CounterSlot{}
+	update_slot(mut &counter)
+	assert counter.value == 1
+}
+
+struct CounterPadding {
+	padding i64
+}
+
+struct CounterHolder {
+	CounterPadding
+	CounterSlot
+}
+
+fn (mut c CounterSlot) increment() {
+	c.value++
+}
+
+interface Incrementer {
+mut:
+	increment()
+}
+
+fn test_embedded_receiver_offset() {
+	mut holder := CounterHolder{padding: 7}
+	mut counter := Incrementer(&holder)
+	counter.increment()
+	assert holder.padding == 7
+	assert holder.value == 1
+}
+
+interface SpreadValue {}
+
+fn test_interface_array_spread() {
+	items := ['one', 'two']
+	mut values := []SpreadValue{}
+	values << items
+	values.insert(0, ...items)
+	values << ...items
+	assert values.len == 5
+	assert values[0] == 'one'
+	assert values[2] == items
+	assert values[4] == 'two'
 }
